@@ -1,0 +1,53 @@
+import type { CSSProperties } from 'react';
+import { Sparkles } from 'lucide-react';
+import { MINION_PALETTES, MinionSprite } from '../minions';
+import { useToastStore } from '../stores/toastStore';
+import { Button } from '../ui';
+
+const HERO_TILE_STYLE = {
+  '--tile-light': MINION_PALETTES.indigo.surface,
+  '--tile-dark': MINION_PALETTES.indigo.surfaceDark,
+} as CSSProperties;
+
+export function EmptyState() {
+  const showToast = useToastStore((state) => state.showToast);
+
+  return (
+    <main
+      aria-label="Workspace"
+      className="flex-1 min-w-0 h-full bg-canvas flex items-center justify-center p-8"
+    >
+      <div className="max-w-md w-full flex flex-col items-center text-center">
+        <div
+          className="minion-tile mb-6 flex h-28 w-28 items-center justify-center rounded-xl border border-border-subtle shadow-sm transition-transform duration-normal ease-out hover:-translate-y-0.5"
+          style={HERO_TILE_STYLE}
+        >
+          <MinionSprite
+            characterId="cobalt"
+            paletteId="indigo"
+            size={84}
+            title="Cobalt pixel minion"
+            decorative={false}
+          />
+        </div>
+
+        <h1 className="text-xl font-semibold tracking-tight text-fg-primary">
+          Hire your first minion
+        </h1>
+        <p className="mt-2 text-sm text-fg-muted">
+          Assemble an AI team for CEO, CFO, Sales, Ops, and more.
+        </p>
+
+        <Button
+          variant="primary"
+          size="lg"
+          className="mt-6"
+          onClick={() => showToast('Coming in the next bucket')}
+        >
+          <Sparkles className="h-4 w-4" aria-hidden="true" />
+          <span>Hire a minion</span>
+        </Button>
+      </div>
+    </main>
+  );
+}
