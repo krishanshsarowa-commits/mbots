@@ -1,0 +1,66 @@
+{
+  "timestamp": "2026-12-10T20:36:55.351Z",
+  "platform": "linux",
+  "arch": "x64",
+  "mode": "full",
+  "budgets": {
+    "installer_mb": 100,
+    "startup_ms": 2000,
+    "idle_ram_mb": 250
+  },
+  "artifacts": [
+    {
+      "name": "M Bots_0.1.0_amd64.AppImage",
+      "relativePath": "src-tauri/target/release/bundle/appimage/M Bots_0.1.0_amd64.AppImage",
+      "type": "appimage",
+      "bytes": 83622392,
+      "mb": 79.75
+    },
+    {
+      "name": "M Bots_0.1.0_amd64.deb",
+      "relativePath": "src-tauri/target/release/bundle/deb/M Bots_0.1.0_amd64.deb",
+      "type": "deb",
+      "bytes": 2261302,
+      "mb": 2.16
+    }
+  ],
+  "startup": {
+    "runs": [
+      1207,
+      1231,
+      1094,
+      1194,
+      1350
+    ],
+    "median_ms": 1207
+  },
+  "idle_ram": {
+    "total_mb": 422.71,
+    "total_pss_mb": 241.85,
+    "total_private_dirty_mb": 106.3,
+    "processes": [
+      {
+        "pid": 35473,
+        "name": "mbots",
+        "rss_mb": 144.76,
+        "pss_mb": 67.36,
+        "private_dirty_mb": 24.59
+      },
+      {
+        "pid": 35483,
+        "name": "WebKitNetworkPr",
+        "rss_mb": 51.63,
+        "pss_mb": 19.01,
+        "private_dirty_mb": 7.42
+      },
+      {
+        "pid": 35505,
+        "name": "WebKitWebProces",
+        "rss_mb": 226.32,
+        "pss_mb": 155.48,
+        "private_dirty_mb": 74.29
+      }
+    ]
+  },
+  "passed": false
+}
