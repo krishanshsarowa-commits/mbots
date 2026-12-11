@@ -1,8 +1,9 @@
 {
-  "timestamp": "2026-12-11T19:12:01.766Z",
+  "timestamp": "2026-12-11T19:43:48.345Z",
   "platform": "linux",
   "arch": "x64",
   "mode": "full",
+  "seeded_minions": 50,
   "budgets": {
     "installer_mb": 100,
     "startup_ms": 2000,
@@ -13,52 +14,52 @@
       "name": "M Bots_0.1.0_amd64.AppImage",
       "relativePath": "src-tauri/target/release/bundle/appimage/M Bots_0.1.0_amd64.AppImage",
       "type": "appimage",
-      "bytes": 83622392,
-      "mb": 79.75
+      "bytes": 84077048,
+      "mb": 80.18
     },
     {
       "name": "M Bots_0.1.0_amd64.deb",
       "relativePath": "src-tauri/target/release/bundle/deb/M Bots_0.1.0_amd64.deb",
       "type": "deb",
-      "bytes": 2261300,
-      "mb": 2.16
+      "bytes": 2770826,
+      "mb": 2.64
     }
   ],
   "startup": {
     "runs": [
-      1722,
-      2095,
-      1828,
-      1471,
-      1457
+      1013,
+      1080,
+      1978,
+      2163,
+      1096
     ],
-    "median_ms": 1722
+    "median_ms": 1096
   },
   "idle_ram": {
-    "total_mb": 399.98,
-    "total_pss_mb": 214.41,
-    "total_private_dirty_mb": 105.38,
+    "total_mb": 412.59,
+    "total_pss_mb": 236.93,
+    "total_private_dirty_mb": 109.79,
     "processes": [
       {
-        "pid": 55357,
+        "pid": 70908,
         "name": "mbots",
-        "rss_mb": 138.76,
-        "pss_mb": 57.99,
-        "private_dirty_mb": 24.32
+        "rss_mb": 140.59,
+        "pss_mb": 64.74,
+        "private_dirty_mb": 24.65
       },
       {
-        "pid": 55375,
+        "pid": 70924,
         "name": "WebKitNetworkPr",
-        "rss_mb": 47.98,
-        "pss_mb": 16.33,
-        "private_dirty_mb": 7.41
+        "rss_mb": 48.54,
+        "pss_mb": 17.68,
+        "private_dirty_mb": 7.42
       },
       {
-        "pid": 55397,
+        "pid": 70945,
         "name": "WebKitWebProces",
-        "rss_mb": 213.24,
-        "pss_mb": 140.09,
-        "private_dirty_mb": 73.65
+        "rss_mb": 223.45,
+        "pss_mb": 154.51,
+        "private_dirty_mb": 77.72
       }
     ]
   },
