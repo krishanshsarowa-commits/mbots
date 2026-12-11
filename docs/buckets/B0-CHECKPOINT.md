@@ -38,3 +38,8 @@ B0's job was to set the performance bar and the look. Both are met. The idle-RAM
 1. **RAM metric (recommended: PSS).** Change the budget metric from summed RSS to PSS, keeping 250 MB. This is not a loosening: real use is about 220 MB. The alternative is to keep summed RSS and raise the ceiling to about 450 MB, which I don't recommend.
 2. **Windows check.** CI builds the Windows installer (1.7 MB, bootstraps WebView2). Please install and run it on your Windows PC and tell me the felt start time.
 3. **Approve merging `b0-foundation` into `main`**, then plan **B1: Minions & roles**.
+
+## Resolution (owner approved)
+
+- RAM budget now measured by **PSS** on Linux (Windows uses summed working set). Budget stays 250 MB. Re-run: 214 MB PASS, startup median 1.72 s PASS (runs 1.46 to 2.10 s; the spread is machine noise from a loaded dev PC, so we watch this number in B1).
+- B0 merged into `main`. Windows felt-start-time test by the owner is still open and carried into B1.

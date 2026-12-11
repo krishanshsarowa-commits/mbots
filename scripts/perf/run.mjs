@@ -421,11 +421,16 @@ async function main() {
     ]);
 
     idleRam = await measureIdleRam(binaryPath);
-    const ramOk = idleRam.total_mb > 0 && idleRam.total_mb <= budgets.idle_ram_mb;
+    // Budget metric (decision approved at B0 checkpoint): PSS on Linux, because summed RSS
+    // double-counts shared WebKit libraries across processes. Windows has no PSS and
+    // uses the summed working set.
+    const hasPss = typeof idleRam.total_pss_mb === 'number' && idleRam.total_pss_mb > 0;
+    const ramMetricMb = hasPss ? idleRam.total_pss_mb : idleRam.total_mb;
+    const ramOk = ramMetricMb > 0 && ramMetricMb <= budgets.idle_ram_mb;
     if (!ramOk) failed = true;
     tableRows.push([
-      `Idle RAM (${idleRam.processes.length} proc)`,
-      `${idleRam.total_mb.toFixed(2)} MB`,
+      `Idle RAM ${hasPss ? 'PSS' : 'working set'} (${idleRam.processes.length} proc)`,
+      `${ramMetricMb.toFixed(2)} MB`,
       `<= ${budgets.idle_ram_mb} MB`,
       ramOk ? 'PASS' : 'FAIL',
     ]);
