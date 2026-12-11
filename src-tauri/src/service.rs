@@ -497,8 +497,10 @@ mod tests {
             .expect("let go")
             .expect("archived path");
 
+        let expected_let_go = std::fs::canonicalize(env.workspace.path().join(LET_GO_DIR))
+            .expect("canonical let-go dir");
         assert!(!original_dir.exists());
-        assert!(archived.starts_with(env.workspace.path().join(LET_GO_DIR)));
+        assert!(archived.starts_with(&expected_let_go));
         assert!(archived.join(AGENTS_FILENAME).is_file());
         assert!(archived.join(MEMORY_FILENAME).is_file());
         assert!(archived.join(METADATA_FILENAME).is_file());

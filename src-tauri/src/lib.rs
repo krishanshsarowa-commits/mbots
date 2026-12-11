@@ -261,11 +261,17 @@ fn open_minion_folder(
     workspace: tauri::State<'_, WorkspaceRoot>,
 ) -> Result<(), String> {
     let dir = service::resolve_minion_folder_for_open(&db, &workspace, &id)?;
-    let path_str = dir
+    let raw_path = dir
         .to_str()
         .ok_or_else(|| "Workspace folder path contains invalid UTF-8.".to_string())?;
+    // Strip Windows verbatim prefix (\\?\) from canonicalized paths for File Explorer compatibility.
+    #[cfg(windows)]
+    let open_target = raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path);
+    #[cfg(not(windows))]
+    let open_target = raw_path;
+
     app.opener()
-        .open_path(path_str, None::<&str>)
+        .open_path(open_target, None::<&str>)
         .map_err(|e| format!("Failed to open workspace folder: {e}"))
 }
 
