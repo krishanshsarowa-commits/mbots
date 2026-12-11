@@ -53,7 +53,7 @@ Built installers are written to `src-tauri/target/release/bundle/` (`.deb` and `
 Run the performance harness against the local release build:
 
 ```bash
-# Full check: bundle sizes, median cold start (5 runs), idle RAM (full process tree)
+# Full check: bundle sizes, median cold start (5 runs), idle RAM (50 seeded minions in isolated temp dirs)
 npm run perf
 
 # Bundle size check only (used in CI)

@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b0');
+const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b1');
 const PORT = 4173;
 const URL = `http://127.0.0.1:${PORT}`;
 
@@ -38,6 +38,31 @@ async function launchBrowser() {
   return chromium.launch();
 }
 
+async function hireViaUi(page, { roleName, characterName, paletteName, minionName }) {
+  await page.getByRole('button', { name: 'Hire a minion' }).first().click();
+  const dialog = page.getByRole('dialog', { name: 'Hire a minion' });
+  await dialog.waitFor({ state: 'visible' });
+
+  await dialog.getByRole('radio', { name: new RegExp(`^${roleName}\\b`, 'i') }).click();
+  await dialog.getByRole('button', { name: 'Next' }).click();
+
+  await dialog.getByRole('radio', { name: characterName, exact: true }).click();
+  await dialog.getByRole('radio', { name: paletteName, exact: true }).click();
+  const nameInput = dialog.getByLabel('Minion name');
+  await nameInput.fill(minionName);
+  await dialog.getByRole('button', { name: 'Next' }).click();
+
+  await dialog.getByRole('button', { name: `Hire ${minionName}` }).click();
+  await dialog.waitFor({ state: 'hidden' });
+}
+
+async function capture(page, filename) {
+  await sleep(200);
+  const fullPath = path.join(OUT_DIR, filename);
+  await page.screenshot({ path: fullPath });
+  console.log(`Captured ${path.relative(ROOT_DIR, fullPath)}`);
+}
+
 async function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
@@ -60,21 +85,88 @@ async function main() {
       });
 
       await page.goto(URL, { waitUntil: 'networkidle' });
+      await page.evaluate(() => globalThis.localStorage.clear());
+      await page.reload({ waitUntil: 'networkidle' });
       await page.waitForSelector('h1');
-      await sleep(200);
 
-      const lightPath = path.join(OUT_DIR, 'light.png');
-      await page.screenshot({ path: lightPath });
-      console.log(`Captured ${path.relative(ROOT_DIR, lightPath)}`);
+      // 1. Empty state (light)
+      await capture(page, 'empty-light.png');
 
-      // Switch to dark theme via the real profile menu
+      // 2. Hire step 1 (light)
+      await page.locator('main').getByRole('button', { name: 'Hire a minion' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Hire a minion' });
+      await dialog.waitFor({ state: 'visible' });
+      await dialog.getByRole('radio', { name: /^CEO\b/i }).click();
+      await capture(page, 'hire-step1-light.png');
+
+      // 3. Hire step 2 (light)
+      await dialog.getByRole('button', { name: 'Next' }).click();
+      await dialog.getByRole('radio', { name: 'Cobalt', exact: true }).click();
+      await dialog.getByRole('radio', { name: 'Indigo', exact: true }).click();
+      await dialog.getByLabel('Minion name').fill('Cobalt');
+      await capture(page, 'hire-step2-light.png');
+
+      // 4. Hire step 3 (light)
+      await dialog.getByRole('button', { name: 'Next' }).click();
+      await capture(page, 'hire-step3-light.png');
+
+      // Complete hiring Cobalt and hire a few more teammates for the profile screenshot
+      await dialog.getByRole('button', { name: 'Hire Cobalt' }).click();
+      await dialog.waitFor({ state: 'hidden' });
+
+      await hireViaUi(page, {
+        roleName: 'CFO',
+        characterName: 'Mochi',
+        paletteName: 'Mint',
+        minionName: 'Mochi',
+      });
+      await page.getByRole('button', { name: 'Pin', exact: true }).click();
+
+      await hireViaUi(page, {
+        roleName: 'Sales Executive',
+        characterName: 'Bramble',
+        paletteName: 'Amber',
+        minionName: 'Bramble',
+      });
+      await page.getByRole('button', { name: 'Pin', exact: true }).click();
+
+      await hireViaUi(page, {
+        roleName: 'Marketing Lead',
+        characterName: 'Zinnia',
+        paletteName: 'Berry',
+        minionName: 'Zinnia',
+      });
+
+      await hireViaUi(page, {
+        roleName: 'Operations Manager',
+        characterName: 'Kip',
+        paletteName: 'Teal',
+        minionName: 'Kip',
+      });
+
+      // Pin Cobalt too so the Pinned row shows 3 pinned teammates, then select Cobalt
+      await page.locator('aside').getByRole('button', { name: /Cobalt/i }).first().click();
+      await page.getByRole('button', { name: 'Pin', exact: true }).click();
+      // Dismiss any active toast so profile screenshots are clean
+      const dismissButtons = page.getByRole('button', { name: 'Dismiss notification' });
+      while ((await dismissButtons.count()) > 0) {
+        await dismissButtons.first().click();
+      }
+
+      // 5. Profile with teammates + pinned row (light)
+      await capture(page, 'profile-light.png');
+
+      // 6. Roles management modal (light)
+      await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
+      await page.getByRole('menuitem', { name: 'Roles' }).click();
+      await page.getByRole('dialog', { name: 'Role library' }).waitFor({ state: 'visible' });
+      await capture(page, 'roles-light.png');
+      await page.getByRole('button', { name: 'Close modal' }).click();
+
+      // 7. Profile in dark theme
       await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
       await page.getByRole('menuitemradio', { name: 'Dark' }).click();
-      await sleep(250);
-
-      const darkPath = path.join(OUT_DIR, 'dark.png');
-      await page.screenshot({ path: darkPath });
-      console.log(`Captured ${path.relative(ROOT_DIR, darkPath)}`);
+      await capture(page, 'profile-dark.png');
     } finally {
       await browser.close();
     }

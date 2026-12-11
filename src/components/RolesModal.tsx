@@ -296,9 +296,8 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
 
               {!creatingNew && selectedRole && !selectedRole.builtin ? (
                 <Button
-                  variant="ghost"
+                  variant="dangerGhost"
                   size="sm"
-                  className="text-danger hover:bg-danger-subtle hover:text-danger"
                   onClick={() => void handleDelete()}
                   disabled={busy || assignedCount > 0}
                   title={

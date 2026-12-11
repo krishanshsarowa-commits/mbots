@@ -216,9 +216,8 @@ export function MinionProfile({ minion, role }: MinionProfileProps) {
                 </Button>
 
                 <Button
-                  variant="ghost"
+                  variant="dangerGhost"
                   size="sm"
-                  className="text-danger hover:bg-danger-subtle hover:text-danger"
                   onClick={() => setLetGoOpen(true)}
                 >
                   <UserMinus className="h-3.5 w-3.5" aria-hidden="true" />
