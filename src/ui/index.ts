@@ -3,7 +3,13 @@ export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from '.
 export { IconButton, type IconButtonProps, type IconButtonSize, type IconButtonVariant } from './IconButton';
 export { Input, type InputProps } from './Input';
 export { ListItem, type ListItemProps } from './ListItem';
-export { Modal, type ModalProps } from './Modal';
-export { RoleBadge, type RoleBadgeProps, type RoleTone } from './RoleBadge';
+export { Modal, type ModalProps, type ModalSize } from './Modal';
+export { RoleBadge, type RoleBadgeProps } from './RoleBadge';
+export {
+  ROLE_TONE_OPTIONS,
+  isRoleTone,
+  type RoleTone,
+  type RoleToneOption,
+} from './roleTones';
 export { ToastViewport } from './Toast';
 export { cn } from './cn';
