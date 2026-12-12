@@ -56,6 +56,112 @@ async function hireViaUi(page, { roleName, characterName, paletteName, minionNam
   await dialog.waitFor({ state: 'hidden' });
 }
 
+async function assertButtonFullyVisible(page, buttonLocator, label) {
+  await buttonLocator.waitFor({ state: 'visible' });
+  const viewport = page.viewportSize();
+  const box = await buttonLocator.boundingBox();
+  if (!box) {
+    throw new Error(`Button "${label}" has no bounding box`);
+  }
+  const dialog = page.getByRole('dialog').last();
+  const dialogBox = await dialog.boundingBox();
+  if (!dialogBox) {
+    throw new Error(`Dialog for "${label}" has no bounding box`);
+  }
+  const insideViewport =
+    box.x >= 0 &&
+    box.y >= 0 &&
+    box.x + box.width <= viewport.width + 0.5 &&
+    box.y + box.height <= viewport.height + 0.5;
+  const insideDialog =
+    box.x >= dialogBox.x - 0.5 &&
+    box.y >= dialogBox.y - 0.5 &&
+    box.x + box.width <= dialogBox.x + dialogBox.width + 0.5 &&
+    box.y + box.height <= dialogBox.y + dialogBox.height + 0.5;
+  if (!insideViewport || !insideDialog) {
+    throw new Error(
+      `Footer button "${label}" is clipped at ${viewport.width}x${viewport.height}: ` +
+        `button=${JSON.stringify(box)}, dialog=${JSON.stringify(dialogBox)}`,
+    );
+  }
+}
+
+async function verifyAllModalsFitAtViewport(page, width, height) {
+  await page.setViewportSize({ width, height });
+  await sleep(100);
+
+  // 1. Roles modal
+  await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
+  await page.getByRole('menuitem', { name: 'Roles' }).click();
+  const rolesDialog = page.getByRole('dialog', { name: 'Role library' });
+  await rolesDialog.waitFor({ state: 'visible' });
+  await assertButtonFullyVisible(
+    page,
+    rolesDialog.getByRole('button', { name: 'Save template' }),
+    'Roles: Save template',
+  );
+  await assertButtonFullyVisible(
+    page,
+    rolesDialog.getByRole('button', { name: 'Close', exact: true }),
+    'Roles: Close',
+  );
+  if (width === 760 && height === 520) {
+    await capture(page, 'roles-min-size-light.png');
+  }
+  await rolesDialog.getByRole('button', { name: 'Close modal' }).click();
+  await rolesDialog.waitFor({ state: 'hidden' });
+
+  // 2. Hire modal (all 3 steps)
+  await page.locator('aside').getByRole('button', { name: 'Hire a minion' }).click();
+  const hireDialog = page.getByRole('dialog', { name: 'Hire a minion' });
+  await hireDialog.waitFor({ state: 'visible' });
+  await assertButtonFullyVisible(
+    page,
+    hireDialog.getByRole('button', { name: 'Next' }),
+    'Hire step 1: Next',
+  );
+  await hireDialog.getByRole('button', { name: 'Next' }).click();
+  await assertButtonFullyVisible(
+    page,
+    hireDialog.getByRole('button', { name: 'Next' }),
+    'Hire step 2: Next',
+  );
+  await hireDialog.getByRole('button', { name: 'Next' }).click();
+  await assertButtonFullyVisible(
+    page,
+    hireDialog.getByRole('button', { name: /^Hire / }),
+    'Hire step 3: Hire',
+  );
+  await hireDialog.getByRole('button', { name: 'Close modal' }).click();
+  await hireDialog.waitFor({ state: 'hidden' });
+
+  // 3. Edit minion modal
+  await page.locator('main').getByRole('button', { name: 'Edit', exact: true }).click();
+  const editDialog = page.getByRole('dialog', { name: /^Edit / });
+  await editDialog.waitFor({ state: 'visible' });
+  await assertButtonFullyVisible(
+    page,
+    editDialog.getByRole('button', { name: 'Save changes' }),
+    'Edit: Save changes',
+  );
+  await editDialog.getByRole('button', { name: 'Cancel' }).click();
+  await editDialog.waitFor({ state: 'hidden' });
+
+  // 4. Let go confirm modal
+  await page.locator('main').getByRole('button', { name: 'Let go', exact: true }).click();
+  const letGoDialog = page.getByRole('dialog', { name: /^Let .* go\?/ });
+  await letGoDialog.waitFor({ state: 'visible' });
+  await assertButtonFullyVisible(
+    page,
+    letGoDialog.getByRole('button', { name: 'Let go', exact: true }),
+    'Let go confirm: Let go',
+  );
+  await letGoDialog.getByRole('button', { name: 'Cancel' }).click();
+  await letGoDialog.waitFor({ state: 'hidden' });
+
+  console.log(`Verified all 4 modal footers fully visible at ${width}x${height}`);
+}
+
 async function capture(page, filename) {
   await sleep(200);
   const fullPath = path.join(OUT_DIR, filename);
@@ -156,12 +262,28 @@ async function main() {
       // 5. Profile with teammates + pinned row (light)
       await capture(page, 'profile-light.png');
 
-      // 6. Roles management modal (light)
+      // 6. Roles management modal (light, 1100x720)
       await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
       await page.getByRole('menuitem', { name: 'Roles' }).click();
-      await page.getByRole('dialog', { name: 'Role library' }).waitFor({ state: 'visible' });
+      const rolesDialog = page.getByRole('dialog', { name: 'Role library' });
+      await rolesDialog.waitFor({ state: 'visible' });
+      await assertButtonFullyVisible(
+        page,
+        rolesDialog.getByRole('button', { name: 'Save template' }),
+        'Roles (1100x720): Save template',
+      );
       await capture(page, 'roles-light.png');
-      await page.getByRole('button', { name: 'Close modal' }).click();
+      await rolesDialog.getByRole('button', { name: 'Close modal' }).click();
+      await rolesDialog.waitFor({ state: 'hidden' });
+
+      // Verify all 4 modals at default (1100x720) and minimum (760x520) window sizes,
+      // and capture roles-min-size-light.png at 760x520.
+      await verifyAllModalsFitAtViewport(page, 1100, 720);
+      await verifyAllModalsFitAtViewport(page, 760, 520);
+
+      // Restore default size for dark theme profile screenshot
+      await page.setViewportSize({ width: 1100, height: 720 });
+      await sleep(100);
 
       // 7. Profile in dark theme
       await page.getByRole('button', { name: 'Open profile and theme menu' }).click();

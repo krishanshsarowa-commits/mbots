@@ -133,7 +133,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/45 backdrop-blur-[1px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -148,7 +148,7 @@ export function Modal({
         aria-describedby={description ? descriptionId : undefined}
         tabIndex={-1}
         className={cn(
-          'w-full max-h-[calc(100vh-2rem)] flex flex-col rounded-xl border border-border-subtle bg-surface shadow-lg',
+          'w-full max-h-[calc(100vh-1.5rem)] sm:max-h-[calc(100vh-2rem)] flex flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface shadow-lg',
           'transition-all duration-normal ease-out focus:outline-none',
           SIZE_CLASSES[size],
           className,
@@ -184,7 +184,7 @@ export function Modal({
           {children}
         </div>
         {footer ? (
-          <div className="flex items-center justify-between gap-2 px-5 py-3 border-t border-border-subtle shrink-0">
+          <div className="flex items-center justify-between gap-2 px-5 py-3 border-t border-border-subtle bg-surface shrink-0">
             {footer}
           </div>
         ) : null}

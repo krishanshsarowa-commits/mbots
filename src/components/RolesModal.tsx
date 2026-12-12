@@ -204,20 +204,61 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
     }
   };
 
+  const footer = (
+    <>
+      <Button variant="ghost" size="sm" onClick={onClose} disabled={busy}>
+        Close
+      </Button>
+      <div className="flex items-center gap-2">
+        {creatingNew ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              const first = roles[0];
+              if (first) selectExistingRole(first.id);
+              else setCreatingNew(false);
+            }}
+            disabled={busy}
+          >
+            Cancel
+          </Button>
+        ) : null}
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={() => void handleSave()}
+          disabled={busy || !isDirty}
+        >
+          <Save className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>
+            {busy
+              ? 'Saving…'
+              : creatingNew
+                ? 'Create role'
+                : 'Save template'}
+          </span>
+        </Button>
+      </div>
+    </>
+  );
+
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="Role library"
       description="Customize starter templates or add custom roles for your team."
+      footer={footer}
       size="xl"
+      className="h-[min(620px,calc(100vh-1.5rem))] sm:h-[min(620px,calc(100vh-2rem))]"
       bodyClassName="p-0 overflow-hidden flex flex-col"
     >
-      <div className="flex flex-col md:flex-row flex-1 min-h-0 h-[520px] max-h-[70vh]">
+      <div className="flex flex-col sm:flex-row flex-1 min-h-0">
         {/* Left role list */}
         <aside
           aria-label="Roles list"
-          className="w-full md:w-64 shrink-0 border-b md:border-b-0 md:border-r border-border-subtle bg-sidebar/70 flex flex-col min-h-0"
+          className="w-full sm:w-56 md:w-64 shrink-0 border-b sm:border-b-0 sm:border-r border-border-subtle bg-sidebar/70 flex flex-col min-h-0 max-h-44 sm:max-h-none"
         >
           <div className="p-3 border-b border-border-subtle shrink-0">
             <Button
@@ -389,7 +430,7 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
             </label>
             <textarea
               id={instructionsId}
-              rows={9}
+              rows={8}
               value={instructions}
               onChange={(e) => setInstructions(e.target.value)}
               placeholder="Write clear responsibilities, communication style, and what to always check with the owner before doing."
@@ -402,38 +443,6 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
               {error}
             </p>
           ) : null}
-
-          <div className="flex items-center justify-end gap-2 pt-1">
-            {creatingNew ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  const first = roles[0];
-                  if (first) selectExistingRole(first.id);
-                  else setCreatingNew(false);
-                }}
-                disabled={busy}
-              >
-                Cancel
-              </Button>
-            ) : null}
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => void handleSave()}
-              disabled={busy || !isDirty}
-            >
-              <Save className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>
-                {busy
-                  ? 'Saving…'
-                  : creatingNew
-                    ? 'Create role'
-                    : 'Save template'}
-              </span>
-            </Button>
-          </div>
         </div>
       </div>
     </Modal>

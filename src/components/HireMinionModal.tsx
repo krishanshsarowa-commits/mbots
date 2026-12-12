@@ -229,7 +229,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
   };
 
   const stepIndicator = (
-    <ol aria-label="Hiring steps" className="flex items-center gap-2">
+    <ol aria-label="Hiring steps" className="flex flex-wrap items-center gap-2">
       {STEPS.map((item, idx) => {
         const done = step > item.num;
         const current = step === item.num;
@@ -530,7 +530,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
               </div>
               <textarea
                 id={reviewInstructionsId}
-                rows={10}
+                rows={8}
                 value={instructions}
                 onChange={(e) => setInstructions(e.target.value)}
                 className="w-full rounded-lg border border-border-subtle bg-surface px-3 py-2.5 text-sm leading-relaxed text-fg-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
