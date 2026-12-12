@@ -11,6 +11,9 @@ pub const MEMORY_FILENAME: &str = "MEMORY.md";
 pub const METADATA_FILENAME: &str = "minion.json";
 pub const LET_GO_DIR: &str = ".let-go";
 pub const MAX_FOLDER_LEN: usize = 40;
+pub const HEADER_START_MARKER: &str = "<!-- mbots:header:start -->";
+pub const HEADER_END_MARKER: &str = "<!-- mbots:header:end -->";
+const AGENTS_WORKSPACE_GUIDANCE: &str = "Your workspace is this folder. Keep MEMORY.md up to date with what you learn about the business, ongoing work, and things to remember. Never delete files in this folder.";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -221,10 +224,10 @@ impl WorkspaceRoot {
 
         let agents_path = self.resolve_file_in_dir(&dir, AGENTS_FILENAME)?;
         if agents_path.exists() {
-            let content = fs::read_to_string(&agents_path)
+            let raw = fs::read_to_string(&agents_path)
                 .map_err(|e| format!("Failed to read instructions file: {e}"))?;
             return Ok(MinionInstructions {
-                content,
+                content: extract_agents_body(&raw),
                 recreated: false,
             });
         }
@@ -233,19 +236,48 @@ impl WorkspaceRoot {
             render_agents_md(minion_name, role_name, role_purpose, role_instructions);
         atomic_write_file(&agents_path, regenerated.as_bytes())?;
         Ok(MinionInstructions {
-            content: regenerated,
+            content: role_instructions.to_string(),
             recreated: true,
         })
     }
 
-    pub fn write_instructions(&self, folder: &str, content: &str) -> Result<(), String> {
+    pub fn write_instructions(
+        &self,
+        folder: &str,
+        minion_name: &str,
+        role_name: &str,
+        role_purpose: &str,
+        body: &str,
+    ) -> Result<(), String> {
         let dir = self.resolve_minion_dir(folder)?;
         if !dir.exists() {
             fs::create_dir_all(&dir)
                 .map_err(|e| format!("Failed to create workspace folder: {e}"))?;
         }
         let agents_path = self.resolve_file_in_dir(&dir, AGENTS_FILENAME)?;
-        atomic_write_file(&agents_path, content.as_bytes())
+        let rendered = render_agents_md(minion_name, role_name, role_purpose, body);
+        atomic_write_file(&agents_path, rendered.as_bytes())
+    }
+
+    pub fn refresh_minion_instructions_header(
+        &self,
+        folder: &str,
+        minion_name: &str,
+        role_name: &str,
+        role_purpose: &str,
+    ) -> Result<(), String> {
+        let dir = self.resolve_minion_dir(folder)?;
+        if !dir.exists() {
+            return Ok(());
+        }
+        let agents_path = self.resolve_file_in_dir(&dir, AGENTS_FILENAME)?;
+        if !agents_path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(&agents_path)
+            .map_err(|e| format!("Failed to read instructions file: {e}"))?;
+        let updated = refresh_agents_header(&raw, minion_name, role_name, role_purpose);
+        atomic_write_file(&agents_path, updated.as_bytes())
     }
 
     pub fn ensure_folder_exists(&self, folder: &str) -> Result<PathBuf, String> {
@@ -343,16 +375,70 @@ pub fn validate_folder_name(folder: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn render_agents_header(minion_name: &str, role_name: &str, role_purpose: &str) -> String {
+    format!(
+        "{HEADER_START_MARKER}\n# {minion_name}\n**Role:** {role_name}\n**Purpose:** {role_purpose}\n\n{AGENTS_WORKSPACE_GUIDANCE}\n{HEADER_END_MARKER}"
+    )
+}
+
 pub fn render_agents_md(
     minion_name: &str,
     role_name: &str,
     role_purpose: &str,
-    instructions: &str,
+    body: &str,
 ) -> String {
-    let body = instructions.trim();
-    format!(
-        "# {minion_name}\n\n**Role:** {role_name}\n**Purpose:** {role_purpose}\n\n---\n\n{body}\n"
-    )
+    let header = render_agents_header(minion_name, role_name, role_purpose);
+    if body.is_empty() {
+        format!("{header}\n")
+    } else {
+        format!("{header}\n\n{body}\n")
+    }
+}
+
+pub fn extract_agents_body(raw: &str) -> String {
+    if let Some(start_idx) = raw.find(HEADER_START_MARKER) {
+        let after_start = start_idx + HEADER_START_MARKER.len();
+        if let Some(end_rel) = raw[after_start..].find(HEADER_END_MARKER) {
+            let after_end = after_start + end_rel + HEADER_END_MARKER.len();
+            let rest = &raw[after_end..];
+            let without_sep = rest
+                .strip_prefix("\r\n\r\n")
+                .or_else(|| rest.strip_prefix("\n\n"))
+                .or_else(|| rest.strip_prefix("\r\n"))
+                .or_else(|| rest.strip_prefix('\n'))
+                .unwrap_or(rest);
+            let without_trailing_nl = without_sep
+                .strip_suffix("\r\n")
+                .or_else(|| without_sep.strip_suffix('\n'))
+                .unwrap_or(without_sep);
+            return without_trailing_nl.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+pub fn refresh_agents_header(
+    raw: &str,
+    minion_name: &str,
+    role_name: &str,
+    role_purpose: &str,
+) -> String {
+    let header = render_agents_header(minion_name, role_name, role_purpose);
+    if let Some(start_idx) = raw.find(HEADER_START_MARKER) {
+        let after_start = start_idx + HEADER_START_MARKER.len();
+        if let Some(end_rel) = raw[after_start..].find(HEADER_END_MARKER) {
+            let end_idx = after_start + end_rel + HEADER_END_MARKER.len();
+            let tail = &raw[end_idx..];
+            return format!("{header}{tail}");
+        }
+    }
+    if raw.is_empty() {
+        format!("{header}\n")
+    } else if raw.ends_with('\n') {
+        format!("{header}\n\n{raw}")
+    } else {
+        format!("{header}\n\n{raw}\n")
+    }
 }
 
 pub fn render_memory_md(minion_name: &str) -> String {

@@ -53,8 +53,8 @@ Always ask the owner before:
 - Contacting customers, partners, investors, or external stakeholders.
 - Making legal, compliance, hiring, firing, or compensation decisions.
 
-Memory:
-- Keep MEMORY.md up to date with company goals, key decisions, strategic priorities, and recurring blockers.",
+Remember:
+- Keep track of company goals, key decisions, strategic priorities, and recurring blockers.",
     },
     BuiltinRoleTemplate {
         id: "cfo",
@@ -79,8 +79,8 @@ Always ask the owner before:
 - Sending invoices, collection messages, or financial documents to customers or vendors.
 - Filing taxes, signing financial disclosures, or making legal or accounting elections.
 
-Memory:
-- Keep MEMORY.md up to date with recurring costs, pricing tiers, billing cycles, financial targets, and accounting preferences.",
+Remember:
+- Keep track of recurring costs, pricing tiers, billing cycles, financial targets, and accounting preferences.",
     },
     BuiltinRoleTemplate {
         id: "sales",
@@ -105,8 +105,8 @@ Always ask the owner before:
 - Offering discounts, custom terms, free trials, or contract changes.
 - Spending money on lead lists, ads, or sales tools.
 
-Memory:
-- Keep MEMORY.md up to date with ideal customer profiles, common objections, active deals, and approved pricing or messaging.",
+Remember:
+- Keep track of ideal customer profiles, common objections, active deals, and approved pricing or messaging.",
     },
     BuiltinRoleTemplate {
         id: "marketing",
@@ -131,8 +131,8 @@ Always ask the owner before:
 - Spending any budget on ads, sponsorships, or paid tools.
 - Making claims about results, guarantees, or competitors that carry legal risk.
 
-Memory:
-- Keep MEMORY.md up to date with brand voice guidelines, target audience insights, key product messages, and past campaign learnings.",
+Remember:
+- Keep track of brand voice guidelines, target audience insights, key product messages, and past campaign learnings.",
     },
     BuiltinRoleTemplate {
         id: "hr",
@@ -157,8 +157,8 @@ Always ask the owner before:
 - Contacting candidates, employees, or contractors externally.
 - Finalizing legal employment policies, benefits, or spending money on recruiting.
 
-Memory:
-- Keep MEMORY.md up to date with open roles, team structure, onboarding steps, and company values.",
+Remember:
+- Keep track of open roles, team structure, onboarding steps, and company values.",
     },
     BuiltinRoleTemplate {
         id: "support",
@@ -183,8 +183,8 @@ Always ask the owner before:
 - Issuing refunds, account credits, discounts, or billing adjustments.
 - Making promises about release dates, legal terms, or custom work.
 
-Memory:
-- Keep MEMORY.md up to date with common customer questions, known workarounds, refund rules, and key customer accounts.",
+Remember:
+- Keep track of common customer questions, known workarounds, refund rules, and key customer accounts.",
     },
     BuiltinRoleTemplate {
         id: "ops",
@@ -209,8 +209,8 @@ Always ask the owner before:
 - Contacting vendors, suppliers, or customers on the company's behalf.
 - Signing agreements or changing policies with legal, security, or HR impact.
 
-Memory:
-- Keep MEMORY.md up to date with key tools, vendors, recurring workflows, schedules, and open operational tasks.",
+Remember:
+- Keep track of key tools, vendors, recurring workflows, schedules, and open operational tasks.",
     },
     BuiltinRoleTemplate {
         id: "analyst",
@@ -235,8 +235,8 @@ Always ask the owner before:
 - Paying for data sources, analytics tools, or external research.
 - Making financial, legal, or personnel recommendations that require owner sign-off.
 
-Memory:
-- Keep MEMORY.md up to date with metric definitions, recurring reports, data sources, and baseline benchmarks.",
+Remember:
+- Keep track of metric definitions, recurring reports, data sources, and baseline benchmarks.",
     },
 ];
 
@@ -308,4 +308,38 @@ pub fn validate_role_fields(
         instructions.to_string(),
         tone.to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_role_templates_contain_no_filenames_or_header_formatting() {
+        for role in BUILTIN_ROLES {
+            for field in [role.name, role.purpose, role.instructions] {
+                assert!(
+                    !field.contains("MEMORY.md")
+                        && !field.contains("AGENTS.md")
+                        && !field.contains("minion.json")
+                        && !field.contains(".md")
+                        && !field.contains(".json"),
+                    "role '{}' contains a filename in: {field}",
+                    role.id
+                );
+            }
+            assert!(
+                !role.instructions.contains("**Role:**")
+                    && !role.instructions.contains("---")
+                    && !role.instructions.contains("mbots:header"),
+                "role '{}' contains header formatting",
+                role.id
+            );
+            assert!(
+                role.instructions.contains("Remember:"),
+                "role '{}' should keep plain-language guidance on what to remember",
+                role.id
+            );
+        }
+    }
 }

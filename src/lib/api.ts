@@ -109,8 +109,8 @@ Always ask the owner before:
 - Contacting customers, partners, investors, or external stakeholders.
 - Making legal, compliance, hiring, firing, or compensation decisions.
 
-Memory:
-- Keep MEMORY.md up to date with company goals, key decisions, strategic priorities, and recurring blockers.`,
+Remember:
+- Keep track of company goals, key decisions, strategic priorities, and recurring blockers.`,
   },
   {
     id: 'cfo',
@@ -134,8 +134,8 @@ Always ask the owner before:
 - Sending invoices, collection messages, or financial documents to customers or vendors.
 - Filing taxes, signing financial disclosures, or making legal or accounting elections.
 
-Memory:
-- Keep MEMORY.md up to date with recurring costs, pricing tiers, billing cycles, financial targets, and accounting preferences.`,
+Remember:
+- Keep track of recurring costs, pricing tiers, billing cycles, financial targets, and accounting preferences.`,
   },
   {
     id: 'sales',
@@ -159,8 +159,8 @@ Always ask the owner before:
 - Offering discounts, custom terms, free trials, or contract changes.
 - Spending money on lead lists, ads, or sales tools.
 
-Memory:
-- Keep MEMORY.md up to date with ideal customer profiles, common objections, active deals, and approved pricing or messaging.`,
+Remember:
+- Keep track of ideal customer profiles, common objections, active deals, and approved pricing or messaging.`,
   },
   {
     id: 'marketing',
@@ -184,8 +184,8 @@ Always ask the owner before:
 - Spending any budget on ads, sponsorships, or paid tools.
 - Making claims about results, guarantees, or competitors that carry legal risk.
 
-Memory:
-- Keep MEMORY.md up to date with brand voice guidelines, target audience insights, key product messages, and past campaign learnings.`,
+Remember:
+- Keep track of brand voice guidelines, target audience insights, key product messages, and past campaign learnings.`,
   },
   {
     id: 'hr',
@@ -209,8 +209,8 @@ Always ask the owner before:
 - Contacting candidates, employees, or contractors externally.
 - Finalizing legal employment policies, benefits, or spending money on recruiting.
 
-Memory:
-- Keep MEMORY.md up to date with open roles, team structure, onboarding steps, and company values.`,
+Remember:
+- Keep track of open roles, team structure, onboarding steps, and company values.`,
   },
   {
     id: 'support',
@@ -234,8 +234,8 @@ Always ask the owner before:
 - Issuing refunds, account credits, discounts, or billing adjustments.
 - Making promises about release dates, legal terms, or custom work.
 
-Memory:
-- Keep MEMORY.md up to date with common customer questions, known workarounds, refund rules, and key customer accounts.`,
+Remember:
+- Keep track of common customer questions, known workarounds, refund rules, and key customer accounts.`,
   },
   {
     id: 'ops',
@@ -259,8 +259,8 @@ Always ask the owner before:
 - Contacting vendors, suppliers, or customers on the company's behalf.
 - Signing agreements or changing policies with legal, security, or HR impact.
 
-Memory:
-- Keep MEMORY.md up to date with key tools, vendors, recurring workflows, schedules, and open operational tasks.`,
+Remember:
+- Keep track of key tools, vendors, recurring workflows, schedules, and open operational tasks.`,
   },
   {
     id: 'analyst',
@@ -284,8 +284,8 @@ Always ask the owner before:
 - Paying for data sources, analytics tools, or external research.
 - Making financial, legal, or personnel recommendations that require owner sign-off.
 
-Memory:
-- Keep MEMORY.md up to date with metric definitions, recurring reports, data sources, and baseline benchmarks.`,
+Remember:
+- Keep track of metric definitions, recurring reports, data sources, and baseline benchmarks.`,
   },
 ];
 
@@ -320,13 +320,63 @@ function slugifyName(name: string): string {
   return cleaned || 'minion';
 }
 
+const HEADER_START_MARKER = '<!-- mbots:header:start -->';
+const HEADER_END_MARKER = '<!-- mbots:header:end -->';
+const AGENTS_WORKSPACE_GUIDANCE =
+  'Your workspace is this folder. Keep MEMORY.md up to date with what you learn about the business, ongoing work, and things to remember. Never delete files in this folder.';
+
+function renderAgentsHeader(name: string, roleName: string, rolePurpose: string): string {
+  return `${HEADER_START_MARKER}\n# ${name}\n**Role:** ${roleName}\n**Purpose:** ${rolePurpose}\n\n${AGENTS_WORKSPACE_GUIDANCE}\n${HEADER_END_MARKER}`;
+}
+
 function renderAgentsMd(
   name: string,
   roleName: string,
   rolePurpose: string,
-  instructions: string,
+  body: string,
 ): string {
-  return `# ${name}\n\n**Role:** ${roleName}\n**Purpose:** ${rolePurpose}\n\n---\n\n${instructions.trim()}\n`;
+  const header = renderAgentsHeader(name, roleName, rolePurpose);
+  return body.length === 0 ? `${header}\n` : `${header}\n\n${body}\n`;
+}
+
+function extractAgentsBody(raw: string): string {
+  const startIdx = raw.indexOf(HEADER_START_MARKER);
+  if (startIdx !== -1) {
+    const afterStart = startIdx + HEADER_START_MARKER.length;
+    const endIdx = raw.indexOf(HEADER_END_MARKER, afterStart);
+    if (endIdx !== -1) {
+      let rest = raw.slice(endIdx + HEADER_END_MARKER.length);
+      if (rest.startsWith('\r\n\r\n')) rest = rest.slice(4);
+      else if (rest.startsWith('\n\n')) rest = rest.slice(2);
+      else if (rest.startsWith('\r\n')) rest = rest.slice(2);
+      else if (rest.startsWith('\n')) rest = rest.slice(1);
+
+      if (rest.endsWith('\r\n')) rest = rest.slice(0, -2);
+      else if (rest.endsWith('\n')) rest = rest.slice(0, -1);
+      return rest;
+    }
+  }
+  return raw;
+}
+
+function refreshAgentsHeader(
+  raw: string,
+  name: string,
+  roleName: string,
+  rolePurpose: string,
+): string {
+  const header = renderAgentsHeader(name, roleName, rolePurpose);
+  const startIdx = raw.indexOf(HEADER_START_MARKER);
+  if (startIdx !== -1) {
+    const afterStart = startIdx + HEADER_START_MARKER.length;
+    const endIdx = raw.indexOf(HEADER_END_MARKER, afterStart);
+    if (endIdx !== -1) {
+      const tail = raw.slice(endIdx + HEADER_END_MARKER.length);
+      return `${header}${tail}`;
+    }
+  }
+  if (raw.length === 0) return `${header}\n`;
+  return raw.endsWith('\n') ? `${header}\n\n${raw}` : `${header}\n\n${raw}\n`;
 }
 
 function createInitialBrowserState(): BrowserDbState {
@@ -607,7 +657,8 @@ export async function updateMinion(input: UpdateMinionInput): Promise<Minion> {
   const db = readBrowserDb();
   const existing = db.minions.find((m) => m.id === input.id);
   if (!existing) throw new Error('Minion was not found.');
-  if (!db.roles.some((r) => r.id === input.roleId)) {
+  const role = db.roles.find((r) => r.id === input.roleId);
+  if (!role) {
     throw new Error('Selected role was not found.');
   }
 
@@ -620,9 +671,24 @@ export async function updateMinion(input: UpdateMinionInput): Promise<Minion> {
     updatedAt: Date.now(),
   };
 
+  const existingAgents = db.instructionsByMinionId[updated.id];
+  const nextInstructions =
+    typeof existingAgents === 'string'
+      ? {
+          ...db.instructionsByMinionId,
+          [updated.id]: refreshAgentsHeader(
+            existingAgents,
+            updated.name,
+            role.name,
+            role.purpose,
+          ),
+        }
+      : db.instructionsByMinionId;
+
   writeBrowserDb({
     ...db,
     minions: db.minions.map((m) => (m.id === updated.id ? updated : m)),
+    instructionsByMinionId: nextInstructions,
   });
   return updated;
 }
@@ -637,15 +703,16 @@ export async function getMinionInstructions(id: string): Promise<MinionInstructi
 
   const existing = db.instructionsByMinionId[id];
   if (typeof existing === 'string') {
-    return { content: existing, recreated: false };
+    return { content: extractAgentsBody(existing), recreated: false };
   }
 
   const role = db.roles.find((r) => r.id === minion.roleId);
+  const body = role?.instructions ?? '';
   const regenerated = renderAgentsMd(
     minion.name,
     role?.name ?? 'Minion',
     role?.purpose ?? '',
-    role?.instructions ?? '',
+    body,
   );
   writeBrowserDb({
     ...db,
@@ -654,7 +721,7 @@ export async function getMinionInstructions(id: string): Promise<MinionInstructi
       [id]: regenerated,
     },
   });
-  return { content: regenerated, recreated: true };
+  return { content: body, recreated: true };
 }
 
 export async function setMinionInstructions(id: string, content: string): Promise<void> {
@@ -663,14 +730,22 @@ export async function setMinionInstructions(id: string, content: string): Promis
     return;
   }
   const db = readBrowserDb();
-  if (!db.minions.some((m) => m.id === id)) {
+  const minion = db.minions.find((m) => m.id === id);
+  if (!minion) {
     throw new Error('Minion was not found.');
   }
+  const role = db.roles.find((r) => r.id === minion.roleId);
+  const rendered = renderAgentsMd(
+    minion.name,
+    role?.name ?? 'Minion',
+    role?.purpose ?? '',
+    content,
+  );
   writeBrowserDb({
     ...db,
     instructionsByMinionId: {
       ...db.instructionsByMinionId,
-      [id]: content,
+      [id]: rendered,
     },
   });
 }

@@ -70,8 +70,15 @@ pub fn update_minion_impl(
         palette_id: updated.palette_id.clone(),
         created_at: updated.created_at,
     };
-    // Updating a minion keeps its folder unchanged and does NOT rewrite AGENTS.md.
+    // Updating a minion keeps its folder unchanged, refreshes the app-managed
+    // AGENTS.md header, and leaves the instruction body untouched byte-for-byte.
     workspace.update_minion_metadata(&updated.folder, &metadata)?;
+    workspace.refresh_minion_instructions_header(
+        &updated.folder,
+        &updated.name,
+        &role.name,
+        &role.purpose,
+    )?;
     Ok(updated)
 }
 
@@ -98,7 +105,14 @@ pub fn set_minion_instructions_impl(
     content: &str,
 ) -> Result<(), String> {
     let minion = db.get_minion(id)?;
-    workspace.write_instructions(&minion.folder, content)
+    let role = db.get_role(&minion.role_id)?;
+    workspace.write_instructions(
+        &minion.folder,
+        &minion.name,
+        &role.name,
+        &role.purpose,
+        content,
+    )
 }
 
 pub fn let_go_minion_impl(
@@ -191,7 +205,10 @@ pub fn seed_dev_minions(
 mod tests {
     use super::*;
     use crate::db::PIN_LIMIT_ERROR;
-    use crate::workspace::{AGENTS_FILENAME, LET_GO_DIR, MEMORY_FILENAME, METADATA_FILENAME};
+    use crate::workspace::{
+        extract_agents_body, AGENTS_FILENAME, HEADER_END_MARKER, HEADER_START_MARKER, LET_GO_DIR,
+        MEMORY_FILENAME, METADATA_FILENAME,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -324,8 +341,11 @@ mod tests {
         assert!(dir1.join(METADATA_FILENAME).is_file());
 
         let agents = std::fs::read_to_string(dir1.join(AGENTS_FILENAME)).expect("read AGENTS.md");
+        assert!(agents.starts_with(HEADER_START_MARKER));
+        assert!(agents.contains(HEADER_END_MARKER));
         assert!(agents.contains("# Bramble"));
         assert!(agents.contains("**Role:** CEO"));
+        assert!(agents.contains("MEMORY.md"));
         assert!(agents.contains("Focus on Q3 revenue goals."));
 
         let memory = std::fs::read_to_string(dir1.join(MEMORY_FILENAME)).expect("read MEMORY.md");
@@ -353,8 +373,9 @@ mod tests {
     }
 
     #[test]
-    fn rename_and_role_change_keep_folder_and_preserve_agents_md() {
+    fn rename_and_role_change_keep_folder_refresh_header_and_preserve_body() {
         let env = TestEnv::new("rename");
+        let original_body = "  My custom sales playbook.\n\nKeep Friday updates short.  ";
 
         let m = create_minion_impl(
             &env.db,
@@ -363,13 +384,22 @@ mod tests {
             "sales",
             "cobalt",
             "indigo",
-            Some("My custom sales playbook."),
+            None,
         )
         .expect("hire");
         assert_eq!(m.folder, "cobalt");
 
+        // Save body with exact whitespace/newlines so we can assert byte-for-byte preservation.
+        set_minion_instructions_impl(&env.db, &env.workspace, &m.id, original_body)
+            .expect("save body");
+
         let agents_path = env.workspace.path().join(&m.folder).join(AGENTS_FILENAME);
-        let original_agents = std::fs::read_to_string(&agents_path).expect("read original");
+        let before_disk = std::fs::read_to_string(&agents_path).expect("read before rename");
+        let before_tail = before_disk
+            .split_once(HEADER_END_MARKER)
+            .expect("header end marker")
+            .1
+            .to_string();
 
         let updated = update_minion_impl(
             &env.db,
@@ -385,10 +415,25 @@ mod tests {
         assert_eq!(updated.name, "Captain Cobalt");
         assert_eq!(updated.role_id, "marketing");
         assert_eq!(updated.folder, "cobalt");
-        assert_eq!(
-            std::fs::read_to_string(&agents_path).expect("read after rename"),
-            original_agents
-        );
+
+        let after_disk = std::fs::read_to_string(&agents_path).expect("read after rename");
+        assert!(after_disk.starts_with(HEADER_START_MARKER));
+        assert!(after_disk.contains("# Captain Cobalt"));
+        assert!(after_disk.contains("**Role:** Marketing Lead"));
+        assert!(!after_disk.contains("# Cobalt\n"));
+        assert!(!after_disk.contains("**Role:** Sales Executive"));
+
+        // Everything after the end marker is preserved byte-for-byte.
+        let after_tail = after_disk
+            .split_once(HEADER_END_MARKER)
+            .expect("header end marker after rename")
+            .1;
+        assert_eq!(after_tail, before_tail);
+        assert_eq!(extract_agents_body(&after_disk), original_body);
+
+        let loaded = get_minion_instructions_impl(&env.db, &env.workspace, &m.id)
+            .expect("load after rename");
+        assert_eq!(loaded.content, original_body);
 
         let meta_raw = std::fs::read_to_string(
             env.workspace.path().join(&m.folder).join(METADATA_FILENAME),
@@ -401,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn instructions_round_trip_and_recreate_if_missing() {
+    fn instructions_round_trip_excludes_header_handles_markerless_and_recreates() {
         let env = TestEnv::new("instructions");
         let m = create_minion_impl(&env.db, &env.workspace, "Kip", "ops", "kip", "teal", None)
             .expect("hire");
@@ -409,32 +454,72 @@ mod tests {
         let loaded =
             get_minion_instructions_impl(&env.db, &env.workspace, &m.id).expect("read initial");
         assert!(!loaded.recreated);
-        assert!(loaded.content.contains("# Kip"));
+        assert!(!loaded.content.contains(HEADER_START_MARKER));
+        assert!(!loaded.content.contains(HEADER_END_MARKER));
+        assert!(!loaded.content.contains("# Kip"));
+        assert!(!loaded.content.contains("**Role:**"));
+        assert!(!loaded.content.contains("---"));
+        assert!(loaded.content.contains("Operations Manager"));
 
-        // Save through command -> updates disk atomically
-        set_minion_instructions_impl(&env.db, &env.workspace, &m.id, "# Kip\n\nUpdated rules.")
-            .expect("save instructions");
+        // Save through command -> writes header + body on disk, returns only body on read
+        set_minion_instructions_impl(
+            &env.db,
+            &env.workspace,
+            &m.id,
+            "Updated plain rules.\nKeep checklists crisp.",
+        )
+        .expect("save instructions");
         let agents_path = env.workspace.path().join(&m.folder).join(AGENTS_FILENAME);
+        let disk_after_save = std::fs::read_to_string(&agents_path).expect("read disk");
+        assert!(disk_after_save.starts_with(HEADER_START_MARKER));
+        assert!(disk_after_save.contains("# Kip"));
+        assert!(disk_after_save.contains("**Role:** Operations Manager"));
+        assert!(disk_after_save.contains("MEMORY.md"));
+        assert!(disk_after_save.contains(HEADER_END_MARKER));
+        assert!(disk_after_save.ends_with("Updated plain rules.\nKeep checklists crisp.\n"));
+
+        let round_tripped =
+            get_minion_instructions_impl(&env.db, &env.workspace, &m.id).expect("round-trip");
         assert_eq!(
-            std::fs::read_to_string(&agents_path).expect("read disk"),
-            "# Kip\n\nUpdated rules."
+            round_tripped.content,
+            "Updated plain rules.\nKeep checklists crisp."
         );
 
-        // External disk edit is reflected on next read
-        std::fs::write(&agents_path, "# Kip\n\nEdited externally.").expect("external edit");
-        let external =
-            get_minion_instructions_impl(&env.db, &env.workspace, &m.id).expect("read external");
-        assert!(!external.recreated);
-        assert_eq!(external.content, "# Kip\n\nEdited externally.");
+        // File without markers (hand-edited or older): whole file treated as body,
+        // and header is added on next save.
+        std::fs::write(&agents_path, "Hand-edited instructions without markers.")
+            .expect("external edit");
+        let markerless =
+            get_minion_instructions_impl(&env.db, &env.workspace, &m.id).expect("read markerless");
+        assert!(!markerless.recreated);
+        assert_eq!(
+            markerless.content,
+            "Hand-edited instructions without markers."
+        );
 
-        // Deleting AGENTS.md causes automatic recreation with recreated = true
+        set_minion_instructions_impl(&env.db, &env.workspace, &m.id, &markerless.content)
+            .expect("save markerless");
+        let with_header = std::fs::read_to_string(&agents_path).expect("read after save");
+        assert!(with_header.starts_with(HEADER_START_MARKER));
+        assert!(with_header.contains(HEADER_END_MARKER));
+        assert_eq!(
+            extract_agents_body(&with_header),
+            "Hand-edited instructions without markers."
+        );
+
+        // Deleting AGENTS.md causes automatic recreation with header on disk and body returned
         std::fs::remove_file(&agents_path).expect("remove AGENTS.md");
         let recreated = get_minion_instructions_impl(&env.db, &env.workspace, &m.id)
             .expect("recreate missing");
         assert!(recreated.recreated);
-        assert!(recreated.content.contains("# Kip"));
+        assert!(!recreated.content.contains("# Kip"));
+        assert!(!recreated.content.contains("**Role:**"));
         assert!(recreated.content.contains("Operations Manager"));
         assert!(agents_path.is_file());
+        let recreated_disk = std::fs::read_to_string(&agents_path).expect("read recreated disk");
+        assert!(recreated_disk.starts_with(HEADER_START_MARKER));
+        assert!(recreated_disk.contains("# Kip"));
+        assert!(recreated_disk.contains(HEADER_END_MARKER));
     }
 
     #[test]

@@ -34,7 +34,7 @@ describe('M Bots B1 user flows', () => {
     // Step 1: Pick CFO role
     const cfoCard = within(dialog).getByRole('radio', { name: /CFO/i });
     fireEvent.click(cfoCard);
-    expect(dialog.textContent).not.toMatch(/AGENTS\.md|slug|JSON|\bCLI\b/i);
+    expect(dialog.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|minion\.json|slug|JSON|\bCLI\b/i);
 
     fireEvent.click(within(dialog).getByRole('button', { name: /next/i }));
 
@@ -47,13 +47,16 @@ describe('M Bots B1 user flows', () => {
 
     fireEvent.change(nameInput, { target: { value: 'Penny' } });
     fireEvent.click(within(dialog).getByRole('radio', { name: 'Mint' }));
-    expect(dialog.textContent).not.toMatch(/AGENTS\.md|slug|JSON|\bCLI\b/i);
+    expect(dialog.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|minion\.json|slug|JSON|\bCLI\b/i);
 
     fireEvent.click(within(dialog).getByRole('button', { name: /next/i }));
 
-    // Step 3: Review and edit instructions
-    const instructionsBox = within(dialog).getByLabelText(/instructions for penny/i);
-    expect((instructionsBox as HTMLTextAreaElement).value).toMatch(/CFO/i);
+    // Step 3: Review and edit instructions (no filenames or raw header formatting)
+    const instructionsBox = within(dialog).getByLabelText(/instructions for penny/i) as HTMLTextAreaElement;
+    expect(instructionsBox.value).toMatch(/CFO/i);
+    expect(instructionsBox.value).not.toMatch(/MEMORY\.md|AGENTS\.md|minion\.json|\.md\b/i);
+    expect(instructionsBox.value).not.toMatch(/^#\s|\*\*Role:\*\*|---|mbots:header/m);
+    expect(dialog.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|minion\.json|slug|JSON|\bCLI\b/i);
     fireEvent.change(instructionsBox, {
       target: { value: 'Watch our monthly cash flow closely and review invoices on Fridays.' },
     });
@@ -73,10 +76,12 @@ describe('M Bots B1 user flows', () => {
 
     const profileEditor = screen.getByLabelText(/minion instructions/i) as HTMLTextAreaElement;
     await waitFor(() => {
-      expect(profileEditor.value).toContain(
+      expect(profileEditor.value).toBe(
         'Watch our monthly cash flow closely and review invoices on Fridays.',
       );
     });
+    expect(profileEditor.value).not.toMatch(/^#\s|\*\*Role:\*\*|---|mbots:header/m);
+    expect(screen.getByRole('main').textContent).not.toMatch(/MEMORY\.md|AGENTS\.md|minion\.json/i);
   });
 
   it('validates that minion name is required in hire step 2', async () => {
@@ -171,5 +176,23 @@ describe('M Bots B1 user flows', () => {
     expect(await screen.findByText('Ledger joined your team')).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 1, name: 'Ledger' })).toBeInTheDocument();
     expect(screen.getAllByText('Bookkeeper').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('shows no file names in the role library modal across all built-in roles', async () => {
+    render(<App />);
+    await screen.findByRole('heading', { name: /hire your first minion/i });
+
+    fireEvent.click(screen.getByRole('button', { name: /open profile and theme menu/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /^roles$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /role library/i });
+    const roleButtons = within(within(dialog).getByLabelText(/roles list/i)).getAllByRole('button');
+    // Skip the "New role" button at index 0; inspect all 8 built-in roles
+    for (const button of roleButtons.slice(1)) {
+      fireEvent.click(button);
+      const editor = within(dialog).getByLabelText(/starter instructions/i) as HTMLTextAreaElement;
+      expect(editor.value).not.toMatch(/MEMORY\.md|AGENTS\.md|minion\.json|\.md\b|\.json\b/i);
+      expect(dialog.textContent).not.toMatch(/MEMORY\.md|AGENTS\.md|minion\.json/i);
+    }
   });
 });
