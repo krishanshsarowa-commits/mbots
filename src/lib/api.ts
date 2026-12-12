@@ -1,7 +1,12 @@
+import { plainText } from './ownerText';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
 import type { RoleTone } from '../ui';
 import { isTauriEnvironment } from './tauri';
+
+export type PermissionLevel = 'full' | 'auto_edits' | 'ask';
+export type CliProviderId = 'codex' | 'claude' | 'opencode' | 'antigravity';
 
 export interface Role {
   id: string;
@@ -24,6 +29,11 @@ export interface Minion {
   paletteId: MinionPaletteId;
   folder: string;
   pinnedAt: number | null;
+  providerId: CliProviderId | null;
+  modelId: string | null;
+  permissionLevel: PermissionLevel;
+  lastMessagePreview: string | null;
+  lastMessageAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -31,6 +41,78 @@ export interface Minion {
 export interface MinionInstructions {
   content: string;
   recreated: boolean;
+}
+
+export interface CliProviderStatus {
+  id: CliProviderId;
+  name: string;
+  binaryPath: string | null;
+  installed: boolean;
+  signedIn: boolean;
+  ready: boolean;
+  version: string | null;
+  statusNote: string;
+  models: string[];
+  installHint: string;
+  loginCommand: string;
+}
+
+export interface Thread {
+  id: string;
+  minionId: string;
+  title: string;
+  isMain: boolean;
+  cliProvider: CliProviderId | null;
+  cliSessionId: string | null;
+  messageCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ToolEvent {
+  id: string;
+  name: string;
+  summary: string;
+  status: 'running' | 'done' | 'error';
+}
+
+export interface ChatMessage {
+  id: string;
+  threadId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  thinking: string | null;
+  toolEvents: ToolEvent[];
+  status: 'streaming' | 'completed' | 'stopped' | 'error';
+  providerId: CliProviderId | null;
+  modelId: string | null;
+  errorText: string | null;
+  createdAt: number;
+  completedAt: number | null;
+}
+
+export interface MessagePage {
+  messages: ChatMessage[];
+  hasMore: boolean;
+  nextBeforeId: string | null;
+}
+
+export interface SendMessageAck {
+  userMessage: ChatMessage;
+  assistantMessage: ChatMessage;
+  providerId: CliProviderId;
+  modelId: string | null;
+}
+
+export interface ChatStreamEvent {
+  kind: 'delta' | 'snapshot' | 'thinking' | 'tool' | 'done' | 'error';
+  threadId: string;
+  minionId: string;
+  messageId: string;
+  delta: string | null;
+  toolEvent: ToolEvent | null;
+  message: ChatMessage | null;
+  error: string | null;
 }
 
 export interface CreateRoleInput {
@@ -68,8 +150,8 @@ export const MAX_PINNED_MINIONS = 3;
 export const PIN_LIMIT_MESSAGE = 'You can pin up to 3 minions. Unpin one first.';
 
 export function formatApiError(err: unknown): string {
-  if (typeof err === 'string' && err.trim()) return err;
-  if (err instanceof Error && err.message.trim()) return err.message;
+  if (typeof err === 'string' && err.trim()) return plainText(err);
+  if (err instanceof Error && err.message.trim()) return plainText(err.message);
   return 'Something went wrong. Please try again.';
 }
 
@@ -293,11 +375,99 @@ interface BrowserDbState {
   roles: Role[];
   minions: Minion[];
   instructionsByMinionId: Record<string, string>;
+  memoryByMinionId: Record<string, string>;
+  runLogByMinionId: Record<string, string>;
+  threadsByMinionId: Record<string, Thread[]>;
+  messagesByThreadId: Record<string, ChatMessage[]>;
 }
 
-const STORAGE_KEY = 'mbots:browser-db:v1';
+const STORAGE_KEY = 'mbots:browser-db:v2';
 let memoryFallback: BrowserDbState | null = null;
 let fallbackIdCounter = 1;
+const browserChatListeners = new Set<(event: ChatStreamEvent) => void>();
+const browserActiveTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+let browserMockProviders: CliProviderStatus[] | null = null;
+
+function defaultBrowserProviders(): CliProviderStatus[] {
+  return [
+    {
+      id: 'codex',
+      name: 'Codex',
+      binaryPath: '/usr/local/bin/codex',
+      installed: true,
+      signedIn: true,
+      ready: true,
+      version: 'codex-cli preview',
+      statusNote: 'Signed in with ChatGPT',
+      models: [],
+      installHint: 'Install OpenAI Codex CLI (`npm i -g @openai/codex`), then run `codex login`.',
+      loginCommand: 'codex login',
+    },
+    {
+      id: 'claude',
+      name: 'Claude Code',
+      binaryPath: '/usr/local/bin/claude',
+      installed: true,
+      signedIn: false,
+      ready: false,
+      version: '2.1',
+      statusNote: 'Installed — run `claude auth login` to sign in',
+      models: ['sonnet', 'opus', 'haiku'],
+      installHint: 'Install Claude Code CLI from claude.ai/code, then run `claude auth login`.',
+      loginCommand: 'claude auth login',
+    },
+    {
+      id: 'opencode',
+      name: 'OpenCode',
+      binaryPath: '/usr/local/bin/opencode',
+      installed: true,
+      signedIn: false,
+      ready: true,
+      version: 'opencode v2.5',
+      statusNote: 'Ready (11 models available)',
+      models: ['opencode/big-pickle', 'opencode/deepseek-v4.1-flash-free'],
+      installHint: 'Install OpenCode CLI from opencode.ai, then run `opencode auth login`.',
+      loginCommand: 'opencode auth login',
+    },
+    {
+      id: 'antigravity',
+      name: 'Antigravity',
+      binaryPath: '/usr/local/bin/agy',
+      installed: true,
+      signedIn: false,
+      ready: false,
+      version: '1.5',
+      statusNote: 'Installed — run `agy login` to sign in',
+      models: [],
+      installHint: 'Install Antigravity CLI (`agy`), then run `agy login`.',
+      loginCommand: 'agy login',
+    },
+  ];
+}
+
+export function setBrowserMockProviders(providers: CliProviderStatus[] | null): void {
+  browserMockProviders = providers;
+}
+
+function emitBrowserChatEvent(event: ChatStreamEvent): void {
+  for (const listener of browserChatListeners) {
+    listener(event);
+  }
+}
+
+function renderDefaultMemory(minionName: string): string {
+  return `# Memory — ${minionName}\n\n## About the business\n\n## Ongoing work\n\n## Things to remember\n`;
+}
+
+function makePreviewSnippet(text: string): string {
+  const cleaned = text
+    .replace(/\*\*/g, '')
+    .replace(/__/g, '')
+    .replace(/`/g, '')
+    .replace(/^#{1,6}\s+/gm, '');
+  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
+  return collapsed.length <= 120 ? collapsed : `${collapsed.slice(0, 119)}…`;
+}
 
 function randomHexId(): string {
   fallbackIdCounter += 1;
@@ -396,6 +566,10 @@ function createInitialBrowserState(): BrowserDbState {
     })),
     minions: [],
     instructionsByMinionId: {},
+    memoryByMinionId: {},
+    runLogByMinionId: {},
+    threadsByMinionId: {},
+    messagesByThreadId: {},
   };
 }
 
@@ -419,7 +593,22 @@ function readBrowserDb(): BrowserDbState {
       if (raw) {
         const parsed = JSON.parse(raw) as BrowserDbState;
         if (Array.isArray(parsed.roles) && Array.isArray(parsed.minions)) {
-          memoryFallback = parsed;
+          memoryFallback = {
+            roles: parsed.roles,
+            minions: parsed.minions.map((m) => ({
+              ...m,
+              providerId: m.providerId ?? null,
+              modelId: m.modelId ?? null,
+              permissionLevel: m.permissionLevel ?? 'full',
+              lastMessagePreview: m.lastMessagePreview ?? null,
+              lastMessageAt: m.lastMessageAt ?? null,
+            })),
+            instructionsByMinionId: parsed.instructionsByMinionId ?? {},
+            memoryByMinionId: parsed.memoryByMinionId ?? {},
+            runLogByMinionId: parsed.runLogByMinionId ?? {},
+            threadsByMinionId: parsed.threadsByMinionId ?? {},
+            messagesByThreadId: parsed.messagesByThreadId ?? {},
+          };
           return memoryFallback;
         }
       }
@@ -445,6 +634,11 @@ function writeBrowserDb(state: BrowserDbState): void {
 }
 
 export function resetBrowserApiState(): void {
+  for (const timers of browserActiveTimers.values()) {
+    for (const t of timers) clearTimeout(t);
+  }
+  browserActiveTimers.clear();
+  browserMockProviders = null;
   memoryFallback = null;
   if (typeof window !== 'undefined') {
     try {
@@ -592,7 +786,9 @@ export async function listMinions(): Promise<Minion[]> {
     return invoke<Minion[]>('list_minions');
   }
   const db = readBrowserDb();
-  return [...db.minions].sort((a, b) => b.createdAt - a.createdAt);
+  return [...db.minions].sort(
+    (a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt),
+  );
 }
 
 export async function createMinion(input: CreateMinionInput): Promise<Minion> {
@@ -628,6 +824,23 @@ export async function createMinion(input: CreateMinionInput): Promise<Minion> {
     paletteId: input.paletteId,
     folder,
     pinnedAt: null,
+    providerId: null,
+    modelId: null,
+    permissionLevel: 'full',
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    createdAt,
+    updatedAt: createdAt,
+  };
+
+  const mainThread: Thread = {
+    id: randomHexId(),
+    minionId: minion.id,
+    title: 'Main chat',
+    isMain: true,
+    cliProvider: null,
+    cliSessionId: null,
+    messageCount: 0,
     createdAt,
     updatedAt: createdAt,
   };
@@ -641,6 +854,18 @@ export async function createMinion(input: CreateMinionInput): Promise<Minion> {
     instructionsByMinionId: {
       ...db.instructionsByMinionId,
       [minion.id]: agentsMd,
+    },
+    memoryByMinionId: {
+      ...db.memoryByMinionId,
+      [minion.id]: renderDefaultMemory(name),
+    },
+    threadsByMinionId: {
+      ...db.threadsByMinionId,
+      [minion.id]: [mainThread],
+    },
+    messagesByThreadId: {
+      ...db.messagesByThreadId,
+      [mainThread.id]: [],
     },
   });
   return minion;
@@ -793,10 +1018,26 @@ export async function letGoMinion(id: string): Promise<void> {
   }
   const nextInstructions = { ...db.instructionsByMinionId };
   delete nextInstructions[id];
+  const nextMemory = { ...db.memoryByMinionId };
+  delete nextMemory[id];
+  const nextRunLog = { ...db.runLogByMinionId };
+  delete nextRunLog[id];
+  const removedThreads = db.threadsByMinionId[id] ?? [];
+  const nextThreads = { ...db.threadsByMinionId };
+  delete nextThreads[id];
+  const nextMessages = { ...db.messagesByThreadId };
+  for (const t of removedThreads) {
+    clearChatTimers(t.id);
+    delete nextMessages[t.id];
+  }
   writeBrowserDb({
     ...db,
     minions: db.minions.filter((m) => m.id !== id),
     instructionsByMinionId: nextInstructions,
+    memoryByMinionId: nextMemory,
+    runLogByMinionId: nextRunLog,
+    threadsByMinionId: nextThreads,
+    messagesByThreadId: nextMessages,
   });
 }
 
@@ -809,4 +1050,505 @@ export async function openMinionFolder(id: string): Promise<void> {
   const db = readBrowserDb();
   const minion = db.minions.find((m) => m.id === id);
   if (!minion) throw new Error('Minion was not found.');
+}
+
+export async function setMinionPermission(
+  id: string,
+  permissionLevel: PermissionLevel,
+): Promise<Minion> {
+  if (isTauriEnvironment()) {
+    return invoke<Minion>('set_minion_permission', { id, permissionLevel });
+  }
+  const db = readBrowserDb();
+  const existing = db.minions.find((m) => m.id === id);
+  if (!existing) throw new Error('Minion was not found.');
+  const updated: Minion = { ...existing, permissionLevel, updatedAt: Date.now() };
+  writeBrowserDb({
+    ...db,
+    minions: db.minions.map((m) => (m.id === id ? updated : m)),
+  });
+  return updated;
+}
+
+export async function setMinionProvider(
+  id: string,
+  providerId: CliProviderId | null,
+  modelId: string | null,
+): Promise<Minion> {
+  if (isTauriEnvironment()) {
+    return invoke<Minion>('set_minion_provider', { id, providerId, modelId });
+  }
+  const db = readBrowserDb();
+  const existing = db.minions.find((m) => m.id === id);
+  if (!existing) throw new Error('Minion was not found.');
+  const updated: Minion = {
+    ...existing,
+    providerId,
+    modelId: modelId?.trim() ? modelId.trim() : null,
+    updatedAt: Date.now(),
+  };
+  writeBrowserDb({
+    ...db,
+    minions: db.minions.map((m) => (m.id === id ? updated : m)),
+  });
+  return updated;
+}
+
+export async function getMinionMemory(id: string): Promise<string> {
+  if (isTauriEnvironment()) {
+    return invoke<string>('get_minion_memory', { id });
+  }
+  const db = readBrowserDb();
+  const minion = db.minions.find((m) => m.id === id);
+  if (!minion) throw new Error('Minion was not found.');
+  const existing = db.memoryByMinionId[id];
+  if (typeof existing === 'string') return existing;
+  const starter = renderDefaultMemory(minion.name);
+  writeBrowserDb({
+    ...db,
+    memoryByMinionId: { ...db.memoryByMinionId, [id]: starter },
+  });
+  return starter;
+}
+
+export async function setMinionMemory(id: string, content: string): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke<void>('set_minion_memory', { id, content });
+    return;
+  }
+  const db = readBrowserDb();
+  if (!db.minions.some((m) => m.id === id)) throw new Error('Minion was not found.');
+  writeBrowserDb({
+    ...db,
+    memoryByMinionId: { ...db.memoryByMinionId, [id]: content },
+  });
+}
+
+export async function getMinionRunLog(id: string): Promise<string> {
+  if (isTauriEnvironment()) {
+    return invoke<string>('get_minion_run_log', { id });
+  }
+  const db = readBrowserDb();
+  if (!db.minions.some((m) => m.id === id)) throw new Error('Minion was not found.');
+  return db.runLogByMinionId[id] ?? '';
+}
+
+export async function detectCliProviders(): Promise<CliProviderStatus[]> {
+  if (isTauriEnvironment()) {
+    return invoke<CliProviderStatus[]>('detect_cli_providers');
+  }
+  return browserMockProviders ?? defaultBrowserProviders();
+}
+
+export async function listThreads(minionId: string): Promise<Thread[]> {
+  if (isTauriEnvironment()) {
+    return invoke<Thread[]>('list_threads', { minionId });
+  }
+  const db = readBrowserDb();
+  if (!db.minions.some((m) => m.id === minionId)) throw new Error('Minion was not found.');
+  let threads = db.threadsByMinionId[minionId] ?? [];
+  if (!threads.some((t) => t.isMain)) {
+    const now = Date.now();
+    const main: Thread = {
+      id: randomHexId(),
+      minionId,
+      title: 'Main chat',
+      isMain: true,
+      cliProvider: null,
+      cliSessionId: null,
+      messageCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    threads = [main, ...threads];
+    writeBrowserDb({
+      ...db,
+      threadsByMinionId: { ...db.threadsByMinionId, [minionId]: threads },
+      messagesByThreadId: { ...db.messagesByThreadId, [main.id]: [] },
+    });
+  }
+  return [...threads]
+    .map((t) => ({
+      ...t,
+      messageCount: (db.messagesByThreadId[t.id] ?? []).length,
+    }))
+    .sort((a, b) => {
+      if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+}
+
+export async function createThread(minionId: string, title: string): Promise<Thread> {
+  if (isTauriEnvironment()) {
+    return invoke<Thread>('create_thread', { minionId, title });
+  }
+  const clean = title.trim();
+  if (!clean) throw new Error('Thread title is required.');
+  if (clean.length > 80) throw new Error('Thread title must be 80 characters or fewer.');
+  const db = readBrowserDb();
+  if (!db.minions.some((m) => m.id === minionId)) throw new Error('Minion was not found.');
+  const now = Date.now();
+  const thread: Thread = {
+    id: randomHexId(),
+    minionId,
+    title: clean,
+    isMain: false,
+    cliProvider: null,
+    cliSessionId: null,
+    messageCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const existing = db.threadsByMinionId[minionId] ?? [];
+  writeBrowserDb({
+    ...db,
+    threadsByMinionId: { ...db.threadsByMinionId, [minionId]: [thread, ...existing] },
+    messagesByThreadId: { ...db.messagesByThreadId, [thread.id]: [] },
+  });
+  return thread;
+}
+
+export async function renameThread(threadId: string, title: string): Promise<Thread> {
+  if (isTauriEnvironment()) {
+    return invoke<Thread>('rename_thread', { threadId, title });
+  }
+  const clean = title.trim();
+  if (!clean) throw new Error('Thread title is required.');
+  const db = readBrowserDb();
+  for (const [minionId, list] of Object.entries(db.threadsByMinionId)) {
+    const found = list.find((t) => t.id === threadId);
+    if (found) {
+      if (found.isMain) throw new Error('The Main chat cannot be renamed.');
+      const updated: Thread = { ...found, title: clean, updatedAt: Date.now() };
+      writeBrowserDb({
+        ...db,
+        threadsByMinionId: {
+          ...db.threadsByMinionId,
+          [minionId]: list.map((t) => (t.id === threadId ? updated : t)),
+        },
+      });
+      return updated;
+    }
+  }
+  throw new Error('Thread was not found.');
+}
+
+function clearChatTimers(threadId: string) {
+  for (const timer of browserActiveTimers.get(threadId) ?? []) clearTimeout(timer);
+  browserActiveTimers.delete(threadId);
+}
+
+export async function deleteThread(threadId: string): Promise<Minion> {
+  if (isTauriEnvironment()) {
+    return invoke<Minion>('delete_thread', { threadId });
+  }
+  const db = readBrowserDb();
+  for (const [minionId, list] of Object.entries(db.threadsByMinionId)) {
+    const found = list.find((t) => t.id === threadId);
+    if (found) {
+      if (found.isMain) throw new Error('The Main chat cannot be deleted.');
+      const nextMsgs = { ...db.messagesByThreadId };
+      delete nextMsgs[threadId];
+      clearChatTimers(threadId);
+      const latest = list.flatMap((t) => nextMsgs[t.id] ?? [])
+        .filter((message) => message.content.trim())
+        .sort((a, b) => (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt))[0];
+      const minion = db.minions.find((m) => m.id === minionId)!;
+      const updated = {
+        ...minion,
+        lastMessagePreview: latest ? makePreviewSnippet(latest.content) : null,
+        lastMessageAt: latest?.completedAt ?? latest?.createdAt ?? null,
+      };
+      writeBrowserDb({
+        ...db,
+        minions: db.minions.map((m) => m.id === minionId ? updated : m),
+        threadsByMinionId: {
+          ...db.threadsByMinionId,
+          [minionId]: list.filter((t) => t.id !== threadId),
+        },
+        messagesByThreadId: nextMsgs,
+      });
+      return updated;
+    }
+  }
+  throw new Error('Thread was not found.');
+}
+
+export async function listMessages(
+  threadId: string,
+  limit = 50,
+  beforeId?: string | null,
+): Promise<MessagePage> {
+  if (isTauriEnvironment()) {
+    return invoke<MessagePage>('list_messages', {
+      threadId,
+      limit,
+      beforeId: beforeId ?? null,
+    });
+  }
+  const db = readBrowserDb();
+  const all = db.messagesByThreadId[threadId] ?? [];
+  let endIndex = all.length;
+  if (beforeId) {
+    const idx = all.findIndex((m) => m.id === beforeId);
+    if (idx !== -1) endIndex = idx;
+  }
+  const startIndex = Math.max(0, endIndex - limit);
+  const slice = all.slice(startIndex, endIndex);
+  const hasMore = startIndex > 0;
+  return {
+    messages: slice,
+    hasMore,
+    nextBeforeId: hasMore ? (slice[0]?.id ?? null) : null,
+  };
+}
+
+export async function sendMessage(
+  threadId: string,
+  content: string,
+  detectedDefault: CliProviderId | null = null,
+): Promise<SendMessageAck> {
+  if (isTauriEnvironment()) {
+    return invoke<SendMessageAck>('send_message', { threadId, content, detectedDefault });
+  }
+  const trimmed = content.trim();
+  if (!trimmed) throw new Error('Please write a message first.');
+
+  const db = readBrowserDb();
+  let ownerMinion: Minion | undefined;
+  let ownerThread: Thread | undefined;
+  for (const [minionId, threads] of Object.entries(db.threadsByMinionId)) {
+    const t = threads.find((x) => x.id === threadId);
+    if (t) {
+      ownerThread = t;
+      ownerMinion = db.minions.find((m) => m.id === minionId);
+      break;
+    }
+  }
+  if (!ownerMinion || !ownerThread) throw new Error('Thread was not found.');
+
+  const providers = await detectCliProviders();
+  const readyProvider =
+    ((ownerMinion.providerId ?? detectedDefault)
+      ? providers.find((p) => p.id === (ownerMinion.providerId ?? detectedDefault))
+      : undefined) ?? providers.find((p) => p.ready);
+  if (!readyProvider || !readyProvider.ready) {
+    throw new Error(
+      'No AI CLI is signed in yet. Open AI Providers from the top-left menu to finish setup.',
+    );
+  }
+
+  const now = Date.now();
+  const userMessage: ChatMessage = {
+    id: randomHexId(),
+    threadId,
+    role: 'user',
+    content: trimmed,
+    thinking: null,
+    toolEvents: [],
+    status: 'completed',
+    providerId: null,
+    modelId: null,
+    errorText: null,
+    createdAt: now,
+    completedAt: now,
+  };
+  const assistantMessage: ChatMessage = {
+    id: randomHexId(),
+    threadId,
+    role: 'assistant',
+    content: '',
+    thinking: null,
+    toolEvents: [],
+    status: 'streaming',
+    providerId: readyProvider.id,
+    modelId: ownerMinion.modelId,
+    errorText: null,
+    createdAt: now + 1,
+    completedAt: null,
+  };
+
+  const existingMsgs = db.messagesByThreadId[threadId] ?? [];
+  const nextMinions = db.minions.map((m) =>
+    m.id === ownerMinion.id
+      ? {
+          ...m,
+          lastMessagePreview: makePreviewSnippet(trimmed),
+          lastMessageAt: now,
+          updatedAt: now,
+        }
+      : m,
+  );
+  writeBrowserDb({
+    ...db,
+    minions: nextMinions,
+    messagesByThreadId: {
+      ...db.messagesByThreadId,
+      [threadId]: [...existingMsgs, userMessage, assistantMessage],
+    },
+  });
+
+  // Simulate crisp streaming response in browser preview / test mode.
+  const role = db.roles.find((r) => r.id === ownerMinion.roleId);
+  const roleName = role?.name ?? 'Team member';
+  const replyChunks = [
+    `Here is my ${roleName} take on **"${trimmed.slice(0, 60)}"**:\n\n`,
+    `1. **Immediate priority:** Clarify the concrete goal and timeline for this week.\n`,
+    `2. **Key trade-off:** Focus on the highest-leverage action first before expanding scope.\n\n`,
+    `| Action | Owner | Next step |\n| --- | --- | --- |\n| Draft plan | ${ownerMinion.name} | Ready for your review |\n| Final approval | Owner | Confirm before sending externally |`,
+  ];
+
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const minionId = ownerMinion.id;
+  const minionName = ownerMinion.name;
+  const threadTitle = ownerThread.title;
+
+  timers.push(
+    setTimeout(() => {
+      emitBrowserChatEvent({
+        kind: 'thinking',
+        threadId,
+        minionId,
+        messageId: assistantMessage.id,
+        delta: `Reviewing ${roleName} priorities and recent notes to give a concise recommendation.`,
+        toolEvent: null,
+        message: null,
+        error: null,
+      });
+    }, 30),
+  );
+
+  let accumulated = '';
+  replyChunks.forEach((chunk, index) => {
+    timers.push(
+      setTimeout(() => {
+        accumulated += chunk;
+        emitBrowserChatEvent({
+          kind: 'delta',
+          threadId,
+          minionId,
+          messageId: assistantMessage.id,
+          delta: chunk,
+          toolEvent: null,
+          message: null,
+          error: null,
+        });
+      }, 60 + index * 35),
+    );
+  });
+
+  timers.push(
+    setTimeout(() => {
+      browserActiveTimers.delete(threadId);
+      const latestDb = readBrowserDb();
+      const finishedAt = Date.now();
+      const finalMsg: ChatMessage = {
+        ...assistantMessage,
+        content: accumulated,
+        thinking: `Reviewing ${roleName} priorities and recent notes to give a concise recommendation.`,
+        status: 'completed',
+        completedAt: finishedAt,
+      };
+      const msgs = (latestDb.messagesByThreadId[threadId] ?? []).map((m) =>
+        m.id === assistantMessage.id ? finalMsg : m,
+      );
+      const updatedMinions = latestDb.minions.map((m) =>
+        m.id === minionId
+          ? {
+              ...m,
+              lastMessagePreview: makePreviewSnippet(accumulated),
+              lastMessageAt: finishedAt,
+              updatedAt: finishedAt,
+            }
+          : m,
+      );
+      const prevLog = latestDb.runLogByMinionId[minionId] ?? `# Activity Log — ${minionName}\n\n`;
+      const nextLog = `${prevLog}## ${new Date(finishedAt).toLocaleString()} — ${threadTitle} (${readyProvider.name} · completed)\n- **Request:** ${trimmed}\n- **Result:** ${makePreviewSnippet(accumulated)}\n\n`;
+      writeBrowserDb({
+        ...latestDb,
+        minions: updatedMinions,
+        messagesByThreadId: { ...latestDb.messagesByThreadId, [threadId]: msgs },
+        runLogByMinionId: { ...latestDb.runLogByMinionId, [minionId]: nextLog },
+      });
+      emitBrowserChatEvent({
+        kind: 'done',
+        threadId,
+        minionId,
+        messageId: assistantMessage.id,
+        delta: null,
+        toolEvent: null,
+        message: finalMsg,
+        error: null,
+      });
+    }, 60 + replyChunks.length * 35 + 40),
+  );
+
+  browserActiveTimers.set(threadId, timers);
+
+  return {
+    userMessage,
+    assistantMessage,
+    providerId: readyProvider.id,
+    modelId: ownerMinion.modelId,
+  };
+}
+
+export async function stopGeneration(threadId: string): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    return invoke<boolean>('stop_generation', { threadId });
+  }
+  const timers = browserActiveTimers.get(threadId);
+  if (!timers) return false;
+  for (const t of timers) clearTimeout(t);
+  browserActiveTimers.delete(threadId);
+
+  const db = readBrowserDb();
+  const msgs = db.messagesByThreadId[threadId] ?? [];
+  const streaming = [...msgs].reverse().find((m) => m.status === 'streaming');
+  if (streaming) {
+    const stopped: ChatMessage = {
+      ...streaming,
+      status: 'stopped',
+      completedAt: Date.now(),
+    };
+    writeBrowserDb({
+      ...db,
+      messagesByThreadId: {
+        ...db.messagesByThreadId,
+        [threadId]: msgs.map((m) => (m.id === stopped.id ? stopped : m)),
+      },
+    });
+    let minionId = '';
+    for (const [mid, list] of Object.entries(db.threadsByMinionId)) {
+      if (list.some((t) => t.id === threadId)) {
+        minionId = mid;
+        break;
+      }
+    }
+    emitBrowserChatEvent({
+      kind: 'done',
+      threadId,
+      minionId,
+      messageId: stopped.id,
+      delta: null,
+      toolEvent: null,
+      message: stopped,
+      error: null,
+    });
+  }
+  return true;
+}
+
+export async function subscribeChatEvents(
+  handler: (event: ChatStreamEvent) => void,
+): Promise<() => void> {
+  if (isTauriEnvironment()) {
+    return listen<ChatStreamEvent>('chat:event', (ev) => {
+      handler(ev.payload);
+    });
+  }
+  browserChatListeners.add(handler);
+  return () => {
+    browserChatListeners.delete(handler);
+  };
 }

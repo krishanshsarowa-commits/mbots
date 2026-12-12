@@ -1,3 +1,4 @@
+import { applyPlainEdits, plainText } from '../lib/ownerText';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
 import { formatApiError } from '../lib/api';
@@ -67,7 +68,7 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
     setSelectedRoleId(first?.id ?? null);
     setName(first?.name ?? '');
     setPurpose(first?.purpose ?? '');
-    setInstructions(first?.instructions ?? '');
+    setInstructions(plainText(first?.instructions ?? ''));
     setTone(first?.tone ?? 'accent');
     setError(null);
     setBusy(false);
@@ -80,7 +81,7 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
     setSelectedRoleId(role.id);
     setName(role.name);
     setPurpose(role.purpose);
-    setInstructions(role.instructions);
+    setInstructions(plainText(role.instructions));
     setTone(role.tone);
     setError(null);
   };
@@ -101,7 +102,7 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
         selectedRole &&
           (name.trim() !== selectedRole.name ||
             purpose.trim() !== selectedRole.purpose ||
-            instructions.trim() !== selectedRole.instructions ||
+            instructions.trim() !== plainText(selectedRole.instructions).trim() ||
             tone !== selectedRole.tone),
       );
 
@@ -140,7 +141,7 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
         setSelectedRoleId(created.id);
         setName(created.name);
         setPurpose(created.purpose);
-        setInstructions(created.instructions);
+        setInstructions(plainText(created.instructions));
         setTone(created.tone);
         showToast(`Created role "${created.name}"`);
       } else if (selectedRole) {
@@ -148,12 +149,12 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
           id: selectedRole.id,
           name: trimmedName,
           purpose: trimmedPurpose,
-          instructions: trimmedInstructions,
+          instructions: applyPlainEdits(selectedRole.instructions, trimmedInstructions),
           tone,
         });
         setName(updated.name);
         setPurpose(updated.purpose);
-        setInstructions(updated.instructions);
+        setInstructions(plainText(updated.instructions));
         setTone(updated.tone);
         showToast(`Saved "${updated.name}" template`);
       }
@@ -172,7 +173,7 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
       const restored = await resetRole(selectedRole.id);
       setName(restored.name);
       setPurpose(restored.purpose);
-      setInstructions(restored.instructions);
+      setInstructions(plainText(restored.instructions));
       setTone(restored.tone);
       showToast(`Reset "${restored.name}" to default`);
     } catch (err) {
@@ -194,7 +195,7 @@ export function RolesModal({ open, onClose }: RolesModalProps) {
       setSelectedRoleId(next?.id ?? null);
       setName(next?.name ?? '');
       setPurpose(next?.purpose ?? '');
-      setInstructions(next?.instructions ?? '');
+      setInstructions(plainText(next?.instructions ?? ''));
       setTone(next?.tone ?? 'accent');
       showToast(`Deleted role "${deletedName}"`);
     } catch (err) {

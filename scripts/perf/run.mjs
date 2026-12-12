@@ -14,7 +14,8 @@ const PERF_RESULTS_DIR = path.join(ROOT_DIR, 'perf-results');
 
 const STARTUP_RUNS = 5;
 const STARTUP_TIMEOUT_MS = 25_000;
-const IDLE_WAIT_MS = 5_000;
+// Wait for post-paint CLI detection probes (~3–4s) to finish before sampling settled idle RAM.
+const IDLE_WAIT_MS = 8_000;
 const SEED_MINIONS_COUNT = 50;
 
 const INSTALLER_EXTENSIONS = new Set(['.deb', '.appimage', '.exe', '.msi']);
@@ -131,13 +132,23 @@ function runStartupOnce(binaryPath, outFile, extraEnv = {}) {
 async function prepareSeededPerfEnv(binaryPath, tempRoot) {
   const dataDir = path.join(tempRoot, 'data');
   const minionsRoot = path.join(tempRoot, 'minions');
+  const xdgData = path.join(tempRoot, 'xdg-data');
+  const xdgCache = path.join(tempRoot, 'xdg-cache');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(minionsRoot, { recursive: true });
+  fs.mkdirSync(xdgData, { recursive: true });
+  fs.mkdirSync(xdgCache, { recursive: true });
+
+  const baseEnv = {
+    MBOTS_DATA_DIR: dataDir,
+    MBOTS_MINIONS_ROOT: minionsRoot,
+    XDG_DATA_HOME: xdgData,
+    XDG_CACHE_HOME: xdgCache,
+  };
 
   const seedOutFile = path.join(tempRoot, 'seed-run.json');
   await runStartupOnce(binaryPath, seedOutFile, {
-    MBOTS_DATA_DIR: dataDir,
-    MBOTS_MINIONS_ROOT: minionsRoot,
+    ...baseEnv,
     MBOTS_DEV_SEED_MINIONS: String(SEED_MINIONS_COUNT),
   });
 
@@ -151,10 +162,7 @@ async function prepareSeededPerfEnv(binaryPath, tempRoot) {
     );
   }
 
-  return {
-    MBOTS_DATA_DIR: dataDir,
-    MBOTS_MINIONS_ROOT: minionsRoot,
-  };
+  return baseEnv;
 }
 
 async function measureStartup(binaryPath, tempRoot, isolatedEnv) {
@@ -455,18 +463,17 @@ async function main() {
       ]);
 
       idleRam = await measureIdleRam(binaryPath, isolatedEnv);
-      // Budget metric (decision approved at B0 checkpoint): PSS on Linux, because summed RSS
-      // double-counts shared WebKit libraries across processes. Windows has no PSS and
-      // uses the summed working set.
+      // DEC-3 (owner decision): continuously minimize and track RAM without a hard-fail ceiling.
+      // Report PSS on Linux (avoids shared WebKit double-counting) and working set on Windows.
       const hasPss = typeof idleRam.total_pss_mb === 'number' && idleRam.total_pss_mb > 0;
       const ramMetricMb = hasPss ? idleRam.total_pss_mb : idleRam.total_mb;
-      const ramOk = ramMetricMb > 0 && ramMetricMb <= budgets.idle_ram_mb;
-      if (!ramOk) failed = true;
+      const ramMeasured = ramMetricMb > 0;
+      if (!ramMeasured) failed = true;
       tableRows.push([
         `Idle RAM ${hasPss ? 'PSS' : 'working set'} (${idleRam.processes.length} proc, ${seededMinions} minions)`,
         `${ramMetricMb.toFixed(2)} MB`,
-        `<= ${budgets.idle_ram_mb} MB`,
-        ramOk ? 'PASS' : 'FAIL',
+        'minimize (no cap)',
+        ramMeasured ? 'TRACKED' : 'FAIL',
       ]);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });

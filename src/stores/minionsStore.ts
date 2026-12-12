@@ -5,11 +5,15 @@ import {
   letGoMinion as apiLetGoMinion,
   listMinions as apiListMinions,
   setMinionInstructions as apiSetMinionInstructions,
+  setMinionPermission as apiSetMinionPermission,
   setMinionPinned as apiSetMinionPinned,
+  setMinionProvider as apiSetMinionProvider,
   updateMinion as apiUpdateMinion,
+  type CliProviderId,
   type CreateMinionInput,
   type Minion,
   type MinionInstructions,
+  type PermissionLevel,
   type UpdateMinionInput,
 } from '../lib/api';
 
@@ -22,6 +26,13 @@ export interface MinionsState {
   selectMinion: (id: string | null) => void;
   hireMinion: (input: CreateMinionInput) => Promise<Minion>;
   updateMinion: (input: UpdateMinionInput) => Promise<Minion>;
+  setPermission: (id: string, level: PermissionLevel) => Promise<Minion>;
+  setProvider: (
+    id: string,
+    providerId: CliProviderId | null,
+    modelId: string | null,
+  ) => Promise<Minion>;
+  updateMinionPreview: (id: string, preview: string, timestamp: number) => void;
   setPinned: (id: string, pinned: boolean) => Promise<Minion>;
   letGoMinion: (id: string) => Promise<void>;
   loadInstructions: (id: string) => Promise<MinionInstructions>;
@@ -73,6 +84,42 @@ export const useMinionsStore = create<MinionsState>((set) => ({
       minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
     }));
     return updated;
+  },
+
+  setPermission: async (id, level) => {
+    const updated = await apiSetMinionPermission(id, level);
+    set((state) => ({
+      minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
+    }));
+    return updated;
+  },
+
+  setProvider: async (id, providerId, modelId) => {
+    const updated = await apiSetMinionProvider(id, providerId, modelId);
+    set((state) => ({
+      minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
+    }));
+    return updated;
+  },
+
+  updateMinionPreview: (id, preview, timestamp) => {
+    set((state) => {
+      const updated = state.minions.map((m) =>
+        m.id === id
+          ? {
+              ...m,
+              lastMessagePreview: preview,
+              lastMessageAt: timestamp,
+              updatedAt: timestamp,
+            }
+          : m,
+      );
+      updated.sort(
+        (a, b) =>
+          (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt),
+      );
+      return { minions: updated };
+    });
   },
 
   setPinned: async (id, pinned) => {

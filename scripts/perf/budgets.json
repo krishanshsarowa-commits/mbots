@@ -1,5 +1,5 @@
 {
   "installer_mb": 100,
   "startup_ms": 2000,
-  "idle_ram_mb": 250
+  "idle_ram_mb": null
 }

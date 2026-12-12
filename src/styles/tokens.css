@@ -74,7 +74,7 @@
 
   --text-primary: #f3f4f6;
   --text-secondary: #b7c0cf;
-  --text-muted: #8490a3;
+  --text-muted: #9aa7ba;
 
   --accent: #6366f1;
   --accent-hover: #818cf8;
@@ -109,5 +109,11 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+@media (max-width: 979px) {
+  :root {
+    --sidebar-width: 256px;
   }
 }

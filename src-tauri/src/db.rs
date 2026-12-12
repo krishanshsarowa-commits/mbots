@@ -11,9 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
+pub const DEFAULT_PERMISSION_LEVEL: &str = "full";
+pub const VALID_PERMISSION_LEVELS: &[&str] = &["full", "auto_edits", "ask"];
+pub const VALID_PROVIDER_IDS: &[&str] = &["opencode", "claude", "codex", "antigravity"];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -27,8 +30,61 @@ pub struct Minion {
     pub palette_id: String,
     pub folder: String,
     pub pinned_at: Option<i64>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub permission_level: String,
+    pub last_message_preview: Option<String>,
+    pub last_message_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
+    pub id: String,
+    pub minion_id: String,
+    pub title: String,
+    pub is_main: bool,
+    pub cli_provider: Option<String>,
+    pub cli_session_id: Option<String>,
+    pub message_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolEvent {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub role: String,
+    pub content: String,
+    pub thinking: Option<String>,
+    pub tool_events: Vec<ToolEvent>,
+    pub status: String,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub error_text: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagePage {
+    pub messages: Vec<ChatMessage>,
+    pub has_more: bool,
+    pub next_before_id: Option<String>,
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -79,6 +135,72 @@ pub fn validate_minion_fields(
         character_id.to_string(),
         palette_id.to_string(),
     ))
+}
+
+pub fn validate_permission_level(level: &str) -> Result<String, String> {
+    let clean = level.trim();
+    if VALID_PERMISSION_LEVELS.contains(&clean) {
+        Ok(clean.to_string())
+    } else {
+        Err(format!(
+            "Unsupported permission level '{clean}'. Expected full, auto_edits, or ask."
+        ))
+    }
+}
+
+pub fn validate_optional_provider(provider: Option<&str>) -> Result<Option<String>, String> {
+    match provider.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(id) if VALID_PROVIDER_IDS.contains(&id) => Ok(Some(id.to_string())),
+        Some(other) => Err(format!("Unsupported AI provider '{other}'.")),
+    }
+}
+
+pub fn validate_optional_model(model: Option<&str>) -> Result<Option<String>, String> {
+    match model.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(m)
+            if m.starts_with('-')
+                || !m
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._:/@+#-".contains(c)) =>
+        {
+            Err("Enter a valid model name.".to_string())
+        }
+        Some(m) if m.len() <= 120 => Ok(Some(m.to_string())),
+        Some(_) => Err("Model name must be 120 characters or fewer.".to_string()),
+    }
+}
+
+pub fn validate_thread_title(title: &str) -> Result<String, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err("Thread title is required.".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Keep the thread title on one line.".into());
+    }
+    if trimmed.chars().count() > 80 {
+        return Err("Thread title must be 80 characters or fewer.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn preview_snippet(text: &str) -> String {
+    let cleaned = text
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .replace("### ", "")
+        .replace("## ", "")
+        .replace("# ", "");
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= 120 {
+        collapsed
+    } else {
+        let head: String = collapsed.chars().take(119).collect();
+        format!("{head}…")
+    }
 }
 
 pub struct Database {
@@ -186,11 +308,9 @@ impl Database {
         let now = now_unix_ms();
         let id = generate_id();
         let next_sort: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(sort), 0) + 1 FROM roles",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT COALESCE(MAX(sort), 0) + 1 FROM roles", [], |row| {
+                row.get(0)
+            })
             .map_err(|e| format!("Failed to calculate role order: {e}"))?;
 
         conn.execute(
@@ -334,9 +454,11 @@ impl Database {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at, created_at, updated_at
+                "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
+                        provider_id, model_id, permission_level, last_message_preview,
+                        last_message_at, created_at, updated_at
                  FROM minions
-                 ORDER BY created_at DESC, rowid DESC",
+                 ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
             )
             .map_err(|e| format!("Failed to prepare minion query: {e}"))?;
 
@@ -378,6 +500,7 @@ impl Database {
         Ok(set)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_minion(
         &self,
         name: &str,
@@ -386,20 +509,58 @@ impl Database {
         palette_id: &str,
         folder: &str,
         created_at: i64,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        permission_level: Option<&str>,
     ) -> Result<Minion, String> {
         let (name, character_id, palette_id) =
             validate_minion_fields(name, character_id, palette_id)?;
-        let conn = self.lock_conn()?;
+        let clean_provider = validate_optional_provider(provider_id)?;
+        let clean_model = validate_optional_model(model_id)?;
+        let clean_permission = match permission_level {
+            Some(lvl) => validate_permission_level(lvl)?,
+            None => DEFAULT_PERMISSION_LEVEL.to_string(),
+        };
+
+        let mut conn = self.lock_conn()?;
         // Ensure role exists
         let _ = get_role_with_conn(&conn, role_id)?;
 
         let id = generate_id();
-        conn.execute(
-            "INSERT INTO minions (id, name, role_id, character_id, palette_id, folder, pinned_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
-            params![id, name, role_id, character_id, palette_id, folder, created_at],
+        let main_thread_id = generate_id();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin minion transaction: {e}"))?;
+
+        tx.execute(
+            "INSERT INTO minions (id, name, role_id, character_id, palette_id, folder, pinned_at,
+                                  provider_id, model_id, permission_level, last_message_preview,
+                                  last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, NULL, NULL, ?10, ?10)",
+            params![
+                id,
+                name,
+                role_id,
+                character_id,
+                palette_id,
+                folder,
+                clean_provider,
+                clean_model,
+                clean_permission,
+                created_at
+            ],
         )
         .map_err(|e| format!("Failed to save minion: {e}"))?;
+
+        tx.execute(
+            "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
+             VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, ?3, ?3)",
+            params![main_thread_id, id, created_at],
+        )
+        .map_err(|e| format!("Failed to create main chat thread: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("Failed to commit minion creation: {e}"))?;
 
         Ok(Minion {
             id,
@@ -409,6 +570,11 @@ impl Database {
             palette_id,
             folder: folder.to_string(),
             pinned_at: None,
+            provider_id: clean_provider,
+            model_id: clean_model,
+            permission_level: clean_permission,
+            last_message_preview: None,
+            last_message_at: None,
             created_at,
             updated_at: created_at,
         })
@@ -445,8 +611,58 @@ impl Database {
             palette_id,
             folder: existing.folder,
             pinned_at: existing.pinned_at,
+            provider_id: existing.provider_id,
+            model_id: existing.model_id,
+            permission_level: existing.permission_level,
+            last_message_preview: existing.last_message_preview,
+            last_message_at: existing.last_message_at,
             created_at: existing.created_at,
             updated_at: now,
+        })
+    }
+
+    pub fn set_minion_permission(&self, id: &str, permission_level: &str) -> Result<Minion, String> {
+        let clean_level = validate_permission_level(permission_level)?;
+        let conn = self.lock_conn()?;
+        let existing = get_minion_with_conn(&conn, id)?;
+        let now = now_unix_ms();
+
+        conn.execute(
+            "UPDATE minions SET permission_level = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean_level, now, id],
+        )
+        .map_err(|e| format!("Failed to update permission level: {e}"))?;
+
+        Ok(Minion {
+            permission_level: clean_level,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn set_minion_provider(
+        &self,
+        id: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<Minion, String> {
+        let clean_provider = validate_optional_provider(provider_id)?;
+        let clean_model = validate_optional_model(model_id)?;
+        let conn = self.lock_conn()?;
+        let existing = get_minion_with_conn(&conn, id)?;
+        let now = now_unix_ms();
+
+        conn.execute(
+            "UPDATE minions SET provider_id = ?1, model_id = ?2, updated_at = ?3 WHERE id = ?4",
+            params![clean_provider, clean_model, now, id],
+        )
+        .map_err(|e| format!("Failed to update minion AI provider: {e}"))?;
+
+        Ok(Minion {
+            provider_id: clean_provider,
+            model_id: clean_model,
+            updated_at: now,
+            ..existing
         })
     }
 
@@ -497,6 +713,391 @@ impl Database {
             .map_err(|e| format!("Failed to remove minion from database: {e}"))?;
         Ok(existing)
     }
+
+    // ---- Threads & Messages ----
+
+    pub fn list_threads(&self, minion_id: &str) -> Result<Vec<Thread>, String> {
+        let conn = self.lock_conn()?;
+        let _ = get_minion_with_conn(&conn, minion_id)?;
+
+        // Ensure a main chat thread always exists for this minion.
+        let main_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM threads WHERE minion_id = ?1 AND is_main = 1",
+                params![minion_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to check main thread: {e}"))?;
+
+        if main_exists == 0 {
+            let now = now_unix_ms();
+            let id = generate_id();
+            conn.execute(
+                "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
+                 VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, ?3, ?3)",
+                params![id, minion_id, now],
+            )
+            .map_err(|e| format!("Failed to initialize main chat thread: {e}"))?;
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.id, t.minion_id, t.title, t.is_main, t.cli_provider, t.cli_session_id,
+                        (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id) AS message_count,
+                        t.created_at, t.updated_at
+                 FROM threads t
+                 WHERE t.minion_id = ?1
+                 ORDER BY t.is_main DESC, t.updated_at DESC, t.rowid DESC",
+            )
+            .map_err(|e| format!("Failed to prepare thread query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![minion_id], map_thread_row)
+            .map_err(|e| format!("Failed to load threads: {e}"))?;
+
+        let mut threads = Vec::new();
+        for row in rows {
+            threads.push(row.map_err(|e| format!("Failed to read thread row: {e}"))?);
+        }
+        Ok(threads)
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<Thread, String> {
+        let conn = self.lock_conn()?;
+        get_thread_with_conn(&conn, thread_id)
+    }
+
+    pub fn create_thread(&self, minion_id: &str, title: &str) -> Result<Thread, String> {
+        let clean_title = validate_thread_title(title)?;
+        let conn = self.lock_conn()?;
+        let _ = get_minion_with_conn(&conn, minion_id)?;
+        let id = generate_id();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 0, NULL, NULL, ?4, ?4)",
+            params![id, minion_id, clean_title, now],
+        )
+        .map_err(|e| format!("Failed to create thread: {e}"))?;
+
+        Ok(Thread {
+            id,
+            minion_id: minion_id.to_string(),
+            title: clean_title,
+            is_main: false,
+            cli_provider: None,
+            cli_session_id: None,
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn rename_thread(&self, thread_id: &str, title: &str) -> Result<Thread, String> {
+        let clean_title = validate_thread_title(title)?;
+        let conn = self.lock_conn()?;
+        let existing = get_thread_with_conn(&conn, thread_id)?;
+        if existing.is_main {
+            return Err("The Main chat cannot be renamed.".to_string());
+        }
+        let now = now_unix_ms();
+        conn.execute(
+            "UPDATE threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean_title, now, thread_id],
+        )
+        .map_err(|e| format!("Failed to rename thread: {e}"))?;
+
+        Ok(Thread {
+            title: clean_title,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn delete_thread(&self, thread_id: &str) -> Result<Minion, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing = get_thread_with_conn(&tx, thread_id)?;
+        if existing.is_main {
+            return Err("The Main chat cannot be deleted.".to_string());
+        }
+        tx.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])
+            .map_err(|e| format!("Failed to delete thread: {e}"))?;
+        // A removed conversation must not remain visible in the team list.
+        let latest = tx
+            .query_row(
+                "SELECT m.content, COALESCE(m.completed_at,m.created_at) AS activity
+             FROM messages m JOIN threads t ON t.id = m.thread_id
+             WHERE t.minion_id = ?1 AND m.content <> ''
+             ORDER BY activity DESC, m.rowid DESC LIMIT 1",
+                [&existing.minion_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE minions SET last_message_preview = ?1, last_message_at = ?2 WHERE id = ?3",
+            params![
+                latest.as_ref().map(|(s, _)| preview_snippet(s)),
+                latest.map(|(_, at)| at),
+                existing.minion_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let updated = get_minion_with_conn(&tx, &existing.minion_id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn update_thread_session(
+        &self,
+        thread_id: &str,
+        cli_provider: Option<&str>,
+        cli_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        conn.execute(
+            "UPDATE threads SET cli_provider = ?1, cli_session_id = ?2, updated_at = ?3 WHERE id = ?4",
+            params![cli_provider, cli_session_id, now, thread_id],
+        )
+        .map_err(|e| format!("Failed to update thread session: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_messages(
+        &self,
+        thread_id: &str,
+        limit: usize,
+        before_id: Option<&str>,
+    ) -> Result<MessagePage, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row("SELECT 1 FROM threads WHERE id = ?1", [thread_id], |_| {
+            Ok(())
+        })
+        .map_err(|_| "Conversation could not be found.".to_string())?;
+        let page_size = limit.clamp(1, 200) as i64;
+        let fetch_limit = page_size + 1;
+
+        let mut messages = Vec::new();
+        if let Some(cursor_id) = before_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let before_rowid: Option<i64> = conn
+                .query_row(
+                    "SELECT rowid FROM messages WHERE id = ?1 AND thread_id = ?2",
+                    params![cursor_id, thread_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to resolve pagination cursor: {e}"))?;
+
+            if let Some(rowid) = before_rowid {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, thread_id, role, content, thinking, tool_events_json,
+                                status, provider_id, model_id, error_text, created_at, completed_at
+                         FROM messages
+                         WHERE thread_id = ?1 AND rowid < ?2
+                         ORDER BY rowid DESC
+                         LIMIT ?3",
+                    )
+                    .map_err(|e| format!("Failed to prepare message page query: {e}"))?;
+                let rows = stmt
+                    .query_map(params![thread_id, rowid, fetch_limit], map_message_row)
+                    .map_err(|e| format!("Failed to load messages: {e}"))?;
+                for row in rows {
+                    messages.push(row.map_err(|e| format!("Failed to read message row: {e}"))?);
+                }
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, role, content, thinking, tool_events_json,
+                            status, provider_id, model_id, error_text, created_at, completed_at
+                     FROM messages
+                     WHERE thread_id = ?1
+                     ORDER BY rowid DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| format!("Failed to prepare message query: {e}"))?;
+            let rows = stmt
+                .query_map(params![thread_id, fetch_limit], map_message_row)
+                .map_err(|e| format!("Failed to load messages: {e}"))?;
+            for row in rows {
+                messages.push(row.map_err(|e| format!("Failed to read message row: {e}"))?);
+            }
+        }
+
+        let has_more = (messages.len() as i64) > page_size;
+        if has_more {
+            messages.truncate(page_size as usize);
+        }
+        messages.reverse();
+        let next_before_id = if has_more {
+            messages.first().map(|m| m.id.clone())
+        } else {
+            None
+        };
+
+        Ok(MessagePage {
+            messages,
+            has_more,
+            next_before_id,
+        })
+    }
+
+    pub fn begin_turn(
+        &self,
+        thread_id: &str,
+        content: &str,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Result<(ChatMessage, ChatMessage), String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let user = Self::insert_message(&tx, thread_id, "user", content, "completed", None, None)?;
+        let assistant = Self::insert_message(
+            &tx,
+            thread_id,
+            "assistant",
+            "",
+            "streaming",
+            Some(provider),
+            model,
+        )?;
+        tx.commit()
+            .map_err(|e| format!("Failed to save conversation: {e}"))?;
+        Ok((user, assistant))
+    }
+
+    fn insert_message(
+        conn: &Connection,
+        thread_id: &str,
+        role: &str,
+        content: &str,
+        status: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<ChatMessage, String> {
+        let thread = get_thread_with_conn(conn, thread_id)?;
+        let id = generate_id();
+        let now = now_unix_ms();
+        let completed_at = if status == "streaming" {
+            None
+        } else {
+            Some(now)
+        };
+
+        conn.execute(
+            "INSERT INTO messages
+             (id, thread_id, role, content, thinking, tool_events_json, status, provider_id, model_id, error_text, created_at, completed_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, '[]', ?5, ?6, ?7, NULL, ?8, ?9)",
+            params![id, thread_id, role, content, status, provider_id, model_id, now, completed_at],
+        )
+        .map_err(|e| format!("Failed to save message: {e}"))?;
+
+        conn.execute(
+            "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+            params![now, thread_id],
+        )
+        .map_err(|e| format!("Failed to update thread timestamp: {e}"))?;
+
+        if !content.trim().is_empty() {
+            let preview = preview_snippet(content);
+            conn.execute(
+                "UPDATE minions SET last_message_preview = ?1, last_message_at = ?2, updated_at = ?2 WHERE id = ?3",
+                params![preview, now, thread.minion_id],
+            )
+            .map_err(|e| format!("Failed to update minion preview: {e}"))?;
+        }
+
+        Ok(ChatMessage {
+            id,
+            thread_id: thread_id.to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            thinking: None,
+            tool_events: Vec::new(),
+            status: status.to_string(),
+            provider_id: provider_id.map(str::to_string),
+            model_id: model_id.map(str::to_string),
+            error_text: None,
+            created_at: now,
+            completed_at,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_message(
+        &self,
+        message_id: &str,
+        content: &str,
+        thinking: Option<&str>,
+        tool_events: &[ToolEvent],
+        status: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        error_text: Option<&str>,
+    ) -> Result<ChatMessage, String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let events_json = serde_json::to_string(tool_events)
+            .map_err(|e| format!("Failed to serialize tool events: {e}"))?;
+        let clean_thinking = thinking.filter(|t| !t.trim().is_empty());
+
+        conn.execute(
+            "UPDATE messages
+             SET content = ?1, thinking = ?2, tool_events_json = ?3, status = ?4,
+                 provider_id = COALESCE(?5, provider_id), model_id = COALESCE(?6, model_id),
+                 error_text = ?7, completed_at = ?8
+             WHERE id = ?9",
+            params![
+                content,
+                clean_thinking,
+                events_json,
+                status,
+                provider_id,
+                model_id,
+                error_text,
+                now,
+                message_id
+            ],
+        )
+        .map_err(|e| format!("Failed to update message: {e}"))?;
+
+        let msg = get_message_with_conn(&conn, message_id)?;
+        let thread = get_thread_with_conn(&conn, &msg.thread_id)?;
+
+        conn.execute(
+            "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+            params![now, thread.id],
+        )
+        .map_err(|e| format!("Failed to update thread timestamp: {e}"))?;
+
+        if !content.trim().is_empty() {
+            let preview = preview_snippet(content);
+            conn.execute(
+                "UPDATE minions SET last_message_preview = ?1, last_message_at = ?2, updated_at = ?2 WHERE id = ?3",
+                params![preview, now, thread.minion_id],
+            )
+            .map_err(|e| format!("Failed to update minion last message: {e}"))?;
+        }
+
+        Ok(msg)
+    }
+
+    pub fn mark_interrupted_streams_stopped(&self) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        conn.execute(
+            "UPDATE messages
+             SET status = 'stopped', completed_at = COALESCE(completed_at, ?1)
+             WHERE status = 'streaming'",
+            params![now],
+        )
+        .map_err(|e| format!("Failed to finalize interrupted streams: {e}"))?;
+        Ok(())
+    }
 }
 
 fn map_role_row(row: &rusqlite::Row<'_>) -> Result<Role, rusqlite::Error> {
@@ -536,8 +1137,50 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
         palette_id: row.get(4)?,
         folder: row.get(5)?,
         pinned_at: row.get(6)?,
+        provider_id: row.get(7)?,
+        model_id: row.get(8)?,
+        permission_level: row.get(9)?,
+        last_message_preview: row.get(10)?,
+        last_message_at: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+fn map_thread_row(row: &rusqlite::Row<'_>) -> Result<Thread, rusqlite::Error> {
+    let is_main_int: i64 = row.get(3)?;
+    Ok(Thread {
+        id: row.get(0)?,
+        minion_id: row.get(1)?,
+        title: row.get(2)?,
+        is_main: is_main_int != 0,
+        cli_provider: row.get(4)?,
+        cli_session_id: row.get(5)?,
+        message_count: row.get(6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
+    })
+}
+
+fn map_message_row(row: &rusqlite::Row<'_>) -> Result<ChatMessage, rusqlite::Error> {
+    let raw_events: Option<String> = row.get(5)?;
+    let tool_events = raw_events
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<Vec<ToolEvent>>(json).ok())
+        .unwrap_or_default();
+    Ok(ChatMessage {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        role: row.get(2)?,
+        content: row.get(3)?,
+        thinking: row.get(4)?,
+        tool_events,
+        status: row.get(6)?,
+        provider_id: row.get(7)?,
+        model_id: row.get(8)?,
+        error_text: row.get(9)?,
+        created_at: row.get(10)?,
+        completed_at: row.get(11)?,
     })
 }
 
@@ -556,7 +1199,9 @@ fn get_role_with_conn(conn: &Connection, id: &str) -> Result<Role, String> {
 
 fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
     conn.query_row(
-        "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at, created_at, updated_at
+        "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
+                provider_id, model_id, permission_level, last_message_preview,
+                last_message_at, created_at, updated_at
          FROM minions
          WHERE id = ?1",
         params![id],
@@ -565,6 +1210,35 @@ fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
     .optional()
     .map_err(|e| format!("Failed to load minion '{id}': {e}"))?
     .ok_or_else(|| format!("Minion '{id}' was not found."))
+}
+
+fn get_thread_with_conn(conn: &Connection, id: &str) -> Result<Thread, String> {
+    conn.query_row(
+        "SELECT t.id, t.minion_id, t.title, t.is_main, t.cli_provider, t.cli_session_id,
+                (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id) AS message_count,
+                t.created_at, t.updated_at
+         FROM threads t
+         WHERE t.id = ?1",
+        params![id],
+        map_thread_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load thread '{id}': {e}"))?
+    .ok_or_else(|| format!("Thread '{id}' was not found."))
+}
+
+fn get_message_with_conn(conn: &Connection, id: &str) -> Result<ChatMessage, String> {
+    conn.query_row(
+        "SELECT id, thread_id, role, content, thinking, tool_events_json,
+                status, provider_id, model_id, error_text, created_at, completed_at
+         FROM messages
+         WHERE id = ?1",
+        params![id],
+        map_message_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load message '{id}': {e}"))?
+    .ok_or_else(|| format!("Message '{id}' was not found."))
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), String> {
@@ -657,7 +1331,90 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
         version = 2;
     }
 
-    debug_assert_eq!(version, LATEST_SCHEMA_VERSION);
+    if version < 3 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to begin migration 3: {e}"))?;
+        tx.execute_batch(
+            "ALTER TABLE minions ADD COLUMN provider_id TEXT;
+             ALTER TABLE minions ADD COLUMN model_id TEXT;
+             ALTER TABLE minions ADD COLUMN permission_level TEXT NOT NULL DEFAULT 'full';
+             ALTER TABLE minions ADD COLUMN last_message_preview TEXT;
+             ALTER TABLE minions ADD COLUMN last_message_at INTEGER;
+
+             CREATE TABLE IF NOT EXISTS threads (
+                 id TEXT PRIMARY KEY,
+                 minion_id TEXT NOT NULL REFERENCES minions(id) ON DELETE CASCADE,
+                 title TEXT NOT NULL,
+                 is_main INTEGER NOT NULL DEFAULT 0,
+                 cli_provider TEXT,
+                 cli_session_id TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_threads_minion_updated
+                 ON threads(minion_id, is_main DESC, updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS messages (
+                 id TEXT PRIMARY KEY,
+                 thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                 role TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 thinking TEXT,
+                 tool_events_json TEXT,
+                 status TEXT NOT NULL DEFAULT 'completed',
+                 provider_id TEXT,
+                 model_id TEXT,
+                 error_text TEXT,
+                 created_at INTEGER NOT NULL,
+                 completed_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);",
+        )
+        .map_err(|e| format!("failed to apply migration 3 schema: {e}"))?;
+
+        let existing_minions: Vec<(String, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, created_at FROM minions")
+                .map_err(|e| format!("failed to query existing minions in migration 3: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(|e| format!("failed to map existing minions in migration 3: {e}"))?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(|e| format!("failed to read minion id: {e}"))?);
+            }
+            list
+        };
+
+        for (minion_id, created_at) in existing_minions {
+            let thread_id = generate_id();
+            tx.execute(
+                "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
+                 VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, ?3, ?3)",
+                params![thread_id, minion_id, created_at],
+            )
+            .map_err(|e| format!("failed to seed main thread for minion '{minion_id}': {e}"))?;
+        }
+
+        tx.execute_batch("PRAGMA user_version = 3;")
+            .map_err(|e| format!("failed to bump user_version to 3: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 3: {e}"))?;
+        version = 3;
+    }
+
+    if version > LATEST_SCHEMA_VERSION {
+        return Err("This data needs a newer version of M Bots.".into());
+    }
+    // SQLite appends rowid to this index, matching both pagination queries.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_main_thread ON threads(minion_id) WHERE is_main = 1;",
+    )
+    .map_err(|e| format!("Failed to index conversations: {e}"))?;
     Ok(())
 }
 
@@ -710,10 +1467,10 @@ mod tests {
             .expect("seed v1 schema");
         }
 
-        // Opening via Database::open upgrades 1 -> 2 cleanly
+        // Opening via Database::open upgrades 1 -> 2 -> 3 cleanly
         {
             let db = Database::open(&db_path).expect("upgrade db");
-            assert_eq!(db.schema_version().expect("version"), 2);
+            assert_eq!(db.schema_version().expect("version"), LATEST_SCHEMA_VERSION);
             assert_eq!(
                 db.get_setting("theme").expect("read theme"),
                 Some("dark".to_string())
@@ -729,6 +1486,157 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_2_to_3_preserves_minions_and_creates_main_threads() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mbots-mig23-test-{unique}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("mbots.db");
+
+        // Build a genuine B1 v2 database with one minion
+        {
+            let conn = Connection::open(&db_path).expect("open v2 db");
+            conn.execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE roles (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, purpose TEXT NOT NULL,
+                     instructions TEXT NOT NULL, tone TEXT NOT NULL, builtin INTEGER NOT NULL,
+                     sort INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE minions (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, role_id TEXT NOT NULL REFERENCES roles(id),
+                     character_id TEXT NOT NULL, palette_id TEXT NOT NULL, folder TEXT NOT NULL UNIQUE,
+                     pinned_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO roles VALUES ('ceo', 'CEO', 'Focus', 'Lead', 'accent', 1, 1, 1000, 1000);
+                 INSERT INTO minions VALUES ('m1', 'Cobalt', 'ceo', 'cobalt', 'indigo', 'cobalt', NULL, 2000, 2000);
+                 PRAGMA user_version = 2;",
+            )
+            .expect("seed v2 schema");
+        }
+
+        {
+            let db = Database::open(&db_path).expect("upgrade v2 -> v3");
+            assert_eq!(db.schema_version().expect("version"), 3);
+            let minions = db.list_minions().expect("list minions");
+            assert_eq!(minions.len(), 1);
+            assert_eq!(minions[0].permission_level, "full");
+            assert_eq!(minions[0].provider_id, None);
+
+            let threads = db.list_threads("m1").expect("list threads");
+            assert_eq!(threads.len(), 1);
+            assert!(threads[0].is_main);
+            assert_eq!(threads[0].title, "Main chat");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_crud_and_paginated_messages() {
+        let db = Database::open_in_memory().expect("open db");
+        let minion = db
+            .insert_minion("Bramble", "ceo", "bramble", "amber", "bramble", 1000, None, None, None)
+            .expect("insert minion");
+        let threads = db.list_threads(&minion.id).expect("list threads");
+        assert_eq!(threads.len(), 1);
+        let main_id = threads[0].id.clone();
+
+        // Main chat cannot be deleted or renamed
+        assert!(db.delete_thread(&main_id).is_err());
+        assert!(db.rename_thread(&main_id, "Other").is_err());
+
+        // Side thread lifecycle
+        let side = db.create_thread(&minion.id, "Q4 Planning").expect("create side");
+        assert!(!side.is_main);
+        let renamed = db.rename_thread(&side.id, "Q4 Budget").expect("rename side");
+        assert_eq!(renamed.title, "Q4 Budget");
+
+        // Insert 5 messages and paginate by 2
+        for i in 1..=5 {
+            Database::insert_message(
+                &db.lock_conn().unwrap(),
+                &main_id,
+                "user",
+                &format!("Message {i}"),
+                "completed",
+                None,
+                None,
+            )
+            .expect("insert message");
+        }
+        let page1 = db.list_messages(&main_id, 2, None).expect("page 1");
+        assert_eq!(page1.messages.len(), 2);
+        assert_eq!(page1.messages[0].content, "Message 4");
+        assert_eq!(page1.messages[1].content, "Message 5");
+        assert!(page1.has_more);
+
+        let page2 = db
+            .list_messages(&main_id, 2, page1.next_before_id.as_deref())
+            .expect("page 2");
+        assert_eq!(page2.messages.len(), 2);
+        assert_eq!(page2.messages[0].content, "Message 2");
+        assert_eq!(page2.messages[1].content, "Message 3");
+        assert!(page2.has_more);
+
+        let page3 = db
+            .list_messages(&main_id, 2, page2.next_before_id.as_deref())
+            .expect("page 3");
+        assert_eq!(page3.messages.len(), 1);
+        assert_eq!(page3.messages[0].content, "Message 1");
+        assert!(!page3.has_more);
+
+        // Minion preview updated from latest message
+        let refreshed = db.get_minion(&minion.id).expect("refreshed minion");
+        assert_eq!(refreshed.last_message_preview.as_deref(), Some("Message 5"));
+
+        let (_, reply) = db
+            .begin_turn(&side.id, "Confidential", "codex", None)
+            .unwrap();
+        assert_eq!(reply.status, "streaming");
+        let after_delete = db.delete_thread(&side.id).expect("delete side");
+        assert_eq!(
+            after_delete.last_message_preview.as_deref(),
+            Some("Message 5")
+        );
+        assert_eq!(
+            db.list_threads(&minion.id)
+                .expect("list after delete")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_reply_insert_rolls_back_the_whole_turn() {
+        let db = Database::open_in_memory().unwrap();
+        let minion = db
+            .insert_minion("Kip", "ceo", "kip", "sky", "kip", 1000, None, None, None)
+            .unwrap();
+        let main = db.list_threads(&minion.id).unwrap().remove(0);
+        db.lock_conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_reply BEFORE INSERT ON messages WHEN NEW.role = 'assistant'
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        assert!(db.begin_turn(&main.id, "Hello", "codex", None).is_err());
+        assert!(db
+            .list_messages(&main.id, 10, None)
+            .unwrap()
+            .messages
+            .is_empty());
+        assert!(db
+            .get_minion(&minion.id)
+            .unwrap()
+            .last_message_preview
+            .is_none());
     }
 
     #[test]

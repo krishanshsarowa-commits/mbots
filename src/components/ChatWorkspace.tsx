@@ -1,0 +1,833 @@
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
+import {
+  AlertCircle,
+  ArrowUp,
+  ArrowUpRight,
+  ArrowDown,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  History,
+  Loader2,
+  MessageSquare,
+  RotateCcw,
+  Shield,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  formatApiError,
+  type ChatMessage,
+  type Minion,
+  type PermissionLevel,
+  type Role,
+  type ToolEvent,
+} from '../lib/api';
+import {
+  getPermissionMeta,
+  getStarterPromptsForRole,
+  PERMISSION_OPTIONS,
+} from '../lib/starterPrompts';
+import { plainText } from '../lib/ownerText';
+import { useChatStore } from '../stores/chatStore';
+import { useMinionsStore } from '../stores/minionsStore';
+import {
+  PROVIDER_LABELS,
+  resolveEffectiveProvider,
+  useProvidersStore,
+} from '../stores/providersStore';
+import { useToastStore } from '../stores/toastStore';
+import { Avatar, Button, IconButton, RoleBadge, cn } from '../ui';
+import { ThreadsDrawer } from './ThreadsDrawer';
+
+const MarkdownContent = lazy(() =>
+  import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
+);
+
+const EMPTY_MESSAGES: ChatMessage[] = [];
+
+export interface ChatWorkspaceProps {
+  minion: Minion;
+  role: Role | undefined;
+  onOpenProfile: () => void;
+  onOpenProviders: () => void;
+}
+
+interface ActivityDisclosureProps {
+  thinking: string | null;
+  toolEvents: ToolEvent[];
+  isStreaming: boolean;
+}
+
+const ActivityDisclosure = memo(function ActivityDisclosure({
+  thinking,
+  toolEvents,
+  isStreaming,
+}: ActivityDisclosureProps) {
+  const [open, setOpen] = useState(false);
+  const hasThinking = Boolean(thinking && thinking.trim());
+  const hasTools = toolEvents.length > 0;
+  if (!hasThinking && !hasTools) return null;
+
+  const runningCount = toolEvents.filter((t) => t.status === 'running').length;
+  const label = hasTools
+    ? runningCount > 0
+      ? `Working (${toolEvents.length} ${toolEvents.length === 1 ? 'step' : 'steps'})…`
+      : `Thought process & ${toolEvents.length} ${toolEvents.length === 1 ? 'action' : 'actions'}`
+    : isStreaming
+      ? 'Thinking…'
+      : 'Thought process';
+
+  return (
+    <div className="mb-1 w-fit max-w-full rounded-lg text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={open}
+        className="w-full flex items-center gap-1.5 rounded-md px-1 py-1.5 text-left text-fg-secondary hover:bg-subtle hover:text-fg-primary transition-colors duration-fast"
+      >
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+        )}
+        {isStreaming && (runningCount > 0 || !hasTools) ? (
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" />
+        ) : (
+          <Sparkles className="h-3 w-3 shrink-0 text-fg-muted" />
+        )}
+        <span className="font-medium truncate">{label}</span>
+      </button>
+
+      {open ? (
+        <div className="max-h-56 overflow-y-auto mbots-scroll break-words rounded-md bg-subtle px-3 py-2 space-y-2">
+          {hasTools ? (
+            <ul className="space-y-1">
+              {toolEvents.map((ev) => (
+                <li key={ev.id} className="flex items-center gap-2 text-2xs text-fg-secondary">
+                  {ev.status === 'running' ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" />
+                  ) : ev.status === 'error' ? (
+                    <AlertCircle className="h-3 w-3 shrink-0 text-rose-500" />
+                  ) : (
+                    <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <Wrench className="h-3 w-3 shrink-0 text-fg-muted" />
+                  <span className="truncate font-medium text-fg-primary">{plainText(ev.name)}</span>
+                  {ev.summary && ev.summary !== ev.name ? (
+                    <span className="truncate text-fg-muted">{plainText(ev.summary)}</span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+
+          {hasThinking ? (
+            <p className="whitespace-pre-wrap text-xs leading-relaxed text-fg-muted">
+              {plainText(thinking ?? '')}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+interface MessageRowProps {
+  message: ChatMessage;
+  minion: Minion;
+  onRetry?: () => void;
+  onOpenProviders: () => void;
+}
+
+const MessageRow = memo(function MessageRow({
+  message,
+  minion,
+  onRetry,
+  onOpenProviders,
+}: MessageRowProps) {
+  const isUser = message.role === 'user';
+  const isStreaming = message.status === 'streaming';
+  const providerLabel = message.providerId ? PROVIDER_LABELS[message.providerId] : null;
+
+  if (isUser) {
+    return (
+      <div className="flex justify-end">
+        <div className="max-w-[82%] rounded-2xl rounded-br-sm bg-accent dark:bg-indigo-600 px-4 py-2.5 text-sm leading-relaxed text-white shadow-xs whitespace-pre-wrap break-words">
+          {plainText(message.content)}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-start gap-3">
+      <Avatar
+        characterId={minion.characterId}
+        paletteId={minion.paletteId}
+        size="sm"
+        name={minion.name}
+        className="mt-0.5 shrink-0"
+      />
+      <div className="min-w-0 flex-1 max-w-[88%]">
+        <div className="mb-1 flex items-center gap-2 flex-wrap">
+          <span className="text-xs font-semibold text-fg-primary">{minion.name}</span>
+          {providerLabel ? (
+            <span className="text-2xs text-fg-muted">
+              {providerLabel}
+              {message.modelId ? ` · ${message.modelId}` : ''}
+            </span>
+          ) : null}
+          {message.status === 'stopped' ? (
+            <span className="rounded bg-subtle px-1.5 py-0.5 text-2xs font-medium text-fg-muted">
+              Stopped
+            </span>
+          ) : null}
+        </div>
+
+        <ActivityDisclosure
+          thinking={message.thinking}
+          toolEvents={message.toolEvents}
+          isStreaming={isStreaming}
+        />
+
+        {message.content ? (
+          <div className="rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-3 shadow-xs">
+            <Suspense
+              fallback={
+                <p className="text-sm leading-relaxed text-fg-primary whitespace-pre-wrap">
+                  {plainText(message.content)}
+                </p>
+              }
+            >
+              <MarkdownContent content={message.content} />
+            </Suspense>
+            {isStreaming ? (
+              <span
+                className="mt-1 inline-block h-2 w-2 rounded-full bg-accent animate-pulse"
+                aria-label="Generating reply"
+              />
+            ) : null}
+          </div>
+        ) : isStreaming ? (
+          <div className="inline-flex items-center gap-2 rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-2.5 text-xs text-fg-muted shadow-xs">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+            <span>{minion.name} is thinking…</span>
+          </div>
+        ) : null}
+
+        {message.status === 'error' ? (
+          <div
+            role="alert"
+            className="mt-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-fg-primary space-y-2"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+              <p className="leading-relaxed break-words">
+                {plainText(message.errorText ?? 'Unable to complete this reply.')}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {onRetry ? (
+                <Button variant="secondary" size="sm" onClick={onRetry}>
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Retry</span>
+                </Button>
+              ) : null}
+              <Button variant="ghost" size="sm" onClick={onOpenProviders}>
+                AI Providers
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+});
+
+export function ChatWorkspace({
+  minion,
+  role,
+  onOpenProfile,
+  onOpenProviders,
+}: ChatWorkspaceProps) {
+  const threads = useChatStore((state) => state.threadsByMinionId[minion.id]);
+  const activeThreadId = useChatStore(
+    (state) => state.activeThreadIdByMinionId[minion.id],
+  );
+  const messages = useChatStore((state) =>
+    activeThreadId ? (state.messagesByThreadId[activeThreadId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
+  );
+  const hasMore = useChatStore((state) =>
+    activeThreadId ? Boolean(state.hasMoreByThreadId[activeThreadId]) : false,
+  );
+  const loadingOlder = useChatStore(
+    (state) => activeThreadId !== undefined && Boolean(state.loadingOlder[activeThreadId]),
+  );
+  const isThreadStreaming = useChatStore((state) =>
+    activeThreadId ? Boolean(state.streamingByThreadId[activeThreadId]) : false,
+  );
+  const loadThreads = useChatStore((state) => state.loadThreads);
+  const loadOlderMessages = useChatStore((state) => state.loadOlderMessages);
+  const selectThread = useChatStore((state) => state.selectThread);
+  const sendMessage = useChatStore((state) => state.sendMessage);
+  const stopGeneration = useChatStore((state) => state.stopGeneration);
+
+  const setPermission = useMinionsStore((state) => state.setPermission);
+  const providers = useProvidersStore((state) => state.providers);
+  const providersLoaded = useProvidersStore((state) => state.loaded);
+  const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const defaultModels = useProvidersStore((state) => state.defaultModels);
+  const bannerDismissed = useProvidersStore((state) => state.bannerDismissed);
+  const dismissBanner = useProvidersStore((state) => state.dismissBanner);
+  const showToast = useToastStore((state) => state.showToast);
+
+  const draft = useChatStore((state) => activeThreadId ? state.drafts[activeThreadId] ?? '' : '');
+  const setDraft = useChatStore((state) => state.setDraft);
+  const pageReady = useChatStore((state) => Boolean(activeThreadId && state.messagesByThreadId[activeThreadId]));
+  const [loadError, setLoadError] = useState(false);
+  const [showLatest, setShowLatest] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [threadsOpen, setThreadsOpen] = useState(false);
+  const [permMenuOpen, setPermMenuOpen] = useState(false);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const permMenuRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const threadButtonRef = useRef<HTMLButtonElement>(null);
+  const historyAnchor = useRef<{ id: string; top: number; height: number } | null>(null);
+
+  const activeThread = useMemo(
+    () => (threads ?? []).find((t) => t.id === activeThreadId) ?? null,
+    [threads, activeThreadId],
+  );
+  const mainThread = useMemo(
+    () => (threads ?? []).find((t) => t.isMain) ?? null,
+    [threads],
+  );
+
+  const effectiveProvider = useMemo(
+    () =>
+      resolveEffectiveProvider(minion, providers, defaultProviderId, defaultModels),
+    [minion, providers, defaultProviderId, defaultModels],
+  );
+
+  const permMeta = getPermissionMeta(minion.permissionLevel);
+  const starterPrompts = useMemo(
+    () => getStarterPromptsForRole(role?.id),
+    [role?.id],
+  );
+
+  const openConversation = useCallback(() => {
+    setLoadError(false);
+    void loadThreads(minion.id).catch((err) => {
+      setLoadError(true);
+      showToast(formatApiError(err));
+    });
+  }, [minion.id, loadThreads, showToast]);
+
+  useEffect(openConversation, [openConversation]);
+
+  const closeThreads = () => {
+    setThreadsOpen(false);
+    threadButtonRef.current?.focus();
+  };
+
+  // Close permission dropdown on outside click or Escape
+  useEffect(() => {
+    if (!permMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (permMenuRef.current && !permMenuRef.current.contains(ev.target as Node)) {
+        setPermMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setPermMenuOpen(false);
+        permMenuRef.current?.querySelector('button')?.focus();
+      }
+    };
+    permMenuRef.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [permMenuOpen]);
+
+  // Auto-grow composer height cleanly up to 160px
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [draft]);
+
+  const jumpToLatest = useCallback(() => {
+    stickToBottomRef.current = true;
+    setShowLatest(false);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  useLayoutEffect(() => {
+    historyAnchor.current = null;
+    jumpToLatest();
+  }, [activeThreadId, jumpToLatest]);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const anchor = historyAnchor.current;
+    if (anchor && !loadingOlder && anchor.id === activeThreadId) {
+      el.scrollTop = anchor.top + el.scrollHeight - anchor.height;
+      historyAnchor.current = null;
+    } else if (stickToBottomRef.current && messages.length > 0) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [activeThreadId, loadingOlder, messages]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    setShowLatest(!stickToBottomRef.current);
+  };
+
+  const loadEarlier = async (id: string) => {
+    const el = scrollRef.current;
+    if (el) historyAnchor.current = { id, top: el.scrollTop, height: el.scrollHeight };
+    try {
+      await loadOlderMessages(id);
+    } catch (err) {
+      historyAnchor.current = null;
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleSendText = useCallback(
+    async (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || sending || isThreadStreaming) return;
+
+      const targetThreadId = activeThreadId;
+      if (!targetThreadId || !pageReady || !providersLoaded) return;
+      if (!effectiveProvider.ready) {
+        onOpenProviders();
+        return;
+      }
+      setSending(true);
+      stickToBottomRef.current = true;
+      try {
+        await sendMessage(minion.id, targetThreadId, trimmed);
+        if (useChatStore.getState().drafts[targetThreadId] === text) setDraft(targetThreadId, '');
+      } catch (err) {
+        showToast(formatApiError(err));
+      } finally {
+        setSending(false);
+      }
+    },
+    [activeThreadId, effectiveProvider.ready, isThreadStreaming, minion.id, onOpenProviders, pageReady, providersLoaded, sendMessage, sending, setDraft, showToast],
+  );
+
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      void handleSendText(draft);
+    }
+  };
+
+  const handleStop = async () => {
+    if (!activeThreadId) return;
+    try {
+      await stopGeneration(activeThreadId);
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleChangePermission = async (level: PermissionLevel) => {
+    setPermMenuOpen(false);
+    permMenuRef.current?.querySelector('button')?.focus();
+    if (level === minion.permissionLevel) return;
+    try {
+      await setPermission(minion.id, level);
+      showToast(`${minion.name} set to ${getPermissionMeta(level).label}`);
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const showSetupBanner =
+    providersLoaded && !effectiveProvider.ready && !bannerDismissed;
+
+  const sideThreadCount = Math.max(0, (threads?.length ?? 1) - 1);
+
+  return (
+    <div className="relative flex-1 min-w-0 h-full flex overflow-hidden bg-canvas">
+      <main
+        aria-label={`Chat with ${minion.name}`}
+        className="flex-1 min-w-0 h-full flex flex-col overflow-hidden"
+      >
+        {/* Top chat header */}
+        <header className="h-14 shrink-0 px-4 flex items-center justify-between gap-2 border-b border-border-subtle bg-surface">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Avatar
+              characterId={minion.characterId}
+              paletteId={minion.paletteId}
+              size="sm"
+              name={minion.name}
+              status={isThreadStreaming ? 'busy' : undefined}
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="text-sm font-semibold tracking-tight text-fg-primary truncate">
+                  {minion.name}
+                </h1>
+                {role ? <RoleBadge label={role.name} tone={role.tone} /> : null}
+              </div>
+              {activeThread && !activeThread.isMain ? (
+                <div className="flex items-center gap-1.5 text-2xs text-fg-muted">
+                  <span className="truncate" title={plainText(activeThread.title)}>Thread: {plainText(activeThread.title)}</span>
+                  {mainThread ? (
+                    <button
+                      type="button"
+                      onClick={() => void selectThread(minion.id, mainThread.id).catch((err) => { setLoadError(true); showToast(formatApiError(err)); })}
+                      className="shrink-0 text-accent dark:text-indigo-300 hover:underline"
+                    >
+                      Back to Main
+                    </button>
+                  ) : null}
+                </div>
+              ) : role ? (
+                <p className="text-xs text-fg-muted truncate">Main chat</p>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Permission switcher */}
+            <div ref={permMenuRef} className="relative">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={permMenuOpen}
+                aria-label={`Permission level: ${permMeta.label}`}
+                onClick={() => setPermMenuOpen((prev) => !prev)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium transition-colors duration-fast',
+                  minion.permissionLevel === 'full'
+                    ? 'border-border-subtle bg-surface text-fg-secondary hover:bg-hover hover:text-fg-primary'
+                    : minion.permissionLevel === 'auto_edits'
+                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      : 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300',
+                )}
+              >
+                <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden min-[980px]:inline">{permMeta.shortLabel}</span>
+                <ChevronDown className="h-3 w-3 opacity-70" aria-hidden="true" />
+              </button>
+
+              {permMenuOpen ? (
+                <div
+                  role="menu"
+                  aria-label="Permission level"
+                  onKeyDown={(event) => {
+                    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+                    event.preventDefault();
+                    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button'));
+                    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+                    const step = event.key === 'ArrowUp' ? -1 : 1;
+                    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + step + items.length) % items.length;
+                    items[next]?.focus();
+                  }}
+                  className="absolute right-0 top-10 z-40 w-64 rounded-xl border border-border-subtle bg-surface p-1.5 shadow-lg"
+                >
+                  <div className="px-2.5 py-1.5 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
+                    Autonomy for {minion.name}
+                  </div>
+                  {PERMISSION_OPTIONS.map((opt) => {
+                    const active = minion.permissionLevel === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        onClick={() => void handleChangePermission(opt.value)}
+                        className={cn(
+                          'w-full rounded-lg px-2.5 py-2 text-left transition-colors duration-fast',
+                          active ? 'bg-active' : 'hover:bg-hover',
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-fg-primary">
+                            {opt.label}
+                          </span>
+                          {active ? (
+                            <Check className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                          ) : null}
+                        </div>
+                        <p className="mt-0.5 text-2xs leading-snug text-fg-muted">
+                          {opt.description}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+
+            {/* Effective CLI provider pill (hidden when Threads drawer narrows the header) */}
+            {!threadsOpen ? (
+              <button
+                type="button"
+                onClick={onOpenProviders}
+                title="Configure AI Providers"
+                className="hidden min-[980px]:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border-subtle bg-surface text-xs text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+              >
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 rounded-full',
+                    effectiveProvider.ready ? 'bg-emerald-500' : 'bg-amber-500',
+                  )}
+                />
+                <Cpu className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
+                <span className="max-w-[110px] truncate">{providersLoaded ? effectiveProvider.providerName : 'Checking…'}</span>
+              </button>
+            ) : null}
+
+            {/* Threads toggle */}
+            <Button
+              variant={threadsOpen ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={() => setThreadsOpen((prev) => !prev)}
+              ref={threadButtonRef}
+              aria-expanded={threadsOpen}
+              aria-label="Toggle threads"
+            >
+              <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className={cn('hidden', threadsOpen ? 'xl:inline' : 'min-[900px]:inline')}>
+                Threads
+              </span>
+              {sideThreadCount > 0 ? (
+                <span className="rounded-full bg-subtle px-1.5 py-0.5 text-2xs font-semibold text-fg-secondary">
+                  {sideThreadCount + 1}
+                </span>
+              ) : null}
+            </Button>
+
+            {/* Minion profile / settings */}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onOpenProfile}
+              aria-label={`Open ${minion.name} profile`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className={cn('hidden', threadsOpen ? 'xl:inline' : 'min-[900px]:inline')}>Profile</span>
+            </Button>
+          </div>
+        </header>
+
+        {/* First-run no-CLI banner */}
+        {showSetupBanner ? (
+          <div className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0 text-xs text-fg-primary">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                {effectiveProvider.providerId
+                  ? 'Connect ' + effectiveProvider.providerName + ' to chat with ' + minion.name + '.'
+                  : 'Connect an AI tool to start chatting.'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button variant="primary" size="sm" onClick={onOpenProviders}>
+                Set up AI Providers
+              </Button>
+              <IconButton
+                aria-label="Dismiss setup banner"
+                size="sm"
+                onClick={dismissBanner}
+              >
+                <X className="h-3.5 w-3.5" />
+              </IconButton>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Messages scroll region */}
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="flex-1 min-h-0 overflow-y-auto mbots-scroll [overflow-anchor:none] px-4 sm:px-6 py-5"
+        >
+          <div className="max-w-3xl mx-auto">
+            {hasMore && activeThreadId ? (
+              <div className="mb-4 flex justify-center">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void loadEarlier(activeThreadId)}
+                  disabled={loadingOlder}
+                >
+                  <History className="h-3.5 w-3.5" />
+                  <span>{loadingOlder ? 'Loading…' : 'Load earlier messages'}</span>
+                </Button>
+              </div>
+            ) : null}
+
+            {!pageReady ? (
+              <div role="status" className="py-12 text-center text-sm text-fg-secondary">
+                {loadError ? (
+                  <Button variant="secondary" onClick={openConversation}>Try loading chat again</Button>
+                ) : 'Opening conversation…'}
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="py-6 flex flex-col items-center text-center">
+                <Avatar
+                  characterId={minion.characterId}
+                  paletteId={minion.paletteId}
+                  size="xl"
+                  name={minion.name}
+                  className="mb-4 shadow-sm"
+                />
+                <h2 className="max-w-full break-words text-lg font-semibold tracking-tight text-fg-primary">
+                  {activeThread && !activeThread.isMain ? plainText(activeThread.title) : 'Start talking with ' + minion.name}
+                </h2>
+                <p className="mt-1 max-w-md text-sm text-fg-secondary">
+                  {activeThread && !activeThread.isMain
+                    ? 'Start a separate conversation with ' + minion.name + ' about this topic.'
+                    : role?.purpose ?? 'Ask a question or hand over a task to get started.'}
+                </p>
+
+                <div className="mt-6 grid w-full max-w-lg grid-cols-1 gap-2">
+                  <p className="mb-0.5 text-left text-xs font-medium text-fg-secondary">Send a question to get started</p>
+                  {starterPrompts.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => void handleSendText(prompt)}
+                      disabled={!providersLoaded || sending || isThreadStreaming}
+                      className="group flex items-center justify-between gap-3 rounded-lg border border-border-subtle bg-surface px-4 py-3 text-left text-sm text-fg-primary shadow-xs hover:border-accent hover:bg-accent-subtle transition-colors duration-fast"
+                    >
+                      {prompt}
+                      <ArrowUpRight aria-hidden="true" className="h-4 w-4 shrink-0 text-fg-muted transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-accent" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {messages.map((msg, idx) => {
+                  let retryHandler: (() => void) | undefined;
+                  if (msg.status === 'error' && msg.role === 'assistant') {
+                    const prevUser = [...messages.slice(0, idx)]
+                      .reverse()
+                      .find((m) => m.role === 'user');
+                    if (prevUser) {
+                      retryHandler = () => void handleSendText(prevUser.content);
+                    }
+                  }
+                  return (
+                    <MessageRow
+                      key={msg.id}
+                      message={msg}
+                      minion={minion}
+                      onRetry={retryHandler}
+                      onOpenProviders={onOpenProviders}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {showLatest && messages.length > 0 ? (
+          <div className="relative flex justify-center">
+            <Button size="sm" variant="secondary" onClick={jumpToLatest} className="absolute bottom-2 shadow-sm">
+              <ArrowDown className="h-3.5 w-3.5" /> Latest messages
+            </Button>
+          </div>
+        ) : null}
+        <span className="sr-only" role="status">{isThreadStreaming ? 'Generating a reply' : ''}</span>
+        {/* Composer */}
+        <footer className="shrink-0 border-t border-border-subtle bg-surface/65 px-4 sm:px-6 py-3">
+          <div className="max-w-3xl mx-auto">
+            <div className="flex items-end gap-2 rounded-2xl border border-border-subtle bg-surface p-2 shadow-xs focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+              <textarea
+                ref={composerRef}
+                rows={1}
+                value={draft}
+                onChange={(e) => activeThreadId && setDraft(activeThreadId, e.target.value)}
+                onKeyDown={handleComposerKeyDown}
+                placeholder={`Message ${minion.name}…`}
+                aria-label={`Message ${minion.name}`}
+                readOnly={sending || !pageReady}
+                className="min-w-0 flex-1 max-h-40 resize-none bg-transparent px-2 py-1.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:outline-none"
+              />
+              {isThreadStreaming ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => void handleStop()}
+                  aria-label="Stop generating"
+                  className="shrink-0 rounded-xl"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  <span>Stop</span>
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void handleSendText(draft)}
+                  disabled={!draft.trim() || sending || !pageReady || !providersLoaded}
+                  aria-label="Send message"
+                  className="shrink-0 rounded-xl"
+                >
+                  <ArrowUp className="h-4 w-4" />
+                  <span>Send</span>
+                </Button>
+              )}
+            </div>
+            <div className="mt-1.5 flex items-center justify-between px-1 text-2xs text-fg-muted">
+              <span className="shrink-0">Enter to send · Shift+Enter for a new line</span>
+              <span className="ml-3 truncate">
+                {providersLoaded ? effectiveProvider.providerName : 'Checking AI tools…'}
+                {effectiveProvider.modelId ? ` · ${effectiveProvider.modelId}` : ''} ·{' '}
+                {permMeta.shortLabel}
+              </span>
+            </div>
+          </div>
+        </footer>
+      </main>
+
+      {threadsOpen && <ThreadsDrawer
+        minionId={minion.id}
+        minionName={minion.name}
+        open={threadsOpen}
+        onClose={closeThreads}
+      />}
+    </div>
+  );
+}

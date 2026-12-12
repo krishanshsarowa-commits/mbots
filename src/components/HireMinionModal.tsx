@@ -1,3 +1,4 @@
+import { applyPlainEdits, plainText } from '../lib/ownerText';
 import { useEffect, useId, useState, type KeyboardEvent } from 'react';
 import { ArrowLeft, ArrowRight, Check, Plus, Sparkles } from 'lucide-react';
 import { formatApiError } from '../lib/api';
@@ -92,7 +93,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
     setNameCustomized(false);
     setPaletteCustomized(false);
     setNameError(null);
-    setInstructions(firstRole?.instructions ?? '');
+    setInstructions(plainText(firstRole?.instructions ?? ''));
     setSubmitting(false);
   }, [open]);
 
@@ -154,7 +155,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
           tone: customRoleTone,
         });
         setSelectedRoleId(created.id);
-        setInstructions(created.instructions);
+        setInstructions(plainText(created.instructions));
         setCustomRoleMode(false);
         setStep(2);
       } catch (err) {
@@ -166,7 +167,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
     }
 
     if (!selectedRole) return;
-    setInstructions(selectedRole.instructions);
+    setInstructions(plainText(selectedRole.instructions));
     setStep(2);
   };
 
@@ -200,7 +201,9 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
         roleId: selectedRole.id,
         characterId,
         paletteId,
-        instructions: instructions.trim() || selectedRole.instructions,
+        instructions: instructions.trim()
+          ? applyPlainEdits(selectedRole.instructions, instructions.trim())
+          : selectedRole.instructions,
       });
       onClose();
       showToast(`${hired.name} joined your team`);

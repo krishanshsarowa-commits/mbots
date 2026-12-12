@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
-import { Sparkles } from 'lucide-react';
+import { Cpu, Sparkles } from 'lucide-react';
 import { MINION_PALETTES, MinionSprite } from '../minions';
+import { useProvidersStore } from '../stores/providersStore';
 import { Button } from '../ui';
 
 const HERO_TILE_STYLE = {
@@ -10,9 +11,15 @@ const HERO_TILE_STYLE = {
 
 export interface EmptyStateProps {
   onHire: () => void;
+  onOpenProviders?: () => void;
 }
 
-export function EmptyState({ onHire }: EmptyStateProps) {
+export function EmptyState({ onHire, onOpenProviders }: EmptyStateProps) {
+  const providersLoaded = useProvidersStore((state) => state.loaded);
+  const hasReadyProvider = useProvidersStore((state) =>
+    state.providers.some((p) => p.ready),
+  );
+
   return (
     <main
       aria-label="Workspace"
@@ -36,7 +43,7 @@ export function EmptyState({ onHire }: EmptyStateProps) {
           Hire your first minion
         </h1>
         <p className="mt-2 text-sm text-fg-muted">
-          Assemble an AI team for CEO, CFO, Sales, Ops, and more.
+          Choose a role, give your minion a name, then ask for help with a task like planning your week or reviewing costs.
         </p>
 
         <Button
@@ -48,6 +55,17 @@ export function EmptyState({ onHire }: EmptyStateProps) {
           <Sparkles className="h-4 w-4" aria-hidden="true" />
           <span>Hire a minion</span>
         </Button>
+
+        {providersLoaded && !hasReadyProvider && onOpenProviders ? (
+          <button
+            type="button"
+            onClick={onOpenProviders}
+            className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-fg-secondary hover:text-accent transition-colors duration-fast"
+          >
+            <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Connect an AI tool to start chatting</span>
+          </button>
+        ) : null}
       </div>
     </main>
   );
