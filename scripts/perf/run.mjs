@@ -14,7 +14,8 @@ const PERF_RESULTS_DIR = path.join(ROOT_DIR, 'perf-results');
 
 const STARTUP_RUNS = 5;
 const STARTUP_TIMEOUT_MS = 25_000;
-const IDLE_WAIT_MS = 5_000;
+// Wait for post-paint CLI detection probes (~3–4s) to finish before sampling settled idle RAM.
+const IDLE_WAIT_MS = 8_000;
 const SEED_MINIONS_COUNT = 50;
 
 const INSTALLER_EXTENSIONS = new Set(['.deb', '.appimage', '.exe', '.msi']);

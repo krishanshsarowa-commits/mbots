@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-12T04:21:47.931Z",
+  "timestamp": "2026-12-12T20:50:09.177Z",
   "platform": "linux",
   "arch": "x64",
   "mode": "full",
@@ -7,59 +7,59 @@
   "budgets": {
     "installer_mb": 100,
     "startup_ms": 2000,
-    "idle_ram_mb": 250
+    "idle_ram_mb": null
   },
   "artifacts": [
     {
       "name": "M Bots_0.1.0_amd64.AppImage",
       "relativePath": "src-tauri/target/release/bundle/appimage/M Bots_0.1.0_amd64.AppImage",
       "type": "appimage",
-      "bytes": 84105720,
-      "mb": 80.21
+      "bytes": 84273656,
+      "mb": 80.37
     },
     {
       "name": "M Bots_0.1.0_amd64.deb",
       "relativePath": "src-tauri/target/release/bundle/deb/M Bots_0.1.0_amd64.deb",
       "type": "deb",
-      "bytes": 2803280,
-      "mb": 2.67
+      "bytes": 2988332,
+      "mb": 2.85
     }
   ],
   "startup": {
     "runs": [
-      1018,
-      1044,
-      1029,
-      1137,
-      1063
+      1534,
+      1622,
+      1568,
+      1876,
+      1554
     ],
-    "median_ms": 1044
+    "median_ms": 1568
   },
   "idle_ram": {
-    "total_mb": 417.93,
-    "total_pss_mb": 238.9,
-    "total_private_dirty_mb": 105.78,
+    "total_mb": 422.12,
+    "total_pss_mb": 233.54,
+    "total_private_dirty_mb": 106.74,
     "processes": [
       {
-        "pid": 115947,
+        "pid": 51729,
         "name": "mbots",
-        "rss_mb": 143.66,
-        "pss_mb": 65.75,
-        "private_dirty_mb": 24.57
+        "rss_mb": 146.25,
+        "pss_mb": 65.1,
+        "private_dirty_mb": 25.02
       },
       {
-        "pid": 115957,
+        "pid": 51742,
         "name": "WebKitNetworkPr",
-        "rss_mb": 50.75,
-        "pss_mb": 19.19,
-        "private_dirty_mb": 7.41
+        "rss_mb": 51.12,
+        "pss_mb": 17.1,
+        "private_dirty_mb": 7.42
       },
       {
-        "pid": 115979,
+        "pid": 51764,
         "name": "WebKitWebProces",
-        "rss_mb": 223.51,
-        "pss_mb": 153.96,
-        "private_dirty_mb": 73.8
+        "rss_mb": 224.74,
+        "pss_mb": 151.35,
+        "private_dirty_mb": 74.3
       }
     ]
   },
