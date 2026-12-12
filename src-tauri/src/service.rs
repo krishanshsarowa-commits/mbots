@@ -1,6 +1,40 @@
 use crate::db::{now_unix_ms, validate_minion_fields, Database, Minion};
-use crate::workspace::{MinionInstructions, MinionMetadata, WorkspaceRoot};
-use std::path::PathBuf;
+use crate::workspace::{MinionInstructions, MinionMetadata, RunLogEntry, WorkspaceRoot};
+use std::path::{Path, PathBuf};
+
+pub fn migrate_legacy_data_dir_if_needed(target_data_dir: &Path) -> Result<bool, String> {
+    let target_db = target_data_dir.join("mbots.db");
+    if target_db.exists() {
+        return Ok(false);
+    }
+    let Some(dir_name) = target_data_dir.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    if dir_name != "com.mbots.desktop" {
+        return Ok(false);
+    }
+    let Some(parent) = target_data_dir.parent() else {
+        return Ok(false);
+    };
+    let legacy_dir = parent.join("com.mbots.app");
+    let legacy_db = legacy_dir.join("mbots.db");
+    if !legacy_db.is_file() {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(target_data_dir)
+        .map_err(|e| format!("Failed to create new app data directory: {e}"))?;
+
+    for name in ["mbots.db", "mbots.db-wal", "mbots.db-shm"] {
+        let src = legacy_dir.join(name);
+        if src.is_file() {
+            let dst = target_data_dir.join(name);
+            std::fs::copy(&src, &dst)
+                .map_err(|e| format!("Failed to migrate {name} from legacy data dir: {e}"))?;
+        }
+    }
+    Ok(true)
+}
 
 pub fn create_minion_impl(
     db: &Database,
@@ -42,6 +76,9 @@ pub fn create_minion_impl(
         &clean_palette,
         &folder,
         created_at,
+        None,
+        None,
+        None,
     ) {
         Ok(minion) => Ok(minion),
         Err(err) => {
@@ -133,6 +170,63 @@ pub fn resolve_minion_folder_for_open(
 ) -> Result<PathBuf, String> {
     let minion = db.get_minion(id)?;
     workspace.ensure_folder_exists(&minion.folder)
+}
+
+pub fn get_minion_memory_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    id: &str,
+) -> Result<String, String> {
+    let minion = db.get_minion(id)?;
+    workspace.read_or_recreate_memory(&minion.folder, &minion.name)
+}
+
+pub fn set_minion_memory_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    id: &str,
+    content: &str,
+) -> Result<(), String> {
+    let minion = db.get_minion(id)?;
+    workspace.write_memory(&minion.folder, content)
+}
+
+pub fn get_minion_run_log_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    id: &str,
+) -> Result<String, String> {
+    let minion = db.get_minion(id)?;
+    workspace.read_run_log(&minion.folder)
+}
+
+pub fn append_minion_run_log_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    minion_id: &str,
+    entry: &RunLogEntry,
+) -> Result<(), String> {
+    let minion = db.get_minion(minion_id)?;
+    workspace.append_run_log(&minion.folder, &minion.name, entry)
+}
+
+pub fn read_minion_grounding_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    minion_id: &str,
+) -> Result<(PathBuf, String, String), String> {
+    let minion = db.get_minion(minion_id)?;
+    let role = db.get_role(&minion.role_id)?;
+    let dir = workspace.ensure_folder_exists(&minion.folder)?;
+    let agents = workspace.read_agents_raw(
+        &minion.folder,
+        &minion.name,
+        &role.name,
+        &role.purpose,
+        &role.instructions,
+    )?;
+    let memory = workspace.read_or_recreate_memory(&minion.folder, &minion.name)?;
+    Ok((dir, agents, memory))
 }
 
 const SEED_CHARACTERS: &[&str] = &[
@@ -621,5 +715,75 @@ mod tests {
         // Calling again is a no-op once minions exist
         let second = seed_dev_minions(&env.db, &env.workspace, 50).expect("second seed");
         assert_eq!(second, 0);
+    }
+
+    #[test]
+    fn memory_and_run_log_round_trip() {
+        let env = TestEnv::new("memory-log");
+        let m = create_minion_impl(&env.db, &env.workspace, "Kip", "cfo", "kip", "sky", None)
+            .expect("hire");
+
+        let initial_mem = get_minion_memory_impl(&env.db, &env.workspace, &m.id).expect("read mem");
+        assert!(initial_mem.contains("# Memory — Kip"));
+
+        set_minion_memory_impl(&env.db, &env.workspace, &m.id, "# Memory — Kip\n\nCash target: $50k.")
+            .expect("save mem");
+        let updated_mem = get_minion_memory_impl(&env.db, &env.workspace, &m.id).expect("reread mem");
+        assert!(updated_mem.contains("Cash target: $50k."));
+
+        assert!(get_minion_run_log_impl(&env.db, &env.workspace, &m.id)
+            .expect("empty log")
+            .is_empty());
+
+        append_minion_run_log_impl(
+            &env.db,
+            &env.workspace,
+            &m.id,
+            &RunLogEntry {
+                thread_title: "Main chat".to_string(),
+                provider_label: "Codex".to_string(),
+                model: Some("gpt-5".to_string()),
+                status: "completed".to_string(),
+                user_prompt: "Check our burn rate".to_string(),
+                summary: "Monthly burn is $12k with 9 months runway.".to_string(),
+            },
+        )
+        .expect("append log");
+
+        let log = get_minion_run_log_impl(&env.db, &env.workspace, &m.id).expect("read log");
+        assert!(log.contains("Main chat (Codex · gpt-5 · completed)"));
+        assert!(log.contains("Check our burn rate"));
+        assert!(log.contains("Monthly burn is $12k"));
+    }
+
+    #[test]
+    fn legacy_data_dir_migration_copies_mbots_db_once() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("mbots-legacy-mig-{unique}-{seq}"));
+        let legacy = root.join("com.mbots.app");
+        let target = root.join("com.mbots.desktop");
+        std::fs::create_dir_all(&legacy).expect("create legacy");
+
+        {
+            let db = Database::open(&legacy.join("mbots.db")).expect("open legacy db");
+            db.set_setting("theme", "dark").expect("set setting");
+        }
+
+        let migrated = migrate_legacy_data_dir_if_needed(&target).expect("migrate");
+        assert!(migrated);
+        assert!(target.join("mbots.db").is_file());
+
+        // Second call is a no-op once target db exists
+        let second = migrate_legacy_data_dir_if_needed(&target).expect("second migrate");
+        assert!(!second);
+
+        let reopened = Database::open(&target.join("mbots.db")).expect("open migrated db");
+        assert_eq!(reopened.get_setting("theme").expect("theme"), Some("dark".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

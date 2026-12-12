@@ -455,18 +455,17 @@ async function main() {
       ]);
 
       idleRam = await measureIdleRam(binaryPath, isolatedEnv);
-      // Budget metric (decision approved at B0 checkpoint): PSS on Linux, because summed RSS
-      // double-counts shared WebKit libraries across processes. Windows has no PSS and
-      // uses the summed working set.
+      // DEC-3 (owner decision): continuously minimize and track RAM without a hard-fail ceiling.
+      // Report PSS on Linux (avoids shared WebKit double-counting) and working set on Windows.
       const hasPss = typeof idleRam.total_pss_mb === 'number' && idleRam.total_pss_mb > 0;
       const ramMetricMb = hasPss ? idleRam.total_pss_mb : idleRam.total_mb;
-      const ramOk = ramMetricMb > 0 && ramMetricMb <= budgets.idle_ram_mb;
-      if (!ramOk) failed = true;
+      const ramMeasured = ramMetricMb > 0;
+      if (!ramMeasured) failed = true;
       tableRows.push([
         `Idle RAM ${hasPss ? 'PSS' : 'working set'} (${idleRam.processes.length} proc, ${seededMinions} minions)`,
         `${ramMetricMb.toFixed(2)} MB`,
-        `<= ${budgets.idle_ram_mb} MB`,
-        ramOk ? 'PASS' : 'FAIL',
+        'minimize (no cap)',
+        ramMeasured ? 'TRACKED' : 'FAIL',
       ]);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });

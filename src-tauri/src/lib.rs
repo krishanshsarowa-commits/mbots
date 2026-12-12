@@ -1,17 +1,25 @@
+mod cli;
 mod db;
 mod roles;
 mod service;
 mod workspace;
 
-use db::{Database, Minion};
+use cli::{
+    detect_providers, stream_cli_turn, ChatRuntime, CliProviderId, CliProviderStatus,
+    CliTurnRequest, ParsedCliEvent,
+};
+use db::{ChatMessage, Database, MessagePage, Minion, Thread, ToolEvent};
 use roles::Role;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Instant;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
-use workspace::{MinionInstructions, WorkspaceRoot};
+use workspace::{MinionInstructions, RunLogEntry, WorkspaceRoot};
+
+const CHAT_EVENT_NAME: &str = "chat:event";
 
 struct StartupState {
     started_at: Instant,
@@ -98,6 +106,28 @@ struct UpdateMinionInput {
     palette_id: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SendMessageAck {
+    user_message: ChatMessage,
+    assistant_message: ChatMessage,
+    provider_id: String,
+    model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatStreamEvent {
+    kind: String, // "delta" | "thinking" | "tool" | "done" | "error"
+    thread_id: String,
+    minion_id: String,
+    message_id: String,
+    delta: Option<String>,
+    tool_event: Option<ToolEvent>,
+    message: Option<ChatMessage>,
+    error: Option<String>,
+}
+
 #[tauri::command]
 fn report_ready(
     app: tauri::AppHandle,
@@ -121,7 +151,7 @@ fn report_ready(
 }
 
 #[tauri::command]
-fn get_setting(key: String, db: tauri::State<'_, Database>) -> Result<Option<String>, String> {
+fn get_setting(key: String, db: tauri::State<'_, Arc<Database>>) -> Result<Option<String>, String> {
     db.get_setting(&key)
 }
 
@@ -129,20 +159,20 @@ fn get_setting(key: String, db: tauri::State<'_, Database>) -> Result<Option<Str
 fn set_setting(
     key: String,
     value: String,
-    db: tauri::State<'_, Database>,
+    db: tauri::State<'_, Arc<Database>>,
 ) -> Result<(), String> {
     db.set_setting(&key, &value)
 }
 
 #[tauri::command]
-fn list_roles(db: tauri::State<'_, Database>) -> Result<Vec<Role>, String> {
+fn list_roles(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<Role>, String> {
     db.list_roles()
 }
 
 #[tauri::command]
 fn create_role(
     input: CreateRoleInput,
-    db: tauri::State<'_, Database>,
+    db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Role, String> {
     let tone = input.tone.as_deref().unwrap_or("neutral");
     db.create_role(&input.name, &input.purpose, &input.instructions, tone)
@@ -151,7 +181,7 @@ fn create_role(
 #[tauri::command]
 fn update_role(
     input: UpdateRoleInput,
-    db: tauri::State<'_, Database>,
+    db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Role, String> {
     let tone = match input.tone.as_deref() {
         Some(t) => t.to_string(),
@@ -167,25 +197,25 @@ fn update_role(
 }
 
 #[tauri::command]
-fn reset_role(id: String, db: tauri::State<'_, Database>) -> Result<Role, String> {
+fn reset_role(id: String, db: tauri::State<'_, Arc<Database>>) -> Result<Role, String> {
     db.reset_role(&id)
 }
 
 #[tauri::command]
-fn delete_role(id: String, db: tauri::State<'_, Database>) -> Result<(), String> {
+fn delete_role(id: String, db: tauri::State<'_, Arc<Database>>) -> Result<(), String> {
     db.delete_role(&id)
 }
 
 #[tauri::command]
-fn list_minions(db: tauri::State<'_, Database>) -> Result<Vec<Minion>, String> {
+fn list_minions(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<Minion>, String> {
     db.list_minions()
 }
 
 #[tauri::command]
 fn create_minion(
     input: CreateMinionInput,
-    db: tauri::State<'_, Database>,
-    workspace: tauri::State<'_, WorkspaceRoot>,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
 ) -> Result<Minion, String> {
     service::create_minion_impl(
         &db,
@@ -201,8 +231,8 @@ fn create_minion(
 #[tauri::command]
 fn update_minion(
     input: UpdateMinionInput,
-    db: tauri::State<'_, Database>,
-    workspace: tauri::State<'_, WorkspaceRoot>,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
 ) -> Result<Minion, String> {
     service::update_minion_impl(
         &db,
@@ -216,10 +246,29 @@ fn update_minion(
 }
 
 #[tauri::command]
+fn set_minion_permission(
+    id: String,
+    permission_level: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Minion, String> {
+    db.set_minion_permission(&id, &permission_level)
+}
+
+#[tauri::command]
+fn set_minion_provider(
+    id: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Minion, String> {
+    db.set_minion_provider(&id, provider_id.as_deref(), model_id.as_deref())
+}
+
+#[tauri::command]
 fn get_minion_instructions(
     id: String,
-    db: tauri::State<'_, Database>,
-    workspace: tauri::State<'_, WorkspaceRoot>,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
 ) -> Result<MinionInstructions, String> {
     service::get_minion_instructions_impl(&db, &workspace, &id)
 }
@@ -228,17 +277,45 @@ fn get_minion_instructions(
 fn set_minion_instructions(
     id: String,
     content: String,
-    db: tauri::State<'_, Database>,
-    workspace: tauri::State<'_, WorkspaceRoot>,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
 ) -> Result<(), String> {
     service::set_minion_instructions_impl(&db, &workspace, &id, &content)
+}
+
+#[tauri::command]
+fn get_minion_memory(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<String, String> {
+    service::get_minion_memory_impl(&db, &workspace, &id)
+}
+
+#[tauri::command]
+fn set_minion_memory(
+    id: String,
+    content: String,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<(), String> {
+    service::set_minion_memory_impl(&db, &workspace, &id, &content)
+}
+
+#[tauri::command]
+fn get_minion_run_log(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<String, String> {
+    service::get_minion_run_log_impl(&db, &workspace, &id)
 }
 
 #[tauri::command]
 fn set_minion_pinned(
     id: String,
     pinned: bool,
-    db: tauri::State<'_, Database>,
+    db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Minion, String> {
     db.set_minion_pinned(&id, pinned)
 }
@@ -246,9 +323,15 @@ fn set_minion_pinned(
 #[tauri::command]
 fn let_go_minion(
     id: String,
-    db: tauri::State<'_, Database>,
-    workspace: tauri::State<'_, WorkspaceRoot>,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
 ) -> Result<(), String> {
+    if let Ok(threads) = db.list_threads(&id) {
+        for thread in threads {
+            runtime.cancel_thread(&thread.id);
+        }
+    }
     service::let_go_minion_impl(&db, &workspace, &id)?;
     Ok(())
 }
@@ -257,8 +340,8 @@ fn let_go_minion(
 fn open_minion_folder(
     id: String,
     app: tauri::AppHandle,
-    db: tauri::State<'_, Database>,
-    workspace: tauri::State<'_, WorkspaceRoot>,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
 ) -> Result<(), String> {
     let dir = service::resolve_minion_folder_for_open(&db, &workspace, &id)?;
     let raw_path = dir
@@ -275,9 +358,356 @@ fn open_minion_folder(
         .map_err(|e| format!("Failed to open workspace folder: {e}"))
 }
 
+// ---- Providers & Chat Commands ----
+
+#[tauri::command]
+async fn detect_cli_providers() -> Result<Vec<CliProviderStatus>, String> {
+    tauri::async_runtime::spawn_blocking(detect_providers)
+        .await
+        .map_err(|e| format!("Failed to detect installed AI providers: {e}"))
+}
+
+#[tauri::command]
+fn list_threads(
+    minion_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<Thread>, String> {
+    db.list_threads(&minion_id)
+}
+
+#[tauri::command]
+fn create_thread(
+    minion_id: String,
+    title: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Thread, String> {
+    db.create_thread(&minion_id, &title)
+}
+
+#[tauri::command]
+fn rename_thread(
+    thread_id: String,
+    title: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Thread, String> {
+    db.rename_thread(&thread_id, &title)
+}
+
+#[tauri::command]
+fn delete_thread(
+    thread_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<(), String> {
+    runtime.cancel_thread(&thread_id);
+    db.delete_thread(&thread_id)
+}
+
+#[tauri::command]
+fn list_messages(
+    thread_id: String,
+    limit: Option<usize>,
+    before_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<MessagePage, String> {
+    db.list_messages(&thread_id, limit.unwrap_or(50), before_id.as_deref())
+}
+
+#[tauri::command]
+fn stop_generation(
+    thread_id: String,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<bool, String> {
+    Ok(runtime.cancel_thread(&thread_id))
+}
+
+fn resolve_provider_and_model(
+    db: &Database,
+    minion: &Minion,
+) -> Result<(CliProviderId, Option<String>), String> {
+    let chosen_provider = if let Some(ref pid) = minion.provider_id {
+        CliProviderId::from_str_id(pid)?
+    } else if let Some(default_pid) = db.get_setting("default_provider")? {
+        if let Ok(p) = CliProviderId::from_str_id(&default_pid) {
+            p
+        } else {
+            pick_first_ready_provider()?
+        }
+    } else {
+        pick_first_ready_provider()?
+    };
+
+    let chosen_model = if minion.model_id.is_some() {
+        minion.model_id.clone()
+    } else {
+        let key = format!("default_model:{}", chosen_provider.as_str());
+        db.get_setting(&key)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    Ok((chosen_provider, chosen_model))
+}
+
+fn pick_first_ready_provider() -> Result<CliProviderId, String> {
+    let statuses = detect_providers();
+    if let Some(ready) = statuses.iter().find(|s| s.ready) {
+        return CliProviderId::from_str_id(&ready.id);
+    }
+    if let Some(installed) = statuses.iter().find(|s| s.installed) {
+        return Err(format!(
+            "{} is installed but not signed in yet. Open AI Providers to finish setup.",
+            installed.name
+        ));
+    }
+    Err(
+        "No AI CLI is installed yet. Open AI Providers from the top-left menu to set up OpenCode, Claude Code, Codex, or Antigravity."
+            .to_string(),
+    )
+}
+
+#[tauri::command]
+fn send_message(
+    thread_id: String,
+    content: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<SendMessageAck, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("Please write a message first.".to_string());
+    }
+    if runtime.is_thread_active(&thread_id) {
+        return Err("This minion is already replying in this thread.".to_string());
+    }
+
+    let thread_record = db.get_thread(&thread_id)?;
+    let minion = db.get_minion(&thread_record.minion_id)?;
+    let (provider, model) = resolve_provider_and_model(&db, &minion)?;
+    let (workspace_dir, agents_md, memory_md) =
+        service::read_minion_grounding_impl(&db, &workspace, &minion.id)?;
+
+    let resume_session_id = if thread_record.cli_provider.as_deref() == Some(provider.as_str()) {
+        thread_record.cli_session_id.clone()
+    } else {
+        None
+    };
+
+    let user_message = db.insert_message(&thread_id, "user", trimmed, "completed", None, None)?;
+    let assistant_message = db.insert_message(
+        &thread_id,
+        "assistant",
+        "",
+        "streaming",
+        Some(provider.as_str()),
+        model.as_deref(),
+    )?;
+
+    let db_arc = Arc::clone(db.inner());
+    let ws_arc = Arc::clone(workspace.inner());
+    let rt_arc = Arc::clone(runtime.inner());
+    let app_handle = app.clone();
+
+    let minion_id = minion.id.clone();
+    let thread_title = thread_record.title.clone();
+    let assistant_id = assistant_message.id.clone();
+    let prompt_text = trimmed.to_string();
+    let model_clone = model.clone();
+
+    let req = CliTurnRequest {
+        provider,
+        model: model.clone(),
+        permission_level: minion.permission_level.clone(),
+        workspace_dir,
+        agents_md,
+        memory_md,
+        user_message: prompt_text.clone(),
+        resume_session_id,
+    };
+
+    thread::spawn(move || {
+        let outcome_res = stream_cli_turn(&rt_arc, &thread_id, &req, |ev| match ev {
+            ParsedCliEvent::SessionId(sid) => {
+                let _ = db_arc.update_thread_session(&thread_id, Some(provider.as_str()), Some(sid));
+            }
+            ParsedCliEvent::TextDelta(delta) => {
+                let _ = app_handle.emit(
+                    CHAT_EVENT_NAME,
+                    ChatStreamEvent {
+                        kind: "delta".to_string(),
+                        thread_id: thread_id.clone(),
+                        minion_id: minion_id.clone(),
+                        message_id: assistant_id.clone(),
+                        delta: Some(delta.clone()),
+                        tool_event: None,
+                        message: None,
+                        error: None,
+                    },
+                );
+            }
+            ParsedCliEvent::ThinkingDelta(delta) => {
+                let _ = app_handle.emit(
+                    CHAT_EVENT_NAME,
+                    ChatStreamEvent {
+                        kind: "thinking".to_string(),
+                        thread_id: thread_id.clone(),
+                        minion_id: minion_id.clone(),
+                        message_id: assistant_id.clone(),
+                        delta: Some(delta.clone()),
+                        tool_event: None,
+                        message: None,
+                        error: None,
+                    },
+                );
+            }
+            ParsedCliEvent::ToolUpdate(te) => {
+                let _ = app_handle.emit(
+                    CHAT_EVENT_NAME,
+                    ChatStreamEvent {
+                        kind: "tool".to_string(),
+                        thread_id: thread_id.clone(),
+                        minion_id: minion_id.clone(),
+                        message_id: assistant_id.clone(),
+                        delta: None,
+                        tool_event: Some(te.clone()),
+                        message: None,
+                        error: None,
+                    },
+                );
+            }
+            ParsedCliEvent::Error(_) => {}
+        });
+
+        match outcome_res {
+            Ok(outcome) => {
+                if let Some(ref sid) = outcome.session_id {
+                    let _ = db_arc.update_thread_session(
+                        &thread_id,
+                        Some(provider.as_str()),
+                        Some(sid),
+                    );
+                }
+
+                let finalized = db_arc.finalize_message(
+                    &assistant_id,
+                    &outcome.content,
+                    outcome.thinking.as_deref(),
+                    &outcome.tool_events,
+                    &outcome.status,
+                    Some(provider.as_str()),
+                    model_clone.as_deref(),
+                    outcome.error_text.as_deref(),
+                );
+
+                let summary = if !outcome.content.is_empty() {
+                    outcome.content.clone()
+                } else if let Some(ref err) = outcome.error_text {
+                    format!("Error: {err}")
+                } else {
+                    format!("Turn {}", outcome.status)
+                };
+                let _ = service::append_minion_run_log_impl(
+                    &db_arc,
+                    &ws_arc,
+                    &minion_id,
+                    &RunLogEntry {
+                        thread_title,
+                        provider_label: provider.display_name().to_string(),
+                        model: model_clone.clone(),
+                        status: outcome.status.clone(),
+                        user_prompt: prompt_text,
+                        summary,
+                    },
+                );
+
+                match finalized {
+                    Ok(msg) => {
+                        let kind = if msg.status == "error" { "error" } else { "done" };
+                        let _ = app_handle.emit(
+                            CHAT_EVENT_NAME,
+                            ChatStreamEvent {
+                                kind: kind.to_string(),
+                                thread_id,
+                                minion_id,
+                                message_id: assistant_id,
+                                delta: None,
+                                tool_event: None,
+                                error: msg.error_text.clone(),
+                                message: Some(msg),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let _ = app_handle.emit(
+                            CHAT_EVENT_NAME,
+                            ChatStreamEvent {
+                                kind: "error".to_string(),
+                                thread_id,
+                                minion_id,
+                                message_id: assistant_id,
+                                delta: None,
+                                tool_event: None,
+                                message: None,
+                                error: Some(err),
+                            },
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                let finalized = db_arc.finalize_message(
+                    &assistant_id,
+                    "",
+                    None,
+                    &[],
+                    "error",
+                    Some(provider.as_str()),
+                    model_clone.as_deref(),
+                    Some(&err),
+                );
+                let _ = service::append_minion_run_log_impl(
+                    &db_arc,
+                    &ws_arc,
+                    &minion_id,
+                    &RunLogEntry {
+                        thread_title,
+                        provider_label: provider.display_name().to_string(),
+                        model: model_clone,
+                        status: "error".to_string(),
+                        user_prompt: prompt_text,
+                        summary: format!("Error: {err}"),
+                    },
+                );
+                let _ = app_handle.emit(
+                    CHAT_EVENT_NAME,
+                    ChatStreamEvent {
+                        kind: "error".to_string(),
+                        thread_id,
+                        minion_id,
+                        message_id: assistant_id,
+                        delta: None,
+                        tool_event: None,
+                        message: finalized.ok(),
+                        error: Some(err),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(SendMessageAck {
+        user_message,
+        assistant_message,
+        provider_id: provider.as_str().to_string(),
+        model_id: model,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(StartupState::new(started_at))
         .setup(|app| {
@@ -291,11 +721,20 @@ pub fn run(started_at: Instant) {
                     .app_data_dir()
                     .map_err(|e| format!("failed to resolve app data dir: {e}"))?,
             };
+
+            // One-time automatic migration from legacy B0/B1 identifier `com.mbots.app` -> `com.mbots.desktop`.
+            if data_dir_override.is_none() {
+                if let Err(err) = service::migrate_legacy_data_dir_if_needed(&app_data_dir) {
+                    eprintln!("warning: legacy data dir migration skipped: {err}");
+                }
+            }
+
             std::fs::create_dir_all(&app_data_dir)
                 .map_err(|e| format!("failed to create app data dir: {e}"))?;
 
             let db_path = app_data_dir.join("mbots.db");
             let database = Database::open(&db_path)?;
+            let _ = database.mark_interrupted_streams_stopped();
 
             let minions_root_path = match &minions_root_override {
                 Some(dir) => dir.clone(),
@@ -318,8 +757,9 @@ pub fn run(started_at: Instant) {
                 }
             }
 
-            app.manage(database);
-            app.manage(workspace_root);
+            app.manage(Arc::new(database));
+            app.manage(Arc::new(workspace_root));
+            app.manage(Arc::new(ChatRuntime::new()));
 
             Ok(())
         })
@@ -335,14 +775,35 @@ pub fn run(started_at: Instant) {
             list_minions,
             create_minion,
             update_minion,
+            set_minion_permission,
+            set_minion_provider,
             get_minion_instructions,
             set_minion_instructions,
+            get_minion_memory,
+            set_minion_memory,
+            get_minion_run_log,
             set_minion_pinned,
             let_go_minion,
-            open_minion_folder
+            open_minion_folder,
+            detect_cli_providers,
+            list_threads,
+            create_thread,
+            rename_thread,
+            delete_thread,
+            list_messages,
+            send_message,
+            stop_generation
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running M Bots");
+        .build(tauri::generate_context!())
+        .expect("error while building M Bots");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(runtime) = app_handle.try_state::<Arc<ChatRuntime>>() {
+                runtime.cancel_all();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

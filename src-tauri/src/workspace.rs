@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const AGENTS_FILENAME: &str = "AGENTS.md";
 pub const MEMORY_FILENAME: &str = "MEMORY.md";
+pub const RUN_LOG_FILENAME: &str = "RUN-LOG.md";
 pub const METADATA_FILENAME: &str = "minion.json";
 pub const LET_GO_DIR: &str = ".let-go";
 pub const MAX_FOLDER_LEN: usize = 40;
@@ -38,6 +39,16 @@ pub struct MinionMetadata {
 pub struct MinionInstructions {
     pub content: String,
     pub recreated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunLogEntry {
+    pub thread_title: String,
+    pub provider_label: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub user_prompt: String,
+    pub summary: String,
 }
 
 impl WorkspaceRoot {
@@ -289,6 +300,103 @@ impl WorkspaceRoot {
         self.resolve_minion_dir(folder)
     }
 
+    pub fn read_agents_raw(
+        &self,
+        folder: &str,
+        minion_name: &str,
+        role_name: &str,
+        role_purpose: &str,
+        role_instructions: &str,
+    ) -> Result<String, String> {
+        let dir = self.ensure_folder_exists(folder)?;
+        let agents_path = self.resolve_file_in_dir(&dir, AGENTS_FILENAME)?;
+        if agents_path.exists() {
+            return fs::read_to_string(&agents_path)
+                .map_err(|e| format!("Failed to read instructions file: {e}"));
+        }
+        let rendered =
+            render_agents_md(minion_name, role_name, role_purpose, role_instructions);
+        atomic_write_file(&agents_path, rendered.as_bytes())?;
+        Ok(rendered)
+    }
+
+    pub fn read_or_recreate_memory(
+        &self,
+        folder: &str,
+        minion_name: &str,
+    ) -> Result<String, String> {
+        let dir = self.ensure_folder_exists(folder)?;
+        let memory_path = self.resolve_file_in_dir(&dir, MEMORY_FILENAME)?;
+        if memory_path.exists() {
+            return fs::read_to_string(&memory_path)
+                .map_err(|e| format!("Failed to read memory file: {e}"));
+        }
+        let starter = render_memory_md(minion_name);
+        atomic_write_file(&memory_path, starter.as_bytes())?;
+        Ok(starter)
+    }
+
+    pub fn write_memory(&self, folder: &str, content: &str) -> Result<(), String> {
+        let dir = self.ensure_folder_exists(folder)?;
+        let memory_path = self.resolve_file_in_dir(&dir, MEMORY_FILENAME)?;
+        atomic_write_file(&memory_path, content.as_bytes())
+    }
+
+    pub fn read_run_log(&self, folder: &str) -> Result<String, String> {
+        let dir = self.resolve_minion_dir(folder)?;
+        if !dir.exists() {
+            return Ok(String::new());
+        }
+        let log_path = self.resolve_file_in_dir(&dir, RUN_LOG_FILENAME)?;
+        if !log_path.exists() {
+            return Ok(String::new());
+        }
+        fs::read_to_string(&log_path).map_err(|e| format!("Failed to read run log: {e}"))
+    }
+
+    pub fn append_run_log(
+        &self,
+        folder: &str,
+        minion_name: &str,
+        entry: &RunLogEntry,
+    ) -> Result<(), String> {
+        let dir = self.ensure_folder_exists(folder)?;
+        let log_path = self.resolve_file_in_dir(&dir, RUN_LOG_FILENAME)?;
+        let existing = if log_path.exists() {
+            fs::read_to_string(&log_path)
+                .map_err(|e| format!("Failed to read run log: {e}"))?
+        } else {
+            format!("# Activity Log — {minion_name}\n\n")
+        };
+
+        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let model_part = entry
+            .model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| format!(" · {m}"))
+            .unwrap_or_default();
+        let prompt_line = truncate_single_line(&entry.user_prompt, 160);
+        let summary_line = truncate_single_line(&entry.summary, 280);
+
+        let block = format!(
+            "## {timestamp} — {} ({}{} · {})\n- **Request:** {}\n- **Result:** {}\n\n",
+            entry.thread_title,
+            entry.provider_label,
+            model_part,
+            entry.status,
+            prompt_line,
+            if summary_line.is_empty() {
+                "(no text response)"
+            } else {
+                &summary_line
+            }
+        );
+
+        let combined = format!("{existing}{block}");
+        atomic_write_file(&log_path, combined.as_bytes())
+    }
+
     pub fn archive_minion_folder(&self, folder: &str) -> Result<Option<PathBuf>, String> {
         let source = self.resolve_minion_dir(folder)?;
         if !source.exists() {
@@ -445,6 +553,17 @@ pub fn render_memory_md(minion_name: &str) -> String {
     format!(
         "# Memory — {minion_name}\n\n## About the business\n\n## Ongoing work\n\n## Things to remember\n"
     )
+}
+
+pub fn truncate_single_line(input: &str, max_chars: usize) -> String {
+    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        collapsed
+    } else {
+        let trimmed: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{trimmed}…")
+    }
 }
 
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
