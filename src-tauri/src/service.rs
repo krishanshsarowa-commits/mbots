@@ -578,14 +578,29 @@ mod tests {
         let original_dir = env.workspace.path().join(&m.folder);
         assert!(original_dir.is_dir());
 
+        let before = chrono::Local::now();
         let archived = let_go_minion_impl(&env.db, &env.workspace, &m.id)
             .expect("let go")
             .expect("archived path");
+        let after = chrono::Local::now();
 
         let expected_let_go = std::fs::canonicalize(env.workspace.path().join(LET_GO_DIR))
             .expect("canonical let-go dir");
         assert!(!original_dir.exists());
         assert!(archived.starts_with(&expected_let_go));
+        let archived_name = archived
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("archive folder name");
+        let stamp = archived_name
+            .strip_prefix("zinnia-")
+            .expect("archive folder prefixed with minion folder");
+        let before_stamp = crate::workspace::format_archive_timestamp(before);
+        let after_stamp = crate::workspace::format_archive_timestamp(after);
+        assert!(
+            stamp >= before_stamp.as_str() && stamp <= after_stamp.as_str(),
+            "expected local archive stamp '{stamp}' between '{before_stamp}' and '{after_stamp}'"
+        );
         assert!(archived.join(AGENTS_FILENAME).is_file());
         assert!(archived.join(MEMORY_FILENAME).is_file());
         assert!(archived.join(METADATA_FILENAME).is_file());

@@ -1,10 +1,10 @@
+use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const AGENTS_FILENAME: &str = "AGENTS.md";
 pub const MEMORY_FILENAME: &str = "MEMORY.md";
@@ -306,7 +306,7 @@ impl WorkspaceRoot {
             return Err("Archive folder escapes workspace root.".to_string());
         }
 
-        let stamp = format_utc_timestamp(SystemTime::now());
+        let stamp = current_local_archive_timestamp();
         let mut suffix: u32 = 1;
         let dest = loop {
             let name = if suffix == 1 {
@@ -480,36 +480,24 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Formats a `SystemTime` as UTC `YYYYMMDD-HHMMSS` using Howard Hinnant's civil calendar algorithm.
-pub fn format_utc_timestamp(time: SystemTime) -> String {
-    let secs = time
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let secs_of_day = secs % 86_400;
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
+/// Formats a `DateTime` in its own timezone (e.g. `Local` or `FixedOffset`) as `YYYYMMDD-HHMMSS`.
+pub fn format_archive_timestamp<Tz: TimeZone>(dt: DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    dt.format("%Y%m%d-%H%M%S").to_string()
+}
 
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-
-    format!("{year:04}{m:02}{d:02}-{hour:02}{minute:02}{second:02}")
+/// Returns the current local wall-clock timestamp as `YYYYMMDD-HHMMSS`.
+pub fn current_local_archive_timestamp() -> String {
+    format_archive_timestamp(Local::now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use chrono::FixedOffset;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_root(label: &str) -> (PathBuf, WorkspaceRoot) {
         let unique = SystemTime::now()
@@ -533,11 +521,33 @@ mod tests {
     }
 
     #[test]
-    fn utc_timestamp_formats_known_epoch_and_date() {
-        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "19700101-000000");
-        // 2026-12-12 05:30:45 UTC
-        let ts = UNIX_EPOCH + Duration::from_secs(1_797_053_445);
-        assert_eq!(format_utc_timestamp(ts), "20261212-053045");
+    fn archive_timestamp_uses_timezone_local_wall_clock_time() {
+        // Same UTC instant: 2026-12-12 05:30:45 UTC (unix 1_797_053_445)
+        let utc_secs = 1_797_053_445;
+
+        // UTC+05:30 -> 2026-12-12 11:00:45 local
+        let plus_530 = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("offset +05:30");
+        let dt_plus = plus_530.timestamp_opt(utc_secs, 0).single().expect("valid dt");
+        assert_eq!(format_archive_timestamp(dt_plus), "20261212-110045");
+
+        // UTC-06:00 -> 2026-12-11 23:30:45 local (previous calendar day!)
+        let minus_600 = FixedOffset::west_opt(6 * 3600).expect("offset -06:00");
+        let dt_minus = minus_600.timestamp_opt(utc_secs, 0).single().expect("valid dt");
+        assert_eq!(format_archive_timestamp(dt_minus), "20261211-233045");
+
+        // Current local timestamp matches YYYYMMDD-HHMMSS shape and local wall-clock date/time
+        let before = Local::now();
+        let stamp = current_local_archive_timestamp();
+        let after = Local::now();
+        assert_eq!(stamp.len(), 15);
+        assert_eq!(&stamp[8..9], "-");
+        assert!(stamp.bytes().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit()));
+        let before_str = format_archive_timestamp(before);
+        let after_str = format_archive_timestamp(after);
+        assert!(
+            stamp >= before_str && stamp <= after_str,
+            "expected local stamp '{stamp}' between '{before_str}' and '{after_str}'"
+        );
     }
 
     #[test]
