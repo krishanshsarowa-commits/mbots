@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux
+            args: '--bundles deb,appimage'
+          - os: windows-latest
+            platform: windows
+            args: '--bundles nsis'
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build and attach installers to GitHub Release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        with:
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'v__VERSION__' }}
+          releaseName: 'M Bots v__VERSION__ (preview)'
+          releaseDraft: false
+          prerelease: true
+          uploadUpdaterJson: false
+          retryAttempts: 2
+          args: ${{ matrix.args }}
+          releaseBody: |
+            ## M Bots Preview
+
+            An early desktop preview of **M Bots** for Windows and Linux.
+
+            ### What's in this preview
+            - Built-in role library (CEO, CFO, Sales Executive, Marketing Lead, HR Manager, Customer Support, Operations Manager, Data Analyst) plus custom roles.
+            - 3-step Hire flow with 12 pixel minion characters and color palettes.
+            - Minion profile with plain-English instructions editing, pinning (up to 3), search, and recoverable Let go archiving.
+            - Local workspace folder per minion (`~/MBots/<name>/`).
+
+            *(Chat, AI providers, the Architect, and team channels arrive in upcoming milestones.)*
+
+            ### Install on Windows
+            1. Download the `*-setup.exe` installer below and run it.
+            2. **SmartScreen notice:** This preview installer is **not code-signed yet**, so Windows SmartScreen will show **"Windows protected your PC"**. Click **More info → Run anyway** to continue.
+            3. The installer automatically downloads Microsoft WebView2 if it is missing on your PC.
+
+            ### Install on Linux
+            - **Debian / Ubuntu (`.deb`):** Download the `.deb` package and run `sudo apt install ./M.Bots_*.deb`.
+            - **Portable AppImage (`.AppImage`):** Download the `.AppImage`, mark it executable (`chmod +x M.Bots_*.AppImage`), and launch it.
+
+            ### Checksums
+            Verify downloaded installers against `SHA256SUMS.txt` attached to this release.
+
+  checksums:
+    needs: [build-and-release]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "name=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            VERSION="$(jq -r '.version' src-tauri/tauri.conf.json)"
+            echo "name=v${VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release installers and upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" \
+            --dir release-assets \
+            --pattern '*.exe' \
+            --pattern '*.deb' \
+            --pattern '*.AppImage'
+
+          shopt -s nullglob
+          exe_files=(release-assets/*.exe)
+          deb_files=(release-assets/*.deb)
+          appimage_files=(release-assets/*.AppImage)
+
+          if [ "${#exe_files[@]}" -eq 0 ] || [ "${#deb_files[@]}" -eq 0 ] || [ "${#appimage_files[@]}" -eq 0 ]; then
+            echo "Expected .exe, .deb, and .AppImage installers in release $RELEASE_TAG, found:"
+            ls -la release-assets
+            exit 1
+          fi
+
+          (cd release-assets && LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt)
+          cat SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" SHA256SUMS.txt --clobber

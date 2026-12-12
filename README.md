@@ -7,6 +7,25 @@ Fast and lightweight desktop app for **Windows and Linux**, built with Tauri 2, 
 - Project charter: [docs/CHARTER.md](docs/CHARTER.md)
 - Bucket plans and checkpoint results: [docs/buckets/](docs/buckets/)
 
+## Download
+
+Preview installers for Windows and Linux are published on the [GitHub Releases](https://github.com/krishanshsarowa-commits/mbots/releases) page (private repo access required).
+
+### Windows
+1. Download the `*-setup.exe` installer from the latest preview release and run it.
+2. **SmartScreen notice:** Preview installers are **not code-signed yet**, so Windows SmartScreen will show **"Windows protected your PC"**. Click **More info → Run anyway** to proceed.
+3. The installer automatically downloads Microsoft WebView2 if it is missing.
+
+### Linux
+- **Debian / Ubuntu (`.deb`):** Download the `.deb` package and run:
+  ```bash
+  sudo apt install ./M.Bots_*.deb
+  ```
+- **Portable AppImage (`.AppImage`):** Download the `.AppImage`, make it executable (`chmod +x M.Bots_*.AppImage`), and run it.
+
+### Verify checksums
+Every release includes a `SHA256SUMS.txt` file covering all attached installers so you can verify your download with `sha256sum -c SHA256SUMS.txt` (Linux) or `Get-FileHash` (Windows PowerShell).
+
 ## Prerequisites
 
 - **Node.js 24+** and **npm**
