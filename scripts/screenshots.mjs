@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { preview } from 'vite';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -9,25 +9,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b2');
-const PORT = 4173;
-const URL = `http://127.0.0.1:${PORT}`;
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitForServer(url, timeoutMs = 15_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url);
-      if (response.ok) return;
-    } catch {
-      // server not ready yet
-    }
-    await sleep(200);
-  }
-  throw new Error(`Timed out waiting for preview server at ${url}`);
 }
 
 async function launchBrowser() {
@@ -97,6 +80,26 @@ async function verifyAllModalsFitAtViewport(page, width, height) {
   await page.setViewportSize({ width, height });
   await sleep(100);
 
+  // Exercise the real chat area at the minimum desktop width too.
+  const header = page.locator('main header');
+  if (await header.evaluate((el) => el.scrollWidth > el.clientWidth)) {
+    throw new Error('Chat header overflows the window');
+  }
+  await page.getByRole('button', { name: 'Toggle threads' }).click();
+  const threadInput = page.getByLabel('New thread title');
+  await threadInput.waitFor({ state: 'visible' });
+  await threadInput.press('Escape');
+  await threadInput.waitFor({ state: 'hidden' });
+  if (width === 760) {
+    await page.getByRole('button', { name: /Open Cobalt profile/i }).click();
+    await page.getByRole('tab', { name: 'Memory' }).click();
+    await page.getByLabel('Minion memory').scrollIntoViewIfNeeded();
+    if (process.env.MBOTS_SCREENSHOT_CHECK_DIR) await page.screenshot({ path: path.join(process.env.MBOTS_SCREENSHOT_CHECK_DIR, 'profile-small.png') });
+    await page.getByRole('button', { name: 'Back to chat' }).click();
+    await page.getByText('Ready for your review').waitFor();
+    if (process.env.MBOTS_SCREENSHOT_CHECK_DIR) await page.screenshot({ path: path.join(process.env.MBOTS_SCREENSHOT_CHECK_DIR, 'chat-small.png') });
+  }
+
   // 1. AI Providers modal
   await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
   await page.getByRole('menuitem', { name: /AI Providers/i }).click();
@@ -153,17 +156,10 @@ async function capture(page, filename) {
 async function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
-  const preview = spawn(
-    'npx',
-    ['vite', 'preview', '--host', '127.0.0.1', '--port', String(PORT), '--strictPort'],
-    {
-      cwd: ROOT_DIR,
-      stdio: 'ignore',
-    },
-  );
-
+  // In-process Vite owns the socket, so cleanup also works on Windows.
+  const server = await preview({ preview: { host: '127.0.0.1', port: 0 } });
   try {
-    await waitForServer(URL);
+    const URL = server.resolvedUrls.local[0];
     const browser = await launchBrowser();
     try {
       const page = await browser.newPage({
@@ -243,6 +239,10 @@ async function main() {
       // 5. Profile Memory & Provider settings (light)
       await page.getByRole('button', { name: /Open Cobalt profile/i }).click();
       await page.getByRole('tab', { name: 'Memory' }).click();
+      const notes = await page.getByLabel('Minion memory').inputValue();
+      if (/^#{1,6}\s|(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json/im.test(notes)) {
+        throw new Error('Memory editor exposes internal workspace formatting');
+      }
       await capture(page, 'profile-memory-light.png');
       await page.getByRole('button', { name: 'Back to chat' }).click();
 
@@ -259,7 +259,7 @@ async function main() {
       await browser.close();
     }
   } finally {
-    preview.kill('SIGTERM');
+    await server.close();
   }
 }
 

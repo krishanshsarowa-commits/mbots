@@ -1,3 +1,5 @@
+import { useShallow } from 'zustand/react/shallow';
+import { plainText } from '../lib/ownerText';
 import { useState, type FormEvent } from 'react';
 import {
   Check,
@@ -32,7 +34,7 @@ export function ThreadsDrawer({
   const activeThreadId = useChatStore(
     (state) => state.activeThreadIdByMinionId[minionId],
   );
-  const streamingByThreadId = useChatStore((state) => state.streamingByThreadId);
+  const streamingIds = useChatStore(useShallow((state) => Object.keys(state.streamingByThreadId)));
   const selectThread = useChatStore((state) => state.selectThread);
   const createThread = useChatStore((state) => state.createThread);
   const renameThread = useChatStore((state) => state.renameThread);
@@ -55,7 +57,8 @@ export function ThreadsDrawer({
     try {
       await createThread(minionId, title);
       setNewTitle('');
-      showToast(`Started thread "${title}"`);
+      if (window.innerWidth <= 1040) onClose();
+      showToast(`Started thread "${plainText(title)}"`);
     } catch (err) {
       showToast(formatApiError(err));
     } finally {
@@ -81,7 +84,7 @@ export function ThreadsDrawer({
     try {
       await deleteThread(minionId, thread.id);
       setConfirmDeleteId(null);
-      showToast(`Deleted "${thread.title}"`);
+      showToast(`Deleted "${plainText(thread.title)}"`);
     } catch (err) {
       showToast(formatApiError(err));
     }
@@ -90,7 +93,13 @@ export function ThreadsDrawer({
   return (
     <aside
       aria-label={`${minionName} threads`}
-      className="w-64 shrink-0 h-full border-l border-border-subtle bg-sidebar flex flex-col overflow-hidden"
+      className="w-64 shrink-0 h-full border-l border-border-subtle bg-sidebar flex flex-col overflow-hidden max-[1040px]:absolute max-[1040px]:right-0 max-[1040px]:z-30 max-[1040px]:shadow-lg"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        if (editingId) setEditingId(null);
+        else if (confirmDeleteId) setConfirmDeleteId(null);
+        else onClose();
+      }}
     >
       <div className="h-14 shrink-0 px-3.5 flex items-center justify-between border-b border-border-subtle">
         <div className="min-w-0">
@@ -109,6 +118,8 @@ export function ThreadsDrawer({
         className="p-3 border-b border-border-subtle flex items-center gap-1.5 shrink-0"
       >
         <Input
+          autoFocus
+          wrapperClassName="min-w-0 flex-1"
           value={newTitle}
           onChange={(e) => setNewTitle(e.target.value)}
           placeholder="New thread topic…"
@@ -130,7 +141,7 @@ export function ThreadsDrawer({
       <div className="flex-1 min-h-0 overflow-y-auto mbots-scroll p-2 space-y-1">
         {threads.map((thread) => {
           const isActive = thread.id === activeThreadId;
-          const isStreaming = Boolean(streamingByThreadId[thread.id]);
+          const isStreaming = streamingIds.includes(thread.id);
           const isEditing = editingId === thread.id;
           const isConfirmingDelete = confirmDeleteId === thread.id;
 
@@ -145,7 +156,7 @@ export function ThreadsDrawer({
                   value={editTitle}
                   onChange={(e) => setEditTitle(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleRenameSubmit(thread);
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleRenameSubmit(thread);
                     if (e.key === 'Escape') setEditingId(null);
                   }}
                   autoFocus
@@ -185,8 +196,12 @@ export function ThreadsDrawer({
                 <button
                   type="button"
                   onClick={() => {
-                    void selectThread(minionId, thread.id);
+                    void selectThread(minionId, thread.id)
+                      .then(() => { if (window.innerWidth <= 1040) onClose(); })
+                      .catch((err) => showToast(formatApiError(err)));
                   }}
+                  aria-current={isActive ? 'true' : undefined}
+                  title={plainText(thread.title)}
                   className="min-w-0 flex-1 text-left flex items-start gap-2"
                 >
                   <MessageSquare
@@ -198,7 +213,7 @@ export function ThreadsDrawer({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-xs font-medium text-fg-primary">
-                        {thread.title}
+                        {plainText(thread.title)}
                       </span>
                       {isStreaming ? (
                         <span
@@ -217,20 +232,20 @@ export function ThreadsDrawer({
                 </button>
 
                 {!thread.isMain && !isConfirmingDelete ? (
-                  <div className="flex items-center opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                  <div className="flex items-center opacity-70 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                     <IconButton
-                      aria-label={`Rename ${thread.title}`}
+                      aria-label={`Rename ${plainText(thread.title)}`}
                       size="sm"
                       onClick={() => {
                         setEditingId(thread.id);
-                        setEditTitle(thread.title);
+                        setEditTitle(plainText(thread.title));
                         setConfirmDeleteId(null);
                       }}
                     >
                       <Pencil className="h-3 w-3" />
                     </IconButton>
                     <IconButton
-                      aria-label={`Delete ${thread.title}`}
+                      aria-label={`Delete ${plainText(thread.title)}`}
                       size="sm"
                       onClick={() => setConfirmDeleteId(thread.id)}
                     >
@@ -241,8 +256,8 @@ export function ThreadsDrawer({
               </div>
 
               {isConfirmingDelete ? (
-                <div className="flex items-center justify-between gap-2 border-t border-border-subtle px-2.5 py-1.5 text-2xs">
-                  <span className="text-fg-secondary">Delete thread?</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle px-2.5 py-2 text-xs">
+                  <span className="text-fg-secondary">Delete this thread and all its messages?</span>
                   <div className="flex items-center gap-1">
                     <Button
                       variant="ghost"

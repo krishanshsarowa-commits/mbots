@@ -98,6 +98,8 @@ describe('M Bots B1 & B2 user flows', () => {
     // Switch to Memory tab and save a memory note
     fireEvent.click(screen.getByRole('tab', { name: /memory/i }));
     const memoryEditor = await screen.findByLabelText(/minion memory/i) as HTMLTextAreaElement;
+    expect(memoryEditor.value).toBe('');
+    expect(memoryEditor.placeholder).toContain('Our financial year');
     fireEvent.change(memoryEditor, {
       target: { value: 'Fiscal year starts in April. Target runway is 12 months.' },
     });
@@ -180,7 +182,7 @@ describe('M Bots B1 & B2 user flows', () => {
       target: { value: 'Keeps receipts and monthly books tidy' },
     });
     fireEvent.change(within(dialog).getByLabelText(/starting instructions/i), {
-      target: { value: 'Categorize expenses weekly and flag unusual bills.' },
+      target: { value: '## Bills\nCheck MEMORY.md and flag unusual bills.' },
     });
 
     fireEvent.click(within(dialog).getByRole('button', { name: /save role & continue/i }));
@@ -189,6 +191,8 @@ describe('M Bots B1 & B2 user flows', () => {
     fireEvent.change(nameInput, { target: { value: 'Ledger' } });
     fireEvent.click(within(dialog).getByRole('button', { name: /next/i }));
 
+    expect(within(dialog).getByLabelText(/instructions for ledger/i))
+      .toHaveValue('Bills\nCheck memory and flag unusual bills.');
     fireEvent.click(within(dialog).getByRole('button', { name: /hire ledger/i }));
     expect(await screen.findByText('Ledger joined your team')).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 1, name: 'Ledger' })).toBeInTheDocument();
@@ -247,6 +251,10 @@ describe('M Bots B1 & B2 user flows', () => {
     fireEvent.click(screen.getByRole('menuitemradio', { name: /ask first/i }));
     expect(await screen.findByText(/Cobalt set to Ask first/i)).toBeInTheDocument();
 
+    fireEvent.change(composer, { target: { value: 'Private draft' } });
+    fireEvent.keyDown(composer, { key: 'Enter', isComposing: true });
+    expect(composer).toHaveValue('Private draft');
+
     // Open Threads drawer and create a side thread
     fireEvent.click(screen.getByRole('button', { name: /toggle threads/i }));
     const threadInput = await screen.findByLabelText(/new thread title/i);
@@ -255,6 +263,12 @@ describe('M Bots B1 & B2 user flows', () => {
 
     expect(await screen.findByText('Started thread "Board Deck"')).toBeInTheDocument();
     expect(screen.getByText(/Thread: Board Deck/i)).toBeInTheDocument();
+    expect(composer).toHaveValue('');
+    fireEvent.change(composer, { target: { value: 'Side draft' } });
+    fireEvent.keyDown(threadInput, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: /toggle threads/i })).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: /back to main/i }));
+    expect(composer).toHaveValue('Private draft');
   });
 
   it('shows first-run AI Providers setup banner and modal when no CLI is ready', async () => {

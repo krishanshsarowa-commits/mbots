@@ -1,4 +1,6 @@
-import { memo, useState, type ReactNode } from 'react';
+import { ownerText } from '../lib/ownerText';
+import { useToastStore } from '../stores/toastStore';
+import { memo, useEffect, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
@@ -15,18 +17,24 @@ function CodeBlock({ className, children }: CodeBlockProps) {
   const langMatch = /language-([\w-]+)/.exec(className ?? '');
   const language = langMatch?.[1] ?? '';
 
-  const handleCopy = () => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(rawText).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1600);
-      });
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(timer);
+  }, [copied]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(rawText);
+      setCopied(true);
+    } catch {
+      useToastStore.getState().showToast('Select the text and press Ctrl+C to copy it.');
     }
   };
 
   return (
     <div className="my-2.5 overflow-hidden rounded-lg border border-border-subtle bg-canvas">
-      <div className="flex items-center justify-between border-b border-border-subtle bg-subtle/70 px-3 py-1.5 text-2xs text-fg-muted">
+      <div className="flex items-center justify-between border-b border-border-subtle bg-subtle px-3 py-1.5 text-2xs text-fg-muted">
         <span className="font-mono uppercase tracking-wider">{language || 'code'}</span>
         <button
           type="button"
@@ -102,23 +110,24 @@ export const MarkdownContent = memo(function MarkdownContent({
             </blockquote>
           ),
           hr: () => <hr className="my-3 border-border-subtle" />,
-          a: ({ href, children }) => (
+          img: ({ alt }) => <span>{alt}</span>,
+          a: ({ href, children }) => href && /^https?:\/\//i.test(href) ? (
             <a
               href={href}
               target="_blank"
               rel="noreferrer"
-              className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
+              className="text-accent dark:text-indigo-300 underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
             >
               {children}
             </a>
-          ),
+          ) : <>{children}</>,
           table: ({ children }) => (
-            <div className="my-2.5 overflow-x-auto rounded-lg border border-border-subtle">
+            <div className="my-2.5 last:mb-0 overflow-x-auto rounded-lg border border-border-subtle">
               <table className="w-full border-collapse text-left text-xs">{children}</table>
             </div>
           ),
           thead: ({ children }) => (
-            <thead className="bg-subtle/80 text-fg-secondary">{children}</thead>
+            <thead className="bg-subtle text-fg-secondary">{children}</thead>
           ),
           th: ({ children }) => (
             <th className="border-b border-border-subtle px-3 py-2 font-semibold">
@@ -126,7 +135,7 @@ export const MarkdownContent = memo(function MarkdownContent({
             </th>
           ),
           td: ({ children }) => (
-            <td className="border-b border-border-subtle/70 px-3 py-2 last:border-b-0">
+            <td className="border-t border-border-subtle px-3 py-2 align-top">
               {children}
             </td>
           ),
@@ -144,7 +153,7 @@ export const MarkdownContent = memo(function MarkdownContent({
           },
         }}
       >
-        {content}
+        {ownerText(content)}
       </ReactMarkdown>
     </div>
   );

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -70,12 +70,18 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
     }
   };
 
-  const handleCopyCommand = (id: string, cmd: string) => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(cmd).then(() => {
-        setCopiedId(id);
-        setTimeout(() => setCopiedId(null), 1500);
-      });
+  useEffect(() => {
+    if (!copiedId) return;
+    const timer = setTimeout(() => setCopiedId(null), 1500);
+    return () => clearTimeout(timer);
+  }, [copiedId]);
+
+  const handleCopyCommand = async (id: string, cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedId(id);
+    } catch {
+      showToast('Select the command and press Ctrl+C to copy it.');
     }
   };
 
@@ -101,11 +107,14 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
       open={open}
       onClose={onClose}
       title="AI Providers"
-      description="M Bots connects directly to your signed-in desktop AI tools. Pick a default or override per minion."
+      description="Choose one AI tool for your team. You can change it for each minion in Profile."
       footer={footer}
       size="lg"
     >
       <div className="space-y-3">
+        {loading && providers.length === 0 && (
+          <p role="status" className="p-4 text-sm text-fg-secondary">Checking this computer for AI tools…</p>
+        )}
         {readyCount === 0 && !loading ? (
           <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-fg-primary">
             <p className="font-semibold">No AI tool is ready yet</p>
@@ -129,9 +138,9 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
               <div
                 key={provider.id}
                 className={cn(
-                  'rounded-xl border p-4 transition-colors duration-fast',
+                  'rounded-lg border p-3 transition-colors duration-fast',
                   isDefault
-                    ? 'border-accent/50 bg-accent-subtle/40'
+                    ? 'border-accent bg-accent-subtle'
                     : 'border-border-subtle bg-surface',
                 )}
               >
@@ -158,15 +167,14 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                         </span>
                       )}
                       {isDefault ? (
-                        <span className="rounded-full bg-accent/15 px-2 py-0.5 text-2xs font-semibold text-accent">
+                        <span className="rounded-full bg-accent px-2 py-0.5 text-2xs font-semibold text-white dark:bg-indigo-600">
                           Default
                         </span>
                       ) : null}
                     </div>
-                    <p className="mt-1 text-xs text-fg-secondary">{provider.statusNote}</p>
-                    {provider.version ? (
-                      <p className="mt-0.5 text-2xs text-fg-muted">{provider.version}</p>
-                    ) : null}
+                    {provider.ready && (
+                      <p className="mt-1 text-xs text-fg-secondary">{provider.statusNote}</p>
+                    )}
                   </div>
 
                   {provider.ready && !isDefault ? (
@@ -181,8 +189,10 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                 </div>
 
                 {!provider.ready ? (
-                  <div className="mt-3 rounded-lg bg-subtle/80 p-2.5 text-xs text-fg-secondary space-y-2">
-                    <p>{provider.installHint}</p>
+                  <div className="mt-2 text-xs text-fg-secondary space-y-1.5">
+                    <p>{provider.installed
+                      ? 'Run this command in your terminal, sign in, then select Re-check.'
+                      : provider.installHint.replaceAll(String.fromCharCode(96), '')}</p>
                     <div className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-canvas px-2.5 py-1.5 font-mono text-xs text-fg-primary">
                       <span className="flex items-center gap-1.5 truncate">
                         <Terminal className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
@@ -208,7 +218,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                     </div>
                   </div>
                 ) : (
-                  <div className="mt-3 flex flex-wrap items-center gap-2 pt-2 border-t border-border-subtle/70">
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
                     <label
                       htmlFor={`default-model-${provider.id}`}
                       className="text-2xs font-medium text-fg-muted"
@@ -221,18 +231,17 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                         value={currentModelValue}
                         onChange={(e) => {
                           const nextVal = e.target.value;
-                          setModelDrafts((prev) => ({ ...prev, [provider.id]: nextVal }));
                           void setDefaultModel(provider.id, nextVal || null).then(() => {
                             showToast(
                               nextVal
                                 ? `Default model set to ${nextVal}`
                                 : `${provider.name} set to automatic model`,
                             );
-                          });
+                          }).catch((err) => showToast(formatApiError(err)));
                         }}
                         className="h-8 flex-1 min-w-[180px] rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
                       >
-                        <option value="">Automatic (CLI default)</option>
+                        <option value="">Automatic</option>
                         {provider.models.map((m) => (
                           <option key={m} value={m}>
                             {m}
@@ -244,6 +253,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                         <input
                           id={`default-model-${provider.id}`}
                           type="text"
+                          maxLength={120}
                           value={currentModelValue}
                           onChange={(e) =>
                             setModelDrafts((prev) => ({
@@ -251,7 +261,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                               [provider.id]: e.target.value,
                             }))
                           }
-                          placeholder="Automatic (leave blank for CLI default)"
+                          placeholder="Automatic"
                           className="h-8 flex-1 min-w-[180px] rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
                         />
                         {modelDirty ? (

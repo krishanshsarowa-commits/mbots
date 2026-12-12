@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -12,6 +13,8 @@ import {
 import {
   AlertCircle,
   ArrowUp,
+  ArrowUpRight,
+  ArrowDown,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -41,6 +44,7 @@ import {
   getStarterPromptsForRole,
   PERMISSION_OPTIONS,
 } from '../lib/starterPrompts';
+import { plainText } from '../lib/ownerText';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
@@ -91,12 +95,12 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
       : 'Thought process';
 
   return (
-    <div className="mb-2 rounded-lg border border-border-subtle/80 bg-subtle/50 text-xs">
+    <div className="mb-1 w-fit max-w-full rounded-lg text-xs">
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
         aria-expanded={open}
-        className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-left text-fg-secondary hover:text-fg-primary transition-colors duration-fast"
+        className="w-full flex items-center gap-1.5 rounded-md px-1 py-1.5 text-left text-fg-secondary hover:bg-subtle hover:text-fg-primary transition-colors duration-fast"
       >
         {open ? (
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
@@ -112,7 +116,7 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
       </button>
 
       {open ? (
-        <div className="border-t border-border-subtle/70 px-3 py-2 space-y-2">
+        <div className="max-h-56 overflow-y-auto mbots-scroll break-words rounded-md bg-subtle px-3 py-2 space-y-2">
           {hasTools ? (
             <ul className="space-y-1">
               {toolEvents.map((ev) => (
@@ -125,9 +129,9 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
                     <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   )}
                   <Wrench className="h-3 w-3 shrink-0 text-fg-muted" />
-                  <span className="font-medium text-fg-primary">{ev.name}</span>
+                  <span className="truncate font-medium text-fg-primary">{plainText(ev.name)}</span>
                   {ev.summary && ev.summary !== ev.name ? (
-                    <span className="truncate text-fg-muted">{ev.summary}</span>
+                    <span className="truncate text-fg-muted">{plainText(ev.summary)}</span>
                   ) : null}
                 </li>
               ))}
@@ -136,7 +140,7 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
 
           {hasThinking ? (
             <p className="whitespace-pre-wrap text-xs leading-relaxed text-fg-muted">
-              {thinking}
+              {plainText(thinking ?? '')}
             </p>
           ) : null}
         </div>
@@ -165,8 +169,8 @@ const MessageRow = memo(function MessageRow({
   if (isUser) {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[82%] rounded-2xl rounded-br-sm bg-accent px-4 py-2.5 text-sm leading-relaxed text-white shadow-xs whitespace-pre-wrap break-words">
-          {message.content}
+        <div className="max-w-[82%] rounded-2xl rounded-br-sm bg-accent dark:bg-indigo-600 px-4 py-2.5 text-sm leading-relaxed text-white shadow-xs whitespace-pre-wrap break-words">
+          {plainText(message.content)}
         </div>
       </div>
     );
@@ -208,7 +212,7 @@ const MessageRow = memo(function MessageRow({
             <Suspense
               fallback={
                 <p className="text-sm leading-relaxed text-fg-primary whitespace-pre-wrap">
-                  {message.content}
+                  {plainText(message.content)}
                 </p>
               }
             >
@@ -235,8 +239,8 @@ const MessageRow = memo(function MessageRow({
           >
             <div className="flex items-start gap-2">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
-              <p className="leading-relaxed">
-                {message.errorText ?? 'Unable to complete this reply.'}
+              <p className="leading-relaxed break-words">
+                {plainText(message.errorText ?? 'Unable to complete this reply.')}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -274,7 +278,7 @@ export function ChatWorkspace({
     activeThreadId ? Boolean(state.hasMoreByThreadId[activeThreadId]) : false,
   );
   const loadingOlder = useChatStore(
-    (state) => activeThreadId !== undefined && state.loadingOlderThreadId === activeThreadId,
+    (state) => activeThreadId !== undefined && Boolean(state.loadingOlder[activeThreadId]),
   );
   const isThreadStreaming = useChatStore((state) =>
     activeThreadId ? Boolean(state.streamingByThreadId[activeThreadId]) : false,
@@ -294,7 +298,11 @@ export function ChatWorkspace({
   const dismissBanner = useProvidersStore((state) => state.dismissBanner);
   const showToast = useToastStore((state) => state.showToast);
 
-  const [draft, setDraft] = useState('');
+  const draft = useChatStore((state) => activeThreadId ? state.drafts[activeThreadId] ?? '' : '');
+  const setDraft = useChatStore((state) => state.setDraft);
+  const pageReady = useChatStore((state) => Boolean(activeThreadId && state.messagesByThreadId[activeThreadId]));
+  const [loadError, setLoadError] = useState(false);
+  const [showLatest, setShowLatest] = useState(false);
   const [sending, setSending] = useState(false);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [permMenuOpen, setPermMenuOpen] = useState(false);
@@ -303,6 +311,8 @@ export function ChatWorkspace({
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const permMenuRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  const threadButtonRef = useRef<HTMLButtonElement>(null);
+  const historyAnchor = useRef<{ id: string; top: number; height: number } | null>(null);
 
   const activeThread = useMemo(
     () => (threads ?? []).find((t) => t.id === activeThreadId) ?? null,
@@ -319,23 +329,26 @@ export function ChatWorkspace({
     [minion, providers, defaultProviderId, defaultModels],
   );
 
-  const readyProviderCount = useMemo(
-    () => providers.filter((p) => p.ready).length,
-    [providers],
-  );
-
   const permMeta = getPermissionMeta(minion.permissionLevel);
   const starterPrompts = useMemo(
     () => getStarterPromptsForRole(role?.id),
     [role?.id],
   );
 
-  useEffect(() => {
-    setPermMenuOpen(false);
+  const openConversation = useCallback(() => {
+    setLoadError(false);
     void loadThreads(minion.id).catch((err) => {
+      setLoadError(true);
       showToast(formatApiError(err));
     });
   }, [minion.id, loadThreads, showToast]);
+
+  useEffect(openConversation, [openConversation]);
+
+  const closeThreads = () => {
+    setThreadsOpen(false);
+    threadButtonRef.current?.focus();
+  };
 
   // Close permission dropdown on outside click or Escape
   useEffect(() => {
@@ -346,8 +359,12 @@ export function ChatWorkspace({
       }
     };
     const onKeyDown = (ev: globalThis.KeyboardEvent) => {
-      if (ev.key === 'Escape') setPermMenuOpen(false);
+      if (ev.key === 'Escape') {
+        setPermMenuOpen(false);
+        permMenuRef.current?.querySelector('button')?.focus();
+      }
     };
+    permMenuRef.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
     document.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
     return () => {
@@ -364,19 +381,46 @@ export function ChatWorkspace({
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [draft]);
 
-  // Stick to bottom when new messages or streaming chunks arrive if user hasn't scrolled up
-  const lastMsgContentLen = messages[messages.length - 1]?.content.length ?? 0;
-  useEffect(() => {
-    const container = scrollRef.current;
-    if (!container || !stickToBottomRef.current) return;
-    container.scrollTop = container.scrollHeight;
-  }, [messages.length, lastMsgContentLen, activeThreadId]);
+  const jumpToLatest = useCallback(() => {
+    stickToBottomRef.current = true;
+    setShowLatest(false);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  useLayoutEffect(() => {
+    historyAnchor.current = null;
+    jumpToLatest();
+  }, [activeThreadId, jumpToLatest]);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const anchor = historyAnchor.current;
+    if (anchor && !loadingOlder && anchor.id === activeThreadId) {
+      el.scrollTop = anchor.top + el.scrollHeight - anchor.height;
+      historyAnchor.current = null;
+    } else if (stickToBottomRef.current && messages.length > 0) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [activeThreadId, loadingOlder, messages]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom < 80;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    setShowLatest(!stickToBottomRef.current);
+  };
+
+  const loadEarlier = async (id: string) => {
+    const el = scrollRef.current;
+    if (el) historyAnchor.current = { id, top: el.scrollTop, height: el.scrollHeight };
+    try {
+      await loadOlderMessages(id);
+    } catch (err) {
+      historyAnchor.current = null;
+      showToast(formatApiError(err));
+    }
   };
 
   const handleSendText = useCallback(
@@ -384,29 +428,28 @@ export function ChatWorkspace({
       const trimmed = text.trim();
       if (!trimmed || sending || isThreadStreaming) return;
 
-      let targetThreadId = activeThreadId;
-      if (!targetThreadId) {
-        const loaded = await loadThreads(minion.id);
-        targetThreadId = loaded.find((t) => t.isMain)?.id ?? loaded[0]?.id;
+      const targetThreadId = activeThreadId;
+      if (!targetThreadId || !pageReady || !providersLoaded) return;
+      if (!effectiveProvider.ready) {
+        onOpenProviders();
+        return;
       }
-      if (!targetThreadId) return;
-
       setSending(true);
       stickToBottomRef.current = true;
       try {
         await sendMessage(minion.id, targetThreadId, trimmed);
-        setDraft('');
+        if (useChatStore.getState().drafts[targetThreadId] === text) setDraft(targetThreadId, '');
       } catch (err) {
         showToast(formatApiError(err));
       } finally {
         setSending(false);
       }
     },
-    [activeThreadId, isThreadStreaming, loadThreads, minion.id, sendMessage, sending, showToast],
+    [activeThreadId, effectiveProvider.ready, isThreadStreaming, minion.id, onOpenProviders, pageReady, providersLoaded, sendMessage, sending, setDraft, showToast],
   );
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       void handleSendText(draft);
     }
@@ -423,6 +466,7 @@ export function ChatWorkspace({
 
   const handleChangePermission = async (level: PermissionLevel) => {
     setPermMenuOpen(false);
+    permMenuRef.current?.querySelector('button')?.focus();
     if (level === minion.permissionLevel) return;
     try {
       await setPermission(minion.id, level);
@@ -433,18 +477,18 @@ export function ChatWorkspace({
   };
 
   const showSetupBanner =
-    providersLoaded && readyProviderCount === 0 && !bannerDismissed;
+    providersLoaded && !effectiveProvider.ready && !bannerDismissed;
 
   const sideThreadCount = Math.max(0, (threads?.length ?? 1) - 1);
 
   return (
-    <div className="flex-1 min-w-0 h-full flex overflow-hidden bg-canvas">
+    <div className="relative flex-1 min-w-0 h-full flex overflow-hidden bg-canvas">
       <main
         aria-label={`Chat with ${minion.name}`}
         className="flex-1 min-w-0 h-full flex flex-col overflow-hidden"
       >
         {/* Top chat header */}
-        <header className="h-14 shrink-0 px-4 flex items-center justify-between gap-2 border-b border-border-subtle bg-surface/75">
+        <header className="h-14 shrink-0 px-4 flex items-center justify-between gap-2 border-b border-border-subtle bg-surface">
           <div className="flex items-center gap-2.5 min-w-0">
             <Avatar
               characterId={minion.characterId}
@@ -462,19 +506,19 @@ export function ChatWorkspace({
               </div>
               {activeThread && !activeThread.isMain ? (
                 <div className="flex items-center gap-1.5 text-2xs text-fg-muted">
-                  <span className="truncate">Thread: {activeThread.title}</span>
+                  <span className="truncate" title={plainText(activeThread.title)}>Thread: {plainText(activeThread.title)}</span>
                   {mainThread ? (
                     <button
                       type="button"
-                      onClick={() => void selectThread(minion.id, mainThread.id)}
-                      className="shrink-0 text-accent hover:underline"
+                      onClick={() => void selectThread(minion.id, mainThread.id).catch((err) => { setLoadError(true); showToast(formatApiError(err)); })}
+                      className="shrink-0 text-accent dark:text-indigo-300 hover:underline"
                     >
                       Back to Main
                     </button>
                   ) : null}
                 </div>
               ) : role ? (
-                <p className="text-2xs text-fg-muted truncate">{role.purpose}</p>
+                <p className="text-xs text-fg-muted truncate">Main chat</p>
               ) : null}
             </div>
           </div>
@@ -498,7 +542,7 @@ export function ChatWorkspace({
                 )}
               >
                 <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="hidden md:inline">{permMeta.shortLabel}</span>
+                <span className="hidden min-[980px]:inline">{permMeta.shortLabel}</span>
                 <ChevronDown className="h-3 w-3 opacity-70" aria-hidden="true" />
               </button>
 
@@ -506,6 +550,15 @@ export function ChatWorkspace({
                 <div
                   role="menu"
                   aria-label="Permission level"
+                  onKeyDown={(event) => {
+                    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+                    event.preventDefault();
+                    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button'));
+                    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+                    const step = event.key === 'ArrowUp' ? -1 : 1;
+                    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + step + items.length) % items.length;
+                    items[next]?.focus();
+                  }}
                   className="absolute right-0 top-10 z-40 w-64 rounded-xl border border-border-subtle bg-surface p-1.5 shadow-lg"
                 >
                   <div className="px-2.5 py-1.5 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
@@ -549,7 +602,7 @@ export function ChatWorkspace({
                 type="button"
                 onClick={onOpenProviders}
                 title="Configure AI Providers"
-                className="hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border-subtle bg-surface text-xs text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+                className="hidden min-[980px]:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border-subtle bg-surface text-xs text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
               >
                 <span
                   className={cn(
@@ -558,7 +611,7 @@ export function ChatWorkspace({
                   )}
                 />
                 <Cpu className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
-                <span className="max-w-[110px] truncate">{effectiveProvider.providerName}</span>
+                <span className="max-w-[110px] truncate">{providersLoaded ? effectiveProvider.providerName : 'Checking…'}</span>
               </button>
             ) : null}
 
@@ -567,15 +620,16 @@ export function ChatWorkspace({
               variant={threadsOpen ? 'secondary' : 'ghost'}
               size="sm"
               onClick={() => setThreadsOpen((prev) => !prev)}
-              aria-pressed={threadsOpen}
+              ref={threadButtonRef}
+              aria-expanded={threadsOpen}
               aria-label="Toggle threads"
             >
               <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className={cn('hidden sm:inline', threadsOpen && 'hidden lg:inline')}>
+              <span className={cn('hidden', threadsOpen ? 'xl:inline' : 'min-[900px]:inline')}>
                 Threads
               </span>
               {sideThreadCount > 0 ? (
-                <span className="rounded-full bg-subtle px-1.5 py-0.2 text-2xs font-semibold text-fg-secondary">
+                <span className="rounded-full bg-subtle px-1.5 py-0.5 text-2xs font-semibold text-fg-secondary">
                   {sideThreadCount + 1}
                 </span>
               ) : null}
@@ -589,7 +643,7 @@ export function ChatWorkspace({
               aria-label={`Open ${minion.name} profile`}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className={cn(threadsOpen && 'hidden xl:inline')}>Profile</span>
+              <span className={cn('hidden', threadsOpen ? 'xl:inline' : 'min-[900px]:inline')}>Profile</span>
             </Button>
           </div>
         </header>
@@ -599,9 +653,10 @@ export function ChatWorkspace({
           <div className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2.5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0 text-xs text-fg-primary">
               <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span className="truncate">
-                Connect OpenCode, Claude Code, Codex, or Antigravity to start chatting with{' '}
-                <strong>{minion.name}</strong>.
+              <span>
+                {effectiveProvider.providerId
+                  ? 'Connect ' + effectiveProvider.providerName + ' to chat with ' + minion.name + '.'
+                  : 'Connect an AI tool to start chatting.'}
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -623,7 +678,7 @@ export function ChatWorkspace({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-4 sm:px-6 py-5"
+          className="flex-1 min-h-0 overflow-y-auto mbots-scroll [overflow-anchor:none] px-4 sm:px-6 py-5"
         >
           <div className="max-w-3xl mx-auto">
             {hasMore && activeThreadId ? (
@@ -631,7 +686,7 @@ export function ChatWorkspace({
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => void loadOlderMessages(activeThreadId)}
+                  onClick={() => void loadEarlier(activeThreadId)}
                   disabled={loadingOlder}
                 >
                   <History className="h-3.5 w-3.5" />
@@ -640,8 +695,14 @@ export function ChatWorkspace({
               </div>
             ) : null}
 
-            {messages.length === 0 ? (
-              <div className="py-10 flex flex-col items-center text-center">
+            {!pageReady ? (
+              <div role="status" className="py-12 text-center text-sm text-fg-secondary">
+                {loadError ? (
+                  <Button variant="secondary" onClick={openConversation}>Try loading chat again</Button>
+                ) : 'Opening conversation…'}
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="py-6 flex flex-col items-center text-center">
                 <Avatar
                   characterId={minion.characterId}
                   paletteId={minion.paletteId}
@@ -649,23 +710,27 @@ export function ChatWorkspace({
                   name={minion.name}
                   className="mb-4 shadow-sm"
                 />
-                <h2 className="text-lg font-semibold tracking-tight text-fg-primary">
-                  Start talking with {minion.name}
+                <h2 className="max-w-full break-words text-lg font-semibold tracking-tight text-fg-primary">
+                  {activeThread && !activeThread.isMain ? plainText(activeThread.title) : 'Start talking with ' + minion.name}
                 </h2>
                 <p className="mt-1 max-w-md text-sm text-fg-secondary">
-                  {role?.purpose ?? 'Ask a question or hand over a task to get started.'}
+                  {activeThread && !activeThread.isMain
+                    ? 'Start a separate conversation with ' + minion.name + ' about this topic.'
+                    : role?.purpose ?? 'Ask a question or hand over a task to get started.'}
                 </p>
 
-                <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2">
+                <div className="mt-6 grid w-full max-w-lg grid-cols-1 gap-2">
+                  <p className="mb-0.5 text-left text-xs font-medium text-fg-secondary">Send a question to get started</p>
                   {starterPrompts.map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
                       onClick={() => void handleSendText(prompt)}
-                      disabled={sending || isThreadStreaming}
-                      className="rounded-xl border border-border-subtle bg-surface px-4 py-3 text-left text-xs font-medium text-fg-primary shadow-xs hover:border-accent/40 hover:bg-hover transition-colors duration-fast"
+                      disabled={!providersLoaded || sending || isThreadStreaming}
+                      className="group flex items-center justify-between gap-3 rounded-lg border border-border-subtle bg-surface px-4 py-3 text-left text-sm text-fg-primary shadow-xs hover:border-accent hover:bg-accent-subtle transition-colors duration-fast"
                     >
                       {prompt}
+                      <ArrowUpRight aria-hidden="true" className="h-4 w-4 shrink-0 text-fg-muted transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-accent" />
                     </button>
                   ))}
                 </div>
@@ -697,6 +762,14 @@ export function ChatWorkspace({
           </div>
         </div>
 
+        {showLatest && messages.length > 0 ? (
+          <div className="relative flex justify-center">
+            <Button size="sm" variant="secondary" onClick={jumpToLatest} className="absolute bottom-2 shadow-sm">
+              <ArrowDown className="h-3.5 w-3.5" /> Latest messages
+            </Button>
+          </div>
+        ) : null}
+        <span className="sr-only" role="status">{isThreadStreaming ? 'Generating a reply' : ''}</span>
         {/* Composer */}
         <footer className="shrink-0 border-t border-border-subtle bg-surface/65 px-4 sm:px-6 py-3">
           <div className="max-w-3xl mx-auto">
@@ -705,12 +778,12 @@ export function ChatWorkspace({
                 ref={composerRef}
                 rows={1}
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => activeThreadId && setDraft(activeThreadId, e.target.value)}
                 onKeyDown={handleComposerKeyDown}
                 placeholder={`Message ${minion.name}…`}
                 aria-label={`Message ${minion.name}`}
-                disabled={sending}
-                className="flex-1 max-h-40 resize-none bg-transparent px-2 py-1.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:outline-none"
+                readOnly={sending || !pageReady}
+                className="min-w-0 flex-1 max-h-40 resize-none bg-transparent px-2 py-1.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:outline-none"
               />
               {isThreadStreaming ? (
                 <Button
@@ -728,7 +801,7 @@ export function ChatWorkspace({
                   variant="primary"
                   size="sm"
                   onClick={() => void handleSendText(draft)}
-                  disabled={!draft.trim() || sending}
+                  disabled={!draft.trim() || sending || !pageReady || !providersLoaded}
                   aria-label="Send message"
                   className="shrink-0 rounded-xl"
                 >
@@ -738,9 +811,9 @@ export function ChatWorkspace({
               )}
             </div>
             <div className="mt-1.5 flex items-center justify-between px-1 text-2xs text-fg-muted">
-              <span>Press Enter to send, Shift+Enter for a new line</span>
-              <span>
-                {effectiveProvider.providerName}
+              <span className="shrink-0">Enter to send · Shift+Enter for a new line</span>
+              <span className="ml-3 truncate">
+                {providersLoaded ? effectiveProvider.providerName : 'Checking AI tools…'}
                 {effectiveProvider.modelId ? ` · ${effectiveProvider.modelId}` : ''} ·{' '}
                 {permMeta.shortLabel}
               </span>
@@ -749,12 +822,12 @@ export function ChatWorkspace({
         </footer>
       </main>
 
-      <ThreadsDrawer
+      {threadsOpen && <ThreadsDrawer
         minionId={minion.id}
         minionName={minion.name}
         open={threadsOpen}
-        onClose={() => setThreadsOpen(false)}
-      />
+        onClose={closeThreads}
+      />}
     </div>
   );
 }

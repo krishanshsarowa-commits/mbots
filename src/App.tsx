@@ -44,14 +44,14 @@ export function App() {
   const [hireModalOpen, setHireModalOpen] = useState(false);
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
-  const [rightView, setRightView] = useState<'chat' | 'profile'>('chat');
+  const [profileId, setProfileId] = useState<string | null>(null);
 
   useEffect(() => {
     void hydrateTheme();
     void Promise.all([loadRoles(), loadMinions()]).catch((err) => {
       showToast(formatApiError(err));
     });
-    void ensureChatEventSubscription();
+    void ensureChatEventSubscription().catch((err) => showToast(formatApiError(err)));
 
     let cleanupMedia: (() => void) | undefined;
     if (typeof window.matchMedia === 'function') {
@@ -130,24 +130,26 @@ export function App() {
         onOpenHire={() => setHireModalOpen(true)}
         onOpenRoles={() => setRolesModalOpen(true)}
         onOpenProviders={() => setProvidersModalOpen(true)}
-        onSelectMinion={() => setRightView('chat')}
+        onSelectMinion={() => setProfileId(null)}
       />
 
       {selectedMinion ? (
-        rightView === 'profile' ? (
+        profileId === selectedMinion.id ? (
           <Suspense fallback={<div className="flex-1 bg-canvas" />}>
             <MinionProfile
+              key={selectedMinion.id}
               minion={selectedMinion}
               role={selectedRole}
-              onBackToChat={() => setRightView('chat')}
+              onBackToChat={() => setProfileId(null)}
               onOpenProviders={() => setProvidersModalOpen(true)}
             />
           </Suspense>
         ) : (
           <ChatWorkspace
+            key={selectedMinion.id}
             minion={selectedMinion}
             role={selectedRole}
-            onOpenProfile={() => setRightView('profile')}
+            onOpenProfile={() => setProfileId(selectedMinion.id)}
             onOpenProviders={() => setProvidersModalOpen(true)}
           />
         )

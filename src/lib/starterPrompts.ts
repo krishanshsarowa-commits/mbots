@@ -24,7 +24,7 @@ export const PERMISSION_OPTIONS: readonly PermissionOption[] = [
     value: 'ask',
     label: 'Ask first',
     shortLabel: 'Ask',
-    description: 'Plan-only read mode: proposes actions and waits before changing files.',
+    description: 'Reviews information and proposes a plan without making changes.',
   },
 ];
 
@@ -91,7 +91,7 @@ export function getStarterPromptsForRole(roleId: string | undefined): readonly s
 export function formatRelativeTime(timestampMs: number | null): string {
   if (!timestampMs) return '';
   const diffMs = Date.now() - timestampMs;
-  if (diffMs < 45_000) return 'now';
+  if (diffMs < 60_000) return 'now';
   const mins = Math.floor(diffMs / 60_000);
   if (mins < 60) return `${mins}m`;
   const hours = Math.floor(mins / 60);

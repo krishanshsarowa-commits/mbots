@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { applyPlainEdits, memoryNotes, plainText } from '../lib/ownerText';
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -33,7 +34,9 @@ import { PROVIDER_IDS, PROVIDER_LABELS, useProvidersStore } from '../stores/prov
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, Modal, RoleBadge, cn } from '../ui';
 import { EditMinionModal } from './EditMinionModal';
-import { MarkdownContent } from './MarkdownContent';
+const MarkdownContent = lazy(() =>
+  import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
+);
 
 type ProfileTab = 'instructions' | 'memory' | 'activity';
 
@@ -71,10 +74,13 @@ export function MinionProfile({
   const permSelectId = useId();
 
   const [activeTab, setActiveTab] = useState<ProfileTab>('instructions');
-  const [savedContent, setSavedContent] = useState<string>(cachedInstructions ?? '');
-  const [draft, setDraft] = useState<string>(cachedInstructions ?? '');
+  const [savedContent, setSavedContent] = useState<string>(plainText(cachedInstructions ?? ''));
+  const [draft, setDraft] = useState<string>(plainText(cachedInstructions ?? ''));
+  const [instructionsReady, setInstructionsReady] = useState(false);
+  const [memoryReady, setMemoryReady] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const rawMemory = useRef('');
   const [savedMemory, setSavedMemory] = useState<string>('');
   const [memoryDraft, setMemoryDraft] = useState<string>('');
   const [savingMemory, setSavingMemory] = useState(false);
@@ -100,21 +106,15 @@ export function MinionProfile({
     return pid ? providers.find((p) => p.id === pid) : undefined;
   }, [minion.providerId, defaultProviderId, providers]);
 
-  // Load instructions, memory, and activity log on minion switch
+  // The profile is keyed by minion. Changing models must not reset either editor.
   useEffect(() => {
-    const cached = useMinionsStore.getState().instructionsCache[minionId] ?? '';
-    setSavedContent(cached);
-    setDraft(cached);
-    setModelDraft(minion.modelId ?? '');
-    setEditOpen(false);
-    setLetGoOpen(false);
-
     let cancelled = false;
     void loadInstructions(minionId)
       .then((result) => {
         if (cancelled) return;
-        setSavedContent(result.content);
-        setDraft(result.content);
+        setSavedContent(plainText(result.content));
+        setDraft(plainText(result.content));
+        setInstructionsReady(true);
         if (result.recreated) {
           showToast('Instructions were missing and restored from the role template.');
         }
@@ -127,33 +127,26 @@ export function MinionProfile({
     void getMinionMemory(minionId)
       .then((mem) => {
         if (cancelled) return;
-        setSavedMemory(mem);
-        setMemoryDraft(mem);
+        rawMemory.current = mem;
+        setSavedMemory(memoryNotes(mem));
+        setMemoryDraft(memoryNotes(mem));
+        setMemoryReady(true);
       })
       .catch((err) => {
         if (cancelled) return;
         showToast(formatApiError(err));
       });
 
-    void getMinionRunLog(minionId)
-      .then((log) => {
-        if (cancelled) return;
-        setRunLog(log);
-      })
-      .catch(() => {
-        // Non-critical if empty
-      });
-
     return () => {
       cancelled = true;
     };
-  }, [minionId, minion.modelId, loadInstructions, showToast]);
+  }, [minionId, loadInstructions, showToast]);
 
   const handleSaveInstructions = useCallback(async () => {
     if (!isDirty || saving) return;
     setSaving(true);
     try {
-      await saveInstructions(minionId, draft);
+      await saveInstructions(minionId, applyPlainEdits(cachedInstructions ?? '', draft));
       setSavedContent(draft);
       showToast('Instructions saved');
     } catch (err) {
@@ -161,13 +154,15 @@ export function MinionProfile({
     } finally {
       setSaving(false);
     }
-  }, [draft, isDirty, minionId, saveInstructions, saving, showToast]);
+  }, [cachedInstructions, draft, isDirty, minionId, saveInstructions, saving, showToast]);
 
   const handleSaveMemory = useCallback(async () => {
     if (!isMemoryDirty || savingMemory) return;
     setSavingMemory(true);
     try {
-      await setMinionMemory(minionId, memoryDraft);
+      const updated = applyPlainEdits(rawMemory.current, memoryDraft, true);
+      await setMinionMemory(minionId, updated);
+      rawMemory.current = updated;
       setSavedMemory(memoryDraft);
       showToast('Memory saved');
     } catch (err) {
@@ -177,7 +172,7 @@ export function MinionProfile({
     }
   }, [isMemoryDirty, memoryDraft, minionId, savingMemory, showToast]);
 
-  const handleRefreshLog = async () => {
+  const handleRefreshLog = useCallback(async () => {
     setLoadingLog(true);
     try {
       const log = await getMinionRunLog(minionId);
@@ -187,13 +182,17 @@ export function MinionProfile({
     } finally {
       setLoadingLog(false);
     }
-  };
+  }, [minionId, showToast]);
+
+  useEffect(() => {
+    if (activeTab === 'activity') void handleRefreshLog();
+  }, [activeTab, handleRefreshLog]);
 
   // Ctrl/Cmd+S shortcut saves the active editor (Instructions or Memory)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-        if (editOpen || letGoOpen) return;
+        if (editOpen || letGoOpen || document.querySelector('[role="dialog"]')) return;
         event.preventDefault();
         if (activeTab === 'instructions' && isDirty && !saving) {
           void handleSaveInstructions();
@@ -298,7 +297,7 @@ export function MinionProfile({
   return (
     <main
       aria-label={`${minion.name} profile`}
-      className="flex-1 min-w-0 h-full bg-canvas flex flex-col overflow-hidden"
+      className="flex-1 min-w-0 h-full bg-canvas flex flex-col overflow-y-auto mbots-scroll"
     >
       {/* Profile header */}
       <header className="shrink-0 border-b border-border-subtle px-6 py-4 bg-surface/60">
@@ -424,7 +423,7 @@ export function MinionProfile({
                 htmlFor={modelInputId}
                 className="block text-2xs font-medium text-fg-muted mb-1"
               >
-                Model override
+                Model
               </label>
               {selectedProviderStatus && selectedProviderStatus.models.length > 0 ? (
                 <select
@@ -450,6 +449,7 @@ export function MinionProfile({
                     type="text"
                     value={modelDraft}
                     onChange={(e) => setModelDraft(e.target.value)}
+                    maxLength={120}
                     placeholder="Automatic"
                     className="min-w-0 flex-1 h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
                   />
@@ -507,11 +507,24 @@ export function MinionProfile({
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  id={'profile-tab-' + id}
+                  aria-controls="profile-panel"
+                  tabIndex={active ? 0 : -1}
+                  onKeyDown={(event) => {
+                    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                    event.preventDefault();
+                    const tabs = Array.from(event.currentTarget.parentElement!.querySelectorAll('button'));
+                    const step = event.key === 'ArrowLeft' ? -1 : 1;
+                    const index = (tabs.indexOf(event.currentTarget) + step + tabs.length) % tabs.length;
+                    const next = tabs[event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : index];
+                    next?.focus();
+                    next?.click();
+                  }}
                   onClick={() => setActiveTab(id)}
                   className={cn(
                     'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors duration-fast',
                     active
-                      ? 'border-accent text-accent'
+                      ? 'border-accent text-accent dark:text-indigo-300'
                       : 'border-transparent text-fg-secondary hover:text-fg-primary',
                   )}
                 >
@@ -526,14 +539,10 @@ export function MinionProfile({
 
       {/* Active tab body */}
       <section
-        aria-label={
-          activeTab === 'instructions'
-            ? 'Instructions'
-            : activeTab === 'memory'
-              ? 'Memory'
-              : 'Activity log'
-        }
-        className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-6 py-5"
+        role="tabpanel"
+        id="profile-panel"
+        aria-labelledby={'profile-tab-' + activeTab}
+        className="flex-1 min-h-[340px] overflow-y-auto mbots-scroll px-6 py-5"
       >
         <div className="max-w-3xl mx-auto h-full flex flex-col gap-3">
           {activeTab === 'instructions' ? (
@@ -570,6 +579,7 @@ export function MinionProfile({
 
               <textarea
                 id={editorId}
+                readOnly={!instructionsReady}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 aria-label="Minion instructions"
@@ -588,7 +598,7 @@ export function MinionProfile({
                     Memory
                   </label>
                   <p className="text-xs text-fg-muted">
-                    Business facts, preferences, and ongoing notes that {minion.name} keeps in mind.
+                    What should {minion.name} remember across conversations?
                   </p>
                 </div>
                 <div className="flex items-center gap-2.5">
@@ -611,10 +621,11 @@ export function MinionProfile({
 
               <textarea
                 id={memoryId}
+                readOnly={!memoryReady}
                 value={memoryDraft}
                 onChange={(event) => setMemoryDraft(event.target.value)}
                 aria-label="Minion memory"
-                placeholder="Write key facts this minion should always remember…"
+                placeholder={'For example\n\nOur financial year starts in April.\nWe review cash flow every Friday.\nKeep weekly updates under five bullet points.'}
                 className="flex-1 min-h-[240px] w-full resize-none rounded-xl border border-border-subtle bg-surface p-4 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted shadow-xs focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
               />
             </>
@@ -638,14 +649,17 @@ export function MinionProfile({
                 </Button>
               </div>
 
-              {runLog.trim() ? (
+              {loadingLog && !runLog ? (
+                <p role="status" className="text-sm text-fg-secondary">Opening activity…</p>
+              ) : runLog.trim() ? (
                 <div className="rounded-xl border border-border-subtle bg-surface p-4 shadow-xs">
-                  <MarkdownContent content={runLog} />
+                  <Suspense fallback={<p role="status">Opening activity…</p>}>
+                    <MarkdownContent content={runLog} />
+                  </Suspense>
                 </div>
               ) : (
                 <div className="rounded-xl border border-border-subtle bg-surface p-8 text-center text-sm text-fg-muted">
-                  No activity recorded yet. Start a conversation with {minion.name} and every
-                  completed turn will appear here.
+                  Start a conversation with {minion.name} to see requests and results here.
                 </div>
               )}
             </>

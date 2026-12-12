@@ -1,3 +1,5 @@
+import { useShallow } from 'zustand/react/shallow';
+import { plainText } from '../lib/ownerText';
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Plus, Search, X } from 'lucide-react';
 import type { Role } from '../lib/api';
@@ -127,15 +129,9 @@ export function Sidebar({
   const selectedMinionId = useMinionsStore((state) => state.selectedMinionId);
   const selectMinion = useMinionsStore((state) => state.selectMinion);
   const roles = useRolesStore((state) => state.roles);
-  const streamingByThreadId = useChatStore((state) => state.streamingByThreadId);
-
-  const activeMinionIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const buf of Object.values(streamingByThreadId)) {
-      set.add(buf.minionId);
-    }
-    return set;
-  }, [streamingByThreadId]);
+  const activeMinionIds = useChatStore(useShallow((state) =>
+    new Set(Object.values(state.streamingByThreadId).map((buffer) => buffer.minionId)),
+  ));
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -173,6 +169,13 @@ export function Sidebar({
 
   const handleSelectMinion = useCallback(
     (id: string) => {
+      const chat = useChatStore.getState();
+      const main = chat.threadsByMinionId[id]?.find((thread) => thread.isMain);
+      if (main && id !== useMinionsStore.getState().selectedMinionId) {
+        useChatStore.setState({
+          activeThreadIdByMinionId: { ...chat.activeThreadIdByMinionId, [id]: main.id },
+        });
+      }
       selectMinion(id);
       onSelectMinion?.(id);
     },
@@ -246,6 +249,13 @@ export function Sidebar({
             ref={searchInputRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                setSearchOpen(false);
+                setQuery('');
+              }
+              if (event.key === 'Enter' && filteredMinions[0]) handleSelectMinion(filteredMinions[0].id);
+            }}
             placeholder="Search minions or roles…"
             aria-label="Search team"
             leadingIcon={<Search className="h-3.5 w-3.5" />}
@@ -324,7 +334,7 @@ export function Sidebar({
                   paletteId={minion.paletteId}
                   roleName={role?.name ?? 'Minion'}
                   roleTone={role?.tone ?? 'neutral'}
-                  subtitle={minion.lastMessagePreview ?? role?.purpose ?? ''}
+                  subtitle={plainText(minion.lastMessagePreview ?? role?.purpose ?? '')}
                   timeLabel={formatRelativeTime(minion.lastMessageAt)}
                   working={activeMinionIds.has(minion.id)}
                   selected={selectedMinionId === minion.id}

@@ -43,7 +43,7 @@ export function EmptyState({ onHire, onOpenProviders }: EmptyStateProps) {
           Hire your first minion
         </h1>
         <p className="mt-2 text-sm text-fg-muted">
-          Assemble an AI team for CEO, CFO, Sales, Ops, and more.
+          Choose a role, give your minion a name, then ask for help with a task like planning your week or reviewing costs.
         </p>
 
         <Button
@@ -63,7 +63,7 @@ export function EmptyState({ onHire, onOpenProviders }: EmptyStateProps) {
             className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-fg-secondary hover:text-accent transition-colors duration-fast"
           >
             <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>No AI provider connected yet — set up now</span>
+            <span>Connect an AI tool to start chatting</span>
           </button>
         ) : null}
       </div>
