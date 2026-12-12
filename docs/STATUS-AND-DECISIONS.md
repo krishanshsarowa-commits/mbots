@@ -1,6 +1,6 @@
 # M Bots — Decisions Log & Remaining Tasks
 
-**Updated:** 2026-12-13 (all DEC-1 to DEC-13 locked in by owner; planning B2)
+**Updated:** 2026-12-13 (B2 merged to `main`; planning B3: Architect)
 **Repo (private):** https://github.com/krishanshsarowa-commits/mbots
 **Latest preview download:** https://github.com/krishanshsarowa-commits/mbots/releases/tag/v0.1.0-b1
 
@@ -21,6 +21,7 @@
 |---|---|---|
 | **B0: Foundation** | Done & merged to `main` | Tauri 2 + React 18 + Tailwind + SQLite app shell, light/dark themes, 12 pixel minions, perf harness, Linux + Windows CI |
 | **B1: Minions & roles** | Done & merged to `main` | Editable 8-role library + custom roles, 3-step Hire flow, plain-English instructions editor with app-managed `AGENTS.md` header, local-time recoverable `.let-go` archive, preview release `v0.1.0-b1` live (`1.84 MB` Windows `.exe`, `2.81 MB` `.deb`, `81.25 MB` `.AppImage`, `SHA256SUMS.txt`) |
+| **B2: Talk to a minion** | Done & merged to `main` | Unified 4-CLI streaming engine (OpenCode, Claude Code, Codex, Antigravity), Chat-first UI + Threads drawer + plain-English Memory & Activity Log tabs, `com.mbots.desktop` ID with WAL-safe migration, GPT 6.3 Astra review & polish (`1.98 MB` Windows installer, `1.39–1.57 s` cold start, `233.5 MB` settled idle RAM PSS) |
 
 ---
 
@@ -50,8 +51,8 @@
 ## 4. Remaining tasks
 
 ### Build buckets (plan → approve → build → GPT 6.3 Astra review & UI/UX polish → checkpoint)
-- [ ] **B2 — Talk to a minion** *(plan ready in [B2-PLAN.md](buckets/B2-PLAN.md))*
-- [ ] **B3 — Architect** *(Signature moment: Hire your AI team)*
+- [x] **B2 — Talk to a minion** *(merged to `main`)*
+- [ ] **B3 — Architect** *(Signature moment: Hire your AI team — plan ready in [B3-PLAN.md](buckets/B3-PLAN.md))*
 - [ ] **B4 — Team at work** *(Signature moment: Team at work)*
 - [ ] **B5 — Real actions** *(Signature moment: Real actions)*
 - [ ] **B6 — Minion browser** *(AI-agent browser spike + separate browser per minion + Show Me recorder)*
