@@ -1,8 +1,9 @@
 {
-  "timestamp": "2026-12-11T19:12:01.766Z",
+  "timestamp": "2026-12-12T04:21:47.931Z",
   "platform": "linux",
   "arch": "x64",
   "mode": "full",
+  "seeded_minions": 50,
   "budgets": {
     "installer_mb": 100,
     "startup_ms": 2000,
@@ -13,52 +14,52 @@
       "name": "M Bots_0.1.0_amd64.AppImage",
       "relativePath": "src-tauri/target/release/bundle/appimage/M Bots_0.1.0_amd64.AppImage",
       "type": "appimage",
-      "bytes": 83622392,
-      "mb": 79.75
+      "bytes": 84105720,
+      "mb": 80.21
     },
     {
       "name": "M Bots_0.1.0_amd64.deb",
       "relativePath": "src-tauri/target/release/bundle/deb/M Bots_0.1.0_amd64.deb",
       "type": "deb",
-      "bytes": 2261300,
-      "mb": 2.16
+      "bytes": 2803280,
+      "mb": 2.67
     }
   ],
   "startup": {
     "runs": [
-      1722,
-      2095,
-      1828,
-      1471,
-      1457
+      1018,
+      1044,
+      1029,
+      1137,
+      1063
     ],
-    "median_ms": 1722
+    "median_ms": 1044
   },
   "idle_ram": {
-    "total_mb": 399.98,
-    "total_pss_mb": 214.41,
-    "total_private_dirty_mb": 105.38,
+    "total_mb": 417.93,
+    "total_pss_mb": 238.9,
+    "total_private_dirty_mb": 105.78,
     "processes": [
       {
-        "pid": 55357,
+        "pid": 115947,
         "name": "mbots",
-        "rss_mb": 138.76,
-        "pss_mb": 57.99,
-        "private_dirty_mb": 24.32
+        "rss_mb": 143.66,
+        "pss_mb": 65.75,
+        "private_dirty_mb": 24.57
       },
       {
-        "pid": 55375,
+        "pid": 115957,
         "name": "WebKitNetworkPr",
-        "rss_mb": 47.98,
-        "pss_mb": 16.33,
+        "rss_mb": 50.75,
+        "pss_mb": 19.19,
         "private_dirty_mb": 7.41
       },
       {
-        "pid": 55397,
+        "pid": 115979,
         "name": "WebKitWebProces",
-        "rss_mb": 213.24,
-        "pss_mb": 140.09,
-        "private_dirty_mb": 73.65
+        "rss_mb": 223.51,
+        "pss_mb": 153.96,
+        "private_dirty_mb": 73.8
       }
     ]
   },

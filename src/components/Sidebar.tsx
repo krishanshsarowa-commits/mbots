@@ -1,42 +1,155 @@
-import { useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Plus, Search, X } from 'lucide-react';
-import {
-  PLACEHOLDER_PINNED,
-  generatePlaceholderChats,
-  type PlaceholderChatRow,
-} from '../dev/placeholder';
-import { useToastStore } from '../stores/toastStore';
+import type { Role } from '../lib/api';
+import type { MinionCharacterId, MinionPaletteId } from '../minions';
+import { useMinionsStore } from '../stores/minionsStore';
+import { useRolesStore } from '../stores/rolesStore';
 import {
   Avatar,
-  AvatarGroup,
   IconButton,
   Input,
   ListItem,
   RoleBadge,
+  type RoleTone,
   cn,
 } from '../ui';
 import { ProfileMenu } from './ProfileMenu';
 
-export function Sidebar() {
-  const showToast = useToastStore((state) => state.showToast);
+export interface SidebarProps {
+  onOpenHire: () => void;
+  onOpenRoles: () => void;
+}
+
+interface MinionRowProps {
+  id: string;
+  name: string;
+  characterId: MinionCharacterId;
+  paletteId: MinionPaletteId;
+  roleName: string;
+  roleTone: RoleTone;
+  rolePurpose: string;
+  selected: boolean;
+  onSelect: (id: string) => void;
+}
+
+const MinionRow = memo(function MinionRow({
+  id,
+  name,
+  characterId,
+  paletteId,
+  roleName,
+  roleTone,
+  rolePurpose,
+  selected,
+  onSelect,
+}: MinionRowProps) {
+  return (
+    <ListItem
+      data-minion-item="true"
+      selected={selected}
+      onClick={() => onSelect(id)}
+      leading={
+        <Avatar
+          characterId={characterId}
+          paletteId={paletteId}
+          size="md"
+          name={name}
+        />
+      }
+      title={name}
+      badge={<RoleBadge label={roleName} tone={roleTone} />}
+      subtitle={rolePurpose}
+    />
+  );
+});
+
+interface PinnedTileProps {
+  id: string;
+  name: string;
+  characterId: MinionCharacterId;
+  paletteId: MinionPaletteId;
+  selected: boolean;
+  onSelect: (id: string) => void;
+}
+
+const PinnedTile = memo(function PinnedTile({
+  id,
+  name,
+  characterId,
+  paletteId,
+  selected,
+  onSelect,
+}: PinnedTileProps) {
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      onClick={() => onSelect(id)}
+      className={cn(
+        'flex flex-col items-center gap-1.5 py-2 px-1 rounded-lg',
+        'transition-colors duration-fast ease-out',
+        selected ? 'bg-active' : 'hover:bg-hover',
+      )}
+    >
+      <Avatar
+        characterId={characterId}
+        paletteId={paletteId}
+        size="lg"
+        name={name}
+      />
+      <span className="max-w-full truncate text-xs font-medium text-fg-primary">
+        {name}
+      </span>
+    </button>
+  );
+});
+
+export function Sidebar({ onOpenHire, onOpenRoles }: SidebarProps) {
+  const minions = useMinionsStore((state) => state.minions);
+  const selectedMinionId = useMinionsStore((state) => state.selectedMinionId);
+  const selectMinion = useMinionsStore((state) => state.selectMinion);
+  const roles = useRolesStore((state) => state.roles);
+
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const allChats = useMemo(() => generatePlaceholderChats(50), []);
+  const roleMap = useMemo(() => {
+    const map = new Map<string, Role>();
+    for (const role of roles) {
+      map.set(role.id, role);
+    }
+    return map;
+  }, [roles]);
 
-  const filteredChats = useMemo(() => {
+  const pinnedMinions = useMemo(
+    () =>
+      minions
+        .filter((m) => m.pinnedAt !== null)
+        .sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0))
+        .slice(0, 3),
+    [minions],
+  );
+
+  const filteredMinions = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
-    if (!trimmed) return allChats;
-    return allChats.filter(
-      (chat) =>
-        chat.name.toLowerCase().includes(trimmed) ||
-        chat.role.toLowerCase().includes(trimmed) ||
-        chat.preview.toLowerCase().includes(trimmed),
-    );
-  }, [allChats, query]);
+    if (!trimmed) return minions;
+    return minions.filter((minion) => {
+      const roleName = roleMap.get(minion.roleId)?.name ?? '';
+      return (
+        minion.name.toLowerCase().includes(trimmed) ||
+        roleName.toLowerCase().includes(trimmed)
+      );
+    });
+  }, [minions, query, roleMap]);
+
+  const handleSelectMinion = useCallback(
+    (id: string) => {
+      selectMinion(id);
+    },
+    [selectMinion],
+  );
 
   const toggleSearch = () => {
     setSearchOpen((prev) => {
@@ -53,7 +166,7 @@ export function Sidebar() {
   const handleListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
     const buttons = listRef.current?.querySelectorAll<HTMLButtonElement>(
-      'button[data-chat-item="true"]',
+      'button[data-minion-item="true"]',
     );
     if (!buttons || buttons.length === 0) return;
     const currentIndex = Array.from(buttons).findIndex(
@@ -66,19 +179,15 @@ export function Sidebar() {
     buttons[nextIndex]?.focus();
   };
 
-  const handleSelectChat = (chat: PlaceholderChatRow) => {
-    setSelectedId(chat.id);
-  };
-
   return (
     <aside
-      aria-label="Minions and chats"
+      aria-label="Team sidebar"
       className="w-sidebar shrink-0 h-full flex flex-col border-r border-border-subtle bg-sidebar select-none"
     >
       {/* Top bar */}
       <header className="h-14 shrink-0 px-3 flex items-center justify-between gap-2 border-b border-border-subtle">
         <div className="flex items-center gap-2.5">
-          <ProfileMenu />
+          <ProfileMenu onOpenRoles={onOpenRoles} />
           <span className="text-sm font-semibold tracking-tight text-fg-primary">
             M Bots
           </span>
@@ -86,17 +195,14 @@ export function Sidebar() {
 
         <div className="flex items-center gap-1">
           <IconButton
-            aria-label={searchOpen ? 'Close search' : 'Search chats'}
+            aria-label={searchOpen ? 'Close search' : 'Search team'}
             aria-pressed={searchOpen}
             active={searchOpen}
             onClick={toggleSearch}
           >
             <Search className="h-4 w-4" />
           </IconButton>
-          <IconButton
-            aria-label="New minion or chat"
-            onClick={() => showToast('Coming in the next bucket')}
-          >
+          <IconButton aria-label="Hire a minion" onClick={onOpenHire}>
             <Plus className="h-4 w-4" />
           </IconButton>
         </div>
@@ -110,7 +216,7 @@ export function Sidebar() {
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Search minions or roles…"
-            aria-label="Search chats"
+            aria-label="Search team"
             leadingIcon={<Search className="h-3.5 w-3.5" />}
             trailingSlot={
               query ? (
@@ -127,56 +233,38 @@ export function Sidebar() {
         </div>
       ) : null}
 
-      {/* Pinned minions */}
-      <section aria-label="Pinned minions" className="px-3 pt-3 pb-2.5 shrink-0">
-        <h2 className="px-1 mb-2 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
-          Pinned
-        </h2>
-        <div className="grid grid-cols-3 gap-2">
-          {PLACEHOLDER_PINNED.map((minion) => {
-            const active = selectedId === minion.id;
-            return (
-              <button
-                key={minion.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setSelectedId(minion.id)}
-                className={cn(
-                  'flex flex-col items-center gap-1.5 py-2 px-1 rounded-lg',
-                  'transition-colors duration-fast ease-out',
-                  active ? 'bg-active' : 'hover:bg-hover',
-                )}
-              >
-                <Avatar
+      {/* Pinned minions (hidden when empty) */}
+      {pinnedMinions.length > 0 ? (
+        <>
+          <section aria-label="Pinned minions" className="px-3 pt-3 pb-2.5 shrink-0">
+            <h2 className="px-1 mb-2 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
+              Pinned
+            </h2>
+            <div className="grid grid-cols-3 gap-2">
+              {pinnedMinions.map((minion) => (
+                <PinnedTile
+                  key={minion.id}
+                  id={minion.id}
+                  name={minion.name}
                   characterId={minion.characterId}
                   paletteId={minion.paletteId}
-                  size="lg"
-                  status={minion.status}
-                  name={minion.name}
+                  selected={selectedMinionId === minion.id}
+                  onSelect={handleSelectMinion}
                 />
-                <span className="max-w-full truncate text-xs font-medium text-fg-primary">
-                  {minion.name}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </section>
+              ))}
+            </div>
+          </section>
+          <div className="mx-3 border-t border-border-subtle shrink-0" />
+        </>
+      ) : null}
 
-      <div className="mx-3 border-t border-border-subtle shrink-0" />
-
-      {/* Chats list */}
-      <section
-        aria-label="Chats"
-        className="flex-1 min-h-0 flex flex-col pt-2.5"
-      >
+      {/* Team list */}
+      <section aria-label="Team" className="flex-1 min-h-0 flex flex-col pt-2.5">
         <div className="px-4 mb-1.5 flex items-center justify-between shrink-0">
           <h2 className="text-2xs font-semibold uppercase tracking-wider text-fg-muted">
-            Chats
+            Team
           </h2>
-          <span className="text-2xs text-fg-muted">
-            {filteredChats.length}
-          </span>
+          <span className="text-2xs text-fg-muted">{filteredMinions.length}</span>
         </div>
 
         <div
@@ -184,36 +272,32 @@ export function Sidebar() {
           onKeyDown={handleListKeyDown}
           className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-2 pb-3 space-y-0.5"
         >
-          {filteredChats.length === 0 ? (
+          {minions.length === 0 ? (
             <p className="px-3 py-6 text-center text-xs text-fg-muted">
-              No chats match “{query}”.
+              No minions hired yet. Click + to build your team.
+            </p>
+          ) : filteredMinions.length === 0 ? (
+            <p className="px-3 py-6 text-center text-xs text-fg-muted">
+              No minions match “{query}”.
             </p>
           ) : (
-            filteredChats.map((chat) => (
-              <ListItem
-                key={chat.id}
-                data-chat-item="true"
-                selected={selectedId === chat.id}
-                onClick={() => handleSelectChat(chat)}
-                leading={
-                  chat.kind === 'group' ? (
-                    <AvatarGroup members={chat.members} />
-                  ) : (
-                    <Avatar
-                      characterId={chat.characterId}
-                      paletteId={chat.paletteId}
-                      size="md"
-                      status={chat.status}
-                      name={chat.name}
-                    />
-                  )
-                }
-                title={chat.name}
-                badge={<RoleBadge label={chat.role} tone={chat.roleTone} />}
-                subtitle={chat.preview}
-                trailing={chat.time}
-              />
-            ))
+            filteredMinions.map((minion) => {
+              const role = roleMap.get(minion.roleId);
+              return (
+                <MinionRow
+                  key={minion.id}
+                  id={minion.id}
+                  name={minion.name}
+                  characterId={minion.characterId}
+                  paletteId={minion.paletteId}
+                  roleName={role?.name ?? 'Minion'}
+                  roleTone={role?.tone ?? 'neutral'}
+                  rolePurpose={role?.purpose ?? ''}
+                  selected={selectedMinionId === minion.id}
+                  onSelect={handleSelectMinion}
+                />
+              );
+            })
           )}
         </div>
       </section>

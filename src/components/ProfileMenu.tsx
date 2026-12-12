@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Monitor, Moon, Sun, User } from 'lucide-react';
+import { Briefcase, Check, Monitor, Moon, Sun, User } from 'lucide-react';
 import { useThemeStore, type ThemePreference } from '../stores/themeStore';
 import { IconButton, cn } from '../ui';
 
@@ -13,7 +13,11 @@ const THEME_OPTIONS: ReadonlyArray<{
   { value: 'system', label: 'System', Icon: Monitor },
 ];
 
-export function ProfileMenu() {
+export interface ProfileMenuProps {
+  onOpenRoles: () => void;
+}
+
+export function ProfileMenu({ onOpenRoles }: ProfileMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const preference = useThemeStore((state) => state.preference);
@@ -61,13 +65,31 @@ export function ProfileMenu() {
       {open ? (
         <div
           role="menu"
-          aria-label="Appearance settings"
+          aria-label="Profile and settings"
           className={cn(
             'absolute left-0 top-10 z-40 w-48 rounded-lg border border-border-subtle',
             'bg-surface p-1.5 shadow-md transition-all duration-fast ease-out',
           )}
         >
           <div className="px-2 py-1.5 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
+            Team
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onOpenRoles();
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+          >
+            <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Roles</span>
+          </button>
+
+          <div className="my-1.5 border-t border-border-subtle" />
+
+          <div className="px-2 py-1 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
             Theme
           </div>
           {THEME_OPTIONS.map(({ value, label, Icon }) => {

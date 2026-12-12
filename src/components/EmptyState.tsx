@@ -1,7 +1,6 @@
 import type { CSSProperties } from 'react';
 import { Sparkles } from 'lucide-react';
 import { MINION_PALETTES, MinionSprite } from '../minions';
-import { useToastStore } from '../stores/toastStore';
 import { Button } from '../ui';
 
 const HERO_TILE_STYLE = {
@@ -9,9 +8,11 @@ const HERO_TILE_STYLE = {
   '--tile-dark': MINION_PALETTES.indigo.surfaceDark,
 } as CSSProperties;
 
-export function EmptyState() {
-  const showToast = useToastStore((state) => state.showToast);
+export interface EmptyStateProps {
+  onHire: () => void;
+}
 
+export function EmptyState({ onHire }: EmptyStateProps) {
   return (
     <main
       aria-label="Workspace"
@@ -42,7 +43,7 @@ export function EmptyState() {
           variant="primary"
           size="lg"
           className="mt-6"
-          onClick={() => showToast('Coming in the next bucket')}
+          onClick={onHire}
         >
           <Sparkles className="h-4 w-4" aria-hidden="true" />
           <span>Hire a minion</span>

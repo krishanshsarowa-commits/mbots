@@ -15,6 +15,7 @@ const PERF_RESULTS_DIR = path.join(ROOT_DIR, 'perf-results');
 const STARTUP_RUNS = 5;
 const STARTUP_TIMEOUT_MS = 25_000;
 const IDLE_WAIT_MS = 5_000;
+const SEED_MINIONS_COUNT = 50;
 
 const INSTALLER_EXTENSIONS = new Set(['.deb', '.appimage', '.exe', '.msi']);
 
@@ -70,11 +71,12 @@ function resolveReleaseBinary() {
   return binaryPath;
 }
 
-function runStartupOnce(binaryPath, outFile) {
+function runStartupOnce(binaryPath, outFile, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(binaryPath, [], {
       env: {
         ...process.env,
+        ...extraEnv,
         MBOTS_PERF_OUT: outFile,
         MBOTS_PERF_EXIT: '1',
       },
@@ -126,17 +128,41 @@ function runStartupOnce(binaryPath, outFile) {
   });
 }
 
-async function measureStartup(binaryPath) {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mbots-perf-'));
+async function prepareSeededPerfEnv(binaryPath, tempRoot) {
+  const dataDir = path.join(tempRoot, 'data');
+  const minionsRoot = path.join(tempRoot, 'minions');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(minionsRoot, { recursive: true });
+
+  const seedOutFile = path.join(tempRoot, 'seed-run.json');
+  await runStartupOnce(binaryPath, seedOutFile, {
+    MBOTS_DATA_DIR: dataDir,
+    MBOTS_MINIONS_ROOT: minionsRoot,
+    MBOTS_DEV_SEED_MINIONS: String(SEED_MINIONS_COUNT),
+  });
+
+  const seededFolders = fs
+    .readdirSync(minionsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'));
+
+  if (seededFolders.length !== SEED_MINIONS_COUNT) {
+    throw new Error(
+      `Expected ${SEED_MINIONS_COUNT} seeded minion folders in ${minionsRoot}, found ${seededFolders.length}`,
+    );
+  }
+
+  return {
+    MBOTS_DATA_DIR: dataDir,
+    MBOTS_MINIONS_ROOT: minionsRoot,
+  };
+}
+
+async function measureStartup(binaryPath, tempRoot, isolatedEnv) {
   const runs = [];
-  try {
-    for (let i = 0; i < STARTUP_RUNS; i += 1) {
-      const outFile = path.join(tempDir, `run-${i + 1}.json`);
-      const ms = await runStartupOnce(binaryPath, outFile);
-      runs.push(ms);
-    }
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+  for (let i = 0; i < STARTUP_RUNS; i += 1) {
+    const outFile = path.join(tempRoot, `run-${i + 1}.json`);
+    const ms = await runStartupOnce(binaryPath, outFile, isolatedEnv);
+    runs.push(ms);
   }
 
   const sorted = [...runs].sort((a, b) => a - b);
@@ -322,9 +348,12 @@ async function terminateProcessTree(rootPid, collectedPids) {
   }
 }
 
-async function measureIdleRam(binaryPath) {
+async function measureIdleRam(binaryPath, isolatedEnv) {
   const child = spawn(binaryPath, [], {
-    env: { ...process.env },
+    env: {
+      ...process.env,
+      ...isolatedEnv,
+    },
     stdio: 'ignore',
   });
 
@@ -406,34 +435,42 @@ async function main() {
 
   let startup = null;
   let idleRam = null;
+  let seededMinions = 0;
 
   if (!sizeOnly) {
     const binaryPath = resolveReleaseBinary();
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mbots-perf-'));
+    try {
+      const isolatedEnv = await prepareSeededPerfEnv(binaryPath, tempRoot);
+      seededMinions = SEED_MINIONS_COUNT;
 
-    startup = await measureStartup(binaryPath);
-    const startupOk = startup.median_ms <= budgets.startup_ms;
-    if (!startupOk) failed = true;
-    tableRows.push([
-      `Cold start (median of ${STARTUP_RUNS})`,
-      `${startup.median_ms} ms`,
-      `<= ${budgets.startup_ms} ms`,
-      startupOk ? 'PASS' : 'FAIL',
-    ]);
+      startup = await measureStartup(binaryPath, tempRoot, isolatedEnv);
+      const startupOk = startup.median_ms <= budgets.startup_ms;
+      if (!startupOk) failed = true;
+      tableRows.push([
+        `Cold start (median of ${STARTUP_RUNS}, ${seededMinions} minions)`,
+        `${startup.median_ms} ms`,
+        `<= ${budgets.startup_ms} ms`,
+        startupOk ? 'PASS' : 'FAIL',
+      ]);
 
-    idleRam = await measureIdleRam(binaryPath);
-    // Budget metric (decision approved at B0 checkpoint): PSS on Linux, because summed RSS
-    // double-counts shared WebKit libraries across processes. Windows has no PSS and
-    // uses the summed working set.
-    const hasPss = typeof idleRam.total_pss_mb === 'number' && idleRam.total_pss_mb > 0;
-    const ramMetricMb = hasPss ? idleRam.total_pss_mb : idleRam.total_mb;
-    const ramOk = ramMetricMb > 0 && ramMetricMb <= budgets.idle_ram_mb;
-    if (!ramOk) failed = true;
-    tableRows.push([
-      `Idle RAM ${hasPss ? 'PSS' : 'working set'} (${idleRam.processes.length} proc)`,
-      `${ramMetricMb.toFixed(2)} MB`,
-      `<= ${budgets.idle_ram_mb} MB`,
-      ramOk ? 'PASS' : 'FAIL',
-    ]);
+      idleRam = await measureIdleRam(binaryPath, isolatedEnv);
+      // Budget metric (decision approved at B0 checkpoint): PSS on Linux, because summed RSS
+      // double-counts shared WebKit libraries across processes. Windows has no PSS and
+      // uses the summed working set.
+      const hasPss = typeof idleRam.total_pss_mb === 'number' && idleRam.total_pss_mb > 0;
+      const ramMetricMb = hasPss ? idleRam.total_pss_mb : idleRam.total_mb;
+      const ramOk = ramMetricMb > 0 && ramMetricMb <= budgets.idle_ram_mb;
+      if (!ramOk) failed = true;
+      tableRows.push([
+        `Idle RAM ${hasPss ? 'PSS' : 'working set'} (${idleRam.processes.length} proc, ${seededMinions} minions)`,
+        `${ramMetricMb.toFixed(2)} MB`,
+        `<= ${budgets.idle_ram_mb} MB`,
+        ramOk ? 'PASS' : 'FAIL',
+      ]);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
   }
 
   const report = {
@@ -441,6 +478,7 @@ async function main() {
     platform: process.platform,
     arch: process.arch,
     mode: sizeOnly ? 'size-only' : 'full',
+    seeded_minions: seededMinions,
     budgets,
     artifacts,
     startup,
