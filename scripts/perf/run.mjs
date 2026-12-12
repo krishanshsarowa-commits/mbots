@@ -131,13 +131,23 @@ function runStartupOnce(binaryPath, outFile, extraEnv = {}) {
 async function prepareSeededPerfEnv(binaryPath, tempRoot) {
   const dataDir = path.join(tempRoot, 'data');
   const minionsRoot = path.join(tempRoot, 'minions');
+  const xdgData = path.join(tempRoot, 'xdg-data');
+  const xdgCache = path.join(tempRoot, 'xdg-cache');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(minionsRoot, { recursive: true });
+  fs.mkdirSync(xdgData, { recursive: true });
+  fs.mkdirSync(xdgCache, { recursive: true });
+
+  const baseEnv = {
+    MBOTS_DATA_DIR: dataDir,
+    MBOTS_MINIONS_ROOT: minionsRoot,
+    XDG_DATA_HOME: xdgData,
+    XDG_CACHE_HOME: xdgCache,
+  };
 
   const seedOutFile = path.join(tempRoot, 'seed-run.json');
   await runStartupOnce(binaryPath, seedOutFile, {
-    MBOTS_DATA_DIR: dataDir,
-    MBOTS_MINIONS_ROOT: minionsRoot,
+    ...baseEnv,
     MBOTS_DEV_SEED_MINIONS: String(SEED_MINIONS_COUNT),
   });
 
@@ -151,10 +161,7 @@ async function prepareSeededPerfEnv(binaryPath, tempRoot) {
     );
   }
 
-  return {
-    MBOTS_DATA_DIR: dataDir,
-    MBOTS_MINIONS_ROOT: minionsRoot,
-  };
+  return baseEnv;
 }
 
 async function measureStartup(binaryPath, tempRoot, isolatedEnv) {

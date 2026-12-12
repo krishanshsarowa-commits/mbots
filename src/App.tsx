@@ -1,10 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { EmptyState } from './components/EmptyState';
-import { HireMinionModal } from './components/HireMinionModal';
-import { MinionProfile } from './components/MinionProfile';
-import { ProvidersModal } from './components/ProvidersModal';
-import { RolesModal } from './components/RolesModal';
 import { Sidebar } from './components/Sidebar';
 import { formatApiError } from './lib/api';
 import { reportReady, showMainWindow } from './lib/tauri';
@@ -18,6 +14,19 @@ import { useRolesStore } from './stores/rolesStore';
 import { useThemeStore } from './stores/themeStore';
 import { useToastStore } from './stores/toastStore';
 import { ToastViewport } from './ui';
+
+const HireMinionModal = lazy(() =>
+  import('./components/HireMinionModal').then((m) => ({ default: m.HireMinionModal })),
+);
+const MinionProfile = lazy(() =>
+  import('./components/MinionProfile').then((m) => ({ default: m.MinionProfile })),
+);
+const ProvidersModal = lazy(() =>
+  import('./components/ProvidersModal').then((m) => ({ default: m.ProvidersModal })),
+);
+const RolesModal = lazy(() =>
+  import('./components/RolesModal').then((m) => ({ default: m.RolesModal })),
+);
 
 let startupReported = false;
 
@@ -44,11 +53,6 @@ export function App() {
     });
     void ensureChatEventSubscription();
 
-    // Non-blocking provider detection after initial frame so cold start stays fast.
-    const providerTimer = setTimeout(() => {
-      void hydrateProviders();
-    }, 50);
-
     let cleanupMedia: (() => void) | undefined;
     if (typeof window.matchMedia === 'function') {
       const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -58,21 +62,26 @@ export function App() {
     }
 
     return () => {
-      clearTimeout(providerTimer);
       cleanupMedia?.();
       teardownChatEventSubscription();
     };
-  }, [
-    hydrateProviders,
-    hydrateTheme,
-    loadMinions,
-    loadRoles,
-    showToast,
-    syncSystemTheme,
-  ]);
+  }, [hydrateTheme, loadMinions, loadRoles, showToast, syncSystemTheme]);
 
   useEffect(() => {
-    if (startupReported) return;
+    let cancelled = false;
+    const kickOffProviders = () => {
+      if (!cancelled) {
+        void hydrateProviders();
+      }
+    };
+
+    if (startupReported) {
+      // Subsequent mounts (e.g., Vitest / HMR) still hydrate providers promptly.
+      kickOffProviders();
+      return () => {
+        cancelled = true;
+      };
+    }
     startupReported = true;
 
     void (async () => {
@@ -85,13 +94,22 @@ export function App() {
 
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          void reportReady().catch((err) => {
-            console.error('Failed to report ready:', err);
-          });
+          void reportReady()
+            .catch((err) => {
+              console.error('Failed to report ready:', err);
+            })
+            .finally(() => {
+              // Run CLI availability probes strictly after first interactive paint so cold start stays fast.
+              kickOffProviders();
+            });
         });
       });
     })();
-  }, []);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrateProviders]);
 
   const selectedMinion = useMemo(
     () => minions.find((m) => m.id === selectedMinionId) ?? null,
@@ -117,12 +135,14 @@ export function App() {
 
       {selectedMinion ? (
         rightView === 'profile' ? (
-          <MinionProfile
-            minion={selectedMinion}
-            role={selectedRole}
-            onBackToChat={() => setRightView('chat')}
-            onOpenProviders={() => setProvidersModalOpen(true)}
-          />
+          <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+            <MinionProfile
+              minion={selectedMinion}
+              role={selectedRole}
+              onBackToChat={() => setRightView('chat')}
+              onOpenProviders={() => setProvidersModalOpen(true)}
+            />
+          </Suspense>
         ) : (
           <ChatWorkspace
             minion={selectedMinion}
@@ -138,20 +158,32 @@ export function App() {
         />
       )}
 
-      <HireMinionModal
-        open={hireModalOpen}
-        onClose={() => setHireModalOpen(false)}
-      />
+      {hireModalOpen ? (
+        <Suspense fallback={null}>
+          <HireMinionModal
+            open={hireModalOpen}
+            onClose={() => setHireModalOpen(false)}
+          />
+        </Suspense>
+      ) : null}
 
-      <RolesModal
-        open={rolesModalOpen}
-        onClose={() => setRolesModalOpen(false)}
-      />
+      {rolesModalOpen ? (
+        <Suspense fallback={null}>
+          <RolesModal
+            open={rolesModalOpen}
+            onClose={() => setRolesModalOpen(false)}
+          />
+        </Suspense>
+      ) : null}
 
-      <ProvidersModal
-        open={providersModalOpen}
-        onClose={() => setProvidersModalOpen(false)}
-      />
+      {providersModalOpen ? (
+        <Suspense fallback={null}>
+          <ProvidersModal
+            open={providersModalOpen}
+            onClose={() => setProvidersModalOpen(false)}
+          />
+        </Suspense>
+      ) : null}
 
       <ToastViewport />
     </div>

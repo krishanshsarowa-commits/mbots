@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -48,8 +50,11 @@ import {
 } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, IconButton, RoleBadge, cn } from '../ui';
-import { MarkdownContent } from './MarkdownContent';
 import { ThreadsDrawer } from './ThreadsDrawer';
+
+const MarkdownContent = lazy(() =>
+  import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
+);
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 
@@ -200,7 +205,15 @@ const MessageRow = memo(function MessageRow({
 
         {message.content ? (
           <div className="rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-3 shadow-xs">
-            <MarkdownContent content={message.content} />
+            <Suspense
+              fallback={
+                <p className="text-sm leading-relaxed text-fg-primary whitespace-pre-wrap">
+                  {message.content}
+                </p>
+              }
+            >
+              <MarkdownContent content={message.content} />
+            </Suspense>
             {isStreaming ? (
               <span
                 className="mt-1 inline-block h-2 w-2 rounded-full bg-accent animate-pulse"
