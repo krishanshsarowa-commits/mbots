@@ -35,3 +35,7 @@ M Bots now crosses from a static roster into a real working AI employee workspac
 ## Decision needed from you
 
 - **Approve merging `b2-chat` into `main`**, then I'll present the plan for **B3: Architect** (signature moment #1: *Hire your AI team*).
+
+## Resolution (owner approved 2026-12-13)
+
+- `b2-chat` merged into `main`. Proceeding to plan **B3: Architect** (signature moment #1: *Hire your AI team*).
