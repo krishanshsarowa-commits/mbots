@@ -1,25 +1,22 @@
 use crate::db::ToolEvent;
+use command_group::{CommandGroup, GroupChild};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_STDERR_BYTES: usize = 32 * 1024;
-const MAX_THINKING_CHARS: usize = 64 * 1024;
+const MAX_THINKING_BYTES: usize = 64 * 1024;
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REPLY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,6 +145,7 @@ pub struct CliTurnRequest {
 pub enum ParsedCliEvent {
     SessionId(String),
     TextDelta(String),
+    TextSnapshot(String),
     ThinkingDelta(String),
     ToolUpdate(ToolEvent),
     Error(String),
@@ -158,8 +156,9 @@ pub struct StreamParserState {
     pub session_id: Option<String>,
     pub saw_stream_text_delta: bool,
     pub saw_stream_thinking_delta: bool,
-    pub emitted_item_text_len: HashMap<String, usize>,
-    pub emitted_item_thinking_len: HashMap<String, usize>,
+    text_ranges: HashMap<String, std::ops::Range<usize>>,
+    thinking_items: HashMap<String, String>,
+    thinking_bytes: usize,
     pub tool_names_by_id: HashMap<String, String>,
     pub accumulated_text: String,
 }
@@ -174,58 +173,121 @@ pub struct CliTurnOutcome {
     pub error_text: Option<String>,
 }
 
+#[derive(Default)]
 struct ActiveRun {
-    cancel: Arc<AtomicBool>,
-    pid: u32,
+    cancelled: AtomicBool,
+    child: Mutex<Option<GroupChild>>,
+}
+
+impl ActiveRun {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    fn start(
+        &self,
+        cmd: &mut Command,
+    ) -> Result<(Option<ChildStdin>, ChildStdout, ChildStderr), String> {
+        // Hold the lock across spawn and registration so Stop and Exit cannot miss a child.
+        let mut slot = self.child.lock().unwrap();
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("Stopped before starting.".into());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut group = cmd.group();
+        #[cfg(windows)]
+        group.creation_flags(0x0800_0000).kill_on_drop(true); // CREATE_NO_WINDOW
+        let mut child = group
+            .spawn()
+            .map_err(|e| format!("Cannot start AI provider: {e}"))?;
+        let pipes = (
+            child.inner().stdin.take(),
+            child.inner().stdout.take().unwrap(),
+            child.inner().stderr.take().unwrap(),
+        );
+        *slot = Some(child);
+        Ok(pipes)
+    }
+
+    fn wait(&self, timeout: Option<Duration>) -> Result<ExitStatus, String> {
+        let start = Instant::now();
+        loop {
+            {
+                let mut slot = self.child.lock().unwrap();
+                let child = slot.as_mut().expect("wait after start");
+                let result = match child.inner().try_wait() {
+                    Ok(Some(status)) => Some(Ok(status)),
+                    Ok(None) if timeout.is_some_and(|limit| start.elapsed() >= limit) => {
+                        Some(Err("Provider check timed out.".into()))
+                    }
+                    Ok(None) => None,
+                    Err(e) => Some(Err(format!("Cannot read provider status: {e}"))),
+                };
+                if let Some(result) = result {
+                    // A descendant can retain the pipes even after the CLI exits.
+                    let _ = child.kill();
+                    let _ = child.inner().wait();
+                    *slot = None;
+                    return result;
+                }
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+pub struct Reservation {
+    runtime: Arc<ChatRuntime>,
+    id: String,
+    run: Arc<ActiveRun>,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.runtime.active.lock().unwrap().remove(&self.id);
+    }
 }
 
 #[derive(Default)]
 pub struct ChatRuntime {
-    active: Mutex<HashMap<String, ActiveRun>>,
+    active: Mutex<HashMap<String, Arc<ActiveRun>>>,
+    exiting: AtomicBool,
 }
 
 impl ChatRuntime {
     pub fn new() -> Self {
-        Self {
-            active: Mutex::new(HashMap::new()),
+        Self::default()
+    }
+
+    #[cfg(test)]
+    fn is_thread_active(&self, id: &str) -> bool {
+        self.active.lock().unwrap().contains_key(id)
+    }
+
+    pub fn reserve(self: &Arc<Self>, id: &str) -> Result<Reservation, String> {
+        let mut active = self.active.lock().unwrap();
+        if self.exiting.load(Ordering::Acquire) {
+            return Err("M Bots is closing.".into());
         }
-    }
-
-    pub fn is_thread_active(&self, thread_id: &str) -> bool {
-        self.active
-            .lock()
-            .map(|m| m.contains_key(thread_id))
-            .unwrap_or(false)
-    }
-
-    fn register(&self, thread_id: &str, pid: u32, cancel: Arc<AtomicBool>) -> Result<(), String> {
-        let mut map = self
-            .active
-            .lock()
-            .map_err(|_| "Chat runtime lock poisoned.".to_string())?;
-        if map.contains_key(thread_id) {
-            return Err("This minion is already replying in this thread.".to_string());
+        if active.contains_key(id) {
+            return Err("This minion is already replying in this thread.".into());
         }
-        map.insert(thread_id.to_string(), ActiveRun { cancel, pid });
-        Ok(())
+        let run = Arc::new(ActiveRun::default());
+        active.insert(id.to_owned(), run.clone());
+        Ok(Reservation {
+            runtime: self.clone(),
+            id: id.to_owned(),
+            run,
+        })
     }
 
-    fn unregister(&self, thread_id: &str) {
-        if let Ok(mut map) = self.active.lock() {
-            map.remove(thread_id);
-        }
-    }
-
-    pub fn cancel_thread(&self, thread_id: &str) -> bool {
-        let run = {
-            let Ok(map) = self.active.lock() else {
-                return false;
-            };
-            map.get(thread_id).map(|r| (r.cancel.clone(), r.pid))
-        };
-        if let Some((flag, pid)) = run {
-            flag.store(true, Ordering::SeqCst);
-            kill_process_tree(pid);
+    pub fn cancel_thread(&self, id: &str) -> bool {
+        let run = self.active.lock().unwrap().get(id).cloned();
+        if let Some(run) = run {
+            run.cancel();
             true
         } else {
             false
@@ -233,15 +295,9 @@ impl ChatRuntime {
     }
 
     pub fn cancel_all(&self) {
-        let runs: Vec<(Arc<AtomicBool>, u32)> = {
-            let Ok(mut map) = self.active.lock() else {
-                return;
-            };
-            map.drain().map(|(_, r)| (r.cancel, r.pid)).collect()
-        };
-        for (flag, pid) in runs {
-            flag.store(true, Ordering::SeqCst);
-            kill_process_tree(pid);
+        self.exiting.store(true, Ordering::Release);
+        for run in self.active.lock().unwrap().values() {
+            run.cancel();
         }
     }
 }
@@ -251,7 +307,7 @@ pub fn find_cli_binary(provider: CliProviderId) -> Option<PathBuf> {
         let trimmed = override_path.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
+            if p.is_absolute() && is_executable_file(&p) {
                 return Some(p);
             }
         }
@@ -264,7 +320,7 @@ pub fn find_cli_binary(provider: CliProviderId) -> Option<PathBuf> {
     }
     search_dirs.extend(extra_search_dirs());
 
-    for dir in search_dirs {
+    for dir in search_dirs.into_iter().filter(|d| d.is_absolute()) {
         for candidate_name in candidate_binary_names(bin) {
             let candidate = dir.join(&candidate_name);
             if is_executable_file(&candidate) {
@@ -344,10 +400,13 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-pub fn detect_providers() -> Vec<CliProviderStatus> {
+pub fn detect_providers(runtime: &Arc<ChatRuntime>) -> Vec<CliProviderStatus> {
     let handles: Vec<_> = CliProviderId::ALL
         .into_iter()
-        .map(|provider| thread::spawn(move || detect_single_provider(provider)))
+        .map(|provider| {
+            let runtime = runtime.clone();
+            thread::spawn(move || detect_single_provider(provider, &runtime))
+        })
         .collect();
 
     handles
@@ -375,7 +434,10 @@ pub fn detect_providers() -> Vec<CliProviderStatus> {
         .collect()
 }
 
-fn detect_single_provider(provider: CliProviderId) -> CliProviderStatus {
+fn detect_single_provider(
+    provider: CliProviderId,
+    runtime: &Arc<ChatRuntime>,
+) -> CliProviderStatus {
     let binary = find_cli_binary(provider);
     let Some(bin_path) = binary else {
         return CliProviderStatus {
@@ -393,7 +455,23 @@ fn detect_single_provider(provider: CliProviderId) -> CliProviderStatus {
         };
     };
 
-    let version = run_probe(&bin_path, &["--version"], PROBE_TIMEOUT)
+    let Ok(reservation) = runtime.reserve(&crate::db::generate_id()) else {
+        return CliProviderStatus {
+            id: provider.as_str().into(),
+            name: provider.display_name().into(),
+            binary_path: None,
+            installed: false,
+            signed_in: false,
+            ready: false,
+            version: None,
+            status_note: "Check stopped.".into(),
+            models: vec![],
+            install_hint: provider.install_hint().into(),
+            login_command: provider.login_command().into(),
+        };
+    };
+    let run = &reservation.run;
+    let version = run_probe(run, &bin_path, &["--version"], PROBE_TIMEOUT)
         .ok()
         .and_then(|(ok, out, _)| {
             if ok {
@@ -407,10 +485,10 @@ fn detect_single_provider(provider: CliProviderId) -> CliProviderStatus {
         });
 
     let (signed_in, ready, status_note, models) = match provider {
-        CliProviderId::Codex => probe_codex(&bin_path),
-        CliProviderId::Claude => probe_claude(&bin_path),
-        CliProviderId::Opencode => probe_opencode(&bin_path),
-        CliProviderId::Antigravity => probe_antigravity(&bin_path),
+        CliProviderId::Codex => probe_codex(run, &bin_path),
+        CliProviderId::Claude => probe_claude(run, &bin_path),
+        CliProviderId::Opencode => probe_opencode(run, &bin_path),
+        CliProviderId::Antigravity => probe_antigravity(run, &bin_path),
     };
 
     CliProviderStatus {
@@ -428,19 +506,14 @@ fn detect_single_provider(provider: CliProviderId) -> CliProviderStatus {
     }
 }
 
-fn probe_codex(bin: &Path) -> (bool, bool, String, Vec<String>) {
-    match run_probe(bin, &["login", "status"], PROBE_TIMEOUT) {
+fn probe_codex(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<String>) {
+    match run_probe(run, bin, &["login", "status"], PROBE_TIMEOUT) {
         Ok((ok, out, err)) => {
             let combined = format!("{out}\n{err}");
             let lower = combined.to_lowercase();
             let logged_in = ok && lower.contains("logged in") && !lower.contains("not logged in");
             if logged_in {
-                let first_line = out
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("Signed in");
-                (true, true, first_line.to_string(), vec![])
+                (true, true, "Signed in and ready".to_string(), vec![])
             } else {
                 (
                     false,
@@ -459,16 +532,16 @@ fn probe_codex(bin: &Path) -> (bool, bool, String, Vec<String>) {
     }
 }
 
-fn probe_claude(bin: &Path) -> (bool, bool, String, Vec<String>) {
+fn probe_claude(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<String>) {
     let models = CliProviderId::Claude.fallback_models();
-    match run_probe(bin, &["auth", "status"], PROBE_TIMEOUT) {
-        Ok((_ok, out, _err)) => {
+    match run_probe(run, bin, &["auth", "status"], PROBE_TIMEOUT) {
+        Ok((ok, out, _err)) => {
             if let Ok(json) = serde_json::from_str::<Value>(out.trim()) {
                 let logged_in = json
                     .get("loggedIn")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if logged_in {
+                if ok && logged_in {
                     return (true, true, "Signed in and ready".to_string(), models);
                 }
             }
@@ -488,8 +561,8 @@ fn probe_claude(bin: &Path) -> (bool, bool, String, Vec<String>) {
     }
 }
 
-fn probe_opencode(bin: &Path) -> (bool, bool, String, Vec<String>) {
-    let models: Vec<String> = run_probe(bin, &["models"], PROBE_TIMEOUT)
+fn probe_opencode(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<String>) {
+    let models: Vec<String> = run_probe(run, bin, &["models", "--standalone"], PROBE_TIMEOUT)
         .ok()
         .filter(|(ok, _, _)| *ok)
         .map(|(_, out, _)| {
@@ -502,11 +575,13 @@ fn probe_opencode(bin: &Path) -> (bool, bool, String, Vec<String>) {
         })
         .unwrap_or_default();
 
-    let signed_in = run_probe(bin, &["auth", "list"], PROBE_TIMEOUT)
+    let signed_in = run_probe(run, bin, &["auth", "list", "--standalone"], PROBE_TIMEOUT)
         .ok()
         .map(|(ok, out, _)| {
             let lower = out.to_lowercase();
-            ok && !lower.contains("no authenticated") && !out.trim().is_empty()
+            ok && !lower.contains("0 credentials")
+                && !lower.contains("no authenticated")
+                && !out.trim().is_empty()
         })
         .unwrap_or(false);
 
@@ -529,8 +604,8 @@ fn probe_opencode(bin: &Path) -> (bool, bool, String, Vec<String>) {
     }
 }
 
-fn probe_antigravity(bin: &Path) -> (bool, bool, String, Vec<String>) {
-    match run_probe(bin, &["models"], PROBE_TIMEOUT) {
+fn probe_antigravity(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<String>) {
+    match run_probe(run, bin, &["models"], PROBE_TIMEOUT) {
         Ok((ok, out, err)) => {
             let combined = format!("{out}\n{err}");
             let lower = combined.to_lowercase();
@@ -542,7 +617,7 @@ fn probe_antigravity(bin: &Path) -> (bool, bool, String, Vec<String>) {
                     vec![],
                 );
             }
-            if ok {
+            if ok && !out.trim().is_empty() {
                 let models: Vec<String> = out
                     .lines()
                     .map(str::trim)
@@ -553,7 +628,12 @@ fn probe_antigravity(bin: &Path) -> (bool, bool, String, Vec<String>) {
                             && !l.starts_with('-')
                     })
                     .filter_map(|l| l.split_whitespace().next())
-                    .filter(|token| token.len() >= 3 && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')))
+                    .filter(|token| {
+                        token.len() >= 3
+                            && token.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
+                            })
+                    })
                     .take(25)
                     .map(str::to_string)
                     .collect();
@@ -576,67 +656,27 @@ fn probe_antigravity(bin: &Path) -> (bool, bool, String, Vec<String>) {
     }
 }
 
-fn configure_command_platform(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cmd;
-    }
+// Retain only a diagnostic prefix, but always drain to EOF so a chatty CLI
+// won't block or receive a broken pipe once the prefix is full.
+fn drain_prefix(mut pipe: impl Read, limit: usize) -> String {
+    let mut buf = Vec::new();
+    let _ = pipe.by_ref().take(limit as u64).read_to_end(&mut buf);
+    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn run_probe(
+    run: &ActiveRun,
     bin: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Result<(bool, String, String), String> {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    configure_command_platform(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.take(64 * 1024).read_to_string(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.take(32 * 1024).read_to_string(&mut buf);
-        }
-        buf
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Probe timed out.".to_string());
-                }
-                thread::sleep(Duration::from_millis(30));
-            }
-            Err(e) => return Err(format!("Failed while waiting for probe: {e}")),
-        }
-    };
-
+    cmd.args(args).stdin(Stdio::null());
+    let (_, out, err) = run.start(&mut cmd)?;
+    let out_handle = thread::spawn(move || drain_prefix(out, 64 * 1024));
+    let err_handle = thread::spawn(move || drain_prefix(err, MAX_STDERR_BYTES));
+    let status = run.wait(Some(timeout))?;
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
     Ok((status.success(), stdout, stderr))
@@ -658,16 +698,7 @@ pub fn build_system_grounding(agents_md: &str, memory_md: &str, permission_level
     )
 }
 
-pub fn build_cli_invocation(
-    bin_path: &Path,
-    req: &CliTurnRequest,
-) -> (Vec<String>, String) {
-    let is_resume = req
-        .resume_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some();
+pub fn build_cli_invocation(bin_path: &Path, req: &CliTurnRequest) -> (Vec<String>, String) {
     let session_id = req
         .resume_session_id
         .as_deref()
@@ -681,82 +712,42 @@ pub fn build_cli_invocation(
 
     let grounding = build_system_grounding(&req.agents_md, &req.memory_md, &req.permission_level);
 
-    let stdin_prompt = match req.provider {
-        CliProviderId::Claude => req.user_message.clone(),
-        _ => {
-            if is_resume {
-                if req.permission_level == "ask" {
-                    format!(
-                        "[Ask / Plan-only mode: do not modify files or run mutating commands; propose steps first.]\n\n{}",
-                        req.user_message
-                    )
-                } else {
-                    req.user_message.clone()
-                }
-            } else {
-                format!("{grounding}\n\n=== OWNER MESSAGE ===\n{}", req.user_message)
-            }
-        }
-    };
+    // Refresh notes on every turn. Keep private business data off process
+    // command lines, including Windows npm shims with cmd.exe length limits.
+    let stdin_prompt = format!("{grounding}\n\n=== OWNER MESSAGE ===\n{}", req.user_message);
 
     let mut args: Vec<String> = Vec::new();
     let _ = bin_path;
 
     match req.provider {
         CliProviderId::Codex => {
-            args.push("exec".to_string());
-            if let Some(sid) = session_id {
-                args.push("resume".to_string());
-                args.push("--json".to_string());
-                args.push("--skip-git-repo-check".to_string());
-                if let Some(m) = model {
-                    args.push("--model".to_string());
-                    args.push(m.to_string());
-                }
-                match req.permission_level.as_str() {
-                    "full" => {
-                        args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-                    }
-                    "auto_edits" => {
-                        args.push("-c".to_string());
-                        args.push("sandbox_mode=\"workspace-write\"".to_string());
-                        args.push("-c".to_string());
-                        args.push("approval_policy=\"never\"".to_string());
-                    }
-                    _ => {
-                        args.push("-c".to_string());
-                        args.push("sandbox_mode=\"read-only\"".to_string());
-                        args.push("-c".to_string());
-                        args.push("approval_policy=\"never\"".to_string());
-                    }
-                }
-                args.push(sid.to_string());
-                args.push("-".to_string());
-            } else {
-                args.push("--json".to_string());
-                args.push("--skip-git-repo-check".to_string());
-                args.push("-C".to_string());
-                args.push(req.workspace_dir.to_string_lossy().to_string());
-                if let Some(m) = model {
-                    args.push("--model".to_string());
-                    args.push(m.to_string());
-                }
-                match req.permission_level.as_str() {
-                    "full" => {
-                        args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-                    }
-                    "auto_edits" => {
-                        args.push("--full-auto".to_string());
-                    }
-                    _ => {
-                        args.push("-s".to_string());
-                        args.push("read-only".to_string());
-                        args.push("-c".to_string());
-                        args.push("approval_policy=\"never\"".to_string());
-                    }
-                }
-                args.push("-".to_string());
+            args.push("exec".into());
+            if session_id.is_some() {
+                args.push("resume".into());
             }
+            args.extend(["--json".into(), "--skip-git-repo-check".into()]);
+            if let Some(m) = model {
+                args.extend(["--model".into(), m.into()]);
+            }
+            if req.permission_level == "full" {
+                args.push("--dangerously-bypass-approvals-and-sandbox".into());
+            } else {
+                let mode = if req.permission_level == "auto_edits" {
+                    "workspace-write"
+                } else {
+                    "read-only"
+                };
+                args.extend([
+                    "-c".into(),
+                    format!("sandbox_mode=\"{mode}\""),
+                    "-c".into(),
+                    "approval_policy=\"never\"".into(),
+                ]);
+            }
+            if let Some(sid) = session_id {
+                args.push(sid.into());
+            }
+            args.push("-".into());
         }
         CliProviderId::Claude => {
             args.push("-p".to_string());
@@ -771,10 +762,11 @@ pub fn build_cli_invocation(
             if let Some(sid) = session_id {
                 args.push("--resume".to_string());
                 args.push(sid.to_string());
-            } else {
-                args.push("--append-system-prompt".to_string());
-                args.push(grounding);
             }
+            args.extend([
+                "--append-system-prompt".into(),
+                "Follow the minion instructions supplied before the owner message.".into(),
+            ]);
             match req.permission_level.as_str() {
                 "full" => {
                     args.push("--dangerously-skip-permissions".to_string());
@@ -802,8 +794,11 @@ pub fn build_cli_invocation(
                 args.push("--session".to_string());
                 args.push(sid.to_string());
             }
-            if req.permission_level == "full" || req.permission_level == "auto_edits" {
-                args.push("--auto".to_string());
+            args.push("--standalone".into());
+            if req.permission_level == "full" {
+                args.push("--auto".into());
+            } else {
+                args.extend(["--agent".into(), "mbots-restricted".into()]);
             }
         }
         CliProviderId::Antigravity => {
@@ -842,28 +837,15 @@ pub fn parse_cli_line(
     raw_line: &str,
     state: &mut StreamParserState,
 ) -> Vec<ParsedCliEvent> {
-    let trimmed = raw_line.trim();
+    let trimmed = raw_line.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Vec::new();
     }
 
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        // Ignore obvious diagnostic log prefixes, otherwise surface plain text fallback.
-        if trimmed.starts_with("WARNING:")
-            || trimmed.starts_with("INFO:")
-            || trimmed.starts_with("DEBUG:")
-            || trimmed.contains(" ERROR ")
-            || trimmed.contains(" WARN ")
-        {
-            return Vec::new();
-        }
-        let delta = if state.accumulated_text.is_empty() {
-            trimmed.to_string()
-        } else {
-            format!("\n{trimmed}")
-        };
-        state.accumulated_text.push_str(&delta);
-        return vec![ParsedCliEvent::TextDelta(delta)];
+        // All four adapters request NDJSON. Diagnostics and truncated JSON are
+        // not assistant messages and must never appear in the conversation.
+        return Vec::new();
     };
 
     match provider {
@@ -871,6 +853,54 @@ pub fn parse_cli_line(
         CliProviderId::Opencode => parse_opencode_event(&val, state),
         CliProviderId::Claude => parse_claude_like_event(&val, state),
         CliProviderId::Antigravity => parse_antigravity_event(&val, state),
+    }
+}
+
+impl StreamParserState {
+    // Codex and OpenCode emit cumulative item snapshots, not token deltas.
+    // Keep byte ranges into our own string, never slice a new value at an old offset.
+    fn snapshot(&mut self, id: String, text: &str, thinking: bool) -> Option<ParsedCliEvent> {
+        if thinking {
+            if self.thinking_bytes >= MAX_THINKING_BYTES {
+                return None;
+            }
+            let previous = self.thinking_items.entry(id).or_default();
+            let delta = text.strip_prefix(previous.as_str())?;
+            if delta.is_empty() {
+                return None;
+            }
+            let delta =
+                &delta[..delta.floor_char_boundary(MAX_THINKING_BYTES - self.thinking_bytes)];
+            self.thinking_bytes += delta.len();
+            previous.push_str(delta);
+            return Some(ParsedCliEvent::ThinkingDelta(delta.into()));
+        }
+        let end = self.accumulated_text.len();
+        let range = self.text_ranges.get(&id).cloned().unwrap_or(end..end);
+        let previous = &self.accumulated_text[range.clone()];
+        if previous == text {
+            return None;
+        }
+        let delta = if range.end == end {
+            text.strip_prefix(previous).map(str::to_owned)
+        } else {
+            None
+        };
+        self.accumulated_text.replace_range(range.clone(), text);
+        if range.end != end {
+            for other in self.text_ranges.values_mut() {
+                if other.start >= range.end {
+                    other.start = other.start - range.len() + text.len();
+                    other.end = other.end - range.len() + text.len();
+                }
+            }
+        }
+        self.text_ranges
+            .insert(id, range.start..range.start + text.len());
+        Some(match delta {
+            Some(delta) => ParsedCliEvent::TextDelta(delta),
+            None => ParsedCliEvent::TextSnapshot(self.accumulated_text.clone()),
+        })
     }
 }
 
@@ -899,23 +929,12 @@ fn parse_codex_event(val: &Value, state: &mut StreamParserState) -> Vec<ParsedCl
             match item_type {
                 "agent_message" => {
                     if let Some(text) = item.get("text").and_then(Value::as_str) {
-                        let prev_len = *state.emitted_item_text_len.get(&item_id).unwrap_or(&0);
-                        if text.len() > prev_len {
-                            let delta = &text[prev_len..];
-                            state.emitted_item_text_len.insert(item_id, text.len());
-                            state.accumulated_text.push_str(delta);
-                            events.push(ParsedCliEvent::TextDelta(delta.to_string()));
-                        }
+                        events.extend(state.snapshot(item_id, text, false));
                     }
                 }
                 "reasoning" => {
                     if let Some(text) = item.get("text").and_then(Value::as_str) {
-                        let prev_len = *state.emitted_item_thinking_len.get(&item_id).unwrap_or(&0);
-                        if text.len() > prev_len {
-                            let delta = &text[prev_len..];
-                            state.emitted_item_thinking_len.insert(item_id, text.len());
-                            events.push(ParsedCliEvent::ThinkingDelta(delta.to_string()));
-                        }
+                        events.extend(state.snapshot(item_id, text, true));
                     }
                 }
                 "command_execution" => {
@@ -1021,13 +1040,7 @@ fn parse_opencode_event(val: &Value, state: &mut StreamParserState) -> Vec<Parse
                         .and_then(Value::as_str)
                         .unwrap_or("text")
                         .to_string();
-                    let prev_len = *state.emitted_item_text_len.get(&part_id).unwrap_or(&0);
-                    if text.len() > prev_len {
-                        let delta = &text[prev_len..];
-                        state.emitted_item_text_len.insert(part_id, text.len());
-                        state.accumulated_text.push_str(delta);
-                        events.push(ParsedCliEvent::TextDelta(delta.to_string()));
-                    }
+                    events.extend(state.snapshot(part_id, text, false));
                 }
             }
         }
@@ -1042,12 +1055,7 @@ fn parse_opencode_event(val: &Value, state: &mut StreamParserState) -> Vec<Parse
                         .and_then(Value::as_str)
                         .unwrap_or("reasoning")
                         .to_string();
-                    let prev_len = *state.emitted_item_thinking_len.get(&part_id).unwrap_or(&0);
-                    if text.len() > prev_len {
-                        let delta = &text[prev_len..];
-                        state.emitted_item_thinking_len.insert(part_id, text.len());
-                        events.push(ParsedCliEvent::ThinkingDelta(delta.to_string()));
-                    }
+                    events.extend(state.snapshot(part_id, text, true));
                 }
             }
         }
@@ -1126,6 +1134,10 @@ fn parse_claude_like_event(val: &Value, state: &mut StreamParserState) -> Vec<Pa
             if let Some(ev) = val.get("event") {
                 let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
                 match ev_type {
+                    "message_start" => {
+                        state.saw_stream_text_delta = false;
+                        state.saw_stream_thinking_delta = false;
+                    }
                     "content_block_delta" => {
                         if let Some(delta) = ev.get("delta") {
                             let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1176,12 +1188,19 @@ fn parse_claude_like_event(val: &Value, state: &mut StreamParserState) -> Vec<Pa
                 .and_then(|m| m.get("content"))
                 .and_then(Value::as_array)
             {
-                for block in blocks {
+                let message_id = val.pointer("/message/id").and_then(Value::as_str);
+                for (index, block) in blocks.iter().enumerate() {
                     let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
                     match btype {
                         "text" if !state.saw_stream_text_delta => {
                             if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
+                                if let Some(id) = message_id {
+                                    events.extend(state.snapshot(
+                                        format!("{id}:{index}"),
+                                        text,
+                                        false,
+                                    ));
+                                } else if !text.is_empty() {
                                     state.accumulated_text.push_str(text);
                                     events.push(ParsedCliEvent::TextDelta(text.to_string()));
                                 }
@@ -1293,7 +1312,10 @@ fn parse_antigravity_event(val: &Value, state: &mut StreamParserState) -> Vec<Pa
     // Antigravity (`agy --output-format stream-json`) follows Claude-compatible stream-json events
     // plus optional flat delta events (`text_delta` / `thinking_delta` / `tool_call`).
     let mut events = parse_claude_like_event(val, state);
-    if !events.is_empty() {
+    if events
+        .iter()
+        .any(|event| !matches!(event, ParsedCliEvent::SessionId(_)))
+    {
         return events;
     }
 
@@ -1396,9 +1418,26 @@ fn truncate_summary(input: &str, max_chars: usize) -> String {
     }
 }
 
+fn restricted_opencode_config(allow_edits: bool) -> String {
+    // OpenCode v2 appends agent rules last. Deny unknown tools, shell,
+    // delegation and external directories even if global settings allow them.
+    let mut rules = vec![serde_json::json!({"action":"*", "resource":"*", "effect":"deny"})];
+    for action in ["read", "glob", "grep", "edit"] {
+        if action != "edit" || allow_edits {
+            rules.push(serde_json::json!({"action":action, "resource":"*", "effect":"allow"}));
+        }
+    }
+    for pattern in ["*.env", "*.env.*"] {
+        rules.push(serde_json::json!({"action":"read", "resource":pattern, "effect":"deny"}));
+    }
+    serde_json::json!({"agents":{"mbots-restricted":{
+        "mode":"primary", "description":"M Bots workspace assistant", "permissions":rules
+    }}})
+    .to_string()
+}
+
 pub fn stream_cli_turn<F>(
-    runtime: &ChatRuntime,
-    thread_id: &str,
+    reservation: &Reservation,
     req: &CliTurnRequest,
     mut on_event: F,
 ) -> Result<CliTurnOutcome, String>
@@ -1415,107 +1454,145 @@ where
 
     let (args, stdin_prompt) = build_cli_invocation(&bin_path, req);
 
+    crate::db::validate_optional_model(req.model.as_deref())?;
+    if let Some(id) = &req.resume_session_id {
+        if id.trim() != id
+            || id.starts_with('-')
+            || id.len() > 256
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
+        {
+            return Err("Invalid conversation reference. Start a new thread.".into());
+        }
+    }
     let mut cmd = Command::new(&bin_path);
     cmd.args(&args)
         .current_dir(&req.workspace_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    configure_command_platform(&mut cmd);
-
-    let mut child: Child = cmd.spawn().map_err(|e| {
-        format!(
-            "Failed to start {} CLI ({}): {e}",
-            req.provider.display_name(),
-            bin_path.display()
-        )
-    })?;
-
-    let pid = child.id();
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Err(err) = runtime.register(thread_id, pid, cancel_flag.clone()) {
-        kill_process_tree(pid);
-        let _ = child.wait();
-        return Err(err);
+        .stdin(Stdio::piped());
+    if req.provider == CliProviderId::Opencode && req.permission_level != "full" {
+        cmd.env(
+            "OPENCODE_CONFIG_CONTENT",
+            restricted_opencode_config(req.permission_level == "auto_edits"),
+        );
     }
 
-    // Write prompt via stdin in a short worker thread so large prompts never deadlock pipes.
-    let mut stdin_pipe = child.stdin.take();
-    let prompt_bytes = stdin_prompt.into_bytes();
-    let stdin_handle = thread::spawn(move || {
-        if let Some(ref mut pipe) = stdin_pipe {
-            let _ = pipe.write_all(&prompt_bytes);
-            let _ = pipe.flush();
+    let run = &reservation.run;
+    let (stdin_pipe, stdout_pipe, stderr_pipe) = match run.start(&mut cmd) {
+        Ok(pipes) => pipes,
+        Err(_) if run.cancelled.load(Ordering::Acquire) => {
+            return Ok(CliTurnOutcome {
+                content: String::new(),
+                thinking: None,
+                tool_events: vec![],
+                session_id: None,
+                status: "stopped".into(),
+                error_text: None,
+            });
         }
-        // Drop closes stdin EOF so CLI starts processing.
-    });
-
-    // Collect stderr concurrently (bounded) for diagnostics.
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    });
+        Err(e) => return Err(e),
+    };
+    let stdin_handle =
+        thread::spawn(move || stdin_pipe.unwrap().write_all(stdin_prompt.as_bytes()));
+    let stderr_handle = thread::spawn(move || drain_prefix(stderr_pipe, MAX_STDERR_BYTES));
+    let waiter = run.clone();
+    let exit_handle = thread::spawn(move || waiter.wait(None));
 
     let mut parser_state = StreamParserState::default();
     let mut thinking = String::new();
     let mut tool_events: Vec<ToolEvent> = Vec::new();
     let mut stream_error: Option<String> = None;
 
-    if let Some(stdout_pipe) = child.stdout.take() {
-        let reader = BufReader::new(stdout_pipe);
-        for line_res in reader.lines() {
-            if cancel_flag.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(line) = line_res else {
-                break;
-            };
-            let parsed = parse_cli_line(req.provider, &line, &mut parser_state);
-            for ev in parsed {
-                match &ev {
-                    ParsedCliEvent::ThinkingDelta(delta) => {
-                        if thinking.len() < MAX_THINKING_CHARS {
-                            thinking.push_str(delta);
-                        }
-                    }
-                    ParsedCliEvent::ToolUpdate(te) => {
-                        if let Some(existing) = tool_events.iter_mut().find(|e| e.id == te.id) {
-                            existing.status = te.status.clone();
-                            existing.summary = te.summary.clone();
-                            if !te.name.is_empty() {
-                                existing.name = te.name.clone();
-                            }
-                        } else {
-                            tool_events.push(te.clone());
-                        }
-                    }
-                    ParsedCliEvent::Error(msg) => {
-                        stream_error = Some(msg.clone());
-                    }
-                    ParsedCliEvent::SessionId(_) | ParsedCliEvent::TextDelta(_) => {}
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut line = Vec::new();
+    while !run.cancelled.load(Ordering::Acquire) {
+        line.clear();
+        match reader
+            .by_ref()
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => break,
+            Ok(n) if n <= MAX_LINE_BYTES => {}
+            _ => {
+                stream_error = Some("Unable to read this reply. Try a shorter request.".into());
+                if let Some(child) = run.child.lock().unwrap().as_mut() {
+                    let _ = child.kill();
                 }
-                on_event(&ev);
+                break;
             }
         }
+        let parsed = parse_cli_line(
+            req.provider,
+            &String::from_utf8_lossy(&line),
+            &mut parser_state,
+        );
+        if parser_state.accumulated_text.len() > MAX_REPLY_BYTES
+            || parser_state.thinking_items.len() + parser_state.text_ranges.len() > 8192
+            || parser_state.tool_names_by_id.len() > 1024
+            || tool_events.len() > 1024
+        {
+            stream_error = Some("Reply too long. Ask for a shorter answer.".into());
+            if let Some(child) = run.child.lock().unwrap().as_mut() {
+                let _ = child.kill();
+            }
+            break;
+        }
+        for mut ev in parsed {
+            match &mut ev {
+                ParsedCliEvent::ThinkingDelta(delta) => {
+                    let remaining = MAX_THINKING_BYTES - thinking.len();
+                    delta.truncate(delta.floor_char_boundary(remaining));
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    thinking.push_str(delta);
+                }
+                ParsedCliEvent::ToolUpdate(te) => {
+                    if let Some(existing) = tool_events.iter_mut().find(|e| e.id == te.id) {
+                        existing.status = te.status.clone();
+                        existing.summary = te.summary.clone();
+                        if !te.name.is_empty() {
+                            existing.name = te.name.clone();
+                        }
+                    } else {
+                        tool_events.push(te.clone());
+                    }
+                }
+                ParsedCliEvent::Error(msg) => {
+                    stream_error = Some(msg.clone());
+                }
+                ParsedCliEvent::SessionId(_)
+                | ParsedCliEvent::TextDelta(_)
+                | ParsedCliEvent::TextSnapshot(_) => {}
+            }
+            on_event(&ev);
+        }
     }
-
-    let exit_status = child.wait();
-    let _ = stdin_handle.join();
+    let exit_status = exit_handle
+        .join()
+        .map_err(|_| "Provider stopped unexpectedly.")?;
+    let wrote_prompt = matches!(stdin_handle.join(), Ok(Ok(())));
     let stderr_text = stderr_handle.join().unwrap_or_default();
-    runtime.unregister(thread_id);
-
-    let was_cancelled = cancel_flag.load(Ordering::SeqCst);
-    let content = parser_state.accumulated_text.trim().to_string();
+    let was_cancelled = run.cancelled.load(Ordering::Acquire);
+    let mut text = parser_state.accumulated_text;
+    text.truncate(text.floor_char_boundary(MAX_REPLY_BYTES));
+    let content = text.trim().to_string();
     let thinking_opt = if thinking.trim().is_empty() {
         None
     } else {
         Some(thinking.trim().to_string())
     };
 
+    for tool in &mut tool_events {
+        if tool.status == "running"
+            && (was_cancelled
+                || stream_error.is_some()
+                || !matches!(&exit_status, Ok(s) if s.success()))
+        {
+            tool.status = "error".into();
+        }
+    }
     if was_cancelled {
         return Ok(CliTurnOutcome {
             content,
@@ -1539,7 +1616,7 @@ where
     }
 
     let success = exit_status.map(|s| s.success()).unwrap_or(false);
-    if !success && content.is_empty() {
+    if !success || !wrote_prompt || (content.is_empty() && tool_events.is_empty()) {
         let raw_err = strip_ansi(&stderr_text);
         let detail = raw_err
             .lines()
@@ -1589,12 +1666,27 @@ fn friendly_cli_error(provider: CliProviderId, raw: &str) -> String {
         || lower.contains("login")
     {
         return format!(
-            "{} needs you to sign in first. Run `{}` in your terminal, then click Re-check in AI Providers.",
+            "{} needs you to sign in first. Run {} in your terminal, then click Re-check in AI Providers.",
             provider.display_name(),
             provider.login_command()
         );
     }
-    truncate_summary(raw, 280)
+    // Provider diagnostics may include account IDs, request headers or parts
+    // of the prompt. Only persist an actionable explanation, never raw stderr.
+    let name = provider.display_name();
+    if lower.contains("rate limit") || lower.contains("quota") || lower.contains("429") {
+        return format!("{name} has reached its usage limit. Try again later or choose another AI provider.");
+    }
+    if lower.contains("session") || lower.contains("conversation") {
+        return format!("{name} could not reopen this conversation. Try a new thread.");
+    }
+    if lower.contains("model") {
+        return format!("{name} could not use this model. Choose another model in Profile.");
+    }
+    if lower.contains("too long") || lower.contains("shorter") {
+        return "This reply was too long. Ask for a shorter answer.".into();
+    }
+    format!("{name} could not finish the reply. Check your connection and try again.")
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -1617,52 +1709,85 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_command_platform(&mut cmd);
-        let _ = cmd.status();
-    }
-    #[cfg(not(windows))]
-    {
-        // Terminate children first, then parent.
-        let _ = Command::new("pkill")
-            .args(["-TERM", "-P", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        thread::sleep(Duration::from_millis(80));
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-P", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn private_provider_diagnostics_are_not_persisted() {
+        let text = friendly_cli_error(CliProviderId::Claude, "request header: private_token");
+        assert!(!text.contains("private_token"));
+        assert!(text.contains("Claude Code"));
+    }
+
+    #[test]
+    fn revised_unicode_snapshots_do_not_slice_new_text_at_old_offsets() {
+        let mut state = StreamParserState::default();
+        for (id, text) in [
+            ("1", "a"),
+            ("2", " tea"),
+            ("1", "🍵"),
+            ("2", " tea!"),
+            ("2", " tea!"),
+        ] {
+            let item = serde_json::json!({"type":"item.updated","item":{"id":id,"type":"agent_message","text":text}});
+            parse_cli_line(CliProviderId::Codex, &item.to_string(), &mut state);
+        }
+        assert_eq!(state.accumulated_text, "🍵 tea!");
+        assert!(parse_cli_line(CliProviderId::Codex, r#"{"type":"item"#, &mut state).is_empty());
+        let mut state = StreamParserState::default();
+        for text in ["a", "🎉", "🎉", "🎉 你好"] {
+            let part = serde_json::json!({"type":"text","part":{"id":"one","text":text}});
+            parse_cli_line(CliProviderId::Opencode, &part.to_string(), &mut state);
+        }
+        assert_eq!(state.accumulated_text, "🎉 你好");
+        let mut state = StreamParserState::default();
+        let events = parse_cli_line(
+            CliProviderId::Antigravity,
+            r#"{"type":"text_delta","conversation_id":"a","text":"Hello"}"#,
+            &mut state,
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(state.accumulated_text, "Hello");
+    }
+
+    #[test]
+    fn stop_before_spawn_and_shutdown_close_the_registration_race() {
+        let runtime = Arc::new(ChatRuntime::new());
+        let first = runtime.reserve("a").unwrap();
+        assert!(runtime.reserve("a").is_err());
+        assert!(runtime.cancel_thread("a"));
+        assert!(first.run.cancelled.load(Ordering::Acquire));
+        drop(first);
+        let second = runtime.reserve("a").unwrap();
+        runtime.cancel_all();
+        assert!(second.run.cancelled.load(Ordering::Acquire));
+        assert!(runtime.reserve("b").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_drains_large_output_and_terminates_descendants() {
+        let run = ActiveRun::default();
+        let (ok, out, err) = run_probe(
+            &run,
+            Path::new("/bin/sh"),
+            &["-c", "head -c 150000 /dev/zero >&2 && printf ready"],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(out, "ready");
+        assert_eq!(err.len(), MAX_STDERR_BYTES);
+        assert!(run_probe(
+            &run,
+            Path::new("/bin/sh"),
+            &["-c", "(sleep 20) & wait"],
+            Duration::from_millis(100)
+        )
+        .is_err());
+    }
 
     #[test]
     fn parses_codex_ndjson_stream_with_tools_and_reasoning() {
@@ -1804,7 +1929,7 @@ mod tests {
         let (args, prompt) = build_cli_invocation(Path::new("claude"), &claude_req);
         assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(args.contains(&"--append-system-prompt".to_string()));
-        assert_eq!(prompt, "Hi");
+        assert!(prompt.contains("# Bramble") && prompt.ends_with("Hi"));
 
         claude_req.permission_level = "ask".to_string();
         let (args, _) = build_cli_invocation(Path::new("claude"), &claude_req);
@@ -1819,6 +1944,18 @@ mod tests {
         let (args, _) = build_cli_invocation(Path::new("opencode"), &oc_req);
         assert!(!args.contains(&"--auto".to_string()));
 
+        for mode in ["ask", "auto_edits"] {
+            oc_req.permission_level = mode.to_string();
+            oc_req.resume_session_id = Some("session".into());
+            let (args, prompt) = build_cli_invocation(Path::new("opencode"), &oc_req);
+            assert!(!args.contains(&"--auto".into()));
+            assert!(
+                args.contains(&"--standalone".into()) && args.contains(&"mbots-restricted".into())
+            );
+            assert!(prompt.contains("# Memory"));
+            let config = restricted_opencode_config(mode == "auto_edits");
+            assert_eq!(config.contains("\"edit\""), mode == "auto_edits");
+        }
         // Antigravity full vs auto_edits vs ask
         let mut agy_req = base_req.clone();
         agy_req.provider = CliProviderId::Antigravity;
@@ -1855,7 +1992,7 @@ printf '{"type":"text_delta","text":"reply"}\n'
             .expect("chmod");
 
         env::set_var("MBOTS_CLI_ANTIGRAVITY", &script_path);
-        let runtime = ChatRuntime::new();
+        let runtime = Arc::new(ChatRuntime::new());
         let req = CliTurnRequest {
             provider: CliProviderId::Antigravity,
             model: None,
@@ -1867,7 +2004,7 @@ printf '{"type":"text_delta","text":"reply"}\n'
             resume_session_id: None,
         };
         let mut deltas = Vec::new();
-        let outcome = stream_cli_turn(&runtime, "t-mock", &req, |ev| {
+        let outcome = stream_cli_turn(&runtime.reserve("t-mock").unwrap(), &req, |ev| {
             if let ParsedCliEvent::TextDelta(t) = ev {
                 deltas.push(t.clone());
             }
@@ -1880,12 +2017,76 @@ printf '{"type":"text_delta","text":"reply"}\n'
         assert_eq!(outcome.session_id.as_deref(), Some("mock-conv-1"));
         assert_eq!(deltas, vec!["First ", "reply"]);
 
+        std::fs::write(
+            &script_path,
+            r#"#!/bin/sh
+cat >/dev/null
+head -c 150000 /dev/zero >&2
+printf '{"type":"text_delta","text":"Partial"}\n'
+exit 1
+"#,
+        )
+        .unwrap();
+        env::set_var("MBOTS_CLI_ANTIGRAVITY", &script_path);
+        let partial =
+            stream_cli_turn(&runtime.reserve("t-partial").unwrap(), &req, |_| {}).unwrap();
+        env::remove_var("MBOTS_CLI_ANTIGRAVITY");
+        assert_eq!(partial.status, "error");
+        assert_eq!(partial.content, "Partial");
+
+        for (provider, flag, json) in [
+            (
+                CliProviderId::Codex,
+                "resume",
+                r#"{"type":"item.completed","item":{"id":"reply","type":"agent_message","text":"Hello 🌍"}}"#,
+            ),
+            (
+                CliProviderId::Claude,
+                "--resume",
+                r#"{"type":"assistant","message":{"id":"one","content":[{"type":"text","text":"Hello 🌍"}]}}"#,
+            ),
+            (
+                CliProviderId::Opencode,
+                "--session",
+                r#"{"type":"text","sessionID":"test","part":{"id":"reply","text":"Hello 🌍"}}"#,
+            ),
+            (
+                CliProviderId::Antigravity,
+                "--resume",
+                r#"{"type":"text_delta","conversation_id":"test","text":"Hello 🌍"}"#,
+            ),
+        ] {
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+case " $* " in *" {flag} "*) ;; *) exit 2 ;; esac
+input=$(cat)
+case "$input" in *"Updated notes"*"Test"*) ;; *) exit 3 ;; esac
+printf 'diagnostic\r\n%s\r\n' '{json}'
+"#
+            );
+            std::fs::write(&script_path, script).unwrap();
+            let resumed = CliTurnRequest {
+                provider,
+                permission_level: "ask".into(),
+                resume_session_id: Some("test".into()),
+                memory_md: "Updated notes".into(),
+                ..req.clone()
+            };
+            env::set_var(provider.env_override_key(), &script_path);
+            let outcome = stream_cli_turn(&runtime.reserve("t-resume").unwrap(), &resumed, |_| {});
+            env::remove_var(provider.env_override_key());
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.status, "completed", "{provider:?}");
+            assert_eq!(outcome.content, "Hello 🌍");
+        }
+
         // Test clean mid-stream cancellation
         let slow_script_path = dir.join("mock-slow.sh");
         let slow_script = r#"#!/bin/sh
 cat >/dev/null
 printf '{"type":"text_delta","text":"Starting..."}\n'
-sleep 30
+(trap '' TERM; sleep 30) & wait
 printf '{"type":"text_delta","text":"never reached"}\n'
 "#;
         std::fs::write(&slow_script_path, slow_script).expect("write slow script");
@@ -1906,7 +2107,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
             }
         });
 
-        let cancelled = stream_cli_turn(&runtime_arc, "t-cancel", &req, |_| {})
+        let cancelled = stream_cli_turn(&runtime_arc.reserve("t-cancel").unwrap(), &req, |_| {})
             .expect("stream cancelled mock cli");
         let _ = cancel_thread.join();
         env::remove_var("MBOTS_CLI_ANTIGRAVITY");
@@ -1928,10 +2129,9 @@ printf '{"type":"text_delta","text":"never reached"}\n'
         let dir = std::env::temp_dir().join(format!("mbots-live-cli-{unique}"));
         std::fs::create_dir_all(&dir).expect("create temp workspace");
 
-        let providers = detect_providers();
+        let runtime = Arc::new(ChatRuntime::new());
+        let providers = detect_providers(&runtime);
         assert_eq!(providers.len(), 4);
-
-        let runtime = ChatRuntime::new();
 
         // Live Codex turn + session resume if ready
         if providers.iter().any(|p| p.id == "codex" && p.ready) {
@@ -1945,7 +2145,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 user_message: "Remember the code word BANANA. Reply only with: STORED".to_string(),
                 resume_session_id: None,
             };
-            let out1 = stream_cli_turn(&runtime, "live-codex", &req1, |_| {})
+            let out1 = stream_cli_turn(&runtime.reserve("live-codex").unwrap(), &req1, |_| {})
                 .expect("codex turn 1");
             assert_eq!(out1.status, "completed", "codex err: {:?}", out1.error_text);
             assert!(!out1.content.is_empty());
@@ -1957,7 +2157,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                     .to_string(),
                 ..req1
             };
-            let out2 = stream_cli_turn(&runtime, "live-codex", &req2, |_| {})
+            let out2 = stream_cli_turn(&runtime.reserve("live-codex").unwrap(), &req2, |_| {})
                 .expect("codex turn 2");
             assert_eq!(out2.status, "completed", "codex resume err: {:?}", out2.error_text);
             assert!(
@@ -1985,7 +2185,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 user_message: "Reply with only the word: READY".to_string(),
                 resume_session_id: None,
             };
-            let out = stream_cli_turn(&runtime, "live-opencode", &req, |_| {})
+            let out = stream_cli_turn(&runtime.reserve("live-opencode").unwrap(), &req, |_| {})
                 .expect("opencode turn");
             assert_eq!(out.status, "completed", "opencode err: {:?}", out.error_text);
             assert!(!out.content.is_empty());

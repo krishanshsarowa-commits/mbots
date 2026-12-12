@@ -1,3 +1,4 @@
+import { plainText } from './ownerText';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
@@ -104,7 +105,7 @@ export interface SendMessageAck {
 }
 
 export interface ChatStreamEvent {
-  kind: 'delta' | 'thinking' | 'tool' | 'done' | 'error';
+  kind: 'delta' | 'snapshot' | 'thinking' | 'tool' | 'done' | 'error';
   threadId: string;
   minionId: string;
   messageId: string;
@@ -149,8 +150,8 @@ export const MAX_PINNED_MINIONS = 3;
 export const PIN_LIMIT_MESSAGE = 'You can pin up to 3 minions. Unpin one first.';
 
 export function formatApiError(err: unknown): string {
-  if (typeof err === 'string' && err.trim()) return err;
-  if (err instanceof Error && err.message.trim()) return err.message;
+  if (typeof err === 'string' && err.trim()) return plainText(err);
+  if (err instanceof Error && err.message.trim()) return plainText(err.message);
   return 'Something went wrong. Please try again.';
 }
 
@@ -1026,6 +1027,7 @@ export async function letGoMinion(id: string): Promise<void> {
   delete nextThreads[id];
   const nextMessages = { ...db.messagesByThreadId };
   for (const t of removedThreads) {
+    clearChatTimers(t.id);
     delete nextMessages[t.id];
   }
   writeBrowserDb({
@@ -1231,10 +1233,14 @@ export async function renameThread(threadId: string, title: string): Promise<Thr
   throw new Error('Thread was not found.');
 }
 
-export async function deleteThread(threadId: string): Promise<void> {
+function clearChatTimers(threadId: string) {
+  for (const timer of browserActiveTimers.get(threadId) ?? []) clearTimeout(timer);
+  browserActiveTimers.delete(threadId);
+}
+
+export async function deleteThread(threadId: string): Promise<Minion> {
   if (isTauriEnvironment()) {
-    await invoke<void>('delete_thread', { threadId });
-    return;
+    return invoke<Minion>('delete_thread', { threadId });
   }
   const db = readBrowserDb();
   for (const [minionId, list] of Object.entries(db.threadsByMinionId)) {
@@ -1243,15 +1249,26 @@ export async function deleteThread(threadId: string): Promise<void> {
       if (found.isMain) throw new Error('The Main chat cannot be deleted.');
       const nextMsgs = { ...db.messagesByThreadId };
       delete nextMsgs[threadId];
+      clearChatTimers(threadId);
+      const latest = list.flatMap((t) => nextMsgs[t.id] ?? [])
+        .filter((message) => message.content.trim())
+        .sort((a, b) => (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt))[0];
+      const minion = db.minions.find((m) => m.id === minionId)!;
+      const updated = {
+        ...minion,
+        lastMessagePreview: latest ? makePreviewSnippet(latest.content) : null,
+        lastMessageAt: latest?.completedAt ?? latest?.createdAt ?? null,
+      };
       writeBrowserDb({
         ...db,
+        minions: db.minions.map((m) => m.id === minionId ? updated : m),
         threadsByMinionId: {
           ...db.threadsByMinionId,
           [minionId]: list.filter((t) => t.id !== threadId),
         },
         messagesByThreadId: nextMsgs,
       });
-      return;
+      return updated;
     }
   }
   throw new Error('Thread was not found.');
@@ -1289,9 +1306,10 @@ export async function listMessages(
 export async function sendMessage(
   threadId: string,
   content: string,
+  detectedDefault: CliProviderId | null = null,
 ): Promise<SendMessageAck> {
   if (isTauriEnvironment()) {
-    return invoke<SendMessageAck>('send_message', { threadId, content });
+    return invoke<SendMessageAck>('send_message', { threadId, content, detectedDefault });
   }
   const trimmed = content.trim();
   if (!trimmed) throw new Error('Please write a message first.');
@@ -1311,8 +1329,8 @@ export async function sendMessage(
 
   const providers = await detectCliProviders();
   const readyProvider =
-    (ownerMinion.providerId
-      ? providers.find((p) => p.id === ownerMinion.providerId)
+    ((ownerMinion.providerId ?? detectedDefault)
+      ? providers.find((p) => p.id === (ownerMinion.providerId ?? detectedDefault))
       : undefined) ?? providers.find((p) => p.ready);
   if (!readyProvider || !readyProvider.ready) {
     throw new Error(

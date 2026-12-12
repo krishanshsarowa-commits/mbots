@@ -81,6 +81,7 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
   },
 
   recheckProviders: async () => {
+    if (get().loading) return get().providers;
     set({ loading: true });
     try {
       const providers = await detectCliProviders();
@@ -157,7 +158,7 @@ export function resolveEffectiveProvider(
   if (!chosenId) {
     return {
       providerId: null,
-      providerName: 'No AI CLI ready',
+      providerName: 'Set up AI',
       modelId: null,
       ready: false,
     };

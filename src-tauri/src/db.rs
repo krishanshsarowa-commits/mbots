@@ -159,7 +159,15 @@ pub fn validate_optional_provider(provider: Option<&str>) -> Result<Option<Strin
 pub fn validate_optional_model(model: Option<&str>) -> Result<Option<String>, String> {
     match model.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
-        Some(m) if m.chars().count() <= 120 => Ok(Some(m.to_string())),
+        Some(m)
+            if m.starts_with('-')
+                || !m
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._:/@+#-".contains(c)) =>
+        {
+            Err("Enter a valid model name.".to_string())
+        }
+        Some(m) if m.len() <= 120 => Ok(Some(m.to_string())),
         Some(_) => Err("Model name must be 120 characters or fewer.".to_string()),
     }
 }
@@ -168,6 +176,9 @@ pub fn validate_thread_title(title: &str) -> Result<String, String> {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return Err("Thread title is required.".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Keep the thread title on one line.".into());
     }
     if trimmed.chars().count() > 80 {
         return Err("Thread title must be 80 characters or fewer.".to_string());
@@ -297,11 +308,9 @@ impl Database {
         let now = now_unix_ms();
         let id = generate_id();
         let next_sort: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(sort), 0) + 1 FROM roles",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT COALESCE(MAX(sort), 0) + 1 FROM roles", [], |row| {
+                row.get(0)
+            })
             .map_err(|e| format!("Failed to calculate role order: {e}"))?;
 
         conn.execute(
@@ -806,15 +815,39 @@ impl Database {
         })
     }
 
-    pub fn delete_thread(&self, thread_id: &str) -> Result<(), String> {
-        let conn = self.lock_conn()?;
-        let existing = get_thread_with_conn(&conn, thread_id)?;
+    pub fn delete_thread(&self, thread_id: &str) -> Result<Minion, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing = get_thread_with_conn(&tx, thread_id)?;
         if existing.is_main {
             return Err("The Main chat cannot be deleted.".to_string());
         }
-        conn.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])
+        tx.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])
             .map_err(|e| format!("Failed to delete thread: {e}"))?;
-        Ok(())
+        // A removed conversation must not remain visible in the team list.
+        let latest = tx
+            .query_row(
+                "SELECT m.content, COALESCE(m.completed_at,m.created_at) AS activity
+             FROM messages m JOIN threads t ON t.id = m.thread_id
+             WHERE t.minion_id = ?1 AND m.content <> ''
+             ORDER BY activity DESC, m.rowid DESC LIMIT 1",
+                [&existing.minion_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE minions SET last_message_preview = ?1, last_message_at = ?2 WHERE id = ?3",
+            params![
+                latest.as_ref().map(|(s, _)| preview_snippet(s)),
+                latest.map(|(_, at)| at),
+                existing.minion_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let updated = get_minion_with_conn(&tx, &existing.minion_id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
     }
 
     pub fn update_thread_session(
@@ -840,7 +873,10 @@ impl Database {
         before_id: Option<&str>,
     ) -> Result<MessagePage, String> {
         let conn = self.lock_conn()?;
-        let _ = get_thread_with_conn(&conn, thread_id)?;
+        conn.query_row("SELECT 1 FROM threads WHERE id = ?1", [thread_id], |_| {
+            Ok(())
+        })
+        .map_err(|_| "Conversation could not be found.".to_string())?;
         let page_size = limit.clamp(1, 200) as i64;
         let fetch_limit = page_size + 1;
 
@@ -910,9 +946,32 @@ impl Database {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_message(
+    pub fn begin_turn(
         &self,
+        thread_id: &str,
+        content: &str,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Result<(ChatMessage, ChatMessage), String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let user = Self::insert_message(&tx, thread_id, "user", content, "completed", None, None)?;
+        let assistant = Self::insert_message(
+            &tx,
+            thread_id,
+            "assistant",
+            "",
+            "streaming",
+            Some(provider),
+            model,
+        )?;
+        tx.commit()
+            .map_err(|e| format!("Failed to save conversation: {e}"))?;
+        Ok((user, assistant))
+    }
+
+    fn insert_message(
+        conn: &Connection,
         thread_id: &str,
         role: &str,
         content: &str,
@@ -920,8 +979,7 @@ impl Database {
         provider_id: Option<&str>,
         model_id: Option<&str>,
     ) -> Result<ChatMessage, String> {
-        let conn = self.lock_conn()?;
-        let thread = get_thread_with_conn(&conn, thread_id)?;
+        let thread = get_thread_with_conn(conn, thread_id)?;
         let id = generate_id();
         let now = now_unix_ms();
         let completed_at = if status == "streaming" {
@@ -1311,8 +1369,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
                  created_at INTEGER NOT NULL,
                  completed_at INTEGER
              );
-             CREATE INDEX IF NOT EXISTS idx_messages_thread_created
-                 ON messages(thread_id, created_at ASC);",
+             CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);",
         )
         .map_err(|e| format!("failed to apply migration 3 schema: {e}"))?;
 
@@ -1321,7 +1378,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
                 .prepare("SELECT id, created_at FROM minions")
                 .map_err(|e| format!("failed to query existing minions in migration 3: {e}"))?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
                 .map_err(|e| format!("failed to map existing minions in migration 3: {e}"))?;
             let mut list = Vec::new();
             for row in rows {
@@ -1347,7 +1406,15 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
         version = 3;
     }
 
-    debug_assert_eq!(version, LATEST_SCHEMA_VERSION);
+    if version > LATEST_SCHEMA_VERSION {
+        return Err("This data needs a newer version of M Bots.".into());
+    }
+    // SQLite appends rowid to this index, matching both pagination queries.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_main_thread ON threads(minion_id) WHERE is_main = 1;",
+    )
+    .map_err(|e| format!("Failed to index conversations: {e}"))?;
     Ok(())
 }
 
@@ -1492,8 +1559,16 @@ mod tests {
 
         // Insert 5 messages and paginate by 2
         for i in 1..=5 {
-            db.insert_message(&main_id, "user", &format!("Message {i}"), "completed", None, None)
-                .expect("insert message");
+            Database::insert_message(
+                &db.lock_conn().unwrap(),
+                &main_id,
+                "user",
+                &format!("Message {i}"),
+                "completed",
+                None,
+                None,
+            )
+            .expect("insert message");
         }
         let page1 = db.list_messages(&main_id, 2, None).expect("page 1");
         assert_eq!(page1.messages.len(), 2);
@@ -1520,9 +1595,48 @@ mod tests {
         let refreshed = db.get_minion(&minion.id).expect("refreshed minion");
         assert_eq!(refreshed.last_message_preview.as_deref(), Some("Message 5"));
 
-        // Deleting side thread works
-        db.delete_thread(&side.id).expect("delete side");
-        assert_eq!(db.list_threads(&minion.id).expect("list after delete").len(), 1);
+        let (_, reply) = db
+            .begin_turn(&side.id, "Confidential", "codex", None)
+            .unwrap();
+        assert_eq!(reply.status, "streaming");
+        let after_delete = db.delete_thread(&side.id).expect("delete side");
+        assert_eq!(
+            after_delete.last_message_preview.as_deref(),
+            Some("Message 5")
+        );
+        assert_eq!(
+            db.list_threads(&minion.id)
+                .expect("list after delete")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_reply_insert_rolls_back_the_whole_turn() {
+        let db = Database::open_in_memory().unwrap();
+        let minion = db
+            .insert_minion("Kip", "ceo", "kip", "sky", "kip", 1000, None, None, None)
+            .unwrap();
+        let main = db.list_threads(&minion.id).unwrap().remove(0);
+        db.lock_conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_reply BEFORE INSERT ON messages WHEN NEW.role = 'assistant'
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        assert!(db.begin_turn(&main.id, "Hello", "codex", None).is_err());
+        assert!(db
+            .list_messages(&main.id, 10, None)
+            .unwrap()
+            .messages
+            .is_empty());
+        assert!(db
+            .get_minion(&minion.id)
+            .unwrap()
+            .last_message_preview
+            .is_none());
     }
 
     #[test]

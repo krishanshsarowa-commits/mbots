@@ -161,6 +161,9 @@ fn set_setting(
     value: String,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<(), String> {
+    if key.starts_with("default_model:") {
+        db::validate_optional_model(Some(&value))?;
+    }
     db.set_setting(&key, &value)
 }
 
@@ -361,8 +364,11 @@ fn open_minion_folder(
 // ---- Providers & Chat Commands ----
 
 #[tauri::command]
-async fn detect_cli_providers() -> Result<Vec<CliProviderStatus>, String> {
-    tauri::async_runtime::spawn_blocking(detect_providers)
+async fn detect_cli_providers(
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<Vec<CliProviderStatus>, String> {
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || detect_providers(&runtime))
         .await
         .map_err(|e| format!("Failed to detect installed AI providers: {e}"))
 }
@@ -398,7 +404,10 @@ fn delete_thread(
     thread_id: String,
     db: tauri::State<'_, Arc<Database>>,
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
-) -> Result<(), String> {
+) -> Result<Minion, String> {
+    if db.get_thread(&thread_id)?.is_main {
+        return Err("The Main chat cannot be deleted.".into());
+    }
     runtime.cancel_thread(&thread_id);
     db.delete_thread(&thread_id)
 }
@@ -424,18 +433,17 @@ fn stop_generation(
 fn resolve_provider_and_model(
     db: &Database,
     minion: &Minion,
+    detected_default: Option<String>,
 ) -> Result<(CliProviderId, Option<String>), String> {
-    let chosen_provider = if let Some(ref pid) = minion.provider_id {
-        CliProviderId::from_str_id(pid)?
-    } else if let Some(default_pid) = db.get_setting("default_provider")? {
-        if let Ok(p) = CliProviderId::from_str_id(&default_pid) {
-            p
-        } else {
-            pick_first_ready_provider()?
-        }
-    } else {
-        pick_first_ready_provider()?
-    };
+    // Use the result of the asynchronous startup check. Re-probing all four
+    // providers here would block the desktop's main thread on every send.
+    let id = minion
+        .provider_id
+        .clone()
+        .or(db.get_setting("default_provider")?)
+        .or(detected_default)
+        .ok_or("Open AI Providers to connect an AI tool.")?;
+    let chosen_provider = CliProviderId::from_str_id(&id)?;
 
     let chosen_model = if minion.model_id.is_some() {
         minion.model_id.clone()
@@ -449,27 +457,11 @@ fn resolve_provider_and_model(
     Ok((chosen_provider, chosen_model))
 }
 
-fn pick_first_ready_provider() -> Result<CliProviderId, String> {
-    let statuses = detect_providers();
-    if let Some(ready) = statuses.iter().find(|s| s.ready) {
-        return CliProviderId::from_str_id(&ready.id);
-    }
-    if let Some(installed) = statuses.iter().find(|s| s.installed) {
-        return Err(format!(
-            "{} is installed but not signed in yet. Open AI Providers to finish setup.",
-            installed.name
-        ));
-    }
-    Err(
-        "No AI CLI is installed yet. Open AI Providers from the top-left menu to set up OpenCode, Claude Code, Codex, or Antigravity."
-            .to_string(),
-    )
-}
-
 #[tauri::command]
 fn send_message(
     thread_id: String,
     content: String,
+    detected_default: Option<String>,
     app: tauri::AppHandle,
     db: tauri::State<'_, Arc<Database>>,
     workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
@@ -479,13 +471,10 @@ fn send_message(
     if trimmed.is_empty() {
         return Err("Please write a message first.".to_string());
     }
-    if runtime.is_thread_active(&thread_id) {
-        return Err("This minion is already replying in this thread.".to_string());
-    }
-
+    let reservation = runtime.inner().reserve(&thread_id)?;
     let thread_record = db.get_thread(&thread_id)?;
     let minion = db.get_minion(&thread_record.minion_id)?;
-    let (provider, model) = resolve_provider_and_model(&db, &minion)?;
+    let (provider, model) = resolve_provider_and_model(&db, &minion, detected_default)?;
     let (workspace_dir, agents_md, memory_md) =
         service::read_minion_grounding_impl(&db, &workspace, &minion.id)?;
 
@@ -495,19 +484,11 @@ fn send_message(
         None
     };
 
-    let user_message = db.insert_message(&thread_id, "user", trimmed, "completed", None, None)?;
-    let assistant_message = db.insert_message(
-        &thread_id,
-        "assistant",
-        "",
-        "streaming",
-        Some(provider.as_str()),
-        model.as_deref(),
-    )?;
+    let (user_message, assistant_message) =
+        db.begin_turn(&thread_id, trimmed, provider.as_str(), model.as_deref())?;
 
     let db_arc = Arc::clone(db.inner());
     let ws_arc = Arc::clone(workspace.inner());
-    let rt_arc = Arc::clone(runtime.inner());
     let app_handle = app.clone();
 
     let minion_id = minion.id.clone();
@@ -528,15 +509,20 @@ fn send_message(
     };
 
     thread::spawn(move || {
-        let outcome_res = stream_cli_turn(&rt_arc, &thread_id, &req, |ev| match ev {
+        let outcome_res = stream_cli_turn(&reservation, &req, |ev| match ev {
             ParsedCliEvent::SessionId(sid) => {
                 let _ = db_arc.update_thread_session(&thread_id, Some(provider.as_str()), Some(sid));
             }
-            ParsedCliEvent::TextDelta(delta) => {
+            ParsedCliEvent::TextDelta(delta) | ParsedCliEvent::TextSnapshot(delta) => {
                 let _ = app_handle.emit(
                     CHAT_EVENT_NAME,
                     ChatStreamEvent {
-                        kind: "delta".to_string(),
+                        kind: if matches!(ev, ParsedCliEvent::TextSnapshot(_)) {
+                            "snapshot"
+                        } else {
+                            "delta"
+                        }
+                        .into(),
                         thread_id: thread_id.clone(),
                         minion_id: minion_id.clone(),
                         message_id: assistant_id.clone(),
@@ -724,9 +710,7 @@ pub fn run(started_at: Instant) {
 
             // One-time automatic migration from legacy B0/B1 identifier `com.mbots.app` -> `com.mbots.desktop`.
             if data_dir_override.is_none() {
-                if let Err(err) = service::migrate_legacy_data_dir_if_needed(&app_data_dir) {
-                    eprintln!("warning: legacy data dir migration skipped: {err}");
-                }
+                service::migrate_legacy_data_dir_if_needed(&app_data_dir)?;
             }
 
             std::fs::create_dir_all(&app_data_dir)
@@ -734,7 +718,7 @@ pub fn run(started_at: Instant) {
 
             let db_path = app_data_dir.join("mbots.db");
             let database = Database::open(&db_path)?;
-            let _ = database.mark_interrupted_streams_stopped();
+            database.mark_interrupted_streams_stopped()?;
 
             let minions_root_path = match &minions_root_override {
                 Some(dir) => dir.clone(),

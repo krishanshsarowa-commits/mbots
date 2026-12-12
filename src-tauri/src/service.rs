@@ -18,20 +18,32 @@ pub fn migrate_legacy_data_dir_if_needed(target_data_dir: &Path) -> Result<bool,
     };
     let legacy_dir = parent.join("com.mbots.app");
     let legacy_db = legacy_dir.join("mbots.db");
-    if !legacy_db.is_file() {
+    if !legacy_db
+        .try_exists()
+        .map_err(|e| format!("Cannot check previous app data: {e}"))?
+    {
         return Ok(false);
     }
 
     std::fs::create_dir_all(target_data_dir)
         .map_err(|e| format!("Failed to create new app data directory: {e}"))?;
 
-    for name in ["mbots.db", "mbots.db-wal", "mbots.db-shm"] {
-        let src = legacy_dir.join(name);
-        if src.is_file() {
-            let dst = target_data_dir.join(name);
-            std::fs::copy(&src, &dst)
-                .map_err(|e| format!("Failed to migrate {name} from legacy data dir: {e}"))?;
-        }
+    // SQLite snapshots committed WAL pages consistently, even if B1 is still open.
+    // Publish only a complete snapshot, without replacing a concurrent launch's DB.
+    let source = rusqlite::Connection::open_with_flags(
+        &legacy_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("Cannot open previous app data: {e}"))?;
+    let snapshot = tempfile::NamedTempFile::new_in(target_data_dir)
+        .map_err(|e| format!("Cannot prepare data migration: {e}"))?;
+    source
+        .backup(rusqlite::DatabaseName::Main, snapshot.path(), None)
+        .map_err(|e| format!("Cannot migrate previous app data: {e}"))?;
+    match snapshot.persist_noclobber(&target_db) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(format!("Cannot save migrated app data: {e}")),
     }
     Ok(true)
 }
@@ -768,10 +780,13 @@ mod tests {
         let target = root.join("com.mbots.desktop");
         std::fs::create_dir_all(&legacy).expect("create legacy");
 
-        {
-            let db = Database::open(&legacy.join("mbots.db")).expect("open legacy db");
-            db.set_setting("theme", "dark").expect("set setting");
-        }
+        std::fs::write(legacy.join("mbots.db"), b"invalid database").unwrap();
+        assert!(migrate_legacy_data_dir_if_needed(&target).is_err());
+        assert!(!target.join("mbots.db").exists());
+        std::fs::remove_file(legacy.join("mbots.db")).unwrap();
+        let db = Database::open(&legacy.join("mbots.db")).expect("open legacy db");
+        db.set_setting("theme", "dark").expect("set setting");
+        assert!(legacy.join("mbots.db-wal").is_file());
 
         let migrated = migrate_legacy_data_dir_if_needed(&target).expect("migrate");
         assert!(migrated);
@@ -784,6 +799,8 @@ mod tests {
         let reopened = Database::open(&target.join("mbots.db")).expect("open migrated db");
         assert_eq!(reopened.get_setting("theme").expect("theme"), Some("dark".to_string()));
 
+        drop(reopened);
+        drop(db);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
