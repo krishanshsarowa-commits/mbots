@@ -176,7 +176,14 @@ pub fn validate_thread_title(title: &str) -> Result<String, String> {
 }
 
 pub fn preview_snippet(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = text
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .replace("### ", "")
+        .replace("## ", "")
+        .replace("# ", "");
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= 120 {
         collapsed
     } else {

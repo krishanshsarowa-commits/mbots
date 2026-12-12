@@ -1,43 +1,89 @@
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
+  BookOpen,
+  Brain,
+  Clock,
+  Cpu,
   FolderOpen,
   Pencil,
   Pin,
   PinOff,
+  RefreshCw,
   Save,
+  Shield,
   UserMinus,
 } from 'lucide-react';
 import {
   formatApiError,
+  getMinionMemory,
+  getMinionRunLog,
   openMinionFolder,
+  setMinionMemory,
+  type CliProviderId,
   type Minion,
+  type PermissionLevel,
   type Role,
 } from '../lib/api';
+import { PERMISSION_OPTIONS } from '../lib/starterPrompts';
 import { isTauriEnvironment } from '../lib/tauri';
+import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
+import { PROVIDER_IDS, PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, Button, Modal, RoleBadge } from '../ui';
+import { Avatar, Button, Modal, RoleBadge, cn } from '../ui';
 import { EditMinionModal } from './EditMinionModal';
+import { MarkdownContent } from './MarkdownContent';
+
+type ProfileTab = 'instructions' | 'memory' | 'activity';
 
 export interface MinionProfileProps {
   minion: Minion;
   role: Role | undefined;
+  onBackToChat?: () => void;
+  onOpenProviders?: () => void;
 }
 
-export function MinionProfile({ minion, role }: MinionProfileProps) {
+export function MinionProfile({
+  minion,
+  role,
+  onBackToChat,
+  onOpenProviders,
+}: MinionProfileProps) {
   const cachedInstructions = useMinionsStore(
     (state) => state.instructionsCache[minion.id],
   );
   const loadInstructions = useMinionsStore((state) => state.loadInstructions);
   const saveInstructions = useMinionsStore((state) => state.saveInstructions);
   const setPinned = useMinionsStore((state) => state.setPinned);
+  const setPermission = useMinionsStore((state) => state.setPermission);
+  const setProvider = useMinionsStore((state) => state.setProvider);
   const letGoMinion = useMinionsStore((state) => state.letGoMinion);
+  const clearMinionState = useChatStore((state) => state.clearMinionState);
+  const providers = useProvidersStore((state) => state.providers);
+  const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
   const showToast = useToastStore((state) => state.showToast);
 
   const editorId = useId();
+  const memoryId = useId();
+  const providerSelectId = useId();
+  const modelInputId = useId();
+  const permSelectId = useId();
+
+  const [activeTab, setActiveTab] = useState<ProfileTab>('instructions');
   const [savedContent, setSavedContent] = useState<string>(cachedInstructions ?? '');
   const [draft, setDraft] = useState<string>(cachedInstructions ?? '');
   const [saving, setSaving] = useState(false);
+
+  const [savedMemory, setSavedMemory] = useState<string>('');
+  const [memoryDraft, setMemoryDraft] = useState<string>('');
+  const [savingMemory, setSavingMemory] = useState(false);
+
+  const [runLog, setRunLog] = useState<string>('');
+  const [loadingLog, setLoadingLog] = useState(false);
+
+  const [modelDraft, setModelDraft] = useState<string>(minion.modelId ?? '');
+
   const [pinBusy, setPinBusy] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [letGoOpen, setLetGoOpen] = useState(false);
@@ -46,12 +92,20 @@ export function MinionProfile({ minion, role }: MinionProfileProps) {
   const minionId = minion.id;
   const isPinned = minion.pinnedAt !== null;
   const isDirty = draft !== savedContent;
+  const isMemoryDirty = memoryDraft !== savedMemory;
+  const isModelDirty = modelDraft.trim() !== (minion.modelId ?? '').trim();
 
-  // Synchronously swap to cached text (instant feel, no spinner), then refresh from disk.
+  const selectedProviderStatus = useMemo(() => {
+    const pid = minion.providerId ?? defaultProviderId;
+    return pid ? providers.find((p) => p.id === pid) : undefined;
+  }, [minion.providerId, defaultProviderId, providers]);
+
+  // Load instructions, memory, and activity log on minion switch
   useEffect(() => {
     const cached = useMinionsStore.getState().instructionsCache[minionId] ?? '';
     setSavedContent(cached);
     setDraft(cached);
+    setModelDraft(minion.modelId ?? '');
     setEditOpen(false);
     setLetGoOpen(false);
 
@@ -70,10 +124,30 @@ export function MinionProfile({ minion, role }: MinionProfileProps) {
         showToast(formatApiError(err));
       });
 
+    void getMinionMemory(minionId)
+      .then((mem) => {
+        if (cancelled) return;
+        setSavedMemory(mem);
+        setMemoryDraft(mem);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        showToast(formatApiError(err));
+      });
+
+    void getMinionRunLog(minionId)
+      .then((log) => {
+        if (cancelled) return;
+        setRunLog(log);
+      })
+      .catch(() => {
+        // Non-critical if empty
+      });
+
     return () => {
       cancelled = true;
     };
-  }, [minionId, loadInstructions, showToast]);
+  }, [minionId, minion.modelId, loadInstructions, showToast]);
 
   const handleSaveInstructions = useCallback(async () => {
     if (!isDirty || saving) return;
@@ -89,20 +163,58 @@ export function MinionProfile({ minion, role }: MinionProfileProps) {
     }
   }, [draft, isDirty, minionId, saveInstructions, saving, showToast]);
 
-  // Ctrl/Cmd+S shortcut to save instructions
+  const handleSaveMemory = useCallback(async () => {
+    if (!isMemoryDirty || savingMemory) return;
+    setSavingMemory(true);
+    try {
+      await setMinionMemory(minionId, memoryDraft);
+      setSavedMemory(memoryDraft);
+      showToast('Memory saved');
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingMemory(false);
+    }
+  }, [isMemoryDirty, memoryDraft, minionId, savingMemory, showToast]);
+
+  const handleRefreshLog = async () => {
+    setLoadingLog(true);
+    try {
+      const log = await getMinionRunLog(minionId);
+      setRunLog(log);
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setLoadingLog(false);
+    }
+  };
+
+  // Ctrl/Cmd+S shortcut saves the active editor (Instructions or Memory)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         if (editOpen || letGoOpen) return;
         event.preventDefault();
-        if (isDirty && !saving) {
+        if (activeTab === 'instructions' && isDirty && !saving) {
           void handleSaveInstructions();
+        } else if (activeTab === 'memory' && isMemoryDirty && !savingMemory) {
+          void handleSaveMemory();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [editOpen, handleSaveInstructions, isDirty, letGoOpen, saving]);
+  }, [
+    activeTab,
+    editOpen,
+    handleSaveInstructions,
+    handleSaveMemory,
+    isDirty,
+    isMemoryDirty,
+    letGoOpen,
+    saving,
+    savingMemory,
+  ]);
 
   const handleTogglePin = async () => {
     if (pinBusy) return;
@@ -128,12 +240,48 @@ export function MinionProfile({ minion, role }: MinionProfileProps) {
     }
   };
 
+  const handleProviderChange = async (value: string) => {
+    const nextProvider = value ? (value as CliProviderId) : null;
+    try {
+      await setProvider(minion.id, nextProvider, null);
+      setModelDraft('');
+      showToast(
+        nextProvider
+          ? `${minion.name} now uses ${PROVIDER_LABELS[nextProvider]}`
+          : `${minion.name} now uses the default AI provider`,
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleModelSave = async (nextModel: string) => {
+    const clean = nextModel.trim() || null;
+    try {
+      await setProvider(minion.id, minion.providerId, clean);
+      setModelDraft(clean ?? '');
+      showToast(clean ? `Model set to ${clean}` : 'Reset to automatic model');
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handlePermissionChange = async (level: PermissionLevel) => {
+    try {
+      await setPermission(minion.id, level);
+      showToast(`Permission updated`);
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
   const handleConfirmLetGo = async () => {
     if (lettingGo) return;
     setLettingGo(true);
     try {
       const removedName = minion.name;
       await letGoMinion(minion.id);
+      clearMinionState(minion.id);
       setLetGoOpen(false);
       showToast(`${removedName} moved to Let go`);
     } catch (err) {
@@ -143,14 +291,33 @@ export function MinionProfile({ minion, role }: MinionProfileProps) {
     }
   };
 
+  const defaultProviderLabel = defaultProviderId
+    ? `Default (${PROVIDER_LABELS[defaultProviderId]})`
+    : 'Default AI provider';
+
   return (
     <main
       aria-label={`${minion.name} profile`}
       className="flex-1 min-w-0 h-full bg-canvas flex flex-col overflow-hidden"
     >
       {/* Profile header */}
-      <header className="shrink-0 border-b border-border-subtle px-6 py-5 bg-surface/60">
-        <div className="max-w-3xl mx-auto flex flex-col gap-4">
+      <header className="shrink-0 border-b border-border-subtle px-6 py-4 bg-surface/60">
+        <div className="max-w-3xl mx-auto flex flex-col gap-3.5">
+          {onBackToChat ? (
+            <div className="flex items-center justify-between gap-2">
+              <Button variant="ghost" size="sm" onClick={onBackToChat} className="-ml-2">
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Back to chat</span>
+              </Button>
+              {onOpenProviders ? (
+                <Button variant="ghost" size="sm" onClick={onOpenProviders}>
+                  <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>AI Providers</span>
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="flex flex-col sm:flex-row sm:items-center gap-4">
             <Avatar
               characterId={minion.characterId}
@@ -173,13 +340,13 @@ export function MinionProfile({ minion, role }: MinionProfileProps) {
                 ) : null}
               </div>
               {role ? (
-                <p className="mt-1.5 text-sm text-fg-secondary">{role.purpose}</p>
+                <p className="mt-1 text-sm text-fg-secondary">{role.purpose}</p>
               ) : null}
 
               {/* Action buttons */}
-              <div className="mt-3.5 flex flex-wrap items-center gap-2">
+              <div className="mt-3 flex flex-wrap items-center gap-2">
                 <Button
-                  variant={isPinned ? 'secondary' : 'secondary'}
+                  variant="secondary"
                   size="sm"
                   onClick={() => void handleTogglePin()}
                   disabled={pinBusy}
@@ -226,53 +393,263 @@ export function MinionProfile({ minion, role }: MinionProfileProps) {
               </div>
             </div>
           </div>
-        </div>
-      </header>
 
-      {/* Instructions editor */}
-      <section
-        aria-label="Instructions"
-        className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-6 py-5"
-      >
-        <div className="max-w-3xl mx-auto h-full flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-3 flex-wrap">
+          {/* Compact AI Provider & Permissions strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-border-subtle/70">
             <div>
               <label
-                htmlFor={editorId}
-                className="text-sm font-semibold text-fg-primary"
+                htmlFor={providerSelectId}
+                className="flex items-center gap-1 text-2xs font-medium text-fg-muted mb-1"
               >
-                Instructions
+                <Cpu className="h-3 w-3" />
+                <span>AI Provider</span>
               </label>
-              <p className="text-xs text-fg-muted">
-                Saved directly to this minion&apos;s workspace. Press Ctrl/Cmd+S to save.
-              </p>
-            </div>
-            <div className="flex items-center gap-2.5">
-              {isDirty ? (
-                <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
-                  Unsaved changes
-                </span>
-              ) : null}
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => void handleSaveInstructions()}
-                disabled={!isDirty || saving}
+              <select
+                id={providerSelectId}
+                value={minion.providerId ?? ''}
+                onChange={(e) => void handleProviderChange(e.target.value)}
+                className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
               >
-                <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{saving ? 'Saving…' : 'Save'}</span>
-              </Button>
+                <option value="">{defaultProviderLabel}</option>
+                {PROVIDER_IDS.map((pid) => (
+                  <option key={pid} value={pid}>
+                    {PROVIDER_LABELS[pid]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor={modelInputId}
+                className="block text-2xs font-medium text-fg-muted mb-1"
+              >
+                Model override
+              </label>
+              {selectedProviderStatus && selectedProviderStatus.models.length > 0 ? (
+                <select
+                  id={modelInputId}
+                  value={modelDraft}
+                  onChange={(e) => {
+                    setModelDraft(e.target.value);
+                    void handleModelSave(e.target.value);
+                  }}
+                  className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                >
+                  <option value="">Automatic</option>
+                  {selectedProviderStatus.models.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="flex items-center gap-1">
+                  <input
+                    id={modelInputId}
+                    type="text"
+                    value={modelDraft}
+                    onChange={(e) => setModelDraft(e.target.value)}
+                    placeholder="Automatic"
+                    className="min-w-0 flex-1 h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
+                  />
+                  {isModelDirty ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleModelSave(modelDraft)}
+                    >
+                      Save
+                    </Button>
+                  ) : null}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label
+                htmlFor={permSelectId}
+                className="flex items-center gap-1 text-2xs font-medium text-fg-muted mb-1"
+              >
+                <Shield className="h-3 w-3" />
+                <span>Permission level</span>
+              </label>
+              <select
+                id={permSelectId}
+                value={minion.permissionLevel}
+                onChange={(e) =>
+                  void handlePermissionChange(e.target.value as PermissionLevel)
+                }
+                className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+              >
+                {PERMISSION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 
-          <textarea
-            id={editorId}
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            aria-label="Minion instructions"
-            placeholder="Write instructions for how this minion should work…"
-            className="flex-1 min-h-[280px] w-full resize-none rounded-xl border border-border-subtle bg-surface p-4 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted shadow-xs focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
-          />
+          {/* Section tabs */}
+          <div role="tablist" aria-label="Profile sections" className="flex items-center gap-1 -mb-4 pt-1">
+            {(
+              [
+                { id: 'instructions', label: 'Instructions', Icon: BookOpen },
+                { id: 'memory', label: 'Memory', Icon: Brain },
+                { id: 'activity', label: 'Activity log', Icon: Clock },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const active = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActiveTab(id)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors duration-fast',
+                    active
+                      ? 'border-accent text-accent'
+                      : 'border-transparent text-fg-secondary hover:text-fg-primary',
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </header>
+
+      {/* Active tab body */}
+      <section
+        aria-label={
+          activeTab === 'instructions'
+            ? 'Instructions'
+            : activeTab === 'memory'
+              ? 'Memory'
+              : 'Activity log'
+        }
+        className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-6 py-5"
+      >
+        <div className="max-w-3xl mx-auto h-full flex flex-col gap-3">
+          {activeTab === 'instructions' ? (
+            <>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <label
+                    htmlFor={editorId}
+                    className="text-sm font-semibold text-fg-primary"
+                  >
+                    Instructions
+                  </label>
+                  <p className="text-xs text-fg-muted">
+                    Saved directly to this minion&apos;s workspace. Press Ctrl/Cmd+S to save.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  {isDirty ? (
+                    <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                      Unsaved changes
+                    </span>
+                  ) : null}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void handleSaveInstructions()}
+                    disabled={!isDirty || saving}
+                  >
+                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{saving ? 'Saving…' : 'Save'}</span>
+                  </Button>
+                </div>
+              </div>
+
+              <textarea
+                id={editorId}
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                aria-label="Minion instructions"
+                placeholder="Write instructions for how this minion should work…"
+                className="flex-1 min-h-[240px] w-full resize-none rounded-xl border border-border-subtle bg-surface p-4 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted shadow-xs focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+              />
+            </>
+          ) : activeTab === 'memory' ? (
+            <>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <label
+                    htmlFor={memoryId}
+                    className="text-sm font-semibold text-fg-primary"
+                  >
+                    Memory
+                  </label>
+                  <p className="text-xs text-fg-muted">
+                    Business facts, preferences, and ongoing notes that {minion.name} keeps in mind.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  {isMemoryDirty ? (
+                    <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                      Unsaved changes
+                    </span>
+                  ) : null}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void handleSaveMemory()}
+                    disabled={!isMemoryDirty || savingMemory}
+                  >
+                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{savingMemory ? 'Saving…' : 'Save memory'}</span>
+                  </Button>
+                </div>
+              </div>
+
+              <textarea
+                id={memoryId}
+                value={memoryDraft}
+                onChange={(event) => setMemoryDraft(event.target.value)}
+                aria-label="Minion memory"
+                placeholder="Write key facts this minion should always remember…"
+                className="flex-1 min-h-[240px] w-full resize-none rounded-xl border border-border-subtle bg-surface p-4 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted shadow-xs focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+              />
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <h2 className="text-sm font-semibold text-fg-primary">Activity log</h2>
+                  <p className="text-xs text-fg-muted">
+                    Automatic record of completed replies and tasks for {minion.name}.
+                  </p>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void handleRefreshLog()}
+                  disabled={loadingLog}
+                >
+                  <RefreshCw className={cn('h-3.5 w-3.5', loadingLog && 'animate-spin')} />
+                  <span>Refresh</span>
+                </Button>
+              </div>
+
+              {runLog.trim() ? (
+                <div className="rounded-xl border border-border-subtle bg-surface p-4 shadow-xs">
+                  <MarkdownContent content={runLog} />
+                </div>
+              ) : (
+                <div className="rounded-xl border border-border-subtle bg-surface p-8 text-center text-sm text-fg-muted">
+                  No activity recorded yet. Start a conversation with {minion.name} and every
+                  completed turn will appear here.
+                </div>
+              )}
+            </>
+          )}
         </div>
       </section>
 

@@ -1920,4 +1920,81 @@ printf '{"type":"text_delta","text":"never reached"}\n'
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    #[ignore = "live CLI smoke test; run locally with `cargo test -- --ignored --nocapture`"]
+    fn live_codex_and_opencode_end_to_end_smoke() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mbots-live-cli-{unique}"));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+
+        let providers = detect_providers();
+        assert_eq!(providers.len(), 4);
+
+        let runtime = ChatRuntime::new();
+
+        // Live Codex turn + session resume if ready
+        if providers.iter().any(|p| p.id == "codex" && p.ready) {
+            let req1 = CliTurnRequest {
+                provider: CliProviderId::Codex,
+                model: None,
+                permission_level: "ask".to_string(),
+                workspace_dir: dir.clone(),
+                agents_md: "# Cobalt\nRole: CEO".to_string(),
+                memory_md: "# Memory — Cobalt".to_string(),
+                user_message: "Remember the code word BANANA. Reply only with: STORED".to_string(),
+                resume_session_id: None,
+            };
+            let out1 = stream_cli_turn(&runtime, "live-codex", &req1, |_| {})
+                .expect("codex turn 1");
+            assert_eq!(out1.status, "completed", "codex err: {:?}", out1.error_text);
+            assert!(!out1.content.is_empty());
+            let sid = out1.session_id.expect("codex session id");
+
+            let req2 = CliTurnRequest {
+                resume_session_id: Some(sid),
+                user_message: "What code word did I ask you to remember? Reply with only that word."
+                    .to_string(),
+                ..req1
+            };
+            let out2 = stream_cli_turn(&runtime, "live-codex", &req2, |_| {})
+                .expect("codex turn 2");
+            assert_eq!(out2.status, "completed", "codex resume err: {:?}", out2.error_text);
+            assert!(
+                out2.content.to_uppercase().contains("BANANA"),
+                "expected BANANA in resumed Codex reply, got: {}",
+                out2.content
+            );
+        }
+
+        // Live OpenCode turn if ready
+        if let Some(oc) = providers.iter().find(|p| p.id == "opencode" && p.ready) {
+            let preferred_model = oc
+                .models
+                .iter()
+                .find(|m| m.contains("deepseek") || m.contains("flash"))
+                .or_else(|| oc.models.first())
+                .cloned();
+            let req = CliTurnRequest {
+                provider: CliProviderId::Opencode,
+                model: preferred_model,
+                permission_level: "ask".to_string(),
+                workspace_dir: dir.clone(),
+                agents_md: "# Mochi\nRole: CFO".to_string(),
+                memory_md: "# Memory — Mochi".to_string(),
+                user_message: "Reply with only the word: READY".to_string(),
+                resume_session_id: None,
+            };
+            let out = stream_cli_turn(&runtime, "live-opencode", &req, |_| {})
+                .expect("opencode turn");
+            assert_eq!(out.status, "completed", "opencode err: {:?}", out.error_text);
+            assert!(!out.content.is_empty());
+            assert!(out.session_id.is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

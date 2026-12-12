@@ -23,6 +23,11 @@ function makeFiftyMinions(): Minion[] {
       paletteId,
       folder: `minion-${num}`,
       pinnedAt: index < 3 ? baseTime + index : null,
+      providerId: null,
+      modelId: null,
+      permissionLevel: 'full',
+      lastMessagePreview: null,
+      lastMessageAt: null,
       createdAt: baseTime + (50 - index) * 1000,
       updatedAt: baseTime + (50 - index) * 1000,
     };
@@ -43,7 +48,13 @@ describe('Sidebar with 50 minions', () => {
   });
 
   it('renders 50 minions and filters by minion name and role name', () => {
-    render(<Sidebar onOpenHire={vi.fn()} onOpenRoles={vi.fn()} />);
+    render(
+      <Sidebar
+        onOpenHire={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenProviders={vi.fn()}
+      />,
+    );
 
     const initialItems = document.querySelectorAll('button[data-minion-item="true"]');
     expect(initialItems).toHaveLength(50);

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Briefcase, Check, Monitor, Moon, Sun, User } from 'lucide-react';
+import { Briefcase, Check, Cpu, Monitor, Moon, Sun, User } from 'lucide-react';
+import { useProvidersStore } from '../stores/providersStore';
 import { useThemeStore, type ThemePreference } from '../stores/themeStore';
 import { IconButton, cn } from '../ui';
 
@@ -15,13 +16,17 @@ const THEME_OPTIONS: ReadonlyArray<{
 
 export interface ProfileMenuProps {
   onOpenRoles: () => void;
+  onOpenProviders: () => void;
 }
 
-export function ProfileMenu({ onOpenRoles }: ProfileMenuProps) {
+export function ProfileMenu({ onOpenRoles, onOpenProviders }: ProfileMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const preference = useThemeStore((state) => state.preference);
   const setTheme = useThemeStore((state) => state.setTheme);
+  const providers = useProvidersStore((state) => state.providers);
+  const providersLoaded = useProvidersStore((state) => state.loaded);
+  const hasReadyProvider = providers.some((p) => p.ready);
 
   useEffect(() => {
     if (!open) return;
@@ -74,6 +79,29 @@ export function ProfileMenu({ onOpenRoles }: ProfileMenuProps) {
           <div className="px-2 py-1.5 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
             Team
           </div>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onOpenProviders();
+            }}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+          >
+            <span className="flex items-center gap-2">
+              <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>AI Providers</span>
+            </span>
+            {providersLoaded ? (
+              <span
+                className={cn(
+                  'h-2 w-2 rounded-full',
+                  hasReadyProvider ? 'bg-emerald-500' : 'bg-amber-500',
+                )}
+                aria-label={hasReadyProvider ? 'Ready' : 'Needs setup'}
+              />
+            ) : null}
+          </button>
           <button
             type="button"
             role="menuitem"

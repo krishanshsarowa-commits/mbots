@@ -1,7 +1,9 @@
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Plus, Search, X } from 'lucide-react';
 import type { Role } from '../lib/api';
+import { formatRelativeTime } from '../lib/starterPrompts';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
+import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useRolesStore } from '../stores/rolesStore';
 import {
@@ -18,6 +20,8 @@ import { ProfileMenu } from './ProfileMenu';
 export interface SidebarProps {
   onOpenHire: () => void;
   onOpenRoles: () => void;
+  onOpenProviders: () => void;
+  onSelectMinion?: (id: string) => void;
 }
 
 interface MinionRowProps {
@@ -27,7 +31,9 @@ interface MinionRowProps {
   paletteId: MinionPaletteId;
   roleName: string;
   roleTone: RoleTone;
-  rolePurpose: string;
+  subtitle: string;
+  timeLabel: string;
+  working: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
 }
@@ -39,7 +45,9 @@ const MinionRow = memo(function MinionRow({
   paletteId,
   roleName,
   roleTone,
-  rolePurpose,
+  subtitle,
+  timeLabel,
+  working,
   selected,
   onSelect,
 }: MinionRowProps) {
@@ -54,11 +62,13 @@ const MinionRow = memo(function MinionRow({
           paletteId={paletteId}
           size="md"
           name={name}
+          status={working ? 'busy' : undefined}
         />
       }
       title={name}
       badge={<RoleBadge label={roleName} tone={roleTone} />}
-      subtitle={rolePurpose}
+      subtitle={working ? 'Replying…' : subtitle}
+      trailing={timeLabel || undefined}
     />
   );
 });
@@ -68,6 +78,7 @@ interface PinnedTileProps {
   name: string;
   characterId: MinionCharacterId;
   paletteId: MinionPaletteId;
+  working: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
 }
@@ -77,6 +88,7 @@ const PinnedTile = memo(function PinnedTile({
   name,
   characterId,
   paletteId,
+  working,
   selected,
   onSelect,
 }: PinnedTileProps) {
@@ -96,6 +108,7 @@ const PinnedTile = memo(function PinnedTile({
         paletteId={paletteId}
         size="lg"
         name={name}
+        status={working ? 'busy' : undefined}
       />
       <span className="max-w-full truncate text-xs font-medium text-fg-primary">
         {name}
@@ -104,11 +117,25 @@ const PinnedTile = memo(function PinnedTile({
   );
 });
 
-export function Sidebar({ onOpenHire, onOpenRoles }: SidebarProps) {
+export function Sidebar({
+  onOpenHire,
+  onOpenRoles,
+  onOpenProviders,
+  onSelectMinion,
+}: SidebarProps) {
   const minions = useMinionsStore((state) => state.minions);
   const selectedMinionId = useMinionsStore((state) => state.selectedMinionId);
   const selectMinion = useMinionsStore((state) => state.selectMinion);
   const roles = useRolesStore((state) => state.roles);
+  const streamingByThreadId = useChatStore((state) => state.streamingByThreadId);
+
+  const activeMinionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const buf of Object.values(streamingByThreadId)) {
+      set.add(buf.minionId);
+    }
+    return set;
+  }, [streamingByThreadId]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -147,8 +174,9 @@ export function Sidebar({ onOpenHire, onOpenRoles }: SidebarProps) {
   const handleSelectMinion = useCallback(
     (id: string) => {
       selectMinion(id);
+      onSelectMinion?.(id);
     },
-    [selectMinion],
+    [onSelectMinion, selectMinion],
   );
 
   const toggleSearch = () => {
@@ -187,7 +215,10 @@ export function Sidebar({ onOpenHire, onOpenRoles }: SidebarProps) {
       {/* Top bar */}
       <header className="h-14 shrink-0 px-3 flex items-center justify-between gap-2 border-b border-border-subtle">
         <div className="flex items-center gap-2.5">
-          <ProfileMenu onOpenRoles={onOpenRoles} />
+          <ProfileMenu
+            onOpenRoles={onOpenRoles}
+            onOpenProviders={onOpenProviders}
+          />
           <span className="text-sm font-semibold tracking-tight text-fg-primary">
             M Bots
           </span>
@@ -248,6 +279,7 @@ export function Sidebar({ onOpenHire, onOpenRoles }: SidebarProps) {
                   name={minion.name}
                   characterId={minion.characterId}
                   paletteId={minion.paletteId}
+                  working={activeMinionIds.has(minion.id)}
                   selected={selectedMinionId === minion.id}
                   onSelect={handleSelectMinion}
                 />
@@ -292,7 +324,9 @@ export function Sidebar({ onOpenHire, onOpenRoles }: SidebarProps) {
                   paletteId={minion.paletteId}
                   roleName={role?.name ?? 'Minion'}
                   roleTone={role?.tone ?? 'neutral'}
-                  rolePurpose={role?.purpose ?? ''}
+                  subtitle={minion.lastMessagePreview ?? role?.purpose ?? ''}
+                  timeLabel={formatRelativeTime(minion.lastMessageAt)}
+                  working={activeMinionIds.has(minion.id)}
                   selected={selectedMinionId === minion.id}
                   onSelect={handleSelectMinion}
                 />

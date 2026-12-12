@@ -1,8 +1,14 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { App } from './App';
-import { PIN_LIMIT_MESSAGE, resetBrowserApiState } from './lib/api';
+import {
+  PIN_LIMIT_MESSAGE,
+  resetBrowserApiState,
+  setBrowserMockProviders,
+} from './lib/api';
+import { useChatStore } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
+import { useProvidersStore } from './stores/providersStore';
 import { useRolesStore } from './stores/rolesStore';
 import { useToastStore } from './stores/toastStore';
 
@@ -10,15 +16,17 @@ function resetAllState() {
   resetBrowserApiState();
   useRolesStore.getState().reset();
   useMinionsStore.getState().reset();
+  useChatStore.getState().reset();
+  useProvidersStore.getState().reset();
   useToastStore.setState({ toasts: [] });
 }
 
-describe('M Bots B1 user flows', () => {
+describe('M Bots B1 & B2 user flows', () => {
   beforeEach(() => {
     resetAllState();
   });
 
-  it('completes the 3-step hire flow without technical jargon', async () => {
+  it('completes the 3-step hire flow, opens chat, and edits plain instructions in profile', async () => {
     render(<App />);
 
     // Empty state shown initially
@@ -64,7 +72,7 @@ describe('M Bots B1 user flows', () => {
     const hireBtn = within(dialog).getByRole('button', { name: /hire penny/i });
     fireEvent.click(hireBtn);
 
-    // Modal closes, toast appears, profile opens for Penny
+    // Modal closes, toast appears, Chat opens for Penny
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /hire a minion/i })).not.toBeInTheDocument();
     });
@@ -73,15 +81,28 @@ describe('M Bots B1 user flows', () => {
     expect(
       screen.getByRole('heading', { level: 1, name: 'Penny' }),
     ).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: /message penny/i })).toBeInTheDocument();
 
-    const profileEditor = screen.getByLabelText(/minion instructions/i) as HTMLTextAreaElement;
+    // Open Profile panel and verify clean instructions & Memory tab
+    fireEvent.click(screen.getByRole('button', { name: /open penny profile/i }));
+
+    const profileEditor = await screen.findByLabelText(/minion instructions/i) as HTMLTextAreaElement;
     await waitFor(() => {
       expect(profileEditor.value).toBe(
         'Watch our monthly cash flow closely and review invoices on Fridays.',
       );
     });
     expect(profileEditor.value).not.toMatch(/^#\s|\*\*Role:\*\*|---|mbots:header/m);
-    expect(screen.getByRole('main').textContent).not.toMatch(/MEMORY\.md|AGENTS\.md|minion\.json/i);
+    expect(screen.getByRole('main').textContent).not.toMatch(/MEMORY\.md|AGENTS\.md|RUN-LOG\.md|minion\.json/i);
+
+    // Switch to Memory tab and save a memory note
+    fireEvent.click(screen.getByRole('tab', { name: /memory/i }));
+    const memoryEditor = await screen.findByLabelText(/minion memory/i) as HTMLTextAreaElement;
+    fireEvent.change(memoryEditor, {
+      target: { value: 'Fiscal year starts in April. Target runway is 12 months.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /save memory/i }));
+    expect(await screen.findByText('Memory saved')).toBeInTheDocument();
   });
 
   it('validates that minion name is required in hire step 2', async () => {
@@ -91,14 +112,12 @@ describe('M Bots B1 user flows', () => {
     fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: /hire a minion/i }));
     const dialog = await screen.findByRole('dialog', { name: /hire a minion/i });
 
-    // Advance from step 1 to step 2
     fireEvent.click(within(dialog).getByRole('button', { name: /next/i }));
 
     const nameInput = within(dialog).getByLabelText(/minion name/i);
     fireEvent.change(nameInput, { target: { value: '   ' } });
     fireEvent.click(within(dialog).getByRole('button', { name: /next/i }));
 
-    // Remains on step 2 with validation alert
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/enter a name/i);
     expect(within(dialog).getByLabelText(/minion name/i)).toBeInTheDocument();
   });
@@ -139,9 +158,9 @@ describe('M Bots B1 user flows', () => {
 
     render(<App />);
 
-    // Delta is selected and unpinned
     expect(await screen.findByRole('heading', { level: 1, name: 'Delta' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /^pin$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /open delta profile/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /^pin$/i }));
 
     expect(await screen.findByText(PIN_LIMIT_MESSAGE)).toBeInTheDocument();
   });
@@ -166,12 +185,10 @@ describe('M Bots B1 user flows', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: /save role & continue/i }));
 
-    // Advances to step 2
     const nameInput = await within(dialog).findByLabelText(/minion name/i);
     fireEvent.change(nameInput, { target: { value: 'Ledger' } });
     fireEvent.click(within(dialog).getByRole('button', { name: /next/i }));
 
-    // Step 3 shows custom role and hires Ledger
     fireEvent.click(within(dialog).getByRole('button', { name: /hire ledger/i }));
     expect(await screen.findByText('Ledger joined your team')).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 1, name: 'Ledger' })).toBeInTheDocument();
@@ -187,12 +204,134 @@ describe('M Bots B1 user flows', () => {
 
     const dialog = await screen.findByRole('dialog', { name: /role library/i });
     const roleButtons = within(within(dialog).getByLabelText(/roles list/i)).getAllByRole('button');
-    // Skip the "New role" button at index 0; inspect all 8 built-in roles
     for (const button of roleButtons.slice(1)) {
       fireEvent.click(button);
       const editor = within(dialog).getByLabelText(/starter instructions/i) as HTMLTextAreaElement;
       expect(editor.value).not.toMatch(/MEMORY\.md|AGENTS\.md|minion\.json|\.md\b|\.json\b/i);
       expect(dialog.textContent).not.toMatch(/MEMORY\.md|AGENTS\.md|minion\.json/i);
     }
+  });
+
+  it('streams a real chat reply, supports permission switching, and manages side threads', async () => {
+    await useRolesStore.getState().loadRoles();
+    await useMinionsStore.getState().hireMinion({
+      name: 'Cobalt',
+      roleId: 'ceo',
+      characterId: 'cobalt',
+      paletteId: 'indigo',
+    });
+
+    render(<App />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Cobalt' })).toBeInTheDocument();
+
+    // Send a message and verify streaming response renders markdown table
+    const composer = screen.getByRole('textbox', { name: /message cobalt/i });
+    fireEvent.change(composer, { target: { value: 'Plan our Q3 priorities' } });
+    fireEvent.click(screen.getByRole('button', { name: /send message/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Plan our Q3 priorities').length).toBeGreaterThanOrEqual(1);
+    });
+    const chatMain = screen.getByRole('main');
+    await waitFor(
+      () => {
+        expect(within(chatMain).getByText(/Ready for your review/i)).toBeInTheDocument();
+        expect(within(chatMain).getByText(/Immediate priority:/i)).toBeInTheDocument();
+        expect(within(chatMain).getByText(/Thought process/i)).toBeInTheDocument();
+      },
+      { timeout: 3000 },
+    );
+
+    // Switch permission level from Full access to Ask first
+    fireEvent.click(screen.getByRole('button', { name: /permission level: full access/i }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /ask first/i }));
+    expect(await screen.findByText(/Cobalt set to Ask first/i)).toBeInTheDocument();
+
+    // Open Threads drawer and create a side thread
+    fireEvent.click(screen.getByRole('button', { name: /toggle threads/i }));
+    const threadInput = await screen.findByLabelText(/new thread title/i);
+    fireEvent.change(threadInput, { target: { value: 'Board Deck' } });
+    fireEvent.click(screen.getByRole('button', { name: /create thread/i }));
+
+    expect(await screen.findByText('Started thread "Board Deck"')).toBeInTheDocument();
+    expect(screen.getByText(/Thread: Board Deck/i)).toBeInTheDocument();
+  });
+
+  it('shows first-run AI Providers setup banner and modal when no CLI is ready', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: null,
+        installed: false,
+        signedIn: false,
+        ready: false,
+        version: null,
+        statusNote: 'Not installed',
+        models: [],
+        installHint: 'Install Codex CLI, then run `codex login`.',
+        loginCommand: 'codex login',
+      },
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        binaryPath: null,
+        installed: false,
+        signedIn: false,
+        ready: false,
+        version: null,
+        statusNote: 'Not installed',
+        models: ['sonnet', 'opus', 'haiku'],
+        installHint: 'Install Claude Code CLI, then run `claude auth login`.',
+        loginCommand: 'claude auth login',
+      },
+      {
+        id: 'opencode',
+        name: 'OpenCode',
+        binaryPath: null,
+        installed: false,
+        signedIn: false,
+        ready: false,
+        version: null,
+        statusNote: 'Not installed',
+        models: [],
+        installHint: 'Install OpenCode CLI.',
+        loginCommand: 'opencode auth login',
+      },
+      {
+        id: 'antigravity',
+        name: 'Antigravity',
+        binaryPath: null,
+        installed: false,
+        signedIn: false,
+        ready: false,
+        version: null,
+        statusNote: 'Not installed',
+        models: [],
+        installHint: 'Install Antigravity CLI (`agy`).',
+        loginCommand: 'agy login',
+      },
+    ]);
+
+    await useRolesStore.getState().loadRoles();
+    await useMinionsStore.getState().hireMinion({
+      name: 'Mochi',
+      roleId: 'cfo',
+      characterId: 'mochi',
+      paletteId: 'mint',
+    });
+
+    render(<App />);
+
+    // First-run setup banner appears automatically after async hydration
+    const setupBtn = await screen.findByRole('button', { name: /set up ai providers/i });
+    fireEvent.click(setupBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /ai providers/i });
+    expect(within(dialog).getByText('Codex')).toBeInTheDocument();
+    expect(within(dialog).getByText('Claude Code')).toBeInTheDocument();
+    expect(within(dialog).getByText('OpenCode')).toBeInTheDocument();
+    expect(within(dialog).getByText('Antigravity')).toBeInTheDocument();
+    expect(within(dialog).getByText(/no ai tool is ready yet/i)).toBeInTheDocument();
   });
 });
