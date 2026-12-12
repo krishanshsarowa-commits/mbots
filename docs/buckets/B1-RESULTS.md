@@ -110,3 +110,68 @@ None. Notes on explicit brief choices:
 1. **Windows build & runtime performance:** Not built or measured locally (Linux host). Verified via GitHub Actions CI (`windows-latest` job) and owner testing on Windows (carried forward from B0 checkpoint).
 2. **Real-world desktop file manager launch (`open_minion_folder`):** Verified via `tauri-plugin-opener` compilation and path-resolution unit tests; interactive desktop file-manager launch should be spot-checked by the owner/orchestrator on Linux and Windows.
 3. **Bundle identifier warning:** Tauri CLI prints a non-fatal warning that `com.mbots.app` ends with `.app` (macOS convention, unchanged from B0; macOS is out of scope per Charter D3).
+
+---
+
+## Fix pass (checkpoint findings F1–F4 & preview release workflow)
+
+### What changed per finding
+
+- **F1 — App-managed `AGENTS.md` header (`src-tauri/src/workspace.rs`, `src-tauri/src/service.rs`, `src/lib/api.ts`):**
+  - `AGENTS.md` now writes an app-managed header delimited by `<!-- mbots:header:start -->` and `<!-- mbots:header:end -->` containing `# <Name>`, `**Role:**`, `**Purpose:**`, and the fixed AI workspace guidance (`Your workspace is this folder. Keep MEMORY.md up to date with what you learn about the business, ongoing work, and things to remember. Never delete files in this folder.`), followed by the owner's plain instruction body.
+  - `get_minion_instructions` returns **only the body** (no `# Name`, `**Role:**`, `---`, or markers). `set_minion_instructions` writes header + body.
+  - `update_minion` (rename, role, or look change) regenerates the header with the current name/role/purpose while preserving everything after `<!-- mbots:header:end -->` byte-for-byte.
+  - Files without markers (hand-edited or older) are treated as whole body on read and get the app-managed header on next save; missing files recreate header + body on disk and return only the body with `recreated: true`.
+  - Browser fallback in `src/lib/api.ts` mirrors the exact marker/body behavior so `vite preview`, screenshots, and Vitest match the Tauri backend.
+- **F4 — No file names visible to the owner (`src-tauri/src/roles.rs`, `src/lib/api.ts`, `src/App.test.tsx`):**
+  - Removed `"MEMORY.md"` from all 8 built-in role templates (`Remember: - Keep track of ...` in plain business English); the file-level memory instruction now lives exclusively in the app-managed `AGENTS.md` header.
+  - Added Rust and Vitest assertions confirming no file names appear in built-in role templates, hire steps 1–3, minion profile, or the role library modal.
+- **F2 — Fixed modal headers/footers & scrollable bodies (`src/ui/Modal.tsx`, `src/components/RolesModal.tsx`, `src/components/HireMinionModal.tsx`, `scripts/screenshots.mjs`):**
+  - Moved Role library's actions (`Close`, `Cancel`, `Save template` / `Create role`) into `<Modal footer={...}>` with fixed header/footer and independently scrollable role list + editor panes inside `max-h-[calc(100vh-2rem)]`.
+  - Switched Role library's split breakpoint to `sm:flex-row` (`640px`) so the list and editor remain side-by-side at minimum window width `760×520`.
+  - Added Playwright geometric assertions in `scripts/screenshots.mjs` verifying all 4 modals (Roles, Hire steps 1–3, Edit, Let go confirm) keep their footer buttons 100% unclipped at both `1100×720` and `760×520`.
+- **F3 — Local-time let-go archive stamps (`src-tauri/Cargo.toml`, `src-tauri/src/workspace.rs`, `src-tauri/src/service.rs`):**
+  - Added **`chrono = { version = "0.4", default-features = false, features = ["clock"] }`** and switched `.let-go/<folder>-<YYYYMMDD-HHMMSS>` stamping from UTC to `chrono::Local::now()`.
+  - Added unit tests for positive/negative timezone offsets and local wall-clock archiving.
+- **Part B — Windows & Linux preview release workflow (`.github/workflows/release.yml`, `README.md`):**
+  - Added `.github/workflows/release.yml` triggered on `push` of `v*` tags and `workflow_dispatch`, building NSIS `.exe` on `windows-latest` (`--bundles nsis`) and `.deb` + `.AppImage` on `ubuntu-22.04` (`--bundles deb,appimage`) using `tauri-apps/tauri-action@v1` (`permissions: contents: write`, `prerelease: true`, `releaseName: 'M Bots v__VERSION__ (preview)'`).
+  - Added a final `checksums` job that downloads all three installers, verifies all three are present, generates `SHA256SUMS.txt`, and uploads it to the release.
+  - Added a **Download** section to `README.md` linking to GitHub Releases with Windows (SmartScreen **More info → Run anyway** + automatic WebView2 bootstrapper), Linux (`.deb` and `.AppImage`), and `SHA256SUMS.txt` instructions.
+  - **Release workflow validation:** Validated YAML syntax and GitHub Actions schema with `npx --yes @action-validator/cli .github/workflows/release.yml` (PASS) and verified `tauri-apps/tauri-action@v1` inputs against its published `action.yml`/`src/index.ts`. End-to-end tag-triggered release publishing was **not** executed (no git tags or GitHub Releases created on this branch).
+
+### Fix-pass verification commands and results
+
+| Command | Result |
+|---|---|
+| `npx --yes @action-validator/cli .github/workflows/release.yml` | PASS |
+| `npm run lint` | PASS (0 errors, 0 warnings) |
+| `npm run typecheck` | PASS (`tsc --noEmit`, 0 errors) |
+| `npm test` | PASS (4 test files, 13/13 tests passed) |
+| `cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings` | PASS (clean) |
+| `cargo test --manifest-path src-tauri/Cargo.toml` | PASS (16/16 Rust tests passed) |
+| `CARGO_BUILD_JOBS=2 APPIMAGE_EXTRACT_AND_RUN=1 npm run tauri build` | PASS (`.deb` 2.67 MiB, `.AppImage` 80.21 MiB) |
+| `npm run perf` | PASS (all 4 budgets PASS with 50 seeded minions) |
+| `npm run screenshots` | PASS (8 screenshots; all 4 modal footers verified unclipped at `1100×720` and `760×520`) |
+
+### Fix-pass performance (Linux local release build, 50 seeded minions)
+
+Real output from `npm run perf` (saved in [perf-results/linux.json](../../perf-results/linux.json)):
+
+| Metric | Measured | Budget | Status |
+|---|---|---|---|
+| Bundle (`M Bots_0.1.0_amd64.AppImage`) | 80.21 MB | < 100 MB | PASS |
+| Bundle (`M Bots_0.1.0_amd64.deb`) | 2.67 MB | < 100 MB | PASS |
+| Cold start (median of 5, 50 minions) | 1044 ms | <= 2000 ms | PASS |
+| Idle RAM PSS (3 proc, 50 minions) | 238.90 MB | <= 250 MB | PASS |
+
+- **Startup runs (ms):** `1018, 1044, 1029, 1137, 1063` (median: `1044 ms`).
+- **Idle RAM process breakdown (5 s after launch, 50 minions loaded):**
+  - `mbots`: RSS `143.66 MB` | PSS `65.75 MB` | Private `24.57 MB`
+  - `WebKitNetworkProcess`: RSS `50.75 MB` | PSS `19.19 MB` | Private `7.41 MB`
+  - `WebKitWebProcess`: RSS `223.51 MB` | PSS `153.96 MB` | Private `73.80 MB`
+  - **Totals:** RSS `417.93 MB` | **PSS `238.90 MB`** | Private `105.78 MB`
+
+### Fix-pass screenshot addition
+
+#### Role library modal at minimum window size (760×520, light)
+![Role library modal at 760x520](b1/roles-min-size-light.png)
