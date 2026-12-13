@@ -35,3 +35,7 @@ Signature Moment #2 (*Team at work*) now lands end to end: M Bots visibly crosse
 ## Decision needed from you
 
 - **Approve merging `b4-teamwork` into `main`**, then I'll present the plan for **B5: Real actions** (Connected Apps / MCP integrations with mandatory owner approval cards for real-world actions).
+
+## Resolution (owner approved 2026-12-13)
+
+- `b4-teamwork` merged into `main` (`2952455`). Proceeding to plan **B5: Real actions** (signature moment #3: *Real actions*).
