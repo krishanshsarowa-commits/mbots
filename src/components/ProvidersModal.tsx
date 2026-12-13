@@ -5,9 +5,9 @@ import {
   CheckCircle2,
   Copy,
   RefreshCw,
-  Terminal,
   XCircle,
 } from 'lucide-react';
+import { plainText } from '../lib/ownerText';
 import { formatApiError, type CliProviderId, type CliProviderStatus } from '../lib/api';
 import { useProvidersStore } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
@@ -81,7 +81,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
       await navigator.clipboard.writeText(cmd);
       setCopiedId(id);
     } catch {
-      showToast('Select the command and press Ctrl+C to copy it.');
+      showToast('Could not copy. Please sign in directly with your AI tool.');
     }
   };
 
@@ -173,7 +173,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                       ) : null}
                     </div>
                     {provider.ready && (
-                      <p className="mt-1 text-xs text-fg-secondary">{provider.statusNote}</p>
+                      <p className="mt-1 text-xs text-fg-secondary">{plainText(provider.statusNote)}</p>
                     )}
                   </div>
 
@@ -191,12 +191,11 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                 {!provider.ready ? (
                   <div className="mt-2 text-xs text-fg-secondary space-y-1.5">
                     <p>{provider.installed
-                      ? 'Run this command in your terminal, sign in, then select Re-check.'
-                      : provider.installHint.replaceAll(String.fromCharCode(96), '')}</p>
-                    <div className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-canvas px-2.5 py-1.5 font-mono text-xs text-fg-primary">
+                      ? 'Sign in to ' + provider.name + ', then select Re-check.'
+                      : 'Install ' + provider.name + ' and sign in, then select Re-check.'}</p>
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-fg-primary">
                       <span className="flex items-center gap-1.5 truncate">
-                        <Terminal className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                        <span className="truncate">{provider.loginCommand}</span>
+                        <span>Sign-in shortcut</span>
                       </span>
                       <button
                         type="button"
@@ -211,7 +210,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                         ) : (
                           <>
                             <Copy className="h-3 w-3" />
-                            <span>Copy</span>
+                            <span>Copy shortcut</span>
                           </>
                         )}
                       </button>

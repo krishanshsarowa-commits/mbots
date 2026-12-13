@@ -89,6 +89,7 @@ export function ProfileMenu({
             role="menuitem"
             onClick={() => {
               setOpen(false);
+              containerRef.current?.querySelector('button')?.focus();
               onOpenArchitect();
             }}
             className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"

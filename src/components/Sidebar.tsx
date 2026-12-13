@@ -326,7 +326,7 @@ export function Sidebar({
         >
           {minions.length === 0 ? (
             <p className="px-3 py-6 text-center text-xs text-fg-muted">
-              No minions hired yet. Click + to build your team.
+              Your team will appear here.
             </p>
           ) : filteredMinions.length === 0 ? (
             <p className="px-3 py-6 text-center text-xs text-fg-muted">

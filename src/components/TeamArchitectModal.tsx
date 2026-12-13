@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Cpu,
   Loader2,
+  Pencil,
   Pin,
   RotateCcw,
   Sparkles,
@@ -16,7 +17,6 @@ import {
 } from 'lucide-react';
 import {
   cancelArchitectProposal,
-  formatApiError,
   hireArchitectTeam,
   MAX_PINNED_MINIONS,
   proposeArchitectTeam,
@@ -26,7 +26,7 @@ import {
   type ProposedMinion,
 } from '../lib/api';
 import { plainText } from '../lib/ownerText';
-import { MINION_PALETTE_IDS, type MinionPaletteId } from '../minions';
+import { MINION_CHARACTERS, MINION_PALETTES, MINION_PALETTE_IDS } from '../minions';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useProvidersStore } from '../stores/providersStore';
 import { useRolesStore } from '../stores/rolesStore';
@@ -46,6 +46,7 @@ interface EditableProposedMinion extends ProposedMinion {
   included: boolean;
   pin: boolean;
   expanded: boolean;
+  appearanceOpen: boolean;
 }
 
 const TEAM_SIZE_OPTIONS: ReadonlyArray<{
@@ -55,14 +56,14 @@ const TEAM_SIZE_OPTIONS: ReadonlyArray<{
 }> = [
   { value: 3, label: 'Starter crew', caption: '3 minions' },
   { value: 5, label: 'Core team', caption: '5 minions' },
-  { value: 7, label: 'Full leadership', caption: '7 minions' },
+  { value: 7, label: 'Full team', caption: '7 minions' },
 ];
 
 const INSPIRATION_CHIPS: ReadonlyArray<{ label: string; prompt: string }> = [
   {
-    label: 'Software / SaaS',
+    label: 'Software',
     prompt:
-      'We are a small software business building a B2B web app. I spend too much time juggling customer feedback, sales outreach, marketing launches, and monthly finances.',
+      'We’re a small software business building invoicing tools for shops. I need help sorting customer feedback, following up with leads and planning launches.',
   },
   {
     label: 'Agency / Consulting',
@@ -75,7 +76,7 @@ const INSPIRATION_CHIPS: ReadonlyArray<{ label: string; prompt: string }> = [
       'We run an independent online store. I want help writing stronger product listings, planning seasonal campaigns, answering customer questions, and watching margins and stock.',
   },
   {
-    label: 'Local service business',
+    label: 'Local service',
     prompt:
       'We run a local service business serving neighborhood customers. I need help responding quickly to inquiries, organizing weekly schedules, requesting reviews, and tracking expenses.',
   },
@@ -85,11 +86,28 @@ const INSPIRATION_CHIPS: ReadonlyArray<{ label: string; prompt: string }> = [
       'I run a solo newsletter and video business. I want help planning weekly content, repurposing posts, managing sponsor outreach, and keeping my finances organized.',
   },
   {
-    label: 'Operations & back office',
+    label: 'Operations',
     prompt:
-      'We are a growing small business with busy weekly operations. I want a reliable crew to tighten SOPs, keep vendor renewals tidy, track cash flow, and prepare weekly summaries.',
+      'We are a growing small business with busy weekly operations. I want a reliable crew to simplify our routines, keep vendor renewals tidy, track cash flow, and prepare weekly summaries.',
   },
 ];
+
+// A closing dialog may still be stopping its provider. Drain that request before
+// the next dialog can claim the shared Architect reservation.
+let stopping: Promise<void> = Promise.resolve();
+
+function stopProposal(request: Promise<ArchitectProposal>) {
+  let settled = false;
+  const done = request.catch(() => undefined).then(() => { settled = true; });
+  stopping = (async () => {
+    // A cancel can arrive before the asynchronous desktop command registers.
+    while (!settled) {
+      if (await cancelArchitectProposal().catch(() => true)) break;
+      await Promise.race([done, new Promise((resolve) => setTimeout(resolve, 40))]);
+    }
+    await done;
+  })();
+}
 
 export function TeamArchitectModal({
   open,
@@ -98,9 +116,7 @@ export function TeamArchitectModal({
   onTeamHired,
 }: TeamArchitectModalProps) {
   const existingMinions = useMinionsStore((state) => state.minions);
-  const loadMinions = useMinionsStore((state) => state.loadMinions);
-  const selectMinion = useMinionsStore((state) => state.selectMinion);
-  const loadRoles = useRolesStore((state) => state.loadRoles);
+  const providersLoaded = useProvidersStore((state) => state.loaded);
   const providers = useProvidersStore((state) => state.providers);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
   const showToast = useToastStore((state) => state.showToast);
@@ -109,11 +125,15 @@ export function TeamArchitectModal({
   const providerSelectId = useId();
   const briefId = useId();
   const proposalSeqRef = useRef(0);
+  const running = useRef<Promise<ArchitectProposal> | null>(null);
+  const hirePending = useRef(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [designTool, setDesignTool] = useState('');
+  const [providerChoice, setProviderChoice] = useState<CliProviderId | ''>('');
 
   const [step, setStep] = useState<ArchitectStep>(1);
   const [businessDescription, setBusinessDescription] = useState('');
   const [teamSize, setTeamSize] = useState<number>(5);
-  const [selectedProvider, setSelectedProvider] = useState<CliProviderId | ''>('');
   const [error, setError] = useState<string | null>(null);
 
   const [proposal, setProposal] = useState<ArchitectProposal | null>(null);
@@ -126,6 +146,8 @@ export function TeamArchitectModal({
     () => providers.filter((p) => p.ready),
     [providers],
   );
+  const selectedProvider = [providerChoice, defaultProviderId, readyProviders[0]?.id]
+    .find((id) => id && readyProviders.some((p) => p.id === id)) || '';
   const existingPinnedCount = useMemo(
     () => existingMinions.filter((m) => m.pinnedAt !== null).length,
     [existingMinions],
@@ -143,32 +165,37 @@ export function TeamArchitectModal({
     setRoster([]);
     setBusinessBrief('');
     setSaveBriefToMemory(true);
-    setHiring(false);
+    setProviderChoice('');
+    return () => {
+      proposalSeqRef.current += 1;
+      if (running.current) stopProposal(running.current);
+      running.current = null;
+    };
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
-    setSelectedProvider((current) => {
-      if (current && readyProviders.some((p) => p.id === current)) {
-        return current;
-      }
-      if (defaultProviderId && readyProviders.some((p) => p.id === defaultProviderId)) {
-        return defaultProviderId;
-      }
-      return readyProviders[0]?.id ?? '';
+    const body = bodyRef.current;
+    if (!open || !body) return;
+    if (body.parentElement) body.parentElement.scrollTop = 0;
+    if (step !== 1 || error) body.focus({ preventScroll: true });
+    else if (body.closest('[role="dialog"]')?.contains(document.activeElement)) {
+      body.querySelector('textarea')?.focus();
+    }
+  }, [open, step, error]);
+
+  useEffect(() => {
+    setRoster((items) => {
+      let slots = availablePinSlots;
+      return items.map((m) => m.pin && slots-- <= 0 ? { ...m, pin: false } : m);
     });
-  }, [open, defaultProviderId, readyProviders]);
+  }, [availablePinSlots]);
 
   const handleClose = () => {
-    if (hiring) return;
-    if (step === 2) {
-      proposalSeqRef.current += 1;
-      void cancelArchitectProposal();
-    }
-    onClose();
+    if (!hirePending.current) onClose();
   };
 
   const runProposal = async (useStarterBlueprint: boolean) => {
+    if (running.current || step !== 1) return;
     const trimmed = businessDescription.trim();
     if (!trimmed) {
       setError('Tell the Architect a little about your business first.');
@@ -177,22 +204,28 @@ export function TeamArchitectModal({
 
     const requestSeq = ++proposalSeqRef.current;
     setError(null);
+    setDesignTool(useStarterBlueprint ? 'Starter blueprint' :
+      readyProviders.find((p) => p.id === selectedProvider)?.name ?? 'Architect');
     setStep(2);
 
     try {
-      const result = await proposeArchitectTeam({
+      await stopping;
+      if (proposalSeqRef.current !== requestSeq) return;
+      running.current = proposeArchitectTeam({
         businessDescription: trimmed,
         teamSize,
         providerId: useStarterBlueprint ? null : selectedProvider || null,
         detectedDefault: readyProviders[0]?.id ?? null,
         useStarterBlueprint,
       });
+      const result = await running.current;
 
       if (proposalSeqRef.current !== requestSeq) {
         return;
       }
 
-      let pinBudget = availablePinSlots;
+      let pinBudget = Math.max(0, MAX_PINNED_MINIONS -
+        useMinionsStore.getState().minions.filter((m) => m.pinnedAt !== null).length);
       const editable: EditableProposedMinion[] = result.minions.map((m) => {
         const shouldPin = m.recommendedPin && pinBudget > 0;
         if (shouldPin) pinBudget -= 1;
@@ -202,6 +235,7 @@ export function TeamArchitectModal({
           included: true,
           pin: shouldPin,
           expanded: false,
+          appearanceOpen: false,
         };
       });
 
@@ -209,19 +243,19 @@ export function TeamArchitectModal({
       setRoster(editable);
       setBusinessBrief(plainText(result.businessBrief));
       setStep(3);
-    } catch (err) {
-      if (proposalSeqRef.current !== requestSeq) {
-        return;
-      }
-      const msg = formatApiError(err);
-      setError(msg);
+    } catch {
+      if (proposalSeqRef.current !== requestSeq) return;
+      setError('We couldn’t design your team this time. Your description is saved here.');
       setStep(1);
+    } finally {
+      if (proposalSeqRef.current === requestSeq) running.current = null;
     }
   };
 
-  const handleCancelGeneration = async () => {
+  const handleCancelGeneration = () => {
     proposalSeqRef.current += 1;
-    await cancelArchitectProposal();
+    if (running.current) stopProposal(running.current);
+    running.current = null;
     setStep(1);
   };
 
@@ -232,42 +266,21 @@ export function TeamArchitectModal({
     setRoster((prev) => prev.map((item) => (item.id === id ? updater(item) : item)));
   };
 
-  const handleTogglePin = (id: string) => {
-    setRoster((prev) => {
-      const target = prev.find((m) => m.id === id);
-      if (!target || !target.included) return prev;
-      if (target.pin) {
-        return prev.map((m) => (m.id === id ? { ...m, pin: false } : m));
-      }
-      const selectedPins = prev.filter((m) => m.included && m.pin).length;
-      if (selectedPins >= availablePinSlots) {
-        showToast(
-          availablePinSlots === 0
-            ? 'You already have 3 pinned minions. Unpin one first to pin another.'
-            : `You can pin up to ${availablePinSlots} new ${availablePinSlots === 1 ? 'minion' : 'minions'}.`,
-        );
-        return prev;
-      }
-      return prev.map((m) => (m.id === id ? { ...m, pin: true } : m));
-    });
-  };
-
-  const cyclePalette = (id: string) => {
-    updateRosterItem(id, (item) => {
-      const idx = MINION_PALETTE_IDS.indexOf(item.paletteId);
-      const nextPalette: MinionPaletteId =
-        MINION_PALETTE_IDS[(idx + 1) % MINION_PALETTE_IDS.length] ?? 'indigo';
-      return { ...item, paletteId: nextPalette };
-    });
-  };
-
   const selectedItems = useMemo(
     () => roster.filter((m) => m.included),
     [roster],
   );
-  const hasInvalidName = selectedItems.some(
-    (m) => m.name.trim().length === 0 || m.name.trim().length > 40,
-  );
+  const selectedPins = selectedItems.filter((m) => m.pin).length;
+  const slotsLeft = Math.max(0, availablePinSlots - selectedPins);
+  const invalidName = (m: EditableProposedMinion) => {
+    const value = m.name.trim().toLowerCase();
+    return !value || Array.from(value).length > 40 || /[/\\]/.test(value) ||
+      plainText(value) !== value ||
+      existingMinions.some((x) => x.name.trim().toLowerCase() === value) ||
+      selectedItems.some((x) => x.id !== m.id && x.name.trim().toLowerCase() === value);
+  };
+  const hasInvalidName = selectedItems.some(invalidName);
+  const missingInstructions = selectedItems.some((m) => m.customRole && !m.customRole.instructions.trim());
   const newCustomRoleCount = useMemo(() => {
     const names = new Set<string>();
     for (const item of selectedItems) {
@@ -279,13 +292,14 @@ export function TeamArchitectModal({
   }, [selectedItems]);
 
   const handleHireAll = async () => {
-    if (selectedItems.length === 0 || hasInvalidName || hiring) return;
+    if (selectedItems.length === 0 || hasInvalidName || missingInstructions || hirePending.current) return;
+    hirePending.current = true;
     setHiring(true);
     setError(null);
     const hadExistingMinions = existingMinions.length > 0;
-
+    let result: HireArchitectTeamResult;
     try {
-      const result = await hireArchitectTeam({
+      result = await hireArchitectTeam({
         businessBrief: businessBrief.trim(),
         saveBusinessBriefToMemory: saveBriefToMemory,
         minions: selectedItems.map((m) => ({
@@ -298,23 +312,30 @@ export function TeamArchitectModal({
           pin: m.pin,
         })),
       });
-
-      await Promise.all([loadRoles(), loadMinions()]);
-      selectMinion(result.leadMinionId);
-      onTeamHired?.(result);
-      onClose();
-
-      const count = result.hiredMinions.length;
-      showToast(
-        hadExistingMinions
-          ? `Added ${count} new ${count === 1 ? 'minion' : 'minions'} to your team`
-          : `Your ${count}-minion team is ready!`,
-      );
-    } catch (err) {
-      setError(formatApiError(err));
-    } finally {
+    } catch {
+      setError('We couldn’t save your team. Check the names and available space, then try again.');
+      hirePending.current = false;
       setHiring(false);
+      return;
     }
+
+    // The hire is committed. Use its receipt directly so a failed reload
+    // cannot invite a second submission of an already hired team.
+    useRolesStore.setState((state) => ({ roles: [...state.roles, ...result.createdRoles] }));
+    useMinionsStore.setState((state) => ({
+      minions: [...result.hiredMinions, ...state.minions],
+      selectedMinionId: result.leadMinionId,
+    }));
+    onTeamHired?.(result);
+    onClose();
+    const count = result.hiredMinions.length;
+    showToast(
+      hadExistingMinions
+        ? `Added ${count} new ${count === 1 ? 'minion' : 'minions'} to your team`
+        : `Your ${count}-minion team is ready!`,
+      2800,
+      true,
+    );
   };
 
   const footer =
@@ -342,14 +363,14 @@ export function TeamArchitectModal({
                 disabled={!businessDescription.trim()}
               >
                 <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Design my team</span>
+                <span>{error ? 'Retry' : 'Design my team'}</span>
               </Button>
             </>
           ) : (
             <>
               <Button variant="secondary" size="sm" onClick={onOpenProviders}>
                 <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>AI Providers</span>
+                <span>Set up AI Providers</span>
               </Button>
               <Button
                 variant="primary"
@@ -367,7 +388,7 @@ export function TeamArchitectModal({
     ) : step === 2 ? (
       <>
         <span className="text-xs text-fg-muted">
-          No workspace files are touched until you approve.
+          You’ll review every teammate before anyone is hired.
         </span>
         <Button
           variant="secondary"
@@ -393,8 +414,9 @@ export function TeamArchitectModal({
         </Button>
         <div className="flex items-center gap-3">
           <span className="hidden sm:inline text-xs text-fg-muted">
-            {selectedItems.length} selected
-            {newCustomRoleCount > 0
+            {hasInvalidName ? 'Give each teammate a unique name' :
+              missingInstructions ? 'Add starting instructions for the new role' : `${selectedItems.length} selected`}
+            {!hasInvalidName && !missingInstructions && newCustomRoleCount > 0
               ? ` · ${newCustomRoleCount} custom ${newCustomRoleCount === 1 ? 'role' : 'roles'}`
               : ''}
           </span>
@@ -402,11 +424,11 @@ export function TeamArchitectModal({
             variant="primary"
             size="sm"
             onClick={() => void handleHireAll()}
-            disabled={selectedItems.length === 0 || hasInvalidName || hiring}
+            disabled={selectedItems.length === 0 || hasInvalidName || missingInstructions || hiring}
           >
             {hiring ? (
               <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
                 <span>Hiring team…</span>
               </>
             ) : (
@@ -428,36 +450,35 @@ export function TeamArchitectModal({
       open={open}
       onClose={handleClose}
       title="Team Architect"
-      description={
-        existingMinions.length > 0
-          ? 'Describe what you need next and the Architect will propose complementary teammates.'
-          : 'Describe your business once and assemble a tailored team of minions in about a minute.'
-      }
+      description={step === 1
+        ? existingMinions.length ? 'Where could your current team use a hand?' : 'Tell us about your business and we’ll suggest who can help.'
+        : step === 2 ? undefined : 'Choose who to hire. Select a portrait to change its look or edit a name directly.'}
+      bodyClassName="!py-3"
       footer={footer}
       size="xl"
     >
-      <div className="space-y-4">
+      <div ref={bodyRef} tabIndex={-1} className="space-y-3 [@media(max-height:560px)]:space-y-2 outline-none [overflow-wrap:anywhere]">
         {/* Step indicator */}
         <ol className="flex items-center gap-2 text-xs" aria-label="Architect steps">
           {(
             [
-              { num: 1, label: 'Describe business' },
-              { num: 2, label: 'Designing team' },
+              { num: 1, label: 'Your business' },
+              { num: 2, label: 'Team design' },
               { num: 3, label: 'Review & hire' },
             ] as const
           ).map(({ num, label }, idx) => {
             const done = step > num;
             const current = step === num;
             return (
-              <li key={num} className="flex items-center gap-2">
+              <li key={num} aria-current={current ? 'step' : undefined} className="flex items-center gap-2">
                 {idx > 0 ? <span className="h-px w-5 bg-border-subtle" aria-hidden="true" /> : null}
                 <span
                   className={cn(
                     'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium',
                     current
-                      ? 'bg-accent text-white'
+                      ? 'bg-accent text-white dark:bg-indigo-600'
                       : done
-                        ? 'bg-accent-subtle text-accent'
+                        ? 'bg-accent-subtle text-accent dark:text-indigo-200'
                         : 'bg-subtle text-fg-muted',
                   )}
                 >
@@ -498,11 +519,11 @@ export function TeamArchitectModal({
 
         {/* STEP 1: Describe your business */}
         {step === 1 ? (
-          <div className="space-y-4">
+          <div className="space-y-4 [@media(max-height:560px)]:space-y-2">
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <label htmlFor={descId} className="text-xs font-semibold text-fg-primary">
-                  What does your business do?
+                  What do you do, and what takes up most of your week?
                 </label>
                 <span className="text-2xs text-fg-muted">
                   {businessDescription.length}/2000
@@ -510,19 +531,19 @@ export function TeamArchitectModal({
               </div>
               <textarea
                 id={descId}
-                rows={4}
+                rows={3}
                 maxLength={2000}
                 value={businessDescription}
                 onChange={(e) => {
                   setBusinessDescription(e.target.value);
                   if (error) setError(null);
                 }}
-                placeholder="Tell the Architect about your business, team size, customers, and the weekly tasks you want to delegate…"
-                className="w-full rounded-xl border border-border-subtle bg-canvas p-3.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+                placeholder="We run a three-person bakery. I’d love help with orders, supplier costs and weekly specials."
+                className="w-full rounded-xl border border-border-subtle bg-canvas p-3.5 [@media(max-height:560px)]:p-2 [@media(max-height:560px)]:h-[74px] text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
               />
               <div className="space-y-1.5">
                 <p className="text-2xs font-medium text-fg-muted">
-                  Or pick a starting point and customize it:
+                  Start with an example and make it your own.
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {INSPIRATION_CHIPS.map((chip) => (
@@ -531,9 +552,14 @@ export function TeamArchitectModal({
                       type="button"
                       onClick={() => {
                         setBusinessDescription(chip.prompt);
+                        document.getElementById(descId)?.focus();
                         setError(null);
                       }}
-                      className="rounded-full border border-border-subtle bg-surface px-3 py-1 text-xs font-medium text-fg-secondary hover:border-accent/40 hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+                      aria-pressed={businessDescription === chip.prompt}
+                      className={cn('rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                        businessDescription === chip.prompt
+                          ? 'border-accent bg-accent-subtle text-accent dark:text-indigo-200'
+                          : 'border-border-subtle bg-surface text-fg-secondary hover:bg-hover')}
                     >
                       {chip.label}
                     </button>
@@ -556,16 +582,29 @@ export function TeamArchitectModal({
                         type="button"
                         role="radio"
                         aria-checked={active}
+                        tabIndex={active ? 0 : -1}
                         onClick={() => setTeamSize(opt.value)}
+                        onKeyDown={(event) => {
+                          const delta = ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1
+                            : ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 0;
+                          if (!delta) return;
+                          event.preventDefault();
+                          const next = (TEAM_SIZE_OPTIONS.indexOf(opt) + delta + 3) % 3;
+                          setTeamSize(TEAM_SIZE_OPTIONS[next]!.value);
+                          event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
+                        }}
                         className={cn(
-                          'rounded-xl border px-2.5 py-2 text-left transition-colors duration-fast',
+                          'relative rounded-lg border px-2.5 py-2.5 text-left transition-colors duration-fast',
                           active
-                            ? 'border-accent bg-accent-subtle/60 text-fg-primary'
+                            ? 'border-accent bg-accent-subtle text-fg-primary ring-1 ring-accent'
                             : 'border-border-subtle bg-surface text-fg-secondary hover:bg-hover',
                         )}
                       >
                         <div className="text-xs font-semibold text-fg-primary">{opt.label}</div>
-                        <div className="text-2xs text-fg-muted">{opt.caption}</div>
+                        <div className="mt-1 flex justify-between text-xs text-fg-secondary">
+                          {opt.caption}
+                          {active && <Check className="h-4 w-4 text-accent dark:text-indigo-200" aria-hidden="true" />}
+                        </div>
                       </button>
                     );
                   })}
@@ -577,7 +616,7 @@ export function TeamArchitectModal({
                   htmlFor={providerSelectId}
                   className="block text-xs font-semibold text-fg-primary"
                 >
-                  Architect engine
+                  Design with
                 </label>
                 {readyProviders.length > 0 ? (
                   <>
@@ -585,24 +624,24 @@ export function TeamArchitectModal({
                       id={providerSelectId}
                       value={selectedProvider}
                       onChange={(e) =>
-                        setSelectedProvider(e.target.value as CliProviderId)
+                        setProviderChoice(e.target.value as CliProviderId)
                       }
-                      className="w-full h-10 rounded-xl border border-border-subtle bg-canvas px-3 text-sm text-fg-primary focus:border-accent focus:outline-none"
+                      className="w-full h-9 rounded-lg border border-border-subtle bg-canvas px-3 text-sm text-fg-primary focus:border-accent focus:outline-none"
                     >
                       {readyProviders.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name} (AI-designed custom team)
+                          {p.name}
                         </option>
                       ))}
                     </select>
                     <p className="text-2xs text-fg-muted">
-                      Designs custom roles and instructions tailored to your description.
+                      Shares your description and team names. Chats stay private.
                     </p>
                   </>
                 ) : (
                   <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-fg-secondary">
-                    No AI tool is connected yet. You can still build an instant starter team now
-                    and connect an AI tool later to start chatting.
+                    <strong>{providersLoaded ? 'No AI tool is connected yet.' : 'Checking for AI tools…'}</strong>
+                    <p className="mt-1">Build a starter team offline now. Connect an AI tool when you’re ready to chat.</p>
                   </div>
                 )}
               </div>
@@ -612,7 +651,7 @@ export function TeamArchitectModal({
 
         {/* STEP 2: Designing team */}
         {step === 2 ? (
-          <div className="py-12 flex flex-col items-center text-center">
+          <div role="status" className="py-9 flex flex-col items-center text-center">
             <div className="relative mb-5">
               <Avatar
                 characterId="cobalt"
@@ -621,26 +660,26 @@ export function TeamArchitectModal({
                 name="Team Architect"
                 className="shadow-sm"
               />
-              <span className="absolute -bottom-1 -right-1 flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-accent text-white shadow-xs">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <span className="absolute bottom-0 right-0 flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-accent text-white shadow-xs">
+                <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
               </span>
             </div>
             <h3 className="text-base font-semibold tracking-tight text-fg-primary">
-              The Architect is designing your team…
+              Designing your team of {teamSize}…
             </h3>
             <p className="mt-1.5 max-w-md text-xs leading-relaxed text-fg-secondary">
-              Selecting roles, drafting custom specialists for your business, and preparing plain-English instructions.
+              {designTool} is matching roles to your work and preparing instructions for each teammate.
             </p>
           </div>
         ) : null}
 
         {/* STEP 3: Review & customize roster */}
         {step === 3 && proposal ? (
-          <div className="space-y-4">
+          <fieldset disabled={hiring} className="min-w-0 space-y-2.5">
             {/* Summary banner */}
-            <div className="rounded-xl border border-accent/25 bg-accent-subtle/40 p-3.5">
+            <div className="rounded-lg border border-indigo-500/20 bg-accent-subtle px-3 py-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent dark:text-indigo-200">
                   <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Proposed team</span>
                 </span>
@@ -648,28 +687,35 @@ export function TeamArchitectModal({
                   {proposal.providerName ?? (proposal.source === 'ai' ? 'AI Architect' : 'Starter blueprint')}
                 </span>
               </div>
-              <p className="mt-1.5 text-sm leading-relaxed text-fg-primary">
+              <p className="mt-1 text-sm leading-snug text-fg-primary">
                 {proposal.summary}
               </p>
             </div>
 
+            <div className="flex items-center justify-between gap-2 px-1 text-xs text-fg-secondary">
+              <strong className="text-fg-primary">Your roster</strong>
+              <span className="flex items-center gap-1" role="status">
+                <Pin aria-hidden="true" className="h-3.5 w-3.5" />
+                {availablePinSlots === 0 ? 'All 3 pins are in use by your current team.'
+                  : slotsLeft === 0 ? 'All 3 pins in use. Unpin someone to switch.'
+                  : `${slotsLeft} of 3 ${slotsLeft === 1 ? 'pin is' : 'pins are'} available`}
+              </span>
+            </div>
             {/* Teammate cards */}
-            <div className="space-y-2.5" role="list" aria-label="Proposed teammates">
+            <div className="space-y-2" role="list" aria-label="Proposed teammates">
               {roster.map((item) => {
                 const isCustom = !item.existingRoleId && item.customRole !== null;
-                const nameBad =
-                  item.included &&
-                  (item.name.trim().length === 0 || item.name.trim().length > 40);
+                const nameBad = item.included && invalidName(item);
 
                 return (
                   <div
                     key={item.id}
                     role="listitem"
                     className={cn(
-                      'rounded-xl border p-3.5 transition-colors duration-fast',
+                      'rounded-lg border px-3 py-2 transition-colors duration-fast',
                       item.included
-                        ? 'border-border-subtle bg-surface'
-                        : 'border-border-subtle/60 bg-subtle/40 opacity-65',
+                        ? 'border-border-subtle bg-surface dark:border-border-strong'
+                        : 'border-border-subtle bg-subtle',
                     )}
                   >
                     <div className="flex items-start gap-3">
@@ -685,15 +731,17 @@ export function TeamArchitectModal({
                           }));
                         }}
                         aria-label={`Include ${item.name}`}
-                        className="mt-2 h-4 w-4 rounded border-border-subtle accent-accent cursor-pointer"
+                        className="mt-4 h-4 w-4 shrink-0 rounded border-border-subtle accent-accent cursor-pointer"
                       />
 
                       <button
                         type="button"
-                        onClick={() => cyclePalette(item.id)}
-                        title="Click to switch avatar color"
-                        aria-label={`Change ${item.name} color`}
-                        className="shrink-0 rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
+                        disabled={!item.included}
+                        onClick={() => updateRosterItem(item.id, (prev) => ({ ...prev, appearanceOpen: !prev.appearanceOpen }))}
+                        title="Choose a character and color"
+                        aria-expanded={item.appearanceOpen && item.included}
+                        aria-label={`Change ${item.name} character and color`}
+                        className="relative shrink-0 rounded-lg"
                       >
                         <Avatar
                           characterId={item.characterId}
@@ -701,9 +749,10 @@ export function TeamArchitectModal({
                           size="lg"
                           name={item.name}
                         />
+                        <Pencil aria-hidden="true" className="absolute bottom-0 right-0 h-4 w-4 rounded-full border border-border-subtle bg-surface p-0.5 text-fg-secondary" />
                       </button>
 
-                      <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
                             <input
@@ -717,15 +766,16 @@ export function TeamArchitectModal({
                                   name: e.target.value,
                                 }))
                               }
+                              aria-invalid={nameBad}
                               aria-label={`Name for ${item.roleName}`}
                               className={cn(
-                                'h-7 w-36 sm:w-44 rounded-md border bg-canvas px-2 text-sm font-semibold text-fg-primary focus:border-accent focus:outline-none',
+                                'h-7 w-32 max-w-full rounded-sm border bg-canvas px-2 text-sm font-semibold text-fg-primary focus:border-accent focus:outline-none',
                                 nameBad ? 'border-rose-500' : 'border-border-subtle',
                               )}
                             />
-                            <RoleBadge label={item.roleName} tone={item.roleTone} />
+                            <RoleBadge className="max-w-full" label={item.roleName} tone={item.roleTone} />
                             {isCustom ? (
-                              <span className="rounded-full bg-accent/15 px-2 py-0.5 text-2xs font-medium text-accent">
+                              <span className="rounded-full bg-accent-subtle px-2 py-0.5 text-2xs font-medium text-accent dark:text-indigo-200">
                                 New custom role
                               </span>
                             ) : null}
@@ -734,14 +784,14 @@ export function TeamArchitectModal({
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              disabled={!item.included}
-                              onClick={() => handleTogglePin(item.id)}
+                              disabled={!item.included || (!item.pin && slotsLeft === 0)}
+                              onClick={() => updateRosterItem(item.id, (prev) => ({ ...prev, pin: !prev.pin }))}
                               aria-pressed={item.pin}
                               aria-label={item.pin ? `Unpin ${item.name}` : `Pin ${item.name}`}
                               className={cn(
-                                'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-2xs font-medium transition-colors duration-fast disabled:opacity-40',
+                                'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-2xs font-medium transition-colors duration-fast disabled:opacity-60',
                                 item.pin
-                                  ? 'border-accent/40 bg-accent-subtle text-accent'
+                                  ? 'border-indigo-500/30 bg-accent-subtle text-accent dark:text-indigo-200'
                                   : 'border-border-subtle bg-canvas text-fg-muted hover:text-fg-primary',
                               )}
                             >
@@ -758,10 +808,11 @@ export function TeamArchitectModal({
                                   expanded: !prev.expanded,
                                 }))
                               }
-                              aria-expanded={item.expanded}
-                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-2xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary disabled:opacity-40"
+                              aria-label={`Edit ${item.name} instructions`}
+                              aria-expanded={item.included && item.expanded}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-2xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary disabled:opacity-60"
                             >
-                              {item.expanded ? (
+                              {item.expanded && item.included ? (
                                 <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                               ) : (
                                 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -770,15 +821,44 @@ export function TeamArchitectModal({
                             </button>
                           </div>
                         </div>
-
-                        <p className="text-xs text-fg-secondary leading-relaxed">
-                          {item.rationale}
-                        </p>
-
-                        {item.expanded ? (
-                          <div className="pt-2">
+                        <p className="text-xs text-fg-secondary leading-snug">{item.rationale}</p>
+                        {nameBad && <p role="alert" className="text-xs text-danger">Enter a unique name without slashes.</p>}
+                        {item.appearanceOpen && item.included && (
+                          <div className="space-y-2 rounded-md bg-sidebar p-3">
+                            <div role="group" aria-label="Character" className="flex flex-wrap items-center gap-2">
+                              {MINION_CHARACTERS.map((character) => (
+                                <button key={character.id} type="button" aria-label={character.name}
+                                  aria-pressed={item.characterId === character.id}
+                                  className={cn('flex rounded-md', item.characterId === character.id && 'ring-2 ring-accent')}
+                                  onClick={() => updateRosterItem(item.id, (prev) => ({ ...prev, characterId: character.id }))}>
+                                  <Avatar characterId={character.id} paletteId={item.paletteId} size="sm" />
+                                </button>
+                              ))}
+                            </div>
+                            <div role="group" aria-label="Color" className="flex flex-wrap items-center gap-2">
+                              {MINION_PALETTE_IDS.map((id) => (
+                                <button type="button" key={id} aria-label={MINION_PALETTES[id].label}
+                                  title={MINION_PALETTES[id].label} aria-pressed={item.paletteId === id}
+                                  className={cn('h-6 w-6 rounded-full border-2 border-surface',
+                                    item.paletteId === id && 'ring-2 ring-accent')}
+                                  style={{ backgroundColor: MINION_PALETTES[id].body }}
+                                  onClick={() => updateRosterItem(item.id, (prev) => ({ ...prev, paletteId: id }))} />
+                              ))}
+                              <span className="text-xs">{MINION_PALETTES[item.paletteId].label}</span>
+                            </div>
+                          </div>
+                        )}
+                        {item.expanded && item.included ? (
+                          <div className="space-y-1 pt-2">
+                            <span className="text-xs font-semibold text-fg-primary">How {item.name} should help</span>
+                            {item.customRole && (
+                              <p className="text-xs text-fg-secondary">
+                                {item.rolePurpose}
+                              </p>
+                            )}
                             <textarea
-                              rows={5}
+                              rows={6}
+                              maxLength={8000}
                               value={item.instructions}
                               onChange={(e) =>
                                 updateRosterItem(item.id, (prev) => ({
@@ -787,8 +867,28 @@ export function TeamArchitectModal({
                                 }))
                               }
                               aria-label={`Instructions for ${item.name}`}
-                              className="w-full rounded-lg border border-border-subtle bg-canvas p-2.5 text-xs leading-relaxed text-fg-primary focus:border-accent focus:outline-none"
+                              className="w-full rounded-lg border border-border-subtle bg-canvas p-2.5 text-sm leading-relaxed text-fg-primary focus:border-accent focus:ring-1 focus:ring-accent focus:outline-none"
                             />
+                            {item.customRole && (
+                              <label className="block space-y-1 text-xs">
+                                <span className="font-semibold text-fg-primary">Starting instructions for future hires in this role</span>
+                                <textarea
+                                  rows={4}
+                                  maxLength={8000}
+                                  value={item.customRole.instructions}
+                                  onChange={(event) => {
+                                    const instructions = event.target.value;
+                                    setRoster((items) => items.map((m) =>
+                                      m.customRole && m.customRole.name === item.customRole?.name
+                                        ? { ...m, customRole: { ...m.customRole, instructions } }
+                                        : m,
+                                    ));
+                                  }}
+                                  className="w-full rounded-lg border border-border-subtle bg-canvas p-2.5 text-sm leading-relaxed text-fg-primary focus:border-accent"
+                                />
+                                {!item.customRole.instructions.trim() && <span role="alert" className="text-danger">Add starting instructions for this role.</span>}
+                              </label>
+                            )}
                           </div>
                         ) : null}
                       </div>
@@ -818,18 +918,21 @@ export function TeamArchitectModal({
                   <span>Save to each minion&apos;s memory</span>
                 </label>
               </div>
+              <p className="text-xs text-fg-secondary">
+                {saveBriefToMemory ? 'Each new teammate will remember these details from your first chat.' : 'Your new teammates will start with empty notes.'}
+              </p>
               {saveBriefToMemory ? (
                 <textarea
                   id={briefId}
-                  rows={3}
+                  rows={5}
                   maxLength={4000}
                   value={businessBrief}
                   onChange={(e) => setBusinessBrief(e.target.value)}
-                  className="w-full rounded-lg border border-border-subtle bg-canvas p-2.5 text-xs leading-relaxed text-fg-primary focus:border-accent focus:outline-none"
+                  className="w-full rounded-lg border border-border-subtle bg-canvas p-2.5 text-sm leading-relaxed text-fg-primary focus:border-accent focus:ring-1 focus:ring-accent focus:outline-none"
                 />
               ) : null}
             </div>
-          </div>
+          </fieldset>
         ) : null}
       </div>
     </Modal>

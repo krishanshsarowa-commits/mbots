@@ -357,12 +357,12 @@ describe('M Bots B1, B2 & B3 user flows', () => {
     ).toBeInTheDocument();
 
     fireEvent.click(
-      screen.getByRole('button', { name: /build my team with architect/i }),
+      screen.getByRole('button', { name: /build my team with the architect/i }),
     );
     const dialog = await screen.findByRole('dialog', { name: /team architect/i });
 
     // Pick a starting point chip and choose Starter crew (3 minions)
-    fireEvent.click(within(dialog).getByRole('button', { name: /software \/ saas/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /software/i }));
     fireEvent.click(within(dialog).getByRole('radio', { name: /starter crew/i }));
     expect(dialog.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|minion\.json/i);
 
@@ -471,7 +471,7 @@ describe('M Bots B1, B2 & B3 user flows', () => {
     await screen.findByRole('heading', { name: /hire your ai team/i });
 
     fireEvent.click(
-      screen.getByRole('button', { name: /build my team with architect/i }),
+      screen.getByRole('button', { name: /build my team with the architect/i }),
     );
     const dialog = await screen.findByRole('dialog', { name: /team architect/i });
 
@@ -479,6 +479,15 @@ describe('M Bots B1, B2 & B3 user flows', () => {
       await within(dialog).findByText(/no ai tool is connected yet/i),
     ).toBeInTheDocument();
 
+    const setup = within(dialog).getByRole('button', { name: /set up ai providers/i });
+    setup.focus();
+    fireEvent.click(setup);
+    const nested = await screen.findByRole('dialog', { name: 'AI Providers' });
+    expect(nested.textContent).not.toMatch(/\b(?:CLI|JSON|slug)\b/i);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(nested).not.toBeInTheDocument();
+    expect(dialog).toBeInTheDocument();
+    expect(setup).toHaveFocus();
     fireEvent.click(within(dialog).getByRole('button', { name: /e-commerce store/i }));
     fireEvent.click(within(dialog).getByRole('radio', { name: /starter crew/i }));
     fireEvent.click(within(dialog).getByRole('button', { name: /build starter team/i }));
