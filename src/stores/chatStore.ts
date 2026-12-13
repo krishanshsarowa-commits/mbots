@@ -3,13 +3,17 @@ import {
   createThread as apiCreateThread,
   deleteThread as apiDeleteThread,
   listMessages as apiListMessages,
+  listThreadDelegations as apiListThreadDelegations,
   listThreads as apiListThreads,
   renameThread as apiRenameThread,
   sendMessage as apiSendMessage,
   stopGeneration as apiStopGeneration,
   subscribeChatEvents,
+  subscribeTeamDelegationEvents,
   type ChatMessage,
   type ChatStreamEvent,
+  type DelegationRecord,
+  type TeamDelegationEvent,
   type Thread,
   type ToolEvent,
 } from '../lib/api';
@@ -31,6 +35,7 @@ export interface ChatState {
   threadsByMinionId: Record<string, Thread[]>;
   activeThreadIdByMinionId: Record<string, string>;
   messagesByThreadId: Record<string, ChatMessage[]>;
+  delegationsByThreadId: Record<string, DelegationRecord[]>;
   hasMoreByThreadId: Record<string, boolean>;
   nextBeforeByThreadId: Record<string, string | null>;
   loadingOlder: Record<string, boolean>;
@@ -48,6 +53,7 @@ export interface ChatState {
   sendMessage: (minionId: string, threadId: string, content: string) => Promise<void>;
   stopGeneration: (threadId: string) => Promise<void>;
   handleStreamEvent: (event: ChatStreamEvent) => void;
+  handleDelegationEvent: (event: TeamDelegationEvent) => void;
   clearMinionState: (minionId: string) => void;
   reset: () => void;
 }
@@ -64,6 +70,7 @@ function makeSnippet(text: string): string {
 
 function pruneInactiveThreads(
   messagesByThreadId: Record<string, ChatMessage[]>,
+  delegationsByThreadId: Record<string, DelegationRecord[]>,
   hasMoreByThreadId: Record<string, boolean>,
   nextBeforeByThreadId: Record<string, string | null>,
   streamingByThreadId: Record<string, StreamingBuffer>,
@@ -71,6 +78,7 @@ function pruneInactiveThreads(
   keepThreadId: string,
 ): {
   messagesByThreadId: Record<string, ChatMessage[]>;
+  delegationsByThreadId: Record<string, DelegationRecord[]>;
   hasMoreByThreadId: Record<string, boolean>;
   nextBeforeByThreadId: Record<string, string | null>;
   threadAccessOrder: string[];
@@ -83,6 +91,7 @@ function pruneInactiveThreads(
   if (cachedIds.length <= MAX_CACHED_INACTIVE_THREADS) {
     return {
       messagesByThreadId,
+      delegationsByThreadId,
       hasMoreByThreadId,
       nextBeforeByThreadId,
       threadAccessOrder: nextOrder,
@@ -90,6 +99,7 @@ function pruneInactiveThreads(
   }
 
   const nextMsgs = { ...messagesByThreadId };
+  const nextDels = { ...delegationsByThreadId };
   const nextHasMore = { ...hasMoreByThreadId };
   const nextBefore = { ...nextBeforeByThreadId };
 
@@ -100,6 +110,7 @@ function pruneInactiveThreads(
     const selected = useMinionsStore.getState().selectedMinionId;
     if (selected && useChatStore.getState().activeThreadIdByMinionId[selected] === candidate) continue;
     delete nextMsgs[candidate];
+    delete nextDels[candidate];
     delete nextHasMore[candidate];
     delete nextBefore[candidate];
   }
@@ -107,6 +118,7 @@ function pruneInactiveThreads(
   const survivingOrder = nextOrder.filter((id) => id in nextMsgs);
   return {
     messagesByThreadId: nextMsgs,
+    delegationsByThreadId: nextDels,
     hasMoreByThreadId: nextHasMore,
     nextBeforeByThreadId: nextBefore,
     threadAccessOrder: survivingOrder,
@@ -130,6 +142,7 @@ function forgetThreads(state: ChatState, ids: string[]) {
   }
   return {
     messagesByThreadId: withoutKeys(state.messagesByThreadId, ids),
+    delegationsByThreadId: withoutKeys(state.delegationsByThreadId, ids),
     streamingByThreadId: withoutKeys(state.streamingByThreadId, ids),
     hasMoreByThreadId: withoutKeys(state.hasMoreByThreadId, ids),
     nextBeforeByThreadId: withoutKeys(state.nextBeforeByThreadId, ids),
@@ -141,18 +154,29 @@ function forgetThreads(state: ChatState, ids: string[]) {
 
 let subscriptionGeneration = 0;
 let unsubscribeHandle: (() => void) | null = null;
+let unsubscribeDelegationHandle: (() => void) | null = null;
 let subscribePromise: Promise<void> | null = null;
 
 export function ensureChatEventSubscription(): Promise<void> {
-  if (unsubscribeHandle) return Promise.resolve();
+  if (unsubscribeHandle && unsubscribeDelegationHandle) return Promise.resolve();
   if (subscribePromise) return subscribePromise;
   const generation = subscriptionGeneration;
-  subscribePromise = subscribeChatEvents((event) => {
-    if (generation === subscriptionGeneration) useChatStore.getState().handleStreamEvent(event);
-  })
-    .then((unsub) => {
-      if (generation === subscriptionGeneration) unsubscribeHandle = unsub;
-      else unsub();
+  subscribePromise = Promise.all([
+    subscribeChatEvents((event) => {
+      if (generation === subscriptionGeneration) useChatStore.getState().handleStreamEvent(event);
+    }),
+    subscribeTeamDelegationEvents((event) => {
+      if (generation === subscriptionGeneration) useChatStore.getState().handleDelegationEvent(event);
+    }),
+  ])
+    .then(([unsubChat, unsubDel]) => {
+      if (generation === subscriptionGeneration) {
+        unsubscribeHandle = unsubChat;
+        unsubscribeDelegationHandle = unsubDel;
+      } else {
+        unsubChat();
+        unsubDel();
+      }
     })
     .finally(() => {
       if (generation === subscriptionGeneration) subscribePromise = null;
@@ -167,12 +191,17 @@ export function teardownChatEventSubscription(): void {
     unsubscribeHandle();
     unsubscribeHandle = null;
   }
+  if (unsubscribeDelegationHandle) {
+    unsubscribeDelegationHandle();
+    unsubscribeDelegationHandle = null;
+  }
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
   threadsByMinionId: {},
   activeThreadIdByMinionId: {},
   messagesByThreadId: {},
+  delegationsByThreadId: {},
   hasMoreByThreadId: {},
   nextBeforeByThreadId: {},
   loadingOlder: {},
@@ -247,14 +276,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const request = Symbol();
     pendingPages.set(threadId, request);
     try {
-      const page = await apiListMessages(threadId, PAGE_SIZE);
+      const [page, delegations] = await Promise.all([
+        apiListMessages(threadId, PAGE_SIZE),
+        apiListThreadDelegations(threadId),
+      ]);
       if (pendingPages.get(threadId) !== request) return;
-      set((state) => pruneInactiveThreads(
-        { ...state.messagesByThreadId, [threadId]: page.messages },
-        { ...state.hasMoreByThreadId, [threadId]: page.hasMore },
-        { ...state.nextBeforeByThreadId, [threadId]: page.nextBeforeId },
-        state.streamingByThreadId, state.threadAccessOrder, threadId,
-      ));
+      set((state) =>
+        pruneInactiveThreads(
+          { ...state.messagesByThreadId, [threadId]: page.messages },
+          { ...state.delegationsByThreadId, [threadId]: delegations },
+          { ...state.hasMoreByThreadId, [threadId]: page.hasMore },
+          { ...state.nextBeforeByThreadId, [threadId]: page.nextBeforeId },
+          state.streamingByThreadId, state.threadAccessOrder, threadId,
+        ),
+      );
     } finally {
       if (pendingPages.get(threadId) === request) pendingPages.delete(threadId);
     }
@@ -298,6 +333,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         },
         ...pruneInactiveThreads(
           { ...state.messagesByThreadId, [created.id]: [] },
+          { ...state.delegationsByThreadId, [created.id]: [] },
           { ...state.hasMoreByThreadId, [created.id]: false },
           { ...state.nextBeforeByThreadId, [created.id]: null },
           state.streamingByThreadId, state.threadAccessOrder, created.id,
@@ -424,6 +460,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
     await apiStopGeneration(threadId);
   },
 
+  handleDelegationEvent: (event) => {
+    const { threadId, delegation } = event;
+    set((state) => {
+      const prev = state.delegationsByThreadId[threadId] ?? [];
+      const exists = prev.some((d) => d.id === delegation.id);
+      const next = exists
+        ? prev.map((d) => (d.id === delegation.id ? delegation : d))
+        : [...prev, delegation];
+      return {
+        delegationsByThreadId: {
+          ...state.delegationsByThreadId,
+          [threadId]: next,
+        },
+      };
+    });
+  },
+
   handleStreamEvent: (event) => {
     const { threadId, messageId } = event;
     const pending = pendingSends.get(threadId);
@@ -511,6 +564,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         streamingByThreadId: nextStreamingMap,
         ...pruneInactiveThreads(
           { ...state.messagesByThreadId, [threadId]: updatedMsgs },
+          state.delegationsByThreadId,
           state.hasMoreByThreadId, state.nextBeforeByThreadId, nextStreamingMap,
           state.threadAccessOrder, threadId,
         ),
@@ -549,6 +603,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       threadsByMinionId: {},
       activeThreadIdByMinionId: {},
       messagesByThreadId: {},
+      delegationsByThreadId: {},
       hasMoreByThreadId: {},
       nextBeforeByThreadId: {},
       loadingOlder: {},

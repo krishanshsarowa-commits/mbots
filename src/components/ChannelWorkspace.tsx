@@ -1,0 +1,750 @@
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  ArrowUpRight,
+  AtSign,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Hash,
+  History,
+  Loader2,
+  Pencil,
+  Sparkles,
+  Square,
+  Users,
+  Wrench,
+} from 'lucide-react';
+import {
+  formatApiError,
+  type Channel,
+  type ChannelMessage,
+  type Minion,
+  type Role,
+  type ToolEvent,
+} from '../lib/api';
+import { plainText } from '../lib/ownerText';
+import { useChannelsStore } from '../stores/channelsStore';
+import { useMinionsStore } from '../stores/minionsStore';
+import { PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
+import { useRolesStore } from '../stores/rolesStore';
+import { useToastStore } from '../stores/toastStore';
+import { Avatar, AvatarGroup, Button, RoleBadge, cn } from '../ui';
+
+const MarkdownContent = lazy(() =>
+  import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
+);
+
+const EMPTY_CHANNEL_MESSAGES: ChannelMessage[] = [];
+
+function ChannelAvatarBadge({ members, busy }: { members: Minion[]; busy?: boolean }) {
+  if (members.length === 0) {
+    return (
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-subtle text-fg-muted">
+        <Hash className="h-4 w-4" aria-hidden="true" />
+      </span>
+    );
+  }
+  return <AvatarGroup members={members} busy={busy} />;
+}
+
+interface ChannelActivityProps {
+  thinking: string | null;
+  toolEvents: ToolEvent[];
+  isStreaming: boolean;
+}
+
+const ChannelActivityDisclosure = memo(function ChannelActivityDisclosure({
+  thinking,
+  toolEvents,
+  isStreaming,
+}: ChannelActivityProps) {
+  const [open, setOpen] = useState(false);
+  const hasThinking = Boolean(thinking && thinking.trim());
+  const hasTools = toolEvents.length > 0;
+  if (!hasThinking && !hasTools) return null;
+
+  return (
+    <div className="mb-1 w-fit max-w-full rounded-lg text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={open}
+        className="flex items-center gap-1.5 rounded-md px-1 py-1 text-left text-fg-secondary hover:bg-subtle hover:text-fg-primary"
+      >
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5 text-fg-muted" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 text-fg-muted" />
+        )}
+        {isStreaming ? (
+          <Loader2 className="h-3 w-3 animate-spin text-accent" />
+        ) : (
+          <Sparkles className="h-3 w-3 text-fg-muted" />
+        )}
+        <span className="font-medium">
+          {hasTools ? `Activity (${toolEvents.length})` : isStreaming ? 'Thinking…' : 'Thought process'}
+        </span>
+      </button>
+      {open ? (
+        <div className="max-h-48 overflow-y-auto mbots-scroll rounded-md bg-subtle px-3 py-2 space-y-1.5">
+          {hasTools ? (
+            <ul className="space-y-1">
+              {toolEvents.map((ev) => (
+                <li key={ev.id} className="flex items-center gap-1.5 text-2xs text-fg-secondary">
+                  {ev.status === 'running' ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                  ) : (
+                    <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <Wrench className="h-3 w-3 text-fg-muted" />
+                  <span className="font-medium text-fg-primary">{plainText(ev.name)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {hasThinking ? (
+            <p className="whitespace-pre-wrap text-xs text-fg-muted">{plainText(thinking ?? '')}</p>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+interface ChannelMessageRowProps {
+  message: ChannelMessage;
+  roleToneMap: Map<string, Role>;
+  onOpenProviders: () => void;
+}
+
+const ChannelMessageRow = memo(function ChannelMessageRow({
+  message,
+  roleToneMap,
+  onOpenProviders,
+}: ChannelMessageRowProps) {
+  if (message.senderType === 'user') {
+    return (
+      <div className="flex justify-end">
+        <div className="max-w-[82%] rounded-2xl rounded-br-sm bg-accent dark:bg-indigo-600 px-4 py-2.5 text-sm leading-relaxed text-white shadow-xs whitespace-pre-wrap break-words">
+          {plainText(message.content)}
+        </div>
+      </div>
+    );
+  }
+
+  const isStreaming = message.status === 'streaming';
+  const providerLabel = message.providerId ? PROVIDER_LABELS[message.providerId] : null;
+  const matchedRole = message.senderRoleName
+    ? roleToneMap.get(message.senderRoleName.toLowerCase())
+    : undefined;
+
+  return (
+    <div className="flex items-start gap-3">
+      <Avatar
+        characterId={message.senderCharacterId ?? 'cobalt'}
+        paletteId={message.senderPaletteId ?? 'indigo'}
+        size="sm"
+        name={message.senderName}
+        status={isStreaming ? 'busy' : undefined}
+        className="mt-0.5 shrink-0"
+      />
+      <div className="min-w-0 flex-1 max-w-[88%]">
+        <div className="mb-1 flex items-center gap-2 flex-wrap">
+          <span className="text-xs font-semibold text-fg-primary">{message.senderName}</span>
+          {message.senderRoleName ? (
+            <RoleBadge
+              label={message.senderRoleName}
+              tone={matchedRole?.tone ?? 'neutral'}
+            />
+          ) : null}
+          {message.handoffFromName ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-accent-subtle px-2 py-0.5 text-2xs font-medium text-accent dark:text-indigo-300">
+              <ArrowRight className="h-2.5 w-2.5" aria-hidden="true" />
+              <span>Handed off from {message.handoffFromName}</span>
+            </span>
+          ) : null}
+          {providerLabel ? (
+            <span className="text-2xs text-fg-muted">{providerLabel}</span>
+          ) : null}
+          {message.status === 'stopped' ? (
+            <span className="rounded bg-subtle px-1.5 py-0.5 text-2xs font-medium text-fg-muted">
+              Stopped
+            </span>
+          ) : null}
+        </div>
+
+        <ChannelActivityDisclosure
+          thinking={message.thinking}
+          toolEvents={message.toolEvents}
+          isStreaming={isStreaming}
+        />
+
+        {message.content ? (
+          <div className="rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-3 shadow-xs">
+            <Suspense
+              fallback={
+                <p className="text-sm leading-relaxed text-fg-primary whitespace-pre-wrap">
+                  {plainText(message.content)}
+                </p>
+              }
+            >
+              <MarkdownContent content={message.content} />
+            </Suspense>
+            {isStreaming ? (
+              <span
+                className="mt-1 inline-block h-2 w-2 rounded-full bg-accent animate-pulse"
+                aria-label="Generating reply"
+              />
+            ) : null}
+          </div>
+        ) : isStreaming ? (
+          <div className="inline-flex items-center gap-2 rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-2.5 text-xs text-fg-muted shadow-xs">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+            <span>{message.senderName} is replying…</span>
+          </div>
+        ) : null}
+
+        {message.status === 'error' ? (
+          <div
+            role="alert"
+            className="mt-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-fg-primary flex items-center justify-between gap-2 flex-wrap"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+              <span>{plainText(message.errorText ?? 'Unable to complete this reply.')}</span>
+            </div>
+            <Button variant="ghost" size="sm" onClick={onOpenProviders}>
+              AI Providers
+            </Button>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+});
+
+interface MentionCandidate {
+  id: string;
+  insertText: string;
+  label: string;
+  subtitle: string;
+  minion?: Minion;
+  role?: Role;
+}
+
+export interface ChannelWorkspaceProps {
+  channel: Channel;
+  onEditChannel: (channel: Channel) => void;
+  onOpenProviders: () => void;
+}
+
+export function ChannelWorkspace({
+  channel,
+  onEditChannel,
+  onOpenProviders,
+}: ChannelWorkspaceProps) {
+  const allMinions = useMinionsStore((state) => state.minions);
+  const roles = useRolesStore((state) => state.roles);
+  const providers = useProvidersStore((state) => state.providers);
+  const providersLoaded = useProvidersStore((state) => state.loaded);
+  const hasReadyProvider = useMemo(() => providers.some((p) => p.ready), [providers]);
+  const showToast = useToastStore((state) => state.showToast);
+
+  const messages = useChannelsStore(
+    (state) => state.messagesByChannelId[channel.id] ?? EMPTY_CHANNEL_MESSAGES,
+  );
+  const pageReady = useChannelsStore((state) => Boolean(state.messagesByChannelId[channel.id]));
+  const hasMore = useChannelsStore((state) => Boolean(state.hasMoreByChannelId[channel.id]));
+  const loadingOlder = useChannelsStore((state) => Boolean(state.loadingOlder[channel.id]));
+  const isActive = useChannelsStore((state) => Boolean(state.activeChannelIds[channel.id]));
+  const draft = useChannelsStore((state) => state.drafts[channel.id] ?? '');
+  const setDraft = useChannelsStore((state) => state.setDraft);
+  const loadChannelMessages = useChannelsStore((state) => state.loadChannelMessages);
+  const loadOlderChannelMessages = useChannelsStore((state) => state.loadOlderChannelMessages);
+  const sendChannelMessage = useChannelsStore((state) => state.sendChannelMessage);
+  const stopChannelGeneration = useChannelsStore((state) => state.stopChannelGeneration);
+
+  const [sending, setSending] = useState(false);
+  const [showLatest, setShowLatest] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState<{ start: number; end: number; text: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const stickToBottomRef = useRef(true);
+
+  const roleMap = useMemo(() => {
+    const map = new Map<string, Role>();
+    for (const r of roles) map.set(r.id, r);
+    return map;
+  }, [roles]);
+
+  const roleByNameLower = useMemo(() => {
+    const map = new Map<string, Role>();
+    for (const r of roles) map.set(r.name.toLowerCase(), r);
+    return map;
+  }, [roles]);
+
+  const members = useMemo(
+    () =>
+      channel.memberIds
+        .map((id) => allMinions.find((m) => m.id === id))
+        .filter((m): m is Minion => Boolean(m)),
+    [allMinions, channel.memberIds],
+  );
+
+  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
+    if (!mentionQuery) return [];
+    const q = mentionQuery.text.toLowerCase();
+    const list: MentionCandidate[] = [];
+    if ('team'.startsWith(q) || q === '') {
+      list.push({
+        id: '__team__',
+        insertText: 'team',
+        label: '@team',
+        subtitle: `Notify all ${members.length} teammates in this channel`,
+      });
+    }
+    for (const m of members) {
+      const role = roleMap.get(m.roleId);
+      if (
+        !q ||
+        m.name.toLowerCase().includes(q) ||
+        (role?.name.toLowerCase().includes(q) ?? false)
+      ) {
+        list.push({
+          id: m.id,
+          insertText: m.name,
+          label: `@${m.name}`,
+          subtitle: role?.name ?? 'Teammate',
+          minion: m,
+          role,
+        });
+      }
+    }
+    return list;
+  }, [mentionQuery, members, roleMap]);
+
+  useEffect(() => {
+    setMentionIndex(0);
+  }, [mentionQuery?.text]);
+
+  useEffect(() => {
+    void loadChannelMessages(channel.id).catch((err) => showToast(formatApiError(err)));
+  }, [channel.id, loadChannelMessages, showToast]);
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [draft]);
+
+  const jumpToLatest = useCallback(() => {
+    stickToBottomRef.current = true;
+    setShowLatest(false);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  useLayoutEffect(() => {
+    jumpToLatest();
+  }, [channel.id, jumpToLatest]);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && stickToBottomRef.current && messages.length > 0) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages]);
+
+  const updateMentionFromCursor = (value: string, cursorPos: number) => {
+    const before = value.slice(0, cursorPos);
+    const match = before.match(/(?:^|\s)@([^\s@]{0,30})$/);
+    if (match) {
+      const text = match[1] ?? '';
+      const atIdx = before.lastIndexOf('@');
+      setMentionQuery({ start: atIdx, end: cursorPos, text });
+    } else {
+      setMentionQuery(null);
+    }
+  };
+
+  const insertMention = (candidate: MentionCandidate) => {
+    const el = composerRef.current;
+    if (!mentionQuery) {
+      const next = `${draft}${draft && !draft.endsWith(' ') ? ' ' : ''}@${candidate.insertText} `;
+      setDraft(channel.id, next);
+      requestAnimationFrame(() => el?.focus());
+      return;
+    }
+    const prefix = draft.slice(0, mentionQuery.start);
+    const suffix = draft.slice(mentionQuery.end);
+    const inserted = `@${candidate.insertText} `;
+    const next = `${prefix}${inserted}${suffix}`;
+    const nextPos = prefix.length + inserted.length;
+    setDraft(channel.id, next);
+    setMentionQuery(null);
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  };
+
+  const handleSend = useCallback(
+    async (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || sending || isActive) return;
+      if (!pageReady || !providersLoaded) return;
+      if (!hasReadyProvider) {
+        onOpenProviders();
+        return;
+      }
+      setSending(true);
+      setMentionQuery(null);
+      stickToBottomRef.current = true;
+      try {
+        await sendChannelMessage(channel.id, trimmed);
+        if (useChannelsStore.getState().drafts[channel.id] === text) {
+          setDraft(channel.id, '');
+        }
+      } catch (err) {
+        showToast(formatApiError(err));
+      } finally {
+        setSending(false);
+      }
+    },
+    [channel.id, hasReadyProvider, isActive, onOpenProviders, pageReady, providersLoaded, sendChannelMessage, sending, setDraft, showToast],
+  );
+
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionQuery && mentionCandidates.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setMentionIndex((idx) => (idx + 1) % mentionCandidates.length);
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setMentionIndex((idx) => (idx - 1 + mentionCandidates.length) % mentionCandidates.length);
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        const picked = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
+        if (picked) insertMention(picked);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMentionQuery(null);
+        return;
+      }
+    }
+    if (
+      event.key === 'Enter' &&
+      !event.shiftKey &&
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
+    ) {
+      event.preventDefault();
+      void handleSend(draft);
+    }
+  };
+
+  const starterPrompts = useMemo(() => {
+    const first = members[0];
+    const second = members[1];
+    const prompts: string[] = [];
+    if (first && second) {
+      prompts.push(
+        `@${first.name} map out our top 3 launch priorities this week and loop in @${second.name} for next steps`,
+      );
+    }
+    prompts.push('@team give me a crisp 2-bullet update from each of your roles');
+    if (first) {
+      prompts.push(`@${first.name} what is the biggest bottleneck we should clear today?`);
+    }
+    return prompts;
+  }, [members]);
+
+  return (
+    <main
+      aria-label={`Channel #${channel.name}`}
+      className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-canvas"
+    >
+      {/* Top channel header */}
+      <header className="h-14 shrink-0 px-4 flex items-center justify-between gap-3 border-b border-border-subtle bg-surface">
+        <div className="flex items-center gap-3 min-w-0">
+          <ChannelAvatarBadge members={members} busy={isActive} />
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <Hash className="h-3.5 w-3.5 shrink-0 text-fg-muted" aria-hidden="true" />
+              <h1 className="text-sm font-semibold tracking-tight text-fg-primary truncate">
+                {channel.name}
+              </h1>
+              <span className="rounded-full bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary shrink-0">
+                {members.length} {members.length === 1 ? 'member' : 'members'}
+              </span>
+            </div>
+            <p className="text-xs text-fg-muted truncate">
+              {channel.description ||
+                members.map((m) => m.name).join(', ') ||
+                'No teammates in channel'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => onEditChannel(channel)}
+            aria-label={`Edit channel ${channel.name}`}
+          >
+            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Edit</span>
+          </Button>
+        </div>
+      </header>
+
+      {/* Messages area */}
+      <div
+        ref={scrollRef}
+        onScroll={() => {
+          const el = scrollRef.current;
+          if (!el) return;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          setShowLatest(!stickToBottomRef.current);
+        }}
+        className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-4 sm:px-6 py-5"
+      >
+        <div className="max-w-3xl mx-auto">
+          {hasMore ? (
+            <div className="mb-4 flex justify-center">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void loadOlderChannelMessages(channel.id)}
+                disabled={loadingOlder}
+              >
+                <History className="h-3.5 w-3.5" />
+                <span>{loadingOlder ? 'Loading…' : 'Load earlier messages'}</span>
+              </Button>
+            </div>
+          ) : null}
+
+          {!pageReady ? (
+            <div role="status" className="py-12 text-center text-sm text-fg-secondary">
+              Opening channel…
+            </div>
+          ) : messages.length === 0 ? (
+            <div className="py-6 flex flex-col items-center text-center">
+              <div className="mb-4 flex items-center justify-center">
+                <ChannelAvatarBadge members={members} />
+              </div>
+              <h2 className="text-lg font-semibold tracking-tight text-fg-primary">
+                Welcome to #{channel.name}
+              </h2>
+              <p className="mt-1 max-w-md text-sm text-fg-secondary">
+                {channel.description ||
+                  'Type @ to call on a specific teammate or @team to ask everyone. Teammates can also @mention each other to hand off work.'}
+              </p>
+
+              <div className="mt-6 grid w-full max-w-lg grid-cols-1 gap-2">
+                <p className="mb-0.5 text-left text-xs font-medium text-fg-secondary">
+                  Start a team conversation
+                </p>
+                {starterPrompts.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => void handleSend(prompt)}
+                    disabled={!providersLoaded || sending || isActive || members.length === 0}
+                    className="group flex items-center justify-between gap-3 rounded-lg border border-border-subtle bg-surface px-4 py-3 text-left text-sm text-fg-primary shadow-xs hover:border-accent hover:bg-accent-subtle transition-colors duration-fast"
+                  >
+                    <span>{prompt}</span>
+                    <ArrowUpRight
+                      aria-hidden="true"
+                      className="h-4 w-4 shrink-0 text-fg-muted transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-accent"
+                    />
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {messages.map((msg) => (
+                <ChannelMessageRow
+                  key={msg.id}
+                  message={msg}
+                  roleToneMap={roleByNameLower}
+                  onOpenProviders={onOpenProviders}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {showLatest && messages.length > 0 ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-24 z-10 flex justify-center">
+          <button
+            type="button"
+            onClick={jumpToLatest}
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium text-fg-primary shadow-md hover:bg-hover"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+            <span>Jump to latest</span>
+          </button>
+        </div>
+      ) : null}
+
+      {/* Composer with @mention popover */}
+      <div className="shrink-0 border-t border-border-subtle bg-surface px-4 py-3">
+        <div className="relative max-w-3xl mx-auto">
+          {mentionQuery && mentionCandidates.length > 0 ? (
+            <div
+              role="listbox"
+              aria-label="Mention a teammate"
+              className="absolute bottom-full left-0 mb-2 z-30 w-72 max-w-full rounded-xl border border-border-subtle bg-surface p-1.5 shadow-lg"
+            >
+              <div className="px-2 py-1 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
+                Mention in #{channel.name}
+              </div>
+              {mentionCandidates.map((cand, idx) => {
+                const active = idx === mentionIndex;
+                return (
+                  <button
+                    key={cand.id}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      insertMention(cand);
+                    }}
+                    className={cn(
+                      'w-full flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-fast',
+                      active ? 'bg-active text-fg-primary' : 'hover:bg-hover text-fg-secondary',
+                    )}
+                  >
+                    {cand.minion ? (
+                      <Avatar
+                        characterId={cand.minion.characterId}
+                        paletteId={cand.minion.paletteId}
+                        size="sm"
+                        name={cand.minion.name}
+                      />
+                    ) : (
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-accent">
+                        <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-fg-primary truncate">
+                        {cand.label}
+                      </div>
+                      <div className="text-2xs text-fg-muted truncate">{cand.subtitle}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
+          <div className="flex items-end gap-2 rounded-2xl border border-border-subtle bg-canvas px-3 py-2 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15 transition-all duration-fast">
+            <button
+              type="button"
+              aria-label="Mention a teammate"
+              title="Mention a teammate (@)"
+              disabled={members.length === 0 || isActive}
+              onClick={() => {
+                const el = composerRef.current;
+                const next = `${draft}${draft && !draft.endsWith(' ') ? ' ' : ''}@`;
+                setDraft(channel.id, next);
+                setMentionQuery({ start: next.length - 1, end: next.length, text: '' });
+                requestAnimationFrame(() => {
+                  if (el) {
+                    el.focus();
+                    el.setSelectionRange(next.length, next.length);
+                  }
+                });
+              }}
+              className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg-primary disabled:opacity-40"
+            >
+              <AtSign className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <textarea
+              ref={composerRef}
+              rows={1}
+              value={draft}
+              onChange={(e) => {
+                const val = e.target.value;
+                setDraft(channel.id, val);
+                updateMentionFromCursor(val, e.target.selectionStart ?? val.length);
+              }}
+              onKeyDown={handleComposerKeyDown}
+              placeholder={
+                members.length === 0
+                  ? 'Add teammates to start chatting in this channel…'
+                  : `Message #${channel.name}… Type @ to mention a teammate`
+              }
+              aria-label={`Message #${channel.name}`}
+              disabled={members.length === 0}
+              className="min-h-[36px] max-h-[160px] flex-1 resize-none bg-transparent py-1.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:outline-none disabled:opacity-50"
+            />
+
+            {isActive ? (
+              <Button
+                variant="danger"
+                size="sm"
+                onClick={() => void stopChannelGeneration(channel.id)}
+                aria-label="Stop channel replies"
+                className="mb-0.5 shrink-0"
+              >
+                <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                <span>Stop</span>
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void handleSend(draft)}
+                disabled={!draft.trim() || sending || !pageReady || !providersLoaded || members.length === 0}
+                aria-label="Send channel message"
+                className="mb-0.5 shrink-0"
+              >
+                <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Send</span>
+              </Button>
+            )}
+          </div>
+
+          <div className="mt-1.5 flex items-center justify-between px-1 text-2xs text-fg-muted">
+            <span>Type @ to mention a teammate or @team · Enter to send</span>
+            <span>Automatic @mention handoffs enabled</span>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}

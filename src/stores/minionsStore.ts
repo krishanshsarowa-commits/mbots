@@ -1,10 +1,12 @@
 import { create } from 'zustand';
 import {
+  autoOrganizeTeam as apiAutoOrganizeTeam,
   createMinion as apiCreateMinion,
   getMinionInstructions as apiGetMinionInstructions,
   letGoMinion as apiLetGoMinion,
   listMinions as apiListMinions,
   setMinionInstructions as apiSetMinionInstructions,
+  setMinionManager as apiSetMinionManager,
   setMinionPermission as apiSetMinionPermission,
   setMinionPinned as apiSetMinionPinned,
   setMinionProvider as apiSetMinionProvider,
@@ -34,6 +36,8 @@ export interface MinionsState {
   ) => Promise<Minion>;
   updateMinionPreview: (id: string, preview: string, timestamp: number) => void;
   setPinned: (id: string, pinned: boolean) => Promise<Minion>;
+  setManager: (minionId: string, managerId: string | null) => Promise<Minion>;
+  autoOrganizeTeam: () => Promise<Minion[]>;
   letGoMinion: (id: string) => Promise<void>;
   loadInstructions: (id: string) => Promise<MinionInstructions>;
   saveInstructions: (id: string, content: string) => Promise<void>;
@@ -130,10 +134,26 @@ export const useMinionsStore = create<MinionsState>((set) => ({
     return updated;
   },
 
+  setManager: async (minionId, managerId) => {
+    const updated = await apiSetMinionManager(minionId, managerId);
+    set((state) => ({
+      minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
+    }));
+    return updated;
+  },
+
+  autoOrganizeTeam: async () => {
+    const updated = await apiAutoOrganizeTeam();
+    set({ minions: updated, loaded: true });
+    return updated;
+  },
+
   letGoMinion: async (id) => {
     await apiLetGoMinion(id);
     set((state) => {
-      const remaining = state.minions.filter((m) => m.id !== id);
+      const remaining = state.minions
+        .filter((m) => m.id !== id)
+        .map((m) => (m.managerId === id ? { ...m, managerId: null } : m));
       const nextCache = { ...state.instructionsCache };
       delete nextCache[id];
       const nextSelected =

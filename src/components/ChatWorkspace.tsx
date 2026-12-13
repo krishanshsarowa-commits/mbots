@@ -20,6 +20,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  GitFork,
   History,
   Loader2,
   MessageSquare,
@@ -28,12 +29,14 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
 import {
   formatApiError,
   type ChatMessage,
+  type DelegationRecord,
   type Minion,
   type PermissionLevel,
   type Role,
@@ -61,12 +64,14 @@ const MarkdownContent = lazy(() =>
 );
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
+const EMPTY_DELEGATIONS: DelegationRecord[] = [];
 
 export interface ChatWorkspaceProps {
   minion: Minion;
   role: Role | undefined;
   onOpenProfile: () => void;
   onOpenProviders: () => void;
+  onOpenOrgChart?: () => void;
 }
 
 interface ActivityDisclosureProps {
@@ -149,9 +154,142 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
   );
 });
 
+interface DelegationGroupProps {
+  delegations: DelegationRecord[];
+}
+
+const DelegationGroupCard = memo(function DelegationGroupCard({
+  delegations,
+}: DelegationGroupProps) {
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  if (delegations.length === 0) return null;
+
+  const runningCount = delegations.filter(
+    (d) => d.status === 'queued' || d.status === 'running',
+  ).length;
+  const doneCount = delegations.filter((d) => d.status === 'completed').length;
+
+  return (
+    <div
+      aria-label="Delegated team tasks"
+      className="mb-2 rounded-xl border border-accent/25 bg-accent-subtle/35 p-3 space-y-2"
+    >
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-1.5 font-semibold text-fg-primary">
+          {runningCount > 0 ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent shrink-0" aria-hidden="true" />
+          ) : (
+            <Users className="h-3.5 w-3.5 text-accent shrink-0" aria-hidden="true" />
+          )}
+          <span>
+            {runningCount > 0
+              ? `Coordinating ${delegations.length} ${delegations.length === 1 ? 'teammate' : 'teammates'}…`
+              : `Team at work · ${doneCount}/${delegations.length} completed`}
+          </span>
+        </div>
+        <span className="text-2xs text-fg-muted">Org chart delegation</span>
+      </div>
+
+      <div className="space-y-1.5">
+        {delegations.map((del) => {
+          const isOpen = Boolean(expandedIds[del.id]);
+          const hasBody = Boolean(del.result.trim() || del.errorText);
+          const statusLabel =
+            del.status === 'running'
+              ? 'Working…'
+              : del.status === 'queued'
+                ? 'Queued'
+                : del.status === 'completed'
+                  ? 'Done'
+                  : del.status === 'stopped'
+                    ? 'Stopped'
+                    : 'Issue';
+          return (
+            <div
+              key={del.id}
+              className="rounded-lg border border-border-subtle bg-surface px-3 py-2 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Avatar
+                    characterId={del.toCharacterId}
+                    paletteId={del.toPaletteId}
+                    size="sm"
+                    name={del.toMinionName}
+                    status={del.status === 'running' ? 'busy' : undefined}
+                    className="shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-semibold text-fg-primary">{del.toMinionName}</span>
+                      <span className="rounded bg-subtle px-1.5 py-0.5 text-2xs font-medium text-fg-secondary">
+                        {del.toRoleName}
+                      </span>
+                    </div>
+                    <p className="text-2xs text-fg-muted truncate">{plainText(del.task)}</p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium',
+                      del.status === 'completed'
+                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : del.status === 'error'
+                          ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                          : del.status === 'running'
+                            ? 'bg-accent-subtle text-accent dark:text-indigo-300'
+                            : 'bg-subtle text-fg-muted',
+                    )}
+                  >
+                    {del.status === 'running' ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+                    ) : del.status === 'completed' ? (
+                      <CheckCircle2 className="h-2.5 w-2.5" aria-hidden="true" />
+                    ) : null}
+                    <span>{statusLabel}</span>
+                  </span>
+
+                  {hasBody ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedIds((prev) => ({ ...prev, [del.id]: !prev[del.id] }))
+                      }
+                      aria-expanded={isOpen}
+                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-2xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary"
+                    >
+                      {isOpen ? (
+                        <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>{isOpen ? 'Hide' : 'Details'}</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              {isOpen && hasBody ? (
+                <div className="mt-2 border-t border-border-subtle pt-2 text-xs leading-relaxed text-fg-secondary whitespace-pre-wrap break-words">
+                  {del.errorText
+                    ? plainText(del.errorText)
+                    : plainText(del.result)}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
 interface MessageRowProps {
   message: ChatMessage;
   minion: Minion;
+  delegations: DelegationRecord[];
   onRetry?: () => void;
   onOpenProviders: () => void;
 }
@@ -159,6 +297,7 @@ interface MessageRowProps {
 const MessageRow = memo(function MessageRow({
   message,
   minion,
+  delegations,
   onRetry,
   onOpenProviders,
 }: MessageRowProps) {
@@ -206,6 +345,8 @@ const MessageRow = memo(function MessageRow({
           toolEvents={message.toolEvents}
           isStreaming={isStreaming}
         />
+
+        <DelegationGroupCard delegations={delegations} />
 
         {message.content ? (
           <div className="rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-3 shadow-xs">
@@ -266,7 +407,13 @@ export function ChatWorkspace({
   role,
   onOpenProfile,
   onOpenProviders,
+  onOpenOrgChart,
 }: ChatWorkspaceProps) {
+  const allMinions = useMinionsStore((state) => state.minions);
+  const directReportCount = useMemo(
+    () => allMinions.filter((m) => m.managerId === minion.id).length,
+    [allMinions, minion.id],
+  );
   const threads = useChatStore((state) => state.threadsByMinionId[minion.id]);
   const activeThreadId = useChatStore(
     (state) => state.activeThreadIdByMinionId[minion.id],
@@ -274,6 +421,20 @@ export function ChatWorkspace({
   const messages = useChatStore((state) =>
     activeThreadId ? (state.messagesByThreadId[activeThreadId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
+  const threadDelegations = useChatStore((state) =>
+    activeThreadId
+      ? (state.delegationsByThreadId[activeThreadId] ?? EMPTY_DELEGATIONS)
+      : EMPTY_DELEGATIONS,
+  );
+  const delegationsByMessageId = useMemo(() => {
+    const map = new Map<string, DelegationRecord[]>();
+    for (const del of threadDelegations) {
+      const list = map.get(del.parentMessageId) ?? [];
+      list.push(del);
+      map.set(del.parentMessageId, list);
+    }
+    return map;
+  }, [threadDelegations]);
   const hasMore = useChatStore((state) =>
     activeThreadId ? Boolean(state.hasMoreByThreadId[activeThreadId]) : false,
   );
@@ -503,6 +664,17 @@ export function ChatWorkspace({
                   {minion.name}
                 </h1>
                 {role ? <RoleBadge label={role.name} tone={role.tone} /> : null}
+                {directReportCount > 0 && onOpenOrgChart ? (
+                  <button
+                    type="button"
+                    onClick={onOpenOrgChart}
+                    title="View team reporting lines"
+                    className="hidden min-[860px]:inline-flex items-center gap-1 rounded-full bg-accent-subtle px-2 py-0.5 text-2xs font-medium text-accent dark:text-indigo-300 hover:bg-accent/15 transition-colors duration-fast"
+                  >
+                    <GitFork className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>Manages {directReportCount}</span>
+                  </button>
+                ) : null}
               </div>
               {activeThread && !activeThread.isMain ? (
                 <div className="flex items-center gap-1.5 text-2xs text-fg-muted">
@@ -752,6 +924,7 @@ export function ChatWorkspace({
                       key={msg.id}
                       message={msg}
                       minion={minion}
+                      delegations={delegationsByMessageId.get(msg.id) ?? EMPTY_DELEGATIONS}
                       onRetry={retryHandler}
                       onOpenProviders={onOpenProviders}
                     />

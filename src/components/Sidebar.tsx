@@ -1,15 +1,17 @@
 import { useShallow } from 'zustand/react/shallow';
 import { plainText } from '../lib/ownerText';
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Plus, Search, Sparkles, X } from 'lucide-react';
-import type { Role } from '../lib/api';
+import { GitFork, Hash, Plus, Search, Sparkles, X } from 'lucide-react';
+import type { Channel, Minion, Role } from '../lib/api';
 import { formatRelativeTime } from '../lib/starterPrompts';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
+import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useRolesStore } from '../stores/rolesStore';
 import {
   Avatar,
+  AvatarGroup,
   IconButton,
   Input,
   ListItem,
@@ -22,9 +24,12 @@ import { ProfileMenu } from './ProfileMenu';
 export interface SidebarProps {
   onOpenHire: () => void;
   onOpenArchitect: () => void;
+  onOpenOrgChart: () => void;
+  onOpenNewChannel: () => void;
   onOpenRoles: () => void;
   onOpenProviders: () => void;
   onSelectMinion?: (id: string) => void;
+  onSelectChannel?: (id: string) => void;
 }
 
 interface MinionRowProps {
@@ -120,16 +125,68 @@ const PinnedTile = memo(function PinnedTile({
   );
 });
 
+interface ChannelRowProps {
+  channel: Channel;
+  members: Minion[];
+  working: boolean;
+  selected: boolean;
+  onSelect: (id: string) => void;
+}
+
+const ChannelRow = memo(function ChannelRow({
+  channel,
+  members,
+  working,
+  selected,
+  onSelect,
+}: ChannelRowProps) {
+  const subtitle = working
+    ? 'Teammates replying…'
+    : plainText(
+        channel.lastMessagePreview ??
+          (members.length > 0
+            ? members.map((m) => m.name).join(', ')
+            : 'No teammates yet'),
+      );
+
+  return (
+    <ListItem
+      data-channel-item="true"
+      selected={selected}
+      onClick={() => onSelect(channel.id)}
+      leading={
+        members.length > 0 ? (
+          <AvatarGroup members={members} busy={working} />
+        ) : (
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-subtle text-fg-muted">
+            <Hash className="h-4 w-4" aria-hidden="true" />
+          </span>
+        )
+      }
+      title={`#${channel.name}`}
+      subtitle={subtitle}
+      trailing={formatRelativeTime(channel.lastMessageAt) || undefined}
+    />
+  );
+});
+
 export function Sidebar({
   onOpenHire,
   onOpenArchitect,
+  onOpenOrgChart,
+  onOpenNewChannel,
   onOpenRoles,
   onOpenProviders,
   onSelectMinion,
+  onSelectChannel,
 }: SidebarProps) {
   const minions = useMinionsStore((state) => state.minions);
   const selectedMinionId = useMinionsStore((state) => state.selectedMinionId);
   const selectMinion = useMinionsStore((state) => state.selectMinion);
+  const channels = useChannelsStore((state) => state.channels);
+  const selectedChannelId = useChannelsStore((state) => state.selectedChannelId);
+  const selectChannel = useChannelsStore((state) => state.selectChannel);
+  const activeChannelIds = useChannelsStore((state) => state.activeChannelIds);
   const roles = useRolesStore((state) => state.roles);
   const activeMinionIds = useChatStore(useShallow((state) =>
     new Set(Object.values(state.streamingByThreadId).map((buffer) => buffer.minionId)),
@@ -157,6 +214,28 @@ export function Sidebar({
     [minions],
   );
 
+  const minionMap = useMemo(() => {
+    const map = new Map<string, Minion>();
+    for (const m of minions) map.set(m.id, m);
+    return map;
+  }, [minions]);
+
+  const filteredChannels = useMemo(() => {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return channels;
+    return channels.filter((ch) => {
+      const memberNames = ch.memberIds
+        .map((id) => minionMap.get(id)?.name ?? '')
+        .join(' ')
+        .toLowerCase();
+      return (
+        ch.name.toLowerCase().includes(trimmed) ||
+        ch.description.toLowerCase().includes(trimmed) ||
+        memberNames.includes(trimmed)
+      );
+    });
+  }, [channels, query, minionMap]);
+
   const filteredMinions = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) return minions;
@@ -178,10 +257,19 @@ export function Sidebar({
           activeThreadIdByMinionId: { ...chat.activeThreadIdByMinionId, [id]: main.id },
         });
       }
+      selectChannel(null);
       selectMinion(id);
       onSelectMinion?.(id);
     },
-    [onSelectMinion, selectMinion],
+    [onSelectMinion, selectChannel, selectMinion],
+  );
+
+  const handleSelectChannel = useCallback(
+    (id: string) => {
+      selectChannel(id);
+      onSelectChannel?.(id);
+    },
+    [onSelectChannel, selectChannel],
   );
 
   const toggleSearch = () => {
@@ -222,6 +310,7 @@ export function Sidebar({
         <div className="flex items-center gap-2.5">
           <ProfileMenu
             onOpenArchitect={onOpenArchitect}
+            onOpenOrgChart={onOpenOrgChart}
             onOpenRoles={onOpenRoles}
             onOpenProviders={onOpenProviders}
           />
@@ -300,7 +389,7 @@ export function Sidebar({
                   characterId={minion.characterId}
                   paletteId={minion.paletteId}
                   working={activeMinionIds.has(minion.id)}
-                  selected={selectedMinionId === minion.id}
+                  selected={selectedChannelId === null && selectedMinionId === minion.id}
                   onSelect={handleSelectMinion}
                 />
               ))}
@@ -310,13 +399,74 @@ export function Sidebar({
         </>
       ) : null}
 
+      {/* Channels (shown once at least one minion exists or channels exist) */}
+      {minions.length > 0 || channels.length > 0 ? (
+        <section aria-label="Channels" className="px-2 pt-2.5 pb-1 shrink-0">
+          <div className="px-2 mb-1 flex items-center justify-between gap-2">
+            <h2 className="text-2xs font-semibold uppercase tracking-wider text-fg-muted">
+              Channels
+            </h2>
+            <button
+              type="button"
+              onClick={onOpenNewChannel}
+              aria-label="New channel"
+              title="New team channel"
+              className="inline-flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          {filteredChannels.length > 0 ? (
+            <div className="space-y-0.5 max-h-40 overflow-y-auto mbots-scroll">
+              {filteredChannels.map((ch) => {
+                const members = ch.memberIds
+                  .map((id) => minionMap.get(id))
+                  .filter((m): m is Minion => Boolean(m));
+                return (
+                  <ChannelRow
+                    key={ch.id}
+                    channel={ch}
+                    members={members}
+                    working={Boolean(activeChannelIds[ch.id])}
+                    selected={selectedChannelId === ch.id}
+                    onSelect={handleSelectChannel}
+                  />
+                );
+              })}
+            </div>
+          ) : !query.trim() ? (
+            <button
+              type="button"
+              onClick={onOpenNewChannel}
+              className="w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-fg-muted hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+            >
+              + Create a group channel
+            </button>
+          ) : null}
+          <div className="mx-1 mt-2 border-t border-border-subtle" />
+        </section>
+      ) : null}
+
       {/* Team list */}
       <section aria-label="Team" className="flex-1 min-h-0 flex flex-col pt-2.5">
-        <div className="px-4 mb-1.5 flex items-center justify-between shrink-0">
-          <h2 className="text-2xs font-semibold uppercase tracking-wider text-fg-muted">
-            Team
-          </h2>
-          <span className="text-2xs text-fg-muted">{filteredMinions.length}</span>
+        <div className="px-4 mb-1.5 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2">
+            <h2 className="text-2xs font-semibold uppercase tracking-wider text-fg-muted">
+              Team
+            </h2>
+            <span className="text-2xs text-fg-muted">{filteredMinions.length}</span>
+          </div>
+          {minions.length >= 2 ? (
+            <button
+              type="button"
+              onClick={onOpenOrgChart}
+              aria-label="Open team org chart"
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+            >
+              <GitFork className="h-3 w-3" aria-hidden="true" />
+              <span>Org chart</span>
+            </button>
+          ) : null}
         </div>
 
         <div
@@ -347,7 +497,7 @@ export function Sidebar({
                   subtitle={plainText(minion.lastMessagePreview ?? role?.purpose ?? '')}
                   timeLabel={formatRelativeTime(minion.lastMessageAt)}
                   working={activeMinionIds.has(minion.id)}
-                  selected={selectedMinionId === minion.id}
+                  selected={selectedChannelId === null && selectedMinionId === minion.id}
                   onSelect={handleSelectMinion}
                 />
               );

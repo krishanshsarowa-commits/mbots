@@ -96,22 +96,26 @@ export interface AvatarGroupMember {
 
 export interface AvatarGroupProps {
   members: readonly AvatarGroupMember[];
+  busy?: boolean;
   className?: string;
 }
 
 /**
- * Stacked mini avatars (2-3 minions) for group chat rows, matching the
+ * Stacked mini avatars (1-3 minions) for group chat rows, matching the
  * 40x40 footprint of a regular Avatar so rows align cleanly.
  */
 export const AvatarGroup = memo(function AvatarGroup({
   members,
+  busy = false,
   className,
 }: AvatarGroupProps) {
   const visible = members.slice(0, 3);
   const positions =
-    visible.length === 2
-      ? ['top-0 left-0 z-10', 'bottom-0 right-0 z-20']
-      : ['top-0 left-1/2 -translate-x-1/2 z-30', 'bottom-0 left-0 z-20', 'bottom-0 right-0 z-10'];
+    visible.length === 1
+      ? ['top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10']
+      : visible.length === 2
+        ? ['top-0 left-0 z-10', 'bottom-0 right-0 z-20']
+        : ['top-0 left-1/2 -translate-x-1/2 z-30', 'bottom-0 left-0 z-20', 'bottom-0 right-0 z-10'];
 
   return (
     <span
@@ -141,6 +145,12 @@ export const AvatarGroup = memo(function AvatarGroup({
           </span>
         );
       })}
+      {busy ? (
+        <span
+          aria-label="busy"
+          className="absolute -bottom-0.5 -right-0.5 z-40 h-3 w-3 rounded-full border-2 border-sidebar bg-status-busy"
+        />
+      ) : null}
     </span>
   );
 });

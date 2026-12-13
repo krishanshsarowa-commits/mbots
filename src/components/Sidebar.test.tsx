@@ -23,6 +23,7 @@ function makeFiftyMinions(): Minion[] {
       paletteId,
       folder: `minion-${num}`,
       pinnedAt: index < 3 ? baseTime + index : null,
+      managerId: null,
       providerId: null,
       modelId: null,
       permissionLevel: 'full',
@@ -52,6 +53,8 @@ describe('Sidebar with 50 minions', () => {
       <Sidebar
         onOpenHire={vi.fn()}
         onOpenArchitect={vi.fn()}
+        onOpenOrgChart={vi.fn()}
+        onOpenNewChannel={vi.fn()}
         onOpenRoles={vi.fn()}
         onOpenProviders={vi.fn()}
       />,

@@ -27,6 +27,7 @@ import {
 } from '../lib/api';
 import { plainText } from '../lib/ownerText';
 import { MINION_CHARACTERS, MINION_PALETTES, MINION_PALETTE_IDS } from '../minions';
+import { useChannelsStore } from '../stores/channelsStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useProvidersStore } from '../stores/providersStore';
 import { useRolesStore } from '../stores/rolesStore';
@@ -116,6 +117,7 @@ export function TeamArchitectModal({
   onTeamHired,
 }: TeamArchitectModalProps) {
   const existingMinions = useMinionsStore((state) => state.minions);
+  const existingChannels = useChannelsStore((state) => state.channels);
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const providers = useProvidersStore((state) => state.providers);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
@@ -140,6 +142,7 @@ export function TeamArchitectModal({
   const [roster, setRoster] = useState<EditableProposedMinion[]>([]);
   const [businessBrief, setBusinessBrief] = useState('');
   const [saveBriefToMemory, setSaveBriefToMemory] = useState(true);
+  const [createTeamChannel, setCreateTeamChannel] = useState(true);
   const [hiring, setHiring] = useState(false);
 
   const readyProviders = useMemo(
@@ -165,6 +168,7 @@ export function TeamArchitectModal({
     setRoster([]);
     setBusinessBrief('');
     setSaveBriefToMemory(true);
+    setCreateTeamChannel(useChannelsStore.getState().channels.length === 0);
     setProviderChoice('');
     return () => {
       proposalSeqRef.current += 1;
@@ -302,6 +306,7 @@ export function TeamArchitectModal({
       result = await hireArchitectTeam({
         businessBrief: businessBrief.trim(),
         saveBusinessBriefToMemory: saveBriefToMemory,
+        createTeamChannel: createTeamChannel && selectedItems.length >= 2,
         minions: selectedItems.map((m) => ({
           name: m.name.trim(),
           characterId: m.characterId,
@@ -326,6 +331,14 @@ export function TeamArchitectModal({
       minions: [...result.hiredMinions, ...state.minions],
       selectedMinionId: result.leadMinionId,
     }));
+    if (result.createdChannel) {
+      useChannelsStore.setState((state) => ({
+        channels: [result.createdChannel!, ...state.channels],
+        selectedChannelId: null,
+      }));
+    } else {
+      useChannelsStore.getState().selectChannel(null);
+    }
     onTeamHired?.(result);
     onClose();
     const count = result.hiredMinions.length;
@@ -932,6 +945,28 @@ export function TeamArchitectModal({
                 />
               ) : null}
             </div>
+
+            {selectedItems.length >= 2 ? (
+              <div className="rounded-xl border border-border-subtle bg-surface px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-xs">
+                  <span className="font-semibold text-fg-primary">Team HQ group channel</span>
+                  <p className="text-2xs text-fg-muted">
+                    {existingChannels.length === 0
+                      ? 'Starts a shared channel where your new team can collaborate with @mentions.'
+                      : 'Creates an additional Team HQ channel for these new teammates.'}
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-xs text-fg-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={createTeamChannel}
+                    onChange={(e) => setCreateTeamChannel(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-accent"
+                  />
+                  <span>Create channel</span>
+                </label>
+              </div>
+            ) : null}
           </fieldset>
         ) : null}
       </div>
