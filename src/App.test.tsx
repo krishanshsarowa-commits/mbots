@@ -7,6 +7,7 @@ import {
   setBrowserMockProviders,
 } from './lib/api';
 import { useAppsStore } from './stores/appsStore';
+import { useBrowserStore } from './stores/browserStore';
 import { useChannelsStore } from './stores/channelsStore';
 import { useChatStore } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
@@ -21,6 +22,7 @@ function resetAllState() {
   useChatStore.getState().reset();
   useChannelsStore.getState().reset();
   useAppsStore.getState().reset();
+  useBrowserStore.getState().reset();
   useProvidersStore.getState().reset();
   useToastStore.setState({ toasts: [] });
 }
@@ -768,5 +770,85 @@ describe('M Bots B1–B4 user flows', () => {
 
     expect(await within(card).findByText(/Hold until Monday/i)).toBeInTheDocument();
     expect(await screen.findByText(/did not run/i)).toBeInTheDocument();
+  });
+
+  it('configures Minion Browser, records a password-safe Show Me workflow, replays it, and approves a browser action in chat', async () => {
+    await useRolesStore.getState().loadRoles();
+    await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'mint',
+    });
+
+    render(<App />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Bramble' })).toBeInTheDocument();
+
+    // Open Bramble profile -> Browser tab
+    fireEvent.click(screen.getByRole('button', { name: /open bramble profile/i }));
+    fireEvent.click(await screen.findByRole('tab', { name: /browser/i }));
+    expect(await screen.findByText(/Google Chrome ready/i)).toBeInTheDocument();
+
+    // Switch access from Off -> Browse & read -> Can interact
+    const accessGroup = screen.getByRole('group', { name: /browser access for bramble/i });
+    fireEvent.click(within(accessGroup).getByRole('button', { name: /browse & read/i }));
+    expect(await screen.findByText(/can now browse and read websites/i)).toBeInTheDocument();
+    fireEvent.click(within(accessGroup).getByRole('button', { name: /can interact/i }));
+    expect(await screen.findByText(/can now interact with websites/i)).toBeInTheDocument();
+
+    // Open minion's dedicated browser to sign in
+    fireEvent.click(screen.getByRole('button', { name: /open browser to sign in/i }));
+    expect(await screen.findByText(/browser open/i)).toBeInTheDocument();
+
+    // Launch Show Me recorder, stream live steps, verify password redaction, and save workflow
+    fireEvent.click(screen.getByRole('button', { name: /record with show me/i }));
+    const showMeDialog = await screen.findByRole('dialog', {
+      name: /show bramble a web routine/i,
+    });
+    expect(within(showMeDialog).getByText(/passwords are never recorded/i)).toBeInTheDocument();
+    fireEvent.change(within(showMeDialog).getByLabelText(/starting website/i), {
+      target: { value: 'https://portal.northstar-supply.example/orders' },
+    });
+    fireEvent.click(within(showMeDialog).getByRole('button', { name: /start show me/i }));
+
+    expect(
+      await within(showMeDialog).findByText(/Export weekly summary/i, {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(within(showMeDialog).getByText(/Private — not saved/i)).toBeInTheDocument();
+
+    fireEvent.click(within(showMeDialog).getByRole('button', { name: /stop & review steps/i }));
+    const wfNameInput = await within(showMeDialog).findByLabelText(/workflow name/i);
+    fireEvent.change(wfNameInput, { target: { value: 'Check weekly supplier orders' } });
+    fireEvent.click(within(showMeDialog).getByRole('button', { name: /^save workflow$/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Replay saved workflow directly from Browser tab
+    expect(await screen.findByText('Check weekly supplier orders')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /run now/i }));
+    expect(await screen.findByText(/Skipped 1 private field\(s\) safely/i)).toBeInTheDocument();
+
+    // Return to chat -> Browser pill is visible -> trigger Minion Browser Approval Card!
+    fireEvent.click(screen.getByRole('button', { name: /back to chat/i }));
+    expect(await screen.findByRole('button', { name: /^browser$/i })).toBeInTheDocument();
+
+    const composer = await screen.findByRole('textbox', { name: /message bramble/i });
+    fireEvent.change(composer, {
+      target: { value: 'Open the supplier portal and submit the purchase order.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /send message/i }));
+
+    const browserCard = await screen.findByRole(
+      'region',
+      { name: /approval request:.*in minion browser/i },
+      { timeout: 3000 },
+    );
+    expect(within(browserCard).getByText(/moves money/i)).toBeInTheDocument();
+    expect(within(browserCard).getByText(/northstar-supply\.example/i)).toBeInTheDocument();
+
+    fireEvent.click(within(browserCard).getByRole('button', { name: /approve & run/i }));
+    expect(await within(browserCard).findByText(/approved & completed/i)).toBeInTheDocument();
   });
 });

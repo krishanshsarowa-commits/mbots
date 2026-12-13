@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b5');
+const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b6');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -46,7 +46,7 @@ async function verifyCleanSurface(page, locator, name) {
       return `horizontal overflow (${panel.scrollWidth} > ${panel.clientWidth})`;
     }
     if (
-      /(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json|comp_live_|\[\[\s*\/?delegate/i.test(
+      /(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json|comp_live_|SuperSecret|\[\[\s*\/?delegate/i.test(
         panel.innerText,
       )
     ) {
@@ -59,49 +59,20 @@ async function verifyCleanSurface(page, locator, name) {
   }
 }
 
-async function verifyResponsiveLayouts(page, width, height) {
-  await page.setViewportSize({ width, height });
-  await sleep(120);
-
-  const header = page.locator('main header');
-  if (await header.evaluate((el) => el.scrollWidth > el.clientWidth + 2)) {
-    throw new Error(`Main header overflows at ${width}x${height}`);
-  }
-  await verifyCleanSurface(page, page.locator('main'), 'main-workspace');
-
-  // Verify Connected Apps modal fits cleanly without overflow
-  await page.getByRole('button', { name: 'Open Connected Apps' }).click();
-  const appsDialog = page.getByRole('dialog', { name: 'Connected Apps' });
-  await appsDialog.waitFor({ state: 'visible' });
-  await verifyCleanSurface(page, appsDialog, 'connected-apps-modal');
-  await appsDialog.getByRole('tab', { name: /Direct MCP Servers/ }).click();
-  await appsDialog.getByRole('button', { name: 'Add Direct MCP Server' }).click();
-  await appsDialog.getByRole('button', { name: 'Local Command' }).click();
-  await verifyCleanSurface(page, appsDialog, 'direct-server-form');
-  await appsDialog.getByLabel('Command', { exact: true }).focus();
-  await page.keyboard.press('Escape');
-  await appsDialog.getByRole('button', { name: 'Add Direct MCP Server' }).waitFor();
-  await page.keyboard.press('Escape');
-  await appsDialog.waitFor({ state: 'hidden' });
-
-  console.log(`Verified B5 layouts fit cleanly at ${width}x${height}`);
-}
-
 async function verifySmallWindow(page, locator, name) {
+  const size = page.viewportSize();
   await page.setViewportSize({ width: 760, height: 520 });
-  await sleep(150);
+  await sleep(140);
   await locator.scrollIntoViewIfNeeded();
   await verifyCleanSurface(page, locator, name);
-  await verifyCleanSurface(page, page.locator('main'), name + '-workspace');
-  await page.setViewportSize({ width: 1100, height: 720 });
+  await page.setViewportSize(size);
   await sleep(120);
 }
 
-async function capture(page, filename) {
-  await sleep(220);
-  const fullPath = path.join(OUT_DIR, filename);
-  await page.screenshot({ path: fullPath, scale: 'css' });
-  console.log(`Saved ${path.relative(ROOT_DIR, fullPath)}`);
+async function capture(page, fileName) {
+  await sleep(200);
+  await page.screenshot({ path: path.join(OUT_DIR, fileName), scale: 'css' });
+  console.log(`Captured ${path.join('docs/buckets/b6', fileName)}`);
 }
 
 async function main() {
@@ -109,17 +80,12 @@ async function main() {
 
   const server = await preview({
     root: ROOT_DIR,
-    preview: {
-      port: 4176,
-      strictPort: false,
-      host: '127.0.0.1',
-    },
+    preview: { host: '127.0.0.1', port: 0, strictPort: false },
   });
 
   try {
-    const address = server.httpServer?.address();
-    const port = typeof address === 'object' && address ? address.port : 4176;
-    const baseUrl = `http://127.0.0.1:${port}/`;
+    const url = server.resolvedUrls?.local?.[0];
+    if (!url) throw new Error('Vite preview server did not expose a local URL.');
 
     const browser = await launchBrowser();
     try {
@@ -128,14 +94,13 @@ async function main() {
         deviceScaleFactor: 2,
       });
       const page = await context.newPage();
-
-      await page.goto(baseUrl, { waitUntil: 'networkidle' });
+      await page.goto(url, { waitUntil: 'networkidle' });
       await page.evaluate(() => {
         globalThis.localStorage.clear();
       });
       await page.reload({ waitUntil: 'networkidle' });
 
-      // Build a starter team via Team Architect so the sidebar & workspace feel alive
+      // Seed a realistic 5-minion team via Team Architect
       await page.getByRole('button', { name: 'Build my team with the Architect' }).click();
       const archDialog = page.getByRole('dialog', { name: 'Team Architect' });
       await archDialog.waitFor({ state: 'visible' });
@@ -149,90 +114,82 @@ async function main() {
       await archDialog.waitFor({ state: 'hidden', timeout: 5000 });
       await dismissAllToasts(page);
 
-      // 1. Open Connected Apps modal, save Composio key, connect Gmail, Stripe & Slack (light)
-      await page.getByRole('button', { name: 'Open Connected Apps' }).click();
-      const appsDialog = page.getByRole('dialog', { name: 'Connected Apps' });
-      await appsDialog.waitFor({ state: 'visible' });
-      await appsDialog.getByLabel(/Composio API key/i).fill('comp_live_mbots_9a2f');
-      await appsDialog.getByRole('button', { name: 'Save & verify' }).click();
-      await appsDialog.getByText('comp••••9a2f').waitFor({ state: 'visible' });
+      // 1. Open Bramble's Profile -> Browser tab, turn on Can interact & Open browser (light)
+      await page.locator('aside').getByRole('button', { name: /Bramble/i }).first().click();
+      await page.getByRole('button', { name: /Open Bramble profile/i }).click();
+      await page.getByRole('tab', { name: /Browser/i }).click();
+      await page.getByText(/Google Chrome ready/i).waitFor({ state: 'visible' });
 
-      await appsDialog.getByRole('button', { name: 'Connect Gmail' }).click();
-      await appsDialog.getByRole('button', { name: 'Connect Stripe' }).click();
-      await appsDialog.getByRole('button', { name: 'Connect Slack' }).click();
-      await appsDialog.locator('.mbots-scroll').evaluate((el) => {
+      const accessGroup = page.getByRole('group', { name: 'Browser access for Bramble' });
+      await accessGroup.getByRole('button', { name: 'Can interact' }).click();
+      await page.getByLabel(/Default portal or website/i).fill('https://portal.northstar-supply.example/orders');
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      await page.getByRole('button', { name: /Open browser to sign in/i }).click();
+      await page.getByText(/Browser open/i).waitFor({ state: 'visible' });
+      await page.locator('#profile-panel').evaluate((el) => {
         el.scrollTop = 0;
       });
       await dismissAllToasts(page);
-      await verifyCleanSurface(page, appsDialog, 'connected-apps-light');
-      await capture(page, 'connected-apps-light.png');
-      await appsDialog.getByRole('button', { name: 'Close modal' }).click();
-      await appsDialog.waitFor({ state: 'hidden' });
+      await verifyCleanSurface(page, page.locator('main'), 'browser-profile-light');
+      await capture(page, 'browser-profile-light.png');
+      await verifySmallWindow(page, accessGroup, 'browser-profile-light');
 
-      // 2. Open Bramble's Profile -> Connected Apps tab & configure per-minion access (light)
-      await page.locator('aside').getByRole('button', { name: /Bramble/i }).first().click();
-      await page.getByRole('button', { name: /Open Bramble profile/i }).click();
-      await page.getByRole('tab', { name: /Connected Apps/i }).click();
-      const gmailGroup = page.getByRole('group', { name: 'Gmail access for Bramble' });
-      await gmailGroup.getByRole('button', { name: 'Can act' }).click();
-      const slackGroup = page.getByRole('group', { name: 'Slack access for Bramble' });
-      await slackGroup.getByRole('button', { name: 'Read only' }).click();
-      await dismissAllToasts(page);
-      await verifyCleanSurface(page, page.locator('main'), 'minion-apps-profile-light');
-      await capture(page, 'minion-apps-profile-light.png');
-      await verifySmallWindow(page, gmailGroup, 'minion-apps-profile-light');
-
-      // 3. Back to chat with Bramble -> trigger live Approval Card for Gmail Send Email (light)
-      await page.getByRole('button', { name: 'Back to chat' }).click();
-      const brambleComposer = page.getByRole('textbox', { name: /Message Bramble/i });
-      await brambleComposer.waitFor({ state: 'visible' });
-      await brambleComposer.fill('Send our Q3 launch proposal email to Sarah.');
-      await page.getByRole('button', { name: 'Send message' }).click();
-      const pendingCard = page.getByRole('region', {
-        name: /Approval request: Send Email in Gmail/i,
+      // 2. Open Show Me modal, start live recording, capture live steps with password redaction (light)
+      await page.getByRole('button', { name: 'Record with Show Me' }).click();
+      const showMeDialog = page.getByRole('dialog');
+      await showMeDialog.waitFor({ state: 'visible' });
+      await showMeDialog.getByRole('button', { name: 'Start Show Me' }).click();
+      await showMeDialog.getByText(/Export weekly summary/i).waitFor({
+        state: 'visible',
+        timeout: 5000,
       });
-      await pendingCard.waitFor({ state: 'visible', timeout: 5000 });
       await dismissAllToasts(page);
-      await verifyCleanSurface(page, pendingCard, 'approval-card-pending-light');
-      await capture(page, 'approval-card-pending-light.png');
-      await verifySmallWindow(page, pendingCard, 'approval-card-pending-light');
+      await verifyCleanSurface(page, showMeDialog, 'show-me-recording-light');
+      await capture(page, 'show-me-recording-light.png');
+      await verifySmallWindow(page, showMeDialog, 'show-me-recording-light');
 
-      // 4. Approve & run -> capture completed Approval Card + Bramble's confirmation (light)
-      await pendingCard.getByRole('button', { name: 'Approve & run' }).click();
-      await pendingCard.getByText(/Approved & completed/i).waitFor({ state: 'visible', timeout: 5000 });
-      await page.locator('main').getByText(/after your approval/i).waitFor({ state: 'visible', timeout: 5000 });
+      // 3. Stop recording, name & save workflow, run it once -> capture Saved Workflows list (light)
+      await showMeDialog.getByRole('button', { name: 'Stop & review steps' }).click();
+      const wfName = showMeDialog.getByLabel(/Workflow name/i);
+      await wfName.fill('Check weekly supplier orders');
+      await showMeDialog.getByLabel(/Short note/i).fill('Filters pending shipments and exports weekly summary');
+      await showMeDialog.getByRole('button', { name: 'Save workflow', exact: true }).click();
+      await showMeDialog.waitFor({ state: 'hidden' });
+
+      await page.locator('main').getByText('Check weekly supplier orders', { exact: true }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: 'Run now' }).click();
+      await page.locator('main').getByText(/Skipped 1 private field\(s\) safely/i).waitFor({ state: 'visible' });
+      await page.locator('#profile-panel').evaluate((el) => {
+        el.scrollTop = el.scrollHeight;
+      });
       await dismissAllToasts(page);
-      await verifyCleanSurface(page, page.locator('main'), 'approval-card-approved-light');
-      await capture(page, 'approval-card-approved-light.png');
-      await verifySmallWindow(page, pendingCard, 'approval-card-approved-light');
+      await verifyCleanSurface(page, page.locator('main'), 'show-me-saved-workflows-light');
+      await capture(page, 'show-me-saved-workflows-light.png');
 
-      // Verify responsive fit at both 1100x720 and 760x520
-      await verifyResponsiveLayouts(page, 1100, 720);
-      await verifyResponsiveLayouts(page, 760, 520);
-      await page.setViewportSize({ width: 1100, height: 720 });
-
-      // 5. Switch to Mochi (CFO), enable Stripe Can act, switch to Dark theme -> Moves money Approval Card (dark)
-      await page.locator('aside').getByRole('button', { name: /Mochi/i }).first().click();
-      await page.getByRole('button', { name: /Open Mochi profile/i }).click();
-      await page.getByRole('tab', { name: /Connected Apps/i }).click();
-      const stripeGroup = page.getByRole('group', { name: 'Stripe access for Mochi' });
-      await stripeGroup.getByRole('button', { name: 'Can act' }).click();
+      // 4. Back to chat -> verify Browser header pill & trigger Minion Browser Approval Card (light)
       await page.getByRole('button', { name: 'Back to chat' }).click();
+      await page.getByRole('button', { name: 'Browser', exact: true }).waitFor({ state: 'visible' });
+      const composer = page.getByRole('textbox', { name: /Message Bramble/i });
+      await composer.fill('Open the supplier portal and submit the purchase order for Q4 restock.');
+      await page.getByRole('button', { name: 'Send message' }).click();
+      const browserCard = page.getByRole('region', {
+        name: /Approval request:.*in Minion Browser/i,
+      });
+      await browserCard.waitFor({ state: 'visible', timeout: 5000 });
+      await dismissAllToasts(page);
+      await verifyCleanSurface(page, browserCard, 'browser-chat-approval-light');
+      await capture(page, 'browser-chat-approval-light.png');
+      await verifySmallWindow(page, browserCard, 'browser-chat-approval-light');
 
+      // 5. Switch to Dark theme -> open Bramble's Browser tab via header Browser pill (dark)
       await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
       await page.getByRole('menuitemradio', { name: 'Dark' }).click();
-
-      const mochiComposer = page.getByRole('textbox', { name: /Message Mochi/i });
-      await mochiComposer.fill('Create the $450 Stripe invoice for Acme Co.');
-      await page.getByRole('button', { name: 'Send message' }).click();
-      const moneyCard = page.getByRole('region', {
-        name: /Approval request: Create Invoice in Stripe/i,
-      });
-      await moneyCard.waitFor({ state: 'visible', timeout: 5000 });
+      await page.getByRole('button', { name: 'Browser', exact: true }).click();
+      await page.locator('main').getByText('Check weekly supplier orders', { exact: true }).waitFor({ state: 'visible' });
       await dismissAllToasts(page);
-      await verifyCleanSurface(page, moneyCard, 'approval-card-dark');
-      await capture(page, 'approval-card-dark.png');
-      await verifySmallWindow(page, moneyCard, 'approval-card-dark');
+      await verifyCleanSurface(page, page.locator('main'), 'browser-profile-dark');
+      await capture(page, 'browser-profile-dark.png');
+      await verifySmallWindow(page, page.getByRole('group', { name: 'Browser access for Bramble' }), 'browser-profile-dark');
     } finally {
       await browser.close();
     }

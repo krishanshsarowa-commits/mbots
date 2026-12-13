@@ -10,6 +10,11 @@ import {
   useAppsStore,
 } from './stores/appsStore';
 import {
+  ensureBrowserEventSubscription,
+  teardownBrowserEventSubscription,
+  useBrowserStore,
+} from './stores/browserStore';
+import {
   ensureChannelEventSubscription,
   teardownChannelEventSubscription,
   useChannelsStore,
@@ -17,6 +22,7 @@ import {
 import {
   ensureChatEventSubscription,
   teardownChatEventSubscription,
+  useChatStore,
 } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
 import { useProvidersStore } from './stores/providersStore';
@@ -69,6 +75,7 @@ export function App() {
   const selectedChannelId = useChannelsStore((state) => state.selectedChannelId);
   const selectChannel = useChannelsStore((state) => state.selectChannel);
   const loadApps = useAppsStore((state) => state.loadApps);
+  const loadBrowserData = useBrowserStore((state) => state.loadBrowserData);
   const hydrateProviders = useProvidersStore((state) => state.hydrateProviders);
   const showToast = useToastStore((state) => state.showToast);
 
@@ -81,7 +88,7 @@ export function App() {
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [profileId, setProfileId] = useState<string | null>(null);
-  const [profileTab, setProfileTab] = useState<'instructions' | 'apps'>('instructions');
+  const [profileTab, setProfileTab] = useState<'instructions' | 'apps' | 'browser'>('instructions');
   const closeProfile = useCallback(() => {
     setProfileId(null);
     setProfileTab('instructions');
@@ -95,6 +102,7 @@ export function App() {
     void ensureChatEventSubscription().catch((err) => showToast(formatApiError(err)));
     void ensureChannelEventSubscription().catch((err) => showToast(formatApiError(err)));
     void ensureActionApprovalSubscription().catch((err) => showToast(formatApiError(err)));
+    void ensureBrowserEventSubscription().catch((err) => showToast(formatApiError(err)));
 
     let cleanupMedia: (() => void) | undefined;
     if (typeof window.matchMedia === 'function') {
@@ -109,6 +117,7 @@ export function App() {
       teardownChatEventSubscription();
       teardownChannelEventSubscription();
       teardownActionApprovalSubscription();
+      teardownBrowserEventSubscription();
     };
   }, [hydrateTheme, loadChannels, loadMinions, loadRoles, showToast, syncSystemTheme]);
 
@@ -127,11 +136,12 @@ export function App() {
       if (cancelled) return;
       void hydrateProviders();
       void loadApps().catch((err) => showToast(formatApiError(err)));
+      void loadBrowserData().catch((err) => showToast(formatApiError(err)));
     });
     return () => {
       cancelled = true;
     };
-  }, [hydrateProviders, loadApps, showToast]);
+  }, [hydrateProviders, loadApps, loadBrowserData, showToast]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) ?? null,
@@ -191,6 +201,16 @@ export function App() {
               onBackToChat={closeProfile}
               onOpenProviders={() => setProvidersModalOpen(true)}
               onOpenApps={() => setAppsModalOpen(true)}
+              onAskInChat={(prompt) => {
+                const state = useChatStore.getState();
+                const threadId =
+                  state.activeThreadIdByMinionId[selectedMinion.id] ??
+                  state.threadsByMinionId[selectedMinion.id]?.[0]?.id;
+                if (threadId) {
+                  state.setDraft(threadId, prompt);
+                }
+                closeProfile();
+              }}
             />
           </Suspense>
         ) : (
@@ -204,6 +224,10 @@ export function App() {
             }}
             onOpenMinionApps={() => {
               setProfileTab('apps');
+              setProfileId(selectedMinion.id);
+            }}
+            onOpenMinionBrowser={() => {
+              setProfileTab('browser');
               setProfileId(selectedMinion.id);
             }}
             onOpenProviders={() => setProvidersModalOpen(true)}

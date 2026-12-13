@@ -77,7 +77,51 @@ function previewApproval(
   };
   const gatedApp = pickActionApp();
 
-  if (!gatedApp) return null;
+  if (!gatedApp) {
+    const browserCfg = db.minionBrowserSettings?.[minionId];
+    const wantsBrowserAction =
+      /\b(browser|portal|website|web|supplier|order|checkout|workflow|show me|submit)\b/i.test(trimmed);
+    if (browserCfg?.accessMode === 'interactive' && wantsBrowserAction) {
+      const targetUrl =
+        browserCfg.startUrl || 'https://portal.northstar-supply.example/orders';
+      const isMoneyClick = /\b(pay|checkout|order|purchase|invoice|buy)\b/i.test(trimmed);
+      return {
+        id: randomHexId(),
+        threadId,
+        channelId,
+        messageId,
+        minionId,
+        minionName,
+        minionRoleName: roleName,
+        minionCharacterId: ownerMinion.characterId,
+        minionPaletteId: ownerMinion.paletteId,
+        appId: null,
+        appName: 'Minion Browser',
+        appIconKey: 'globe',
+        toolName: 'browser_click',
+        actionTitle: isMoneyClick
+          ? 'Click "Submit Purchase Order ($1,240)"'
+          : 'Click "Confirm Portal Update"',
+        riskLevel: isMoneyClick ? 'money' : 'write',
+        summaryFields: [
+          { label: 'Website', value: targetUrl },
+          { label: 'Page', value: 'Northstar Supplier Portal — Weekly Restock' },
+          {
+            label: 'Button',
+            value: isMoneyClick ? 'Submit Purchase Order ($1,240)' : 'Confirm Portal Update',
+          },
+        ],
+        argumentsJson: JSON.stringify({ ref: '@e14' }),
+        status: 'pending',
+        decisionNote: null,
+        resultSummary: null,
+        createdAt: Date.now(),
+        decidedAt: null,
+        completedAt: null,
+      };
+    }
+    return null;
+  }
   const isMoney = gatedApp.category === 'payments' || gatedApp.category === 'accounting' || wantsMoney;
   const isSend = !isMoney && (gatedApp.category === 'email' || gatedApp.category === 'messaging' || wantsEmail || wantsPost);
   const riskLevel: 'send' | 'money' | 'write' = isMoney ? 'money' : isSend ? 'send' : 'write';

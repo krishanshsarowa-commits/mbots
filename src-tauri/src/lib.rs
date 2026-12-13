@@ -1,5 +1,7 @@
 mod apps;
 mod architect;
+mod browser;
+mod cdp;
 mod cli;
 mod db;
 mod mcp_gateway;
@@ -8,6 +10,11 @@ mod secrets;
 mod service;
 mod team;
 mod workspace;
+
+use browser::{
+    BrowserManager, BrowserUiEvent, DetectedBrowser, MinionBrowserStatus, WorkflowReplayResult,
+    BROWSER_EVENT_NAME,
+};
 
 use apps::{
     app_env_secret_key, app_headers_secret_key, composio_status, initiate_composio_oauth,
@@ -25,9 +32,9 @@ use cli::{
     detect_providers, ChatRuntime, CliProviderStatus, ParsedCliEvent,
 };
 use db::{
-    sanitize_app_slug, ActionApproval, Channel, ChannelMessage, ChannelMessagePage, ChatMessage,
-    ConnectedApp, Database, DelegationRecord, MessagePage, Minion, MinionAppPermission, Thread,
-    ToolEvent,
+    sanitize_app_slug, ActionApproval, BrowserWorkflow, BrowserWorkflowStep, Channel,
+    ChannelMessage, ChannelMessagePage, ChatMessage, ConnectedApp, Database, DelegationRecord,
+    MessagePage, Minion, MinionAppPermission, MinionBrowserSettings, Thread, ToolEvent,
 };
 use mcp_gateway::{ActionApprovalEvent, ApprovalBroker, ACTIONS_EVENT_NAME};
 use secrets::SecretStore;
@@ -550,6 +557,7 @@ fn send_channel_message(
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
     secrets: tauri::State<'_, Arc<SecretStore>>,
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
 ) -> Result<SendChannelMessageAck, String> {
     let trimmed = content.trim();
     if trimmed.len() > 128 * 1024 || trimmed.contains('\0') {
@@ -583,6 +591,7 @@ fn send_channel_message(
     let ws_arc = Arc::clone(workspace.inner());
     let secrets_arc = Arc::clone(secrets.inner());
     let broker_arc = Arc::clone(broker.inner());
+    let browser_arc = Arc::clone(browser.inner());
     let app_handle = app.clone();
     let approval_app = app.clone();
     let user_msg_clone = user_message.clone();
@@ -591,6 +600,7 @@ fn send_channel_message(
         let hooks = ActionRuntimeHooks {
             secrets: secrets_arc,
             broker: broker_arc,
+            browser: Some(browser_arc),
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
                 let _ = approval_app.emit(ACTIONS_EVENT_NAME, ev);
             }),
@@ -623,6 +633,7 @@ fn let_go_minion(
     workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
 ) -> Result<(), String> {
     if let Ok(threads) = db.list_threads(&id) {
         for thread in threads {
@@ -632,6 +643,7 @@ fn let_go_minion(
     }
     // Stop current work, then catch any tasks registered while moving the folder.
     runtime.cancel_teammate(&id);
+    let _ = browser.clear_minion_profile(&id);
     service::let_go_minion_impl(&db, &workspace, &id)?;
     runtime.cancel_teammate(&id);
     Ok(())
@@ -781,6 +793,7 @@ fn send_message(
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
     secrets: tauri::State<'_, Arc<SecretStore>>,
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
 ) -> Result<SendMessageAck, String> {
     let trimmed = content.trim();
     if trimmed.len() > 128 * 1024 || trimmed.contains('\0') {
@@ -815,6 +828,7 @@ fn send_message(
     let ws_arc = Arc::clone(workspace.inner());
     let secrets_arc = Arc::clone(secrets.inner());
     let broker_arc = Arc::clone(broker.inner());
+    let browser_arc = Arc::clone(browser.inner());
     let app_handle = app.clone();
     let approval_app = app.clone();
 
@@ -828,6 +842,7 @@ fn send_message(
         let hooks = ActionRuntimeHooks {
             secrets: secrets_arc,
             broker: broker_arc,
+            browser: Some(browser_arc),
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
                 let _ = approval_app.emit(ACTIONS_EVENT_NAME, ev);
             }),
@@ -1442,6 +1457,282 @@ fn decide_action_approval(
     Ok(card)
 }
 
+// ---- Minion Browser & Show Me Workflow Commands (B6) ----
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetBrowserSettingsInput {
+    minion_id: String,
+    access_mode: String,
+    headless: bool,
+    start_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveWorkflowInput {
+    id: Option<String>,
+    minion_id: String,
+    name: String,
+    description: Option<String>,
+    start_url: Option<String>,
+    steps: Vec<BrowserWorkflowStep>,
+}
+
+#[tauri::command]
+fn detect_browsers(
+    db: tauri::State<'_, Arc<Database>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<Vec<DetectedBrowser>, String> {
+    let custom = db.get_setting("custom_browser_path").ok().flatten();
+    Ok(browser.detect_browsers(custom.as_deref()))
+}
+
+#[tauri::command]
+fn get_minion_browser_settings(
+    minion_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<MinionBrowserSettings, String> {
+    db.get_minion_browser_settings(&minion_id)
+}
+
+#[tauri::command]
+fn list_all_minion_browser_settings(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<MinionBrowserSettings>, String> {
+    db.list_all_minion_browser_settings()
+}
+
+#[tauri::command]
+fn set_minion_browser_settings(
+    input: SetBrowserSettingsInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<MinionBrowserSettings, String> {
+    db.set_minion_browser_settings(
+        &input.minion_id,
+        &input.access_mode,
+        input.headless,
+        input.start_url.as_deref().unwrap_or(""),
+    )
+}
+
+#[tauri::command]
+fn get_minion_browser_status(
+    minion_id: String,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<MinionBrowserStatus, String> {
+    browser.get_status(&minion_id)
+}
+
+#[tauri::command]
+fn list_browser_statuses(
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<Vec<MinionBrowserStatus>, String> {
+    browser.list_statuses()
+}
+
+#[tauri::command]
+async fn open_minion_browser(
+    minion_id: String,
+    start_url: Option<String>,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<MinionBrowserStatus, String> {
+    let db = Arc::clone(db.inner());
+    let browser = Arc::clone(browser.inner());
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        let settings = db.get_minion_browser_settings(&minion_id)?;
+        let custom = db.get_setting("custom_browser_path").ok().flatten();
+        let effective_url = start_url
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let s = settings.start_url.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            });
+        // Opening from the UI always opens visibly so the owner can sign in or watch.
+        browser.open_for_owner(&minion_id, effective_url.as_deref(), custom.as_deref(), false)
+    })
+    .await
+    .map_err(|_| "Could not open this minion's browser. Try again.".to_string())??;
+
+    let _ = app.emit(
+        BROWSER_EVENT_NAME,
+        BrowserUiEvent {
+            kind: "status".to_string(),
+            minion_id: status.minion_id.clone(),
+            status: Some(status.clone()),
+            step: None,
+        },
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+fn close_minion_browser(
+    minion_id: String,
+    app: tauri::AppHandle,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<MinionBrowserStatus, String> {
+    let _ = browser.close_minion_browser(&minion_id)?;
+    let status = browser.get_status(&minion_id)?;
+    let _ = app.emit(
+        BROWSER_EVENT_NAME,
+        BrowserUiEvent {
+            kind: "status".to_string(),
+            minion_id: minion_id.clone(),
+            status: Some(status.clone()),
+            step: None,
+        },
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+fn clear_minion_browser_session(
+    minion_id: String,
+    app: tauri::AppHandle,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<MinionBrowserStatus, String> {
+    browser.clear_minion_profile(&minion_id)?;
+    let status = browser.get_status(&minion_id)?;
+    let _ = app.emit(
+        BROWSER_EVENT_NAME,
+        BrowserUiEvent {
+            kind: "status".to_string(),
+            minion_id: minion_id.clone(),
+            status: Some(status.clone()),
+            step: None,
+        },
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+async fn start_show_me_recording(
+    minion_id: String,
+    start_url: Option<String>,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<MinionBrowserStatus, String> {
+    let db = Arc::clone(db.inner());
+    let browser = Arc::clone(browser.inner());
+    let app_events = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = db.get_minion(&minion_id)?;
+        let custom = db.get_setting("custom_browser_path").ok().flatten();
+        browser.start_show_me_recording(
+            &minion_id,
+            start_url.as_deref(),
+            custom.as_deref(),
+            Arc::new(move |ev: BrowserUiEvent| {
+                let _ = app_events.emit(BROWSER_EVENT_NAME, ev);
+            }),
+        )
+    })
+    .await
+    .map_err(|_| "Could not start Show Me recording. Try again.".to_string())?
+}
+
+#[tauri::command]
+fn stop_show_me_recording(
+    minion_id: String,
+    app: tauri::AppHandle,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<Vec<BrowserWorkflowStep>, String> {
+    let steps = browser.stop_show_me_recording(&minion_id)?;
+    let status = browser.get_status(&minion_id).ok();
+    let _ = app.emit(
+        BROWSER_EVENT_NAME,
+        BrowserUiEvent {
+            kind: "show_me_stopped".to_string(),
+            minion_id,
+            status,
+            step: None,
+        },
+    );
+    Ok(steps)
+}
+
+#[tauri::command]
+fn list_browser_workflows(
+    minion_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<BrowserWorkflow>, String> {
+    db.list_browser_workflows(&minion_id)
+}
+
+#[tauri::command]
+fn list_all_browser_workflows(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<BrowserWorkflow>, String> {
+    db.list_all_browser_workflows()
+}
+
+#[tauri::command]
+fn save_browser_workflow(
+    input: SaveWorkflowInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<BrowserWorkflow, String> {
+    let desc = input.description.as_deref().unwrap_or("");
+    let url = input.start_url.as_deref().unwrap_or("");
+    if let Some(ref existing_id) = input.id {
+        db.update_browser_workflow(existing_id, &input.name, desc, url, &input.steps)
+    } else {
+        db.create_browser_workflow(&input.minion_id, &input.name, desc, url, &input.steps)
+    }
+}
+
+#[tauri::command]
+fn delete_browser_workflow(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    db.delete_browser_workflow(&id)
+}
+
+#[tauri::command]
+async fn run_browser_workflow(
+    workflow_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<WorkflowReplayResult, String> {
+    let db = Arc::clone(db.inner());
+    let browser_bg = Arc::clone(browser.inner());
+    let browser_after = Arc::clone(browser.inner());
+    let (minion_id, result) = tauri::async_runtime::spawn_blocking(move || {
+        let workflow = db.get_browser_workflow(&workflow_id)?;
+        let settings = db.get_minion_browser_settings(&workflow.minion_id)?;
+        let custom = db.get_setting("custom_browser_path").ok().flatten();
+        let res = browser_bg.replay_workflow(
+            &workflow.minion_id,
+            &workflow,
+            settings.headless,
+            custom.as_deref(),
+            true,
+        )?;
+        let _ = db.mark_browser_workflow_ran(&workflow.id);
+        Ok::<_, String>((workflow.minion_id, res))
+    })
+    .await
+    .map_err(|_| "Could not replay this workflow. Try again.".to_string())??;
+
+    if let Ok(status) = browser_after.get_status(&minion_id) {
+        let _ = app.emit(
+            BROWSER_EVENT_NAME,
+            BrowserUiEvent {
+                kind: "status".to_string(),
+                minion_id,
+                status: Some(status),
+                step: None,
+            },
+        );
+    }
+    Ok(result)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -1495,6 +1786,7 @@ pub fn run(started_at: Instant) {
             app.manage(Arc::new(database));
             app.manage(Arc::new(workspace_root));
             app.manage(Arc::new(ChatRuntime::new()));
+            app.manage(Arc::new(BrowserManager::new(app_data_dir.clone())));
             app.manage(Arc::new(SecretStore::new(app_data_dir)));
             app.manage(Arc::new(ApprovalBroker::new()));
 
@@ -1557,7 +1849,23 @@ pub fn run(started_at: Instant) {
             list_thread_approvals,
             list_channel_approvals,
             list_pending_approvals,
-            decide_action_approval
+            decide_action_approval,
+            detect_browsers,
+            get_minion_browser_settings,
+            list_all_minion_browser_settings,
+            set_minion_browser_settings,
+            get_minion_browser_status,
+            list_browser_statuses,
+            open_minion_browser,
+            close_minion_browser,
+            clear_minion_browser_session,
+            start_show_me_recording,
+            stop_show_me_recording,
+            list_browser_workflows,
+            list_all_browser_workflows,
+            save_browser_workflow,
+            delete_browser_workflow,
+            run_browser_workflow
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");
@@ -1569,6 +1877,9 @@ pub fn run(started_at: Instant) {
             }
             if let Some(runtime) = app_handle.try_state::<Arc<ChatRuntime>>() {
                 runtime.cancel_all();
+            }
+            if let Some(browser) = app_handle.try_state::<Arc<BrowserManager>>() {
+                browser.close_all();
             }
         }
     });
