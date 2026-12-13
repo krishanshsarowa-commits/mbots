@@ -44,3 +44,7 @@ Minion Browser proves a standout differentiator without bloating M Bots: every t
 ## Decision needed from you
 
 - **Approve merging `b6-browser` into `main`**, then I'll present the plan for **Bucket B7: Runs while you sleep** (scheduled automations, backup models, finish checks, and morning business briefing — followed by your full hands-on end-to-end test!).
+
+## Resolution (owner approved 2026-12-13)
+
+- `b6-browser` merged into `main` (`06bbafe`). Drafted [B7-PLAN.md](B7-PLAN.md) for **Bucket B7: Runs while you sleep**.
