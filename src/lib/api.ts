@@ -1487,6 +1487,7 @@ export async function letGoMinion(id: string): Promise<void> {
   for (const [thread, tasks] of Object.entries(snapshot.delegationsByThreadId)) {
     if (tasks.some((d) => d.toMinionId === id && !d.completedAt)) await stopGeneration(thread);
   }
+  await clearMinionBrowserSession(id);
   const db = readBrowserDb();
   if (!db.minions.some((m) => m.id === id)) {
     throw new Error('Minion was not found.');
@@ -1507,8 +1508,12 @@ export async function letGoMinion(id: string): Promise<void> {
     delete nextMessages[t.id];
     delete nextDelegations[t.id];
   }
+  const minionBrowserSettings = { ...db.minionBrowserSettings };
+  delete minionBrowserSettings[id];
   writeBrowserDb({
     ...db,
+    minionBrowserSettings,
+    browserWorkflows: db.browserWorkflows.filter((w) => w.minionId !== id),
     minions: db.minions
       .filter((m) => m.id !== id)
       .map((m) => (m.managerId === id ? { ...m, managerId: null } : m)),

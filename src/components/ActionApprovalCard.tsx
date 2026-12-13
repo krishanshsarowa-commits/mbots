@@ -77,7 +77,7 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
 
   // Some connectors send nested data or a long recipient list. Make
   // omissions visible before the owner can approve a shortened preview.
-  const incomplete = isPending && (
+  const incomplete = isPending && approval.argumentsJson !== '{}' && (
     approval.summaryFields.some((field) => field.value.endsWith('…')) ||
     (() => {
       try {

@@ -346,12 +346,14 @@ export async function decideActionApproval({ readBrowserDb, writeBrowserDb, emit
   if (existing.status !== 'pending') return existing;
 
   const now = Date.now();
+  const revoked = approved && existing.appName === 'Minion Browser' &&
+    (!existing.minionId || db.minionBrowserSettings[existing.minionId]?.accessMode !== 'interactive');
   const cleanNote = note?.trim() ? note.trim() : null;
   const updated: ActionApproval = {
     ...existing,
-    status: approved ? 'completed' : 'declined',
+    status: revoked ? 'cancelled' : approved ? 'completed' : 'declined',
     decisionNote: cleanNote,
-    resultSummary: approved
+    resultSummary: revoked ? "Browser permission changed. Action cancelled." : approved
       ? `${existing.actionTitle} completed in ${existing.appName}.`
       : cleanNote
         ? `Declined by owner: ${cleanNote}`
@@ -368,7 +370,7 @@ export async function decideActionApproval({ readBrowserDb, writeBrowserDb, emit
   const resolver = browserPendingApprovalResolvers.get(approvalId);
   if (resolver) {
     browserPendingApprovalResolvers.delete(approvalId);
-    resolver(approved, cleanNote);
+    resolver(approved && !revoked, cleanNote);
   }
   return updated;
 }

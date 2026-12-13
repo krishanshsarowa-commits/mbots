@@ -854,7 +854,7 @@ export function MinionProfile({
                 </div>
               }
             >
-              <BrowserSettingsPanel minion={minion} onAskInChat={onAskInChat} />
+              <BrowserSettingsPanel key={minion.id} minion={minion} onAskInChat={onAskInChat} />
             </Suspense>
           ) : activeTab === 'memory' ? (
             <>

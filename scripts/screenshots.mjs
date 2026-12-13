@@ -147,10 +147,13 @@ async function main() {
       await verifyCleanSurface(page, showMeDialog, 'show-me-recording-light');
       await capture(page, 'show-me-recording-light.png');
       await verifySmallWindow(page, showMeDialog, 'show-me-recording-light');
+      await page.keyboard.press('Escape');
+      await showMeDialog.getByRole('button', { name: 'Keep steps' }).click();
 
       // 3. Stop recording, name & save workflow, run it once -> capture Saved Workflows list (light)
       await showMeDialog.getByRole('button', { name: 'Stop & review steps' }).click();
       const wfName = showMeDialog.getByLabel(/Workflow name/i);
+      await verifySmallWindow(page, showMeDialog, 'show-me-review');
       await wfName.fill('Check weekly supplier orders');
       await showMeDialog.getByLabel(/Short note/i).fill('Filters pending shipments and exports weekly summary');
       await showMeDialog.getByRole('button', { name: 'Save workflow', exact: true }).click();
@@ -158,13 +161,24 @@ async function main() {
 
       await page.locator('main').getByText('Check weekly supplier orders', { exact: true }).waitFor({ state: 'visible' });
       await page.getByRole('button', { name: 'Run now' }).click();
-      await page.locator('main').getByText(/Skipped 1 private field\(s\) safely/i).waitFor({ state: 'visible' });
+      await page.locator('main').getByText(/Skipped 1 private field\./i).waitFor({ state: 'visible' });
       await page.locator('#profile-panel').evaluate((el) => {
         el.scrollTop = el.scrollHeight;
       });
       await dismissAllToasts(page);
       await verifyCleanSurface(page, page.locator('main'), 'show-me-saved-workflows-light');
       await capture(page, 'show-me-saved-workflows-light.png');
+      await verifySmallWindow(page, page.getByRole('button', { name: 'Run now' }), 'show-me-saved-workflows-light');
+      const edit = page.getByRole('button', { name: 'Edit Check weekly supplier orders' });
+      await edit.click();
+      await showMeDialog.getByLabel('Workflow name').waitFor();
+      await page.keyboard.press('Escape');
+      await showMeDialog.waitFor({ state: 'hidden' });
+      if (!(await edit.evaluate((el) => el === el.ownerDocument.activeElement))) throw new Error('Focus did not return to Edit');
+      const remove = page.getByRole('button', { name: 'Delete Check weekly supplier orders' });
+      await remove.click();
+      await page.keyboard.press('Escape');
+      await remove.waitFor();
 
       // 4. Back to chat -> verify Browser header pill & trigger Minion Browser Approval Card (light)
       await page.getByRole('button', { name: 'Back to chat' }).click();

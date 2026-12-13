@@ -21,7 +21,6 @@ import {
   ChevronRight,
   Cpu,
   GitFork,
-  Globe,
   History,
   Loader2,
   MessageSquare,
@@ -52,7 +51,6 @@ import {
 } from '../lib/starterPrompts';
 import { plainText, wordPreview } from '../lib/ownerText';
 import { useAppsStore } from '../stores/appsStore';
-import { useBrowserStore } from '../stores/browserStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
@@ -62,6 +60,8 @@ import {
 } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, IconButton, RoleBadge, cn } from '../ui';
+
+const BrowserShortcut = lazy(() => import('./BrowserShortcut'));
 
 const ThreadsDrawer = lazy(() =>
   import('./ThreadsDrawer').then((m) => ({ default: m.ThreadsDrawer })),
@@ -448,9 +448,6 @@ export function ChatWorkspace({
   const connectedApps = useAppsStore((state) => state.apps);
   const minionAppPerms = useAppsStore((state) => state.permissionsByMinionId[minion.id]);
   const loadThreadApprovals = useAppsStore((state) => state.loadThreadApprovals);
-  const browserSettings = useBrowserStore((state) => state.settingsByMinionId[minion.id]);
-  const browserStatus = useBrowserStore((state) => state.statusByMinionId[minion.id]);
-  const browserEnabled = Boolean(browserSettings && browserSettings.accessMode !== 'off');
   const enabledAppCount = useMemo(
     () =>
       connectedApps.filter(
@@ -770,19 +767,10 @@ export function ChatWorkspace({
                     </span>
                   </button>
                 ) : null}
-                {(browserEnabled || browserStatus?.running) && onOpenMinionBrowser ? (
-                  <button
-                    type="button"
-                    onClick={onOpenMinionBrowser}
-                    title={`Manage ${minion.name}’s browser and Show Me workflows`}
-                    className="hidden min-[900px]:inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2 py-0.5 text-2xs font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 transition-colors duration-fast"
-                  >
-                    {browserStatus?.running ? (
-                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
-                    ) : null}
-                    <Globe className="h-2.5 w-2.5" aria-hidden="true" />
-                    <span>Browser</span>
-                  </button>
+                {onOpenMinionBrowser ? (
+                  <Suspense fallback={null}>
+                    <BrowserShortcut minion={minion} onOpenMinionBrowser={onOpenMinionBrowser} />
+                  </Suspense>
                 ) : null}
               </div>
               {activeThread && !activeThread.isMain ? (

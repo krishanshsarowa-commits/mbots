@@ -4,6 +4,7 @@ import {
   closeMinionBrowser,
   deleteBrowserWorkflow,
   detectBrowsers,
+  getMinionBrowserStatus,
   listAllBrowserWorkflows,
   listAllMinionBrowserSettings,
   listBrowserStatuses,
@@ -35,6 +36,7 @@ interface BrowserStoreState {
   loaded: boolean;
 
   loadBrowserData: () => Promise<void>;
+  refreshStatus: (minionId: string) => Promise<void>;
   refreshDetectedBrowsers: () => Promise<DetectedBrowser[]>;
   updateSettings: (input: SetBrowserSettingsInput) => Promise<MinionBrowserSettings>;
   openBrowser: (minionId: string, startUrl?: string | null) => Promise<MinionBrowserStatus>;
@@ -91,23 +93,50 @@ const initialState = {
   loaded: false,
 };
 
-export const useBrowserStore = create<BrowserStoreState>((set) => ({
+function withoutReplays(state: BrowserStoreState, ids: string[]) {
+  const remaining = { ...state.lastReplayByWorkflowId };
+  for (const id of ids) delete remaining[id];
+  return remaining;
+}
+
+let loadEpoch = 0;
+export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
   ...initialState,
 
   loadBrowserData: async () => {
+    const epoch = ++loadEpoch;
+    const before = get();
     const [detectedBrowsers, settingsList, statuses, workflows] = await Promise.all([
       detectBrowsers(),
       listAllMinionBrowserSettings(),
       listBrowserStatuses(),
       listAllBrowserWorkflows(),
     ]);
+    if (epoch !== loadEpoch) return;
+    // Keep edits and events that arrived while the initial reads were in flight.
+    function merge<T>(previous: Record<string, T>, current: Record<string, T>, next: Record<string, T>) {
+      for (const id of new Set([...Object.keys(previous), ...Object.keys(current)])) {
+        if (previous[id] === current[id]) continue;
+        if (current[id] === undefined) delete next[id];
+        else next[id] = current[id];
+      }
+      return next;
+    }
     set((state) => ({
-      detectedBrowsers,
-      settingsByMinionId: indexSettings(settingsList),
-      statusByMinionId: { ...state.statusByMinionId, ...indexStatuses(statuses) },
-      workflowsByMinionId: indexWorkflows(workflows),
+      detectedBrowsers: before.detectedBrowsers === state.detectedBrowsers ? detectedBrowsers : state.detectedBrowsers,
+      settingsByMinionId: merge(before.settingsByMinionId, state.settingsByMinionId, indexSettings(settingsList)),
+      statusByMinionId: merge(before.statusByMinionId, state.statusByMinionId, indexStatuses(statuses)),
+      workflowsByMinionId: merge(before.workflowsByMinionId, state.workflowsByMinionId, indexWorkflows(workflows)),
       loaded: true,
     }));
+  },
+
+  refreshStatus: async (minionId) => {
+    const before = get().statusByMinionId[minionId];
+    const status = await getMinionBrowserStatus(minionId);
+    if (get().statusByMinionId[minionId] === before) {
+      get().applyBrowserEvent({ kind: 'status', minionId, status, step: null });
+    }
   },
 
   refreshDetectedBrowsers: async () => {
@@ -146,6 +175,8 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
   clearSession: async (minionId) => {
     const status = await clearMinionBrowserSession(minionId);
     set((state) => ({
+      liveStepsByMinionId: { ...state.liveStepsByMinionId, [minionId]: [] },
+      lastReplayByWorkflowId: withoutReplays(state, (state.workflowsByMinionId[minionId] ?? []).map((w) => w.id)),
       statusByMinionId: { ...state.statusByMinionId, [minionId]: status },
     }));
     return status;
@@ -155,6 +186,7 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
     set((state) => ({
       liveStepsByMinionId: { ...state.liveStepsByMinionId, [minionId]: [] },
     }));
+    await ensureBrowserEventSubscription();
     const status = await startShowMeRecording(minionId, startUrl);
     set((state) => ({
       statusByMinionId: { ...state.statusByMinionId, [minionId]: status },
@@ -163,7 +195,8 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
   },
 
   stopShowMe: async (minionId) => {
-    const steps = await stopShowMeRecording(minionId);
+    const captured = await stopShowMeRecording(minionId);
+    const steps = captured.length ? captured : get().liveStepsByMinionId[minionId] ?? [];
     set((state) => ({
       liveStepsByMinionId: { ...state.liveStepsByMinionId, [minionId]: steps },
     }));
@@ -179,6 +212,8 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
         ? current.map((w) => (w.id === saved.id ? saved : w))
         : [saved, ...current];
       return {
+        lastReplayByWorkflowId: withoutReplays(state, [saved.id]),
+        liveStepsByMinionId: { ...state.liveStepsByMinionId, [saved.minionId]: [] },
         workflowsByMinionId: {
           ...state.workflowsByMinionId,
           [saved.minionId]: next,
@@ -191,6 +226,7 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
   removeWorkflow: async (minionId, workflowId) => {
     await deleteBrowserWorkflow(workflowId);
     set((state) => ({
+      lastReplayByWorkflowId: withoutReplays(state, [workflowId]),
       workflowsByMinionId: {
         ...state.workflowsByMinionId,
         [minionId]: (state.workflowsByMinionId[minionId] ?? []).filter(
@@ -201,7 +237,9 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
   },
 
   replayWorkflow: async (minionId, workflowId) => {
+    const before = get().workflowsByMinionId[minionId]?.find((w) => w.id === workflowId);
     const result = await runBrowserWorkflow(workflowId);
+    if (!before || !get().workflowsByMinionId[minionId]?.includes(before)) return result;
     const now = Date.now();
     set((state) => ({
       lastReplayByWorkflowId: {
@@ -220,13 +258,19 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
 
   applyBrowserEvent: (event) => {
     set((state) => {
+      const previous = state.statusByMinionId[event.minionId];
+      if (!event.status && event.kind === 'show_me_stopped' && previous) {
+        return { statusByMinionId: { ...state.statusByMinionId, [event.minionId]: {
+          ...previous, running: false, recording: false, currentUrl: '', currentTitle: '', recordedStepsCount: 0,
+        } } };
+      }
       const nextStatus = event.status
         ? { ...state.statusByMinionId, [event.minionId]: event.status }
         : state.statusByMinionId;
 
       if (event.kind === 'show_me_step' && event.step) {
         const prev = state.liveStepsByMinionId[event.minionId] ?? [];
-        const already = prev.some((s) => s.id === event.step!.id);
+        const already = prev.length >= 100 || prev.some((s) => s.id === event.step!.id);
         return {
           statusByMinionId: nextStatus,
           liveStepsByMinionId: already
@@ -253,6 +297,7 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
       delete workflowsByMinionId[minionId];
       delete liveStepsByMinionId[minionId];
       return {
+        lastReplayByWorkflowId: withoutReplays(state, (state.workflowsByMinionId[minionId] ?? []).map((w) => w.id)),
         settingsByMinionId,
         statusByMinionId,
         workflowsByMinionId,
@@ -261,7 +306,7 @@ export const useBrowserStore = create<BrowserStoreState>((set) => ({
     });
   },
 
-  reset: () => set({ ...initialState }),
+  reset: () => { loadEpoch += 1; set({ ...initialState }); },
 }));
 
 let subscriptionPromise: Promise<void> | null = null;
@@ -272,7 +317,7 @@ export function ensureBrowserEventSubscription(): Promise<void> {
   if (subscriptionPromise) return subscriptionPromise;
   const epoch = subscriptionEpoch;
   subscriptionPromise = subscribeBrowserEvents((event) => {
-    useBrowserStore.getState().applyBrowserEvent(event);
+    if (epoch === subscriptionEpoch) useBrowserStore.getState().applyBrowserEvent(event);
   })
     .then((unsub) => {
       if (epoch !== subscriptionEpoch) {

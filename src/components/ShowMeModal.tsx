@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -68,8 +68,13 @@ export function ShowMeModal({
   const stopShowMe = useBrowserStore((s) => s.stopShowMe);
   const saveWorkflow = useBrowserStore((s) => s.saveWorkflow);
   const liveSteps = useBrowserStore((s) => s.liveStepsByMinionId[minion.id]);
+  const recording = useBrowserStore((s) => s.statusByMinionId[minion.id]?.recording);
+  const mounted = useRef(false);
+  const ownsRecording = useRef(false);
+  const [discard, setDiscard] = useState(false);
   const showToast = useToastStore((s) => s.showToast);
 
+  const stopId = useId();
   const urlInputId = useId();
   const nameInputId = useId();
   const descInputId = useId();
@@ -89,27 +94,52 @@ export function ShowMeModal({
   const [errorText, setErrorText] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    setPhase(editingWorkflow ? 'review' : 'setup');
-    setStartUrl(editingWorkflow?.startUrl ?? defaultStartUrl);
-    setName(editingWorkflow?.name ?? '');
-    setDescription(editingWorkflow?.description ?? '');
-    setDraftSteps(editingWorkflow?.steps ?? []);
-    setRemovedLiveIds({});
-    setErrorText(null);
-  }, [open, editingWorkflow, defaultStartUrl]);
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (ownsRecording.current) {
+        ownsRecording.current = false;
+        void stopShowMe(minion.id).catch((err) => showToast(formatApiError(err)));
+      }
+    };
+  }, [minion.id, showToast, stopShowMe]);
 
   const visibleLiveSteps = useMemo(
     () => (liveSteps ?? []).filter((step) => !removedLiveIds[step.id]),
     [liveSteps, removedLiveIds],
   );
 
-  const handleClose = async () => {
-    if (phase === 'recording') {
+  useEffect(() => {
+    if (phase !== 'recording' || busy || recording !== false) return;
+    ownsRecording.current = false;
+    setDraftSteps(visibleLiveSteps);
+    setDiscard(false);
+    setErrorText('The browser closed. Review the steps collected so far or record again.');
+    setPhase('review');
+  }, [phase, busy, recording, visibleLiveSteps]);
+
+  useEffect(() => {
+    if (busy) return;
+    if (phase === 'review') document.getElementById(nameInputId)?.focus();
+    if (phase === 'recording') document.getElementById(stopId)?.focus();
+  }, [phase, nameInputId, stopId, busy]);
+
+  const handleClose = async (confirmed = false) => {
+    if (busy || saving) return;
+    if (!confirmed && (phase === 'recording' || (phase === 'review' && !editingWorkflow && draftSteps.length))) {
+      setDiscard((prev) => !prev);
+      return;
+    }
+    if (ownsRecording.current) {
+      setBusy(true);
       try {
         await stopShowMe(minion.id);
-      } catch {
-        // Ignore stop errors when dismissing
+        ownsRecording.current = false;
+      } catch (err) {
+        setErrorText(formatApiError(err));
+        return;
+      } finally {
+        setBusy(false);
       }
     }
     onClose();
@@ -121,6 +151,11 @@ export function ShowMeModal({
     setRemovedLiveIds({});
     try {
       await startShowMe(minion.id, startUrl.trim() || null);
+      if (!mounted.current) {
+        await stopShowMe(minion.id);
+        return;
+      }
+      ownsRecording.current = true;
       setPhase('recording');
     } catch (err) {
       setErrorText(formatApiError(err));
@@ -134,6 +169,8 @@ export function ShowMeModal({
     setErrorText(null);
     try {
       const recorded = await stopShowMe(minion.id);
+      ownsRecording.current = false;
+      setDiscard(false);
       const filtered = (recorded.length > 0 ? recorded : visibleLiveSteps).filter(
         (step) => !removedLiveIds[step.id],
       );
@@ -208,6 +245,7 @@ export function ShowMeModal({
         startUrl: startUrl.trim(),
         steps: draftSteps,
       });
+      if (!mounted.current) return;
       showToast(
         editingWorkflow
           ? `Updated "${saved.name}".`
@@ -232,21 +270,29 @@ export function ShowMeModal({
 
   const subtitle =
     phase === 'setup'
-      ? `Walk through a task once in ${minion.name}’s browser. Every click and filter is captured in plain English.`
+      ? `Walk through a task once in ${minion.name}’s browser. You can review the steps before saving.`
       : phase === 'recording'
         ? `Perform the routine in ${minion.name}’s browser window. Steps appear here automatically as you go.`
         : `Review the recorded steps, remove anything extra, and save it for ${minion.name} to reuse anytime.`;
 
   return (
     <Modal open={open} onClose={() => void handleClose()} title={title} description={subtitle} size="lg">
-      <div className="space-y-4">
+      <div className="space-y-3">
         {/* Password privacy assurance */}
         <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3.5 py-2.5 text-xs text-fg-primary">
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
           <p className="leading-relaxed">
-            <strong>Passwords are never recorded.</strong> Password boxes, card numbers, and login codes are automatically skipped — {minion.name} stays signed in inside its own isolated browser profile instead.
+            <strong>Passwords are never recorded.</strong> Sign in before recording. Show Me skips private fields such as card numbers and login codes. Review other entries before saving.
           </p>
         </div>
+
+        {discard ? (
+          <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-rose-500/30 p-2 text-xs text-fg-primary">
+            <span className="mr-auto">Discard these unsaved steps?</span>
+            <Button autoFocus size="sm" onClick={() => setDiscard(false)}>Keep steps</Button>
+            <Button size="sm" variant="danger" onClick={() => void handleClose(true)}>Discard</Button>
+          </div>
+        ) : null}
 
         {errorText ? (
           <div
@@ -277,11 +323,11 @@ export function ShowMeModal({
             </div>
 
             <div className="rounded-xl border border-border-subtle bg-subtle/50 p-3.5 text-xs text-fg-secondary space-y-1.5">
-              <p className="font-medium text-fg-primary">How Show Me works:</p>
+              <p className="font-medium text-fg-primary">How Show Me works</p>
               <ol className="list-decimal pl-4 space-y-1">
                 <li>M Bots opens {minion.name}’s dedicated browser window.</li>
                 <li>Click buttons, apply filters, and navigate normally — watch each step appear here live.</li>
-                <li>Click <strong>Stop &amp; review</strong>, name the workflow, and {minion.name} can replay it on demand (or on a schedule later).</li>
+                <li>Click <strong>Stop &amp; review</strong>, name the workflow, and save it to run again.</li>
               </ol>
             </div>
 
@@ -314,9 +360,10 @@ export function ShowMeModal({
               </span>
             </div>
 
+            {(liveSteps?.length ?? 0) >= 100 && <p role="alert">Recording limit reached. Stop and review your first 100 steps.</p>}
             <div
               aria-live="polite"
-              className="max-h-[260px] overflow-y-auto mbots-scroll rounded-xl border border-border-subtle bg-canvas p-2.5 space-y-1.5"
+              className="max-h-[min(32vh,260px)] overflow-y-auto mbots-scroll rounded-xl border border-border-subtle bg-canvas p-2.5 space-y-1.5"
             >
               {visibleLiveSteps.length === 0 ? (
                 <div className="py-8 text-center text-xs text-fg-muted">
@@ -333,7 +380,7 @@ export function ShowMeModal({
                         {idx + 1}
                       </span>
                       <StepIcon kind={step.kind} sensitive={step.sensitive} />
-                      <span className="truncate text-fg-primary">{step.label}</span>
+                      <span className="break-words [overflow-wrap:anywhere] text-fg-primary">{step.label}</span>
                       {step.sensitive ? (
                         <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-2xs font-medium text-amber-700 dark:text-amber-300">
                           Private — not saved
@@ -355,13 +402,14 @@ export function ShowMeModal({
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 bg-surface py-1">
               <Button variant="ghost" size="sm" onClick={() => void handleClose()}>
                 Cancel recording
               </Button>
               <Button
                 variant="primary"
                 size="sm"
+                id={stopId}
                 disabled={busy}
                 onClick={() => void handleStopRecording()}
               >
@@ -373,7 +421,7 @@ export function ShowMeModal({
         ) : null}
 
         {phase === 'review' ? (
-          <div className="space-y-3.5">
+          <fieldset disabled={saving} className="min-w-0 space-y-3.5">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label htmlFor={nameInputId} className="block text-xs font-medium text-fg-primary">
@@ -427,6 +475,7 @@ export function ShowMeModal({
                 </span>
                 <button
                   type="button"
+                  disabled={saving || draftSteps.length >= 100}
                   onClick={handleAddWaitStep}
                   className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-2xs font-medium text-accent dark:text-indigo-300 hover:bg-accent-subtle transition-colors"
                 >
@@ -435,7 +484,7 @@ export function ShowMeModal({
                 </button>
               </div>
 
-              <div className="max-h-[210px] overflow-y-auto mbots-scroll rounded-xl border border-border-subtle bg-canvas p-2 space-y-1.5">
+              <div className="max-h-[min(28vh,210px)] overflow-y-auto mbots-scroll rounded-xl border border-border-subtle bg-canvas p-2 space-y-1.5">
                 {draftSteps.length === 0 ? (
                   <p className="py-6 text-center text-xs text-fg-muted">
                     No steps yet. Start Show Me again or add a step to save this workflow.
@@ -451,7 +500,7 @@ export function ShowMeModal({
                           {idx + 1}
                         </span>
                         <StepIcon kind={step.kind} sensitive={step.sensitive} />
-                        <span className="truncate text-fg-primary">{step.label}</span>
+                        <span className="break-words [overflow-wrap:anywhere] text-fg-primary">{step.label}</span>
                         {step.sensitive ? (
                           <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-2xs font-medium text-amber-700 dark:text-amber-300">
                             Skipped safely
@@ -498,11 +547,13 @@ export function ShowMeModal({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 bg-surface py-1">
               <Button
                 variant="ghost"
                 size="sm"
+                disabled={saving}
                 onClick={() => {
+                  setDiscard(false);
                   if (editingWorkflow) {
                     void handleClose();
                   } else {
@@ -535,7 +586,7 @@ export function ShowMeModal({
                 </Button>
               </div>
             </div>
-          </div>
+          </fieldset>
         ) : null}
       </div>
     </Modal>

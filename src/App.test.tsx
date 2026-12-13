@@ -828,7 +828,7 @@ describe('M Bots B1–B4 user flows', () => {
     // Replay saved workflow directly from Browser tab
     expect(await screen.findByText('Check weekly supplier orders')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /run now/i }));
-    expect(await screen.findByText(/Skipped 1 private field\(s\) safely/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Skipped 1 private field\./i)).toBeInTheDocument();
 
     // Return to chat -> Browser pill is visible -> trigger Minion Browser Approval Card!
     fireEvent.click(screen.getByRole('button', { name: /back to chat/i }));

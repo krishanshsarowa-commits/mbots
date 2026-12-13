@@ -49,6 +49,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
   const detectedBrowsers = useBrowserStore((s) => s.detectedBrowsers);
   const loaded = useBrowserStore((s) => s.loaded);
   const loadBrowserData = useBrowserStore((s) => s.loadBrowserData);
+  const refreshStatus = useBrowserStore((s) => s.refreshStatus);
   const refreshDetectedBrowsers = useBrowserStore((s) => s.refreshDetectedBrowsers);
   const savedSettings = useBrowserStore((s) => s.settingsByMinionId[minion.id]);
   const status = useBrowserStore((s) => s.statusByMinionId[minion.id]);
@@ -72,6 +73,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
   const [savingSettings, setSavingSettings] = useState(false);
   const [browserBusy, setBrowserBusy] = useState(false);
   const [rechecking, setRechecking] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [deletingWorkflowId, setDeletingWorkflowId] = useState<string | null>(null);
   const [runningWorkflowId, setRunningWorkflowId] = useState<string | null>(null);
@@ -87,6 +89,13 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
   useEffect(() => {
     setStartUrlDraft(persistedStartUrl);
   }, [persistedStartUrl]);
+
+  useEffect(() => {
+    const refresh = () => void refreshStatus(minion.id).catch((err) => showToast(formatApiError(err)));
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [minion.id, refreshStatus, showToast]);
 
   const primaryBrowser = detectedBrowsers[0] ?? null;
   const workflowList = useMemo(() => workflows ?? [], [workflows]);
@@ -133,7 +142,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
   const handleOpenBrowser = async () => {
     setBrowserBusy(true);
     try {
-      await openBrowser(minion.id, startUrlDraft.trim() || null);
+      await openBrowser(minion.id, status?.running && !isUrlDirty ? '' : startUrlDraft.trim() || null);
       showToast(`Opened ${minion.name}’s dedicated browser window.`);
     } catch (err) {
       showToast(formatApiError(err));
@@ -180,25 +189,37 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
   };
 
   const handleDeleteWorkflow = async (wf: BrowserWorkflow) => {
+    setDeleting(true);
     try {
       await removeWorkflow(minion.id, wf.id);
       setDeletingWorkflowId(null);
       showToast(`Deleted "${wf.name}".`);
     } catch (err) {
       showToast(formatApiError(err));
+    } finally {
+      setDeleting(false);
     }
   };
 
   return (
-    <div className="space-y-4">
+    <div
+      className="flex flex-col gap-3 [overflow-wrap:anywhere] [&_button:focus-visible]:ring-2 [&_button:focus-visible]:ring-accent"
+      onKeyDown={(event) => {
+        if (!showMeOpen && event.key === 'Escape' && (confirmClear || deletingWorkflowId)) {
+          event.preventDefault();
+          setConfirmClear(false);
+          setDeletingWorkflowId(null);
+        }
+      }}
+    >
       {/* Header + Detected Browser strip */}
       <div className="flex flex-wrap items-start justify-between gap-2.5">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-[190px] flex-1">
           <h2 className="text-sm font-semibold text-fg-primary">
             Dedicated browser for {minion.name}
           </h2>
-          <p className="text-xs text-fg-muted">
-            Sign {minion.name} into portals once inside its own isolated browser — separate from your personal browser and from other teammates.
+          <p className="text-xs text-fg-secondary">
+            Sign-ins stay separate from your browser and other teammates.
           </p>
         </div>
 
@@ -211,7 +232,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
           ) : (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-2xs font-medium text-amber-700 dark:text-amber-300">
               <Globe className="h-3 w-3" aria-hidden="true" />
-              <span>Install Chrome, Edge, or Brave</span>
+              <span>{loaded ? 'Install Chrome, Edge, Brave or Chromium' : 'Checking browsers…'}</span>
             </span>
           )}
           <Button
@@ -234,15 +255,17 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5 max-w-md">
             <p className="text-sm font-semibold text-fg-primary">Web access level</p>
-            <p className="text-xs text-fg-muted">
-              Start with <strong>Browse &amp; read</strong>. With <strong>Can interact</strong>, {minion.name} clicks and filters pages, and pauses for your Approval Card before submitting forms, sending messages, or making payments.
+            <p className="text-xs text-fg-secondary">
+              {accessMode === 'off' ? 'Only you can use this browser. Turn on access to let this teammate browse.'
+                : accessMode === 'read_only' ? 'Can open and read pages, but cannot click, type or run workflows.'
+                  : 'Can click and type. You’ll be asked before payments, messages and form submissions.'}
             </p>
           </div>
 
           <div
             role="group"
             aria-label={`Browser access for ${minion.name}`}
-            className="inline-flex rounded-lg border border-border-subtle bg-subtle p-0.5 text-xs"
+            className="inline-flex flex-wrap rounded-lg border border-border-subtle bg-subtle p-0.5 text-xs"
           >
             {(
               [
@@ -257,12 +280,12 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                   key={opt.value}
                   type="button"
                   aria-pressed={selected}
-                  disabled={savingSettings}
+                  disabled={savingSettings || !loaded}
                   onClick={() =>
                     void handleSaveSettings(
                       opt.value,
                       headless,
-                      startUrlDraft,
+                      persistedStartUrl,
                       opt.value === 'off'
                         ? `Turned off browser access for ${minion.name}.`
                         : opt.value === 'read_only'
@@ -288,24 +311,24 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-border-subtle pt-3.5">
+        <div className="grid grid-cols-1 min-[980px]:grid-cols-2 gap-3 border-t border-border-subtle pt-3.5">
           {/* Window visibility mode */}
           <div className="space-y-1.5">
             <span className="block text-2xs font-medium text-fg-muted">When {minion.name} browses</span>
             <div
               role="group"
               aria-label={`Browser window display mode for ${minion.name}`}
-              className="inline-flex rounded-lg border border-border-subtle bg-subtle p-0.5 text-xs"
+              className="inline-flex flex-wrap rounded-lg border border-border-subtle bg-subtle p-0.5 text-xs"
             >
               <button
                 type="button"
                 aria-pressed={!headless}
-                disabled={savingSettings}
+                disabled={savingSettings || !loaded}
                 onClick={() =>
                   void handleSaveSettings(
                     accessMode,
                     false,
-                    startUrlDraft,
+                    persistedStartUrl,
                     `${minion.name}’s browser will open visibly so you can watch.`,
                   )
                 }
@@ -322,12 +345,12 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
               <button
                 type="button"
                 aria-pressed={headless}
-                disabled={savingSettings}
+                disabled={savingSettings || !loaded}
                 onClick={() =>
                   void handleSaveSettings(
                     accessMode,
                     true,
-                    startUrlDraft,
+                    persistedStartUrl,
                     `${minion.name}’s browser will run quietly in the background.`,
                   )
                 }
@@ -352,8 +375,15 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
             <div className="flex items-center gap-1.5">
               <input
                 id={startUrlId}
-                type="url"
+                type="text"
+                inputMode="url"
                 value={startUrlDraft}
+                maxLength={2048}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && isUrlDirty && !savingSettings) {
+                    void handleSaveSettings(accessMode, headless, startUrlDraft, 'Saved default website.');
+                  }
+                }}
                 onChange={(e) => setStartUrlDraft(e.target.value)}
                 placeholder="https://portal.your-supplier.com"
                 className="min-w-0 flex-1 h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
@@ -362,7 +392,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={savingSettings}
+                  disabled={savingSettings || !loaded}
                   onClick={() =>
                     void handleSaveSettings(
                       accessMode,
@@ -394,7 +424,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                 {status?.running ? 'Browser open' : 'Browser closed'}
               </span>
               {status?.running && status.currentTitle ? (
-                <span className="ml-1.5 text-fg-muted truncate">
+                <span className="ml-1.5 text-fg-secondary truncate">
                   · {status.currentTitle}
                 </span>
               ) : status?.profileExists ? (
@@ -410,7 +440,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={browserBusy}
+                disabled={browserBusy || !!runningWorkflowId}
                 onClick={() => void handleCloseBrowser()}
               >
                 <Square className="h-3 w-3" aria-hidden="true" />
@@ -421,24 +451,25 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
             <Button
               variant="secondary"
               size="sm"
-              disabled={browserBusy || !primaryBrowser}
+              disabled={browserBusy || !!runningWorkflowId || !primaryBrowser}
               onClick={() => void handleOpenBrowser()}
             >
               <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
                 {browserBusy
-                  ? 'Opening…'
+                  ? 'Please wait…'
                   : status?.running
-                    ? 'Focus / open URL'
+                    ? isUrlDirty ? 'Open website' : 'Show browser'
                     : 'Open browser to sign in'}
               </span>
             </Button>
 
             {confirmClear ? (
-              <div className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-xs">
-                <span className="text-rose-700 dark:text-rose-300">Clear {minion.name}’s logins?</span>
+              <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-xs">
+                <span className="text-rose-700 dark:text-rose-300">Close the browser and clear {minion.name}’s browsing data?</span>
                 <button
                   type="button"
+                  disabled={browserBusy}
                   onClick={() => void handleClearSession()}
                   className="rounded bg-rose-600 px-2 py-0.5 text-2xs font-medium text-white hover:bg-rose-700"
                 >
@@ -446,6 +477,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                 </button>
                 <button
                   type="button"
+                  autoFocus
                   onClick={() => setConfirmClear(false)}
                   className="rounded px-1.5 py-0.5 text-2xs text-fg-secondary hover:text-fg-primary"
                 >
@@ -456,8 +488,8 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={browserBusy}
-                onClick={() => setConfirmClear(true)}
+                disabled={browserBusy || !!runningWorkflowId}
+                onClick={() => { setDeletingWorkflowId(null); setConfirmClear(true); }}
                 title={`Clear cookies and logins in ${minion.name}’s separate browser profile only`}
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -471,19 +503,19 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
       {/* Saved Show Me Workflows */}
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-[190px] flex-1">
             <h3 className="text-sm font-semibold text-fg-primary">
               Saved “Show Me” workflows
             </h3>
-            <p className="text-xs text-fg-muted">
-              Demonstrate a repeatable web task once — {minion.name} remembers the steps and skips passwords automatically.
+            <p className="text-xs text-fg-secondary">
+              Show a task once, then review and reuse the steps.
             </p>
           </div>
           <Button
             variant="primary"
             size="sm"
             className="shrink-0"
-            disabled={!primaryBrowser}
+            disabled={browserBusy || !!runningWorkflowId || !primaryBrowser}
             onClick={() => {
               setEditingWorkflow(null);
               setShowMeOpen(true);
@@ -501,7 +533,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
               No Show Me workflows recorded yet
             </p>
             <p className="text-xs text-fg-secondary max-w-md mx-auto">
-              Show {minion.name} how to check orders, export a report, or update a portal once. Saved workflows work from chat now and attach directly to schedules next.
+              Show {minion.name} how to check orders, export a report, or update a portal once. You can run it here or ask in chat.
             </p>
           </div>
         ) : (
@@ -534,7 +566,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                       {wf.steps.some((s) => s.sensitive) ? (
                         <p className="inline-flex items-center gap-1 text-2xs text-emerald-700 dark:text-emerald-300">
                           <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                          <span>Private fields redacted automatically</span>
+                          <span>Private fields skipped</span>
                         </p>
                       ) : null}
                     </div>
@@ -543,14 +575,14 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                       <Button
                         variant="secondary"
                         size="sm"
-                        disabled={isRunning || !primaryBrowser}
+                        disabled={browserBusy || !!runningWorkflowId || deleting || !primaryBrowser}
                         onClick={() => void handleRunWorkflow(wf)}
                       >
                         <Play className="h-3 w-3" aria-hidden="true" />
                         <span>{isRunning ? 'Running…' : 'Run now'}</span>
                       </Button>
 
-                      {onAskInChat ? (
+                      {onAskInChat && accessMode === 'interactive' ? (
                         <Button
                           variant="ghost"
                           size="sm"
@@ -568,6 +600,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                       <Button
                         variant="ghost"
                         size="sm"
+                        disabled={!!runningWorkflowId || deleting}
                         aria-label={`Edit ${wf.name}`}
                         onClick={() => {
                           setEditingWorkflow(wf);
@@ -581,6 +614,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                         <div className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-2xs">
                           <button
                             type="button"
+                            disabled={deleting}
                             onClick={() => void handleDeleteWorkflow(wf)}
                             className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-700"
                           >
@@ -588,6 +622,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                           </button>
                           <button
                             type="button"
+                            autoFocus
                             onClick={() => setDeletingWorkflowId(null)}
                             className="px-1 text-fg-secondary hover:text-fg-primary"
                           >
@@ -598,8 +633,9 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                         <Button
                           variant="ghost"
                           size="sm"
+                          disabled={!!runningWorkflowId || deleting}
                           aria-label={`Delete ${wf.name}`}
-                          onClick={() => setDeletingWorkflowId(wf.id)}
+                          onClick={() => { setConfirmClear(false); setDeletingWorkflowId(wf.id); }}
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </Button>
@@ -632,6 +668,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
       {showMeOpen ? (
         <Suspense fallback={null}>
           <ShowMeModal
+            key={editingWorkflow?.id ?? minion.id}
             open={showMeOpen}
             minion={minion}
             editingWorkflow={editingWorkflow}
@@ -640,13 +677,13 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
               setShowMeOpen(false);
               setEditingWorkflow(null);
             }}
-            onSaved={(saved, ask) => {
+            onSaved={accessMode === 'interactive' && onAskInChat ? (saved, ask) => {
               if (ask && onAskInChat) {
                 onAskInChat(
                   `Please run the saved "${saved.name}" workflow in your browser and summarize what you find.`,
                 );
               }
-            }}
+            } : undefined}
           />
         </Suspense>
       ) : null}

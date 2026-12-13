@@ -104,14 +104,14 @@ function previewApproval(
           : 'Click "Confirm Portal Update"',
         riskLevel: isMoneyClick ? 'money' : 'write',
         summaryFields: [
-          { label: 'Website', value: targetUrl },
+          { label: 'Website', value: targetUrl.split(/[?#]/)[0] ?? '' },
           { label: 'Page', value: 'Northstar Supplier Portal — Weekly Restock' },
           {
             label: 'Button',
             value: isMoneyClick ? 'Submit Purchase Order ($1,240)' : 'Confirm Portal Update',
           },
         ],
-        argumentsJson: JSON.stringify({ ref: '@e14' }),
+        argumentsJson: '{}',
         status: 'pending',
         decisionNote: null,
         resultSummary: null,

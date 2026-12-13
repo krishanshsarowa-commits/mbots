@@ -26,7 +26,7 @@ interface PreviewBrowserSession {
 const previewSessions = new Map<string, PreviewBrowserSession>();
 
 const SENSITIVE_HINT_RE =
-  /password|passcode|passwd|pwd|secret|token|api.?key|cvv|cvc|card.?number|credit.?card|ssn|otp|2fa|verification.?code/i;
+  /password|passcode|passwd|pwd|secret|token|api.?key|cvv|cvc|card|cc[-_ ]?(num|exp|csc|name)|ssn|otp|one.?time|2fa|mfa|verification.?code|security.?code|auth.?code|\b(pin|pan)\b|account.?number|routing.?number/i;
 
 export function resetBrowserPreviewSessions(): void {
   for (const sess of previewSessions.values()) {
@@ -64,24 +64,27 @@ function normalizeStartUrl(raw?: string | null): string {
   if (/^(file|chrome|javascript|data|about):/i.test(trimmed)) {
     throw new Error('Only http:// and https:// website addresses are supported.');
   }
-  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const error = new Error('Enter a valid website address without sign-in details.');
+  if (trimmed.length > 2048 || trimmed.includes('\\') || (!/^https?:\/\//i.test(trimmed) && trimmed.includes('://'))) throw error;
+  let url: URL;
+  try { url = new URL(normalized); } catch { throw error; }
+  if (url.username || url.password || /^(?:metadata\.google\.internal|metadata\.goog|100\.100\.100\.200|168\.63\.129\.16)\.?$|^(?:0\.|169\.254\.)/i.test(url.hostname)) throw error;
+  return normalized;
 }
 
 function scrubStep(step: BrowserWorkflowStep, randomHexId: () => string): BrowserWorkflowStep {
-  const sensitive =
-    step.sensitive ||
-    SENSITIVE_HINT_RE.test(step.label) ||
-    SENSITIVE_HINT_RE.test(step.selector ?? '') ||
-    SENSITIVE_HINT_RE.test(step.targetName ?? '');
+  const id = step.id?.trim() || randomHexId();
+  if (step.sensitive || (['fill', 'select'].includes(step.kind) && (
+    [step.label, step.selector, step.targetName, step.role].some((v) => SENSITIVE_HINT_RE.test(v ?? '')) ||
+    /^(?:\d{3,8}|\d{12,19})$/.test((step.value ?? '').replace(/[ -]/g, ''))
+  ))) {
+    return { id, kind: step.kind, label: 'Private field skipped', value: null, sensitive: true };
+  }
   return {
-    ...step,
-    id: step.id?.trim() || randomHexId(),
-    value: sensitive ? null : (step.value ?? null),
-    label:
-      sensitive && step.kind === 'fill'
-        ? `Enter private value into "${step.targetName || 'protected field'}" (not saved)`
-        : step.label.trim(),
-    sensitive,
+    ...step, id, label: step.label.trim(),
+    url: step.kind === 'navigate' ? normalizeStartUrl(step.url) : null,
+    value: ['fill', 'select'].includes(step.kind) ? step.value ?? null : null,
   };
 }
 
@@ -148,7 +151,7 @@ export async function openMinionBrowser(
 ): Promise<MinionBrowserStatus> {
   const settings = readBrowserDb().minionBrowserSettings[minionId];
   const targetUrl =
-    normalizeStartUrl(startUrl || settings?.startUrl || '') || 'https://portal.northstar-supply.example/orders';
+    normalizeStartUrl(startUrl || previewSessions.get(minionId)?.currentUrl || settings?.startUrl || '') || 'https://portal.northstar-supply.example/orders';
   const prev = previewSessions.get(minionId);
   const sess: PreviewBrowserSession = {
     running: true,
@@ -176,6 +179,9 @@ export async function closeMinionBrowser(
   if (prev) {
     for (const t of prev.timers) clearTimeout(t);
     prev.running = false;
+    prev.currentTitle = '';
+    prev.currentUrl = '';
+    prev.recordedSteps = [];
     prev.recording = false;
     prev.timers = [];
   }
@@ -203,7 +209,7 @@ export async function startShowMeRecording(
   minionId: string,
   startUrl?: string | null,
 ): Promise<MinionBrowserStatus> {
-  const targetUrl = normalizeStartUrl(startUrl) || 'https://portal.northstar-supply.example/orders';
+  const targetUrl = normalizeStartUrl(startUrl || previewSessions.get(minionId)?.currentUrl) || 'https://portal.northstar-supply.example/orders';
   const prev = previewSessions.get(minionId);
   if (prev) {
     for (const t of prev.timers) clearTimeout(t);
@@ -244,10 +250,7 @@ export async function startShowMeRecording(
     {
       id: randomHexId(),
       kind: 'fill',
-      label: 'Enter private value into "Portal password" (not saved)',
-      selector: '#portal-password',
-      role: 'textbox',
-      targetName: 'Portal password',
+      label: 'Private field skipped',
       value: null,
       sensitive: true,
     },
@@ -264,7 +267,7 @@ export async function startShowMeRecording(
 
   demoSteps.forEach((step, idx) => {
     const timer = setTimeout(() => {
-      if (!sess.recording) return;
+      if (!sess.recording || previewSessions.get(minionId) !== sess) return;
       sess.recordedSteps.push(step);
       emitBrowserUiEvent({ kind: 'show_me_step', minionId, status: null, step });
     }, 35 + idx * 45);
@@ -283,7 +286,7 @@ export async function stopShowMeRecording(
   for (const t of sess.timers) clearTimeout(t);
   sess.timers = [];
   sess.recording = false;
-  const steps = [...sess.recordedSteps];
+  const steps = sess.recordedSteps.splice(0);
   emitBrowserUiEvent({
     kind: 'show_me_stopped',
     minionId,
@@ -314,6 +317,7 @@ export async function saveBrowserWorkflow(
 ): Promise<BrowserWorkflow> {
   const name = input.name.trim();
   if (!name) throw new Error('Workflow name is required.');
+  if (input.steps.length > 100) throw new Error('Keep this workflow to 100 steps or fewer.');
   if (input.steps.length === 0) {
     throw new Error('Record or add at least one step before saving this workflow.');
   }
@@ -324,7 +328,7 @@ export async function saveBrowserWorkflow(
 
   if (input.id) {
     const existing = db.browserWorkflows.find((w) => w.id === input.id);
-    if (!existing) throw new Error('Saved workflow was not found.');
+    if (!existing || existing.minionId !== input.minionId) throw new Error('Saved workflow was not found.');
     const updated: BrowserWorkflow = {
       ...existing,
       name,
@@ -377,14 +381,15 @@ export async function runBrowserWorkflow(
   const wf = db.browserWorkflows.find((w) => w.id === workflowId);
   if (!wf) throw new Error('Saved workflow was not found.');
   const now = Date.now();
+  if (previewSessions.get(wf.minionId)?.recording) throw new Error('Finish Show Me before running this workflow.');
   const skipped = wf.steps.filter((s) => s.sensitive).length;
   const executed = wf.steps.length - skipped;
-  const finalUrl = wf.startUrl || 'https://portal.northstar-supply.example/orders';
+  const finalUrl = [...wf.steps].reverse().find((step) => step.kind === 'navigate')?.url || wf.startUrl || 'https://portal.northstar-supply.example/orders';
   const finalTitle = `${new URL(finalUrl).hostname} — Updated`;
 
   const sess: PreviewBrowserSession = {
     running: true,
-    headless: false,
+    headless: db.minionBrowserSettings[wf.minionId]?.headless ?? false,
     recording: false,
     currentUrl: finalUrl,
     currentTitle: finalTitle,
@@ -414,10 +419,8 @@ export async function runBrowserWorkflow(
     skippedSensitiveSteps: skipped,
     finalUrl,
     finalTitle,
-    summary:
-      skipped > 0
-        ? `Completed ${executed} step(s) on '${finalTitle}'. Skipped ${skipped} private field(s) safely.`
-        : `Completed ${executed} step(s) on '${finalTitle}'.`,
+    summary: `Completed ${executed} step${executed === 1 ? '' : 's'} on ${new URL(finalUrl).hostname}.`
+      + (skipped ? ` Skipped ${skipped} private field${skipped === 1 ? '' : 's'}.` : ''),
     screenshotDataUrl: null,
   };
 }

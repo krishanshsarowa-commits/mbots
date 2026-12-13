@@ -10,11 +10,6 @@ import {
   useAppsStore,
 } from './stores/appsStore';
 import {
-  ensureBrowserEventSubscription,
-  teardownBrowserEventSubscription,
-  useBrowserStore,
-} from './stores/browserStore';
-import {
   ensureChannelEventSubscription,
   teardownChannelEventSubscription,
   useChannelsStore,
@@ -75,7 +70,7 @@ export function App() {
   const selectedChannelId = useChannelsStore((state) => state.selectedChannelId);
   const selectChannel = useChannelsStore((state) => state.selectChannel);
   const loadApps = useAppsStore((state) => state.loadApps);
-  const loadBrowserData = useBrowserStore((state) => state.loadBrowserData);
+  const [browserReady, setBrowserReady] = useState(false);
   const hydrateProviders = useProvidersStore((state) => state.hydrateProviders);
   const showToast = useToastStore((state) => state.showToast);
 
@@ -102,7 +97,6 @@ export function App() {
     void ensureChatEventSubscription().catch((err) => showToast(formatApiError(err)));
     void ensureChannelEventSubscription().catch((err) => showToast(formatApiError(err)));
     void ensureActionApprovalSubscription().catch((err) => showToast(formatApiError(err)));
-    void ensureBrowserEventSubscription().catch((err) => showToast(formatApiError(err)));
 
     let cleanupMedia: (() => void) | undefined;
     if (typeof window.matchMedia === 'function') {
@@ -117,12 +111,12 @@ export function App() {
       teardownChatEventSubscription();
       teardownChannelEventSubscription();
       teardownActionApprovalSubscription();
-      teardownBrowserEventSubscription();
     };
   }, [hydrateTheme, loadChannels, loadMinions, loadRoles, showToast, syncSystemTheme]);
 
   useEffect(() => {
     let cancelled = false;
+    let teardownBrowser: (() => void) | undefined;
     // Share the first paint across Strict Mode remounts. Keep live events
     // subscribed above so a fast reply cannot slip through during hydration.
     ready ??= (async () => {
@@ -136,12 +130,21 @@ export function App() {
       if (cancelled) return;
       void hydrateProviders();
       void loadApps().catch((err) => showToast(formatApiError(err)));
-      void loadBrowserData().catch((err) => showToast(formatApiError(err)));
+      void import('./stores/browserStore').then(async (browser) => {
+        if (cancelled) return;
+        teardownBrowser = browser.teardownBrowserEventSubscription;
+        setBrowserReady(true);
+        await Promise.all([
+          browser.ensureBrowserEventSubscription(),
+          browser.useBrowserStore.getState().loadBrowserData(),
+        ]);
+      }).catch((err) => { if (!cancelled) showToast(formatApiError(err)); });
     });
     return () => {
       cancelled = true;
+      teardownBrowser?.();
     };
-  }, [hydrateProviders, loadApps, loadBrowserData, showToast]);
+  }, [hydrateProviders, loadApps, showToast]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) ?? null,
@@ -226,10 +229,10 @@ export function App() {
               setProfileTab('apps');
               setProfileId(selectedMinion.id);
             }}
-            onOpenMinionBrowser={() => {
+            onOpenMinionBrowser={browserReady ? () => {
               setProfileTab('browser');
               setProfileId(selectedMinion.id);
-            }}
+            } : undefined}
             onOpenProviders={() => setProvidersModalOpen(true)}
             onOpenOrgChart={() => setOrgChartModalOpen(true)}
           />
