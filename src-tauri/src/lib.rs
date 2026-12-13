@@ -702,12 +702,16 @@ fn open_minion_folder(
 
 #[tauri::command]
 async fn detect_cli_providers(
+    scheduler: tauri::State<'_, Arc<SchedulerRuntime>>,
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
 ) -> Result<Vec<CliProviderStatus>, String> {
     let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || detect_providers(&runtime))
-        .await
-        .map_err(|e| format!("Failed to detect installed AI providers: {e}"))
+    let scheduler = scheduler.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let providers = detect_providers(&runtime);
+        scheduler.set_detected_provider(providers.iter().find(|p| p.ready).map(|p| p.id.clone()));
+        providers
+    }).await.map_err(|e| format!("Failed to detect installed AI providers: {e}"))
 }
 
 #[tauri::command]
@@ -1849,19 +1853,7 @@ fn set_automation_enabled(
     enabled: bool,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Automation, String> {
-    let existing = db.get_automation(&id)?;
-    let next_run = if enabled {
-        compute_next_run_at(
-            &existing.schedule_kind,
-            &existing.schedule_time,
-            &existing.schedule_days,
-            existing.interval_hours,
-            db::now_unix_ms(),
-        )
-    } else {
-        None
-    };
-    db.set_automation_enabled(&id, enabled, next_run)
+    db.set_automation_enabled(&id, enabled)
 }
 
 #[tauri::command]
@@ -1885,11 +1877,9 @@ fn run_automation_now(
 #[tauri::command]
 fn stop_automation_run(
     run_id: String,
-    app: tauri::AppHandle,
     scheduler: tauri::State<'_, Arc<SchedulerRuntime>>,
 ) -> Result<bool, String> {
-    let ctx = build_scheduler_ctx(&app)?;
-    Ok(scheduler.stop_run(&ctx, &run_id))
+    Ok(scheduler.stop_run(&run_id))
 }
 
 #[tauri::command]

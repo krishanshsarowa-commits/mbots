@@ -409,21 +409,7 @@ pub struct AutomationRun {
     pub completed_at: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct NewAutomationRun {
-    pub automation_id: Option<String>,
-    pub minion_id: Option<String>,
-    pub minion_name: String,
-    pub minion_role_name: String,
-    pub minion_character_id: String,
-    pub minion_palette_id: String,
-    pub automation_name: String,
-    pub trigger_kind: String,
-    pub provider_id: Option<String>,
-    pub model_id: Option<String>,
-    pub thread_id: Option<String>,
-    pub message_id: Option<String>,
-}
+
 
 pub fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -1658,7 +1644,7 @@ impl Database {
         conn.execute(
             "UPDATE messages
              SET content = ?1, thinking = ?2, tool_events_json = ?3, status = ?4,
-                 provider_id = COALESCE(?5, provider_id), model_id = COALESCE(?6, model_id),
+                 provider_id = COALESCE(?5, provider_id), model_id = CASE WHEN ?5 IS NULL THEN COALESCE(?6, model_id) ELSE ?6 END,
                  error_text = ?7, completed_at = ?8
              WHERE id = ?9",
             params![
@@ -1738,10 +1724,13 @@ impl Database {
              SET status = 'stopped',
                  completed_at = COALESCE(completed_at, ?1),
                  error_text = COALESCE(error_text, 'Stopped when M Bots restarted.')
-             WHERE status = 'running'",
+             WHERE status IN ('running', 'needs_approval')",
             params![now],
         )
         .map_err(|e| format!("Failed to finalize interrupted automation runs: {e}"))?;
+        conn.execute("UPDATE automations SET last_status = 'stopped'
+                      WHERE last_status IN ('running', 'needs_approval')", [])
+            .map_err(|_| "Could not recover scheduled work.")?;
         conn.commit()
             .map_err(|_| "Could not recover unfinished replies.".into())
     }
@@ -3092,11 +3081,12 @@ impl Database {
         &self,
         id: &str,
         enabled: bool,
-        next_run_at: Option<i64>,
     ) -> Result<Automation, String> {
         let conn = self.lock_conn()?;
         let now = now_unix_ms();
-        let effective_next = if enabled { next_run_at } else { None };
+        let mut item = get_automation_with_conn(&conn, id)?;
+        item.enabled = enabled;
+        let effective_next = crate::scheduler::compute_next_for_automation(&item, now);
         let changed = conn
             .execute(
                 "UPDATE automations
@@ -3114,10 +3104,11 @@ impl Database {
     pub fn delete_automation(&self, id: &str) -> Result<(), String> {
         let conn = self.lock_conn()?;
         let changed = conn
-            .execute("DELETE FROM automations WHERE id = ?1", params![id])
+            .execute("DELETE FROM automations WHERE id = ?1 AND NOT EXISTS (
+                SELECT 1 FROM automation_runs WHERE automation_id = ?1 AND status IN ('running','needs_approval'))", params![id])
             .map_err(|e| format!("Failed to delete automation: {e}"))?;
         if changed == 0 {
-            return Err("Automation was not found.".into());
+            return Err("Stop the active run before deleting this schedule.".into());
         }
         Ok(())
     }
@@ -3129,7 +3120,7 @@ impl Database {
         now_ms: i64,
         catch_up_window_ms: i64,
         compute_next: F,
-    ) -> Result<Vec<(Automation, String)>, String>
+    ) -> Result<Vec<(Automation, AutomationRun)>, String>
     where
         F: Fn(&Automation, i64) -> Option<i64>,
     {
@@ -3150,7 +3141,7 @@ impl Database {
                        AND a.next_run_at <= ?1
                        AND NOT EXISTS (
                            SELECT 1 FROM automation_runs r
-                           WHERE r.automation_id = a.id AND r.status = 'running'
+                           WHERE r.automation_id = a.id AND r.status IN ('running', 'needs_approval')
                        )
                      ORDER BY a.next_run_at ASC
                      LIMIT 8",
@@ -3179,9 +3170,11 @@ impl Database {
                 if !item.catch_up_missed || lag_ms > catch_up_window_ms {
                     continue;
                 }
-                claimed.push((item, "catch_up".to_string()));
+                let run = Self::insert_run(&tx, &item, "catch_up")?;
+                claimed.push((item, run));
             } else {
-                claimed.push((item, "scheduled".to_string()));
+                let run = Self::insert_run(&tx, &item, "scheduled")?;
+                claimed.push((item, run));
             }
         }
         tx.commit()
@@ -3189,18 +3182,39 @@ impl Database {
         Ok(claimed)
     }
 
-    pub fn has_running_automation(&self, automation_id: &str) -> Result<bool, String> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id = ?1 AND status = 'running')",
-            params![automation_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| "Could not check running automation state.".into())
+    pub fn begin_automation_run(&self, item: &Automation, trigger: &str) -> Result<AutomationRun, String> {
+        let mut guard = self.lock_conn()?;
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "Could not start this run.")?;
+        if !item.id.is_empty() {
+            let current = get_automation_with_conn(&tx, &item.id)?;
+            if &current != item {
+                return Err("This schedule changed. Refresh and try again.".into());
+            }
+            // A manual run at the scheduled time consumes that occurrence too.
+            let now = now_unix_ms();
+            if current.enabled && current.next_run_at.is_some_and(|due| due <= now) {
+                let next = crate::scheduler::compute_next_for_automation(item, now);
+                tx.execute("UPDATE automations SET next_run_at = ?1 WHERE id = ?2", params![next, item.id])
+                    .map_err(|_| "Could not advance this schedule.")?;
+            }
+        }
+        let run = Self::insert_run(&tx, item, trigger)?;
+        tx.commit().map_err(|_| "Could not save this run.")?;
+        Ok(run)
     }
 
-    pub fn begin_automation_run(&self, input: &NewAutomationRun) -> Result<AutomationRun, String> {
-        let conn = self.lock_conn()?;
+    fn insert_run(conn: &Connection, item: &Automation, trigger: &str) -> Result<AutomationRun, String> {
+        let auto_id = (!item.id.is_empty()).then_some(&item.id);
+        let active: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id IS ?1
+             AND status IN ('running','needs_approval'))", params![auto_id], |row| row.get(0))
+            .map_err(|_| "Could not check the current run.")?;
+        if active {
+            return Err("This automation is already running.".into());
+        }
+        let minion = get_minion_with_conn(conn, &item.minion_id)?;
+        let role = get_role_with_conn(conn, &minion.role_id)?;
         let id = generate_id();
         let now = now_unix_ms();
         conn.execute(
@@ -3211,47 +3225,44 @@ impl Database {
               finish_check_passed, finish_check_summary, retry_count, summary_markdown,
               thread_id, message_id, error_text, acknowledged_at, started_at, completed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', ?10, ?11, 0, NULL,
-                     NULL, NULL, 0, '', ?12, ?13, NULL, NULL, ?14, NULL)",
+                     NULL, NULL, 0, '', NULL, NULL, NULL, NULL, ?12, NULL)",
             params![
                 id,
-                input.automation_id,
-                input.minion_id,
-                input.minion_name,
-                input.minion_role_name,
-                input.minion_character_id,
-                input.minion_palette_id,
-                input.automation_name,
-                input.trigger_kind,
-                input.provider_id,
-                input.model_id,
-                input.thread_id,
-                input.message_id,
+                auto_id,
+                minion.id,
+                minion.name,
+                role.name,
+                minion.character_id,
+                minion.palette_id,
+                item.name,
+                trigger,
+                minion.provider_id,
+                minion.model_id,
                 now
             ],
         )
         .map_err(|e| format!("Failed to start automation run: {e}"))?;
-        if let Some(ref auto_id) = input.automation_id {
-            let _ = conn.execute(
+        if let Some(auto_id) = auto_id {
+            conn.execute(
                 "UPDATE automations SET last_run_at = ?1, last_status = 'running' WHERE id = ?2",
                 params![now, auto_id],
-            );
+            ).map_err(|_| "Could not update this schedule.")?;
         }
-        get_automation_run_with_conn(&conn, &id)
+        get_automation_run_with_conn(conn, &id)
     }
 
-    pub fn mark_automation_run_needs_approval(&self, run_id: &str) -> Result<AutomationRun, String> {
+    pub fn set_run_waiting(&self, run_id: &str, waiting: bool) -> Result<AutomationRun, String> {
         let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE automation_runs SET status = 'needs_approval' WHERE id = ?1 AND status = 'running'",
-            params![run_id],
-        )
-        .map_err(|e| format!("Failed to update run approval state: {e}"))?;
+        let status = if waiting { "needs_approval" } else { "running" };
+        let changed = conn.execute(
+            "UPDATE automation_runs SET status = ?2 WHERE id = ?1
+             AND status IN ('running', 'needs_approval') AND status != ?2",
+            params![run_id, status],
+        ).map_err(|_| "Could not update the approval status.")?;
         let run = get_automation_run_with_conn(&conn, run_id)?;
-        if let Some(ref auto_id) = run.automation_id {
-            let _ = conn.execute(
-                "UPDATE automations SET last_status = 'needs_approval' WHERE id = ?1",
-                params![auto_id],
-            );
+        if changed > 0 {
+            conn.execute("UPDATE automations SET last_status = ?1 WHERE id = ?2",
+                params![status, run.automation_id]).map_err(|_| "Could not update this schedule.")?;
         }
         Ok(run)
     }
@@ -3294,18 +3305,18 @@ impl Database {
                 "UPDATE automation_runs
                  SET status = ?1,
                      provider_id = COALESCE(?2, provider_id),
-                     model_id = COALESCE(?3, model_id),
+                     model_id = ?3,
                      used_backup_model = ?4,
                      backup_reason = ?5,
                      finish_check_passed = ?6,
                      finish_check_summary = ?7,
                      retry_count = ?8,
                      summary_markdown = ?9,
-                     thread_id = COALESCE(?10, thread_id),
+                     thread_id = (SELECT id FROM threads WHERE id = ?10),
                      message_id = COALESCE(?11, message_id),
                      error_text = ?12,
                      completed_at = ?13
-                 WHERE id = ?14",
+                 WHERE id = ?14 AND status IN ('running', 'needs_approval')" ,
                 params![
                     status,
                     provider_id,
@@ -3415,12 +3426,12 @@ impl Database {
         let conn = self.lock_conn()?;
         let now = now_unix_ms();
         match run_ids {
-            Some(ids) if !ids.is_empty() => {
+            Some(ids) => {
                 let mut total = 0usize;
                 for id in ids {
                     total += conn
                         .execute(
-                            "UPDATE automation_runs SET acknowledged_at = COALESCE(acknowledged_at, ?1) WHERE id = ?2",
+                            "UPDATE automation_runs SET acknowledged_at = ?1 WHERE id = ?2 AND acknowledged_at IS NULL AND status NOT IN ('running','needs_approval')",
                             params![now, id],
                         )
                         .map_err(|e| format!("Failed to mark briefing read: {e}"))?;
@@ -3429,7 +3440,7 @@ impl Database {
             }
             _ => conn
                 .execute(
-                    "UPDATE automation_runs SET acknowledged_at = ?1 WHERE acknowledged_at IS NULL AND status != 'running'",
+                    "UPDATE automation_runs SET acknowledged_at = ?1 WHERE acknowledged_at IS NULL AND status NOT IN ('running','needs_approval')",
                     params![now],
                 )
                 .map_err(|e| format!("Failed to mark briefing read: {e}")),
@@ -5537,6 +5548,18 @@ mod tests {
                 tx.insert_minion("Mochi", "cfo", "mochi", "mint", "mochi", 100, None, None, None)
             })
             .unwrap();
+        let main = db.list_threads(&minion.id).unwrap().remove(0);
+        db.set_minion_browser_settings(&minion.id, "read_only", true, "").unwrap();
+        db.lock_conn().unwrap().execute_batch(
+            "DROP TABLE automation_runs; DROP TABLE automations;
+             ALTER TABLE minions DROP COLUMN backup_model_id;
+             ALTER TABLE minions DROP COLUMN backup_provider_id;
+             PRAGMA user_version = 7;").unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.list_threads(&minion.id).unwrap()[0].id, main.id);
+        assert!(db.browser_access_active(&minion.id, false).unwrap());
         let updated = db
             .set_minion_backup_provider(&minion.id, Some("opencode"), Some("opencode/big-pickle"))
             .unwrap();
@@ -5577,34 +5600,53 @@ mod tests {
             .claim_due_automations(now, 12 * 3600 * 1000, |_, t| Some(t + 86_400_000))
             .unwrap();
         assert_eq!(first_claim.len(), 1);
-        assert_eq!(first_claim[0].1, "scheduled");
+        assert_eq!(first_claim[0].1.trigger_kind, "scheduled");
         let second_claim = db
             .claim_due_automations(now, 12 * 3600 * 1000, |_, t| Some(t + 86_400_000))
             .unwrap();
         assert!(second_claim.is_empty());
 
-        // Start & finalize run + test startup interrupted recovery
-        let run = db
-            .begin_automation_run(&NewAutomationRun {
-                automation_id: Some(auto.id.clone()),
-                minion_id: Some(minion.id.clone()),
-                minion_name: "Mochi".into(),
-                minion_role_name: "CFO".into(),
-                minion_character_id: "mochi".into(),
-                minion_palette_id: "mint".into(),
-                automation_name: auto.name.clone(),
-                trigger_kind: "scheduled".into(),
-                provider_id: Some("codex".into()),
-                model_id: None,
-                thread_id: None,
-                message_id: None,
-            })
-            .unwrap();
+        let run = &first_claim[0].1;
         assert_eq!(run.status, "running");
+        db.set_run_waiting(&run.id, true).unwrap();
+        let waiting = db.get_automation(&auto.id).unwrap();
+        assert!(db.begin_automation_run(&waiting, "manual").is_err());
+        assert!(db.delete_automation(&auto.id).is_err());
+        assert!(db.claim_due_automations(now + 86_400_000, 100, |_, _| None).unwrap().is_empty());
+        assert_eq!(db.acknowledge_briefing_runs(None).unwrap(), 0);
         db.mark_interrupted_streams_stopped().unwrap();
+        assert_eq!(db.get_automation(&auto.id).unwrap().last_status.as_deref(), Some("stopped"));
+        assert_eq!(db.set_run_waiting(&run.id, true).unwrap().status, "stopped");
+        assert_eq!(db.acknowledge_briefing_runs(Some(&[])).unwrap(), 0);
         let runs = db.list_automation_runs(Some(&auto.id), 10).unwrap();
         assert_eq!(runs[0].status, "stopped");
         let acked = db.acknowledge_briefing_runs(None).unwrap();
         assert_eq!(acked, 1);
+        for (lag, catch_up, expected) in [
+            (43_200_001, true, false), (43_200_000, true, true), (360_000, false, false),
+        ] {
+            db.lock_conn().unwrap().execute(
+                "UPDATE automations SET next_run_at = ?1, catch_up_missed = ?2",
+                params![now - lag, catch_up]).unwrap();
+            let claimed = db.claim_due_automations(now, 43_200_000, |_, t| Some(t + 100)).unwrap();
+            assert_eq!(claimed.len(), usize::from(expected));
+            if expected {
+                assert_eq!(claimed[0].1.trigger_kind, "catch_up");
+                db.mark_interrupted_streams_stopped().unwrap();
+            }
+            assert!(db.claim_due_automations(now, 43_200_000, |_, _| None).unwrap().is_empty());
+        }
+        db.lock_conn().unwrap().execute("UPDATE automations SET next_run_at = 1", []).unwrap();
+        let due = db.get_automation(&auto.id).unwrap();
+        let manual = db.begin_automation_run(&due, "manual").unwrap();
+        assert!(db.begin_automation_run(&due, "manual").is_err());
+        assert!(db.get_automation(&auto.id).unwrap().next_run_at.unwrap() > now);
+        db.set_run_waiting(&manual.id, true).unwrap();
+        assert_eq!(db.set_run_waiting(&manual.id, false).unwrap().status, "running");
+        db.mark_interrupted_streams_stopped().unwrap();
+        db.set_automation_enabled(&auto.id, false).unwrap();
+        assert!(db.begin_automation_run(&due, "manual").is_err());
+        db.delete_automation(&auto.id).unwrap();
+        assert!(db.list_automation_runs(Some(&auto.id), 10).unwrap().is_empty());
     }
 }

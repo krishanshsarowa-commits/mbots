@@ -23,7 +23,13 @@ pub const ACTIONS_EVENT_NAME: &str = "actions:approval";
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
-const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+fn approval_wait_timeout(run_key: &str) -> Duration {
+    if run_key.starts_with("auto:") {
+        Duration::from_secs(12 * 60 * 60)
+    } else {
+        Duration::from_secs(600)
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -392,7 +398,15 @@ impl McpGatewaySession {
             on_approval,
         });
 
-        let accept_shutdown = Arc::clone(&shutdown);
+        // Stop accepting new connections when the CLI exits. A scheduled client
+        // can time out before the owner sees a card. Keep that exact request
+        // alive until decision, timeout or cancellation, then join before retry.
+        let accept_shutdown = if run_key.starts_with("auto:") {
+            Arc::new(AtomicBool::new(false))
+        } else {
+            Arc::clone(&shutdown)
+        };
+        let stop_listener = Arc::clone(&accept_shutdown);
         let accept_handle = thread::Builder::new()
             .spawn(move || {
                 // A slow unauthenticated client must not allocate unbounded threads.
@@ -434,6 +448,10 @@ impl McpGatewaySession {
                         Err(_) => break,
                     }
                 }
+                if state.context.run_key.starts_with("auto:") {
+                    drop(listener);
+                    for worker in workers { let _ = worker.join(); }
+                }
             })
             .map_err(|_| "Could not start the app gateway.")?;
 
@@ -458,7 +476,7 @@ impl McpGatewaySession {
                 bearer_token,
             },
             grounding_note,
-            shutdown,
+            shutdown: stop_listener,
             broker: Arc::clone(broker),
             run_key,
             accept_handle: Some(accept_handle),
@@ -477,7 +495,9 @@ impl McpGatewaySession {
 impl Drop for McpGatewaySession {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        self.broker.cancel_run(&self.run_key);
+        if !self.run_key.starts_with("auto:") {
+            self.broker.cancel_run(&self.run_key);
+        }
         if let Some(handle) = self.accept_handle.take() {
             let _ = handle.join();
         }
@@ -979,7 +999,7 @@ fn handle_tool_call(state: &GatewayState, exposed_name: &str, args: &Value) -> V
         Err(err) => return mcp_error_result(&err),
     };
 
-    let deadline = Instant::now() + APPROVAL_WAIT_TIMEOUT;
+    let deadline = Instant::now() + approval_wait_timeout(&state.context.run_key);
     let rx = state.broker.register(&approval.id, state, deadline);
     (state.on_approval)(ActionApprovalEvent {
         kind: "requested".to_string(),
@@ -1375,6 +1395,7 @@ fn handle_browser_tool_call(
     if !authorized() {
         return mcp_error_result("Browser access changed.");
     }
+    let automated = state.context.run_key.starts_with("auto:");
     match tool_name {
         "browser_open_url" => {
             let url = args
@@ -1459,6 +1480,17 @@ fn handle_browser_tool_call(
             let ref_id = args.get("ref").and_then(Value::as_str).unwrap_or("");
             let Some(text)=args.get("text").and_then(Value::as_str) else {return mcp_error_result("Provide the text to enter.");};
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(true);
+            if automated {
+                let Ok(Some((url, _, field))) = browser.lookup_ref(&state.minion.id, ref_id) else {
+                    return mcp_error_result("Refresh the page before choosing a field.");
+                };
+                return run_browser_action_with_approval(
+                    state, "browser_type", "Enter text in Minion Browser", "write",
+                    vec![ApprovalSummaryField { label: "Website".into(), value: display_url(&url).to_string() },
+                         ApprovalSummaryField { label: "Field".into(), value: field.name }],
+                    || browser.type_into_ref(&state.minion.id, ref_id, text, clear, authorized).map(|s| s.format_for_agent()),
+                );
+            }
             match browser.type_into_ref(&state.minion.id, ref_id, text, clear,authorized) {
                 Ok(snap) if authorized() => mcp_text_result(&snap.format_for_agent()),
                 Ok(_) => mcp_error_result("Browser access changed."),
@@ -1477,7 +1509,7 @@ fn handle_browser_tool_call(
                     &snap_ref.role,
                     &snap_ref.tag,
                     &snap_ref.input_type,
-                ) {
+                ).or(automated.then_some("write")) {
                     let action_title = format!("Click \"{}\"", snap_ref.name);
                     let fields = vec![
                         ApprovalSummaryField {
@@ -1507,6 +1539,7 @@ fn handle_browser_tool_call(
                     );
                 }
             }
+            if automated { return mcp_error_result("Refresh the page before choosing a control."); }
             match browser.click_ref(&state.minion.id, ref_id,authorized) {
                 Ok(snap) if authorized() => mcp_text_result(&snap.format_for_agent()),
                 Ok(_) => mcp_error_result("Browser access changed."),
@@ -1515,8 +1548,9 @@ fn handle_browser_tool_call(
         }
         "browser_press_key" => {
             let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
-            if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("space") {
-                let key=if key.eq_ignore_ascii_case("space") {"Space"} else {"Enter"};
+            if automated || key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("space") {
+                let key = if key.eq_ignore_ascii_case("space") { "Space" }
+                    else if key.eq_ignore_ascii_case("enter") { "Enter" } else { key };
                 let website=browser.remember_focus(&state.minion.id);
                 let fields = vec![
                     ApprovalSummaryField {
@@ -1594,7 +1628,7 @@ fn handle_browser_tool_call(
                 Ok(res.summary)
             };
 
-            if let Some(risk_level) = classify_workflow_risk(&workflow) {
+            if let Some(risk_level) = classify_workflow_risk(&workflow).or(automated.then_some("write")) {
                 let fields = vec![
                     ApprovalSummaryField {
                         label: "Workflow".into(),
@@ -1668,7 +1702,7 @@ where
         Err(_) => return mcp_error_result("Could not request approval. Try again."),
     };
 
-    let deadline = Instant::now() + APPROVAL_WAIT_TIMEOUT;
+    let deadline = Instant::now() + approval_wait_timeout(&state.context.run_key);
     let rx = state.broker.register(&approval.id, state, deadline);
     (state.on_approval)(ActionApprovalEvent {
         kind: "requested".to_string(),

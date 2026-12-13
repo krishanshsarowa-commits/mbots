@@ -560,7 +560,10 @@ fn execute_delegating_minion(
     on_chat_event: &(dyn Fn(ParsedCliEvent) + Send + Sync),
     on_delegation_event: &(dyn Fn(TeamDelegationEvent) + Send + Sync),
 ) -> Result<CliTurnOutcome, String> {
-    let direct_reports = if depth < MAX_DELEGATION_DEPTH {
+    let automated = reservation.run_key().starts_with("auto:");
+    // Briefing-only runs have no chat message to attach delegations to.
+    let has_thread = !thread_id.is_empty();
+    let direct_reports = if has_thread && depth < MAX_DELEGATION_DEPTH {
         db.list_direct_reports(&minion.id)?
     } else {
         Vec::new()
@@ -591,7 +594,7 @@ fn execute_delegating_minion(
             crate::mcp_gateway::ApprovalContext {
                 run_key: reservation.run_key().to_string(),
                 cancelled: reservation.cancellation_flag(),
-                thread_id: Some(thread_id.to_string()),
+                thread_id: has_thread.then(|| thread_id.to_string()),
                 channel_id: None,
                 message_id: Some(parent_message_id.to_string()),
             },
@@ -616,7 +619,8 @@ fn execute_delegating_minion(
     let req1 = CliTurnRequest {
         provider,
         model: model.map(str::to_string),
-        permission_level: minion.permission_level.clone(),
+        // Unattended turns and their delegates must use the approval gateway for writes.
+        permission_level: if automated { "ask".into() } else { minion.permission_level.clone() },
         workspace_dir: workspace_dir.clone(),
         agents_md: enriched_agents.clone(),
         memory_md: memory_md.clone(),
@@ -628,7 +632,7 @@ fn execute_delegating_minion(
     // A permit covers only a provider call. Holding it while joining
     // recursively delegated children would deadlock four busy managers.
     let initial_permit = match initial_permit {
-        None if !eligible_reports.is_empty() => Some(reservation.acquire_team_slot()?),
+        None if automated || !eligible_reports.is_empty() => Some(reservation.acquire_team_slot()?),
         permit => permit,
     };
     let outcome1 = stream_team_reply(reservation, &req1, on_chat_event)?;
@@ -970,7 +974,8 @@ fn execute_delegating_minion(
     let req2 = CliTurnRequest {
         provider,
         model: model.map(str::to_string),
-        permission_level: minion.permission_level.clone(),
+        // Unattended turns and their delegates must use the approval gateway for writes.
+        permission_level: if automated { "ask".into() } else { minion.permission_level.clone() },
         workspace_dir,
         agents_md: enriched_agents,
         memory_md,
