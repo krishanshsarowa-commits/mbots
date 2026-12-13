@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_EVENT_SUBSCRIBERS: usize = 8;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone)]
@@ -27,7 +26,10 @@ struct ParsedWsTarget {
 }
 
 fn parse_loopback_ws_url(raw: &str) -> Result<ParsedWsTarget, String> {
-    let trimmed = raw.trim();
+    if raw.len() > 4096 || !raw.bytes().all(|b| b.is_ascii_graphic()) || raw.contains(['#', '\\']) {
+        return Err("Invalid browser connection address.".into());
+    }
+    let trimmed = raw;
     let rest = trimmed
         .strip_prefix("ws://")
         .ok_or_else(|| "CDP WebSocket URL must use ws:// on loopback.".to_string())?;
@@ -53,6 +55,11 @@ fn parse_loopback_ws_url(raw: &str) -> Result<ParsedWsTarget, String> {
             .ok_or_else(|| "CDP WebSocket URL requires an explicit loopback port.".to_string())?
     };
 
+    if authority.starts_with('[') != (host == "::1")
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("Invalid browser connection address.".into());
+    }
     let port: u16 = port_str
         .parse()
         .ok()
@@ -62,11 +69,7 @@ fn parse_loopback_ws_url(raw: &str) -> Result<ParsedWsTarget, String> {
     let addr: SocketAddr = match host {
         "127.0.0.1" | "localhost" => SocketAddr::from(([127, 0, 0, 1], port)),
         "::1" => SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
-        _ => {
-            return Err(
-                "Refused to connect CDP WebSocket to a non-loopback address.".to_string(),
-            )
-        }
+        _ => return Err("Refused to connect CDP WebSocket to a non-loopback address.".to_string()),
     };
 
     let host_header = if host == "::1" {
@@ -82,13 +85,76 @@ fn parse_loopback_ws_url(raw: &str) -> Result<ParsedWsTarget, String> {
     })
 }
 
+// Consume only the upgrade headers. The first frames may already be in this reader.
+fn verify_handshake(
+    reader: &mut BufReader<TcpStream>,
+    accept: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    const ERROR: &str = "The browser connection could not be verified.";
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        if bytes.len() == MAX_HANDSHAKE_HEADER_BYTES {
+            return Err(ERROR.into());
+        }
+        if reader.buffer().is_empty() {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(ERROR)?;
+            reader
+                .get_ref()
+                .set_read_timeout(Some(left))
+                .map_err(|_| ERROR)?;
+        }
+        let chunk = reader.fill_buf().map_err(|_| ERROR)?;
+        bytes.push(*chunk.first().ok_or(ERROR)?);
+        reader.consume(1);
+    }
+    let mut lines = std::str::from_utf8(&bytes)
+        .map_err(|_| ERROR)?
+        .split("\r\n");
+    if !lines
+        .next()
+        .is_some_and(|s| s.starts_with("HTTP/1.1 101 ") && !s.contains(['\r', '\n']))
+    {
+        return Err(ERROR.into());
+    }
+    let mut headers = HashMap::new();
+    for line in lines.take_while(|l| !l.is_empty()) {
+        let (k, v) = line.split_once(':').ok_or(ERROR)?;
+        if k.is_empty()
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || v.contains(['\r', '\n'])
+            || headers.insert(k.to_ascii_lowercase(), v.trim()).is_some()
+        {
+            return Err(ERROR.into());
+        }
+    }
+    if !headers
+        .get("upgrade")
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        || !headers.get("connection").is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        })
+        || headers.get("sec-websocket-accept") != Some(&accept)
+        || headers.contains_key("sec-websocket-extensions")
+        || headers.contains_key("sec-websocket-protocol")
+    {
+        return Err(ERROR.into());
+    }
+    Ok(())
+}
+
+type EventSubscribers = HashMap<bool, mpsc::SyncSender<CdpEvent>>;
 type PendingRpcMap = HashMap<u64, mpsc::Sender<Result<Value, String>>>;
 
 pub struct CdpClient {
     writer: Arc<Mutex<TcpStream>>,
     next_id: AtomicU64,
     pending: Arc<Mutex<PendingRpcMap>>,
-    subscribers: Arc<Mutex<Vec<mpsc::SyncSender<CdpEvent>>>>,
+    subscribers: Arc<Mutex<EventSubscribers>>,
     closed: Arc<AtomicBool>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -130,44 +196,7 @@ impl CdpClient {
             .map_err(|e| format!("Failed to send browser WebSocket handshake: {e}"))?;
 
         let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        let mut total_header_bytes = 0usize;
-        let n = reader
-            .read_line(&mut status_line)
-            .map_err(|e| format!("Browser WebSocket handshake failed: {e}"))?;
-        total_header_bytes += n;
-        if n == 0 || !status_line.contains(" 101 ") {
-            return Err("Browser rejected the local DevTools handshake.".to_string());
-        }
-
-        let mut headers: HashMap<String, String> = HashMap::new();
-        loop {
-            let mut line = String::new();
-            let read_n = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("Failed reading browser handshake headers: {e}"))?;
-            total_header_bytes += read_n;
-            if read_n == 0 || total_header_bytes > MAX_HANDSHAKE_HEADER_BYTES {
-                return Err("Browser handshake headers were incomplete or too large.".to_string());
-            }
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = trimmed.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
-
-        let upgrade_ok = headers
-            .get("upgrade")
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-        let accept_ok = headers
-            .get("sec-websocket-accept")
-            .is_some_and(|v| v == &expected_accept);
-        if !upgrade_ok || !accept_ok {
-            return Err("Browser DevTools handshake verification failed.".to_string());
-        }
+        verify_handshake(&mut reader, &expected_accept, timeout)?;
 
         // Switch read socket to short poll timeout so shutdown exits cleanly.
         reader
@@ -180,8 +209,7 @@ impl CdpClient {
 
         let writer = Arc::new(Mutex::new(write_stream));
         let pending: Arc<Mutex<PendingRpcMap>> = Arc::new(Mutex::new(HashMap::new()));
-        let subscribers: Arc<Mutex<Vec<mpsc::SyncSender<CdpEvent>>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let subscribers: Arc<Mutex<EventSubscribers>> = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
 
         let r_writer = Arc::clone(&writer);
@@ -210,16 +238,18 @@ impl CdpClient {
         !self.closed.load(Ordering::Acquire)
     }
 
-    pub fn subscribe_events(&self) -> Result<mpsc::Receiver<CdpEvent>, String> {
+    pub fn subscribe_events(&self, requests: bool) -> Result<mpsc::Receiver<CdpEvent>, String> {
         let (tx, rx) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let mut subs = self
             .subscribers
             .lock()
             .map_err(|_| "Browser event subscriber lock poisoned.")?;
-        if subs.len() >= MAX_EVENT_SUBSCRIBERS {
-            subs.remove(0);
+        if !self.is_connected() {
+            return Err("The browser window was closed.".into());
         }
-        subs.push(tx);
+        // One recorder and one request interceptor per target. Replacing a
+        // recorder must never evict the request interceptor.
+        subs.insert(requests, tx);
         Ok(rx)
     }
 
@@ -227,6 +257,7 @@ impl CdpClient {
         if !self.is_connected() {
             return Err("The minion browser window was closed.".to_string());
         }
+        let deadline = Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
@@ -242,32 +273,35 @@ impl CdpClient {
             "method": method,
             "params": params,
         });
-        let encoded = serde_json::to_vec(&payload)
-            .map_err(|e| format!("Failed to encode CDP command '{method}': {e}"))?;
+        let encoded =
+            serde_json::to_vec(&payload).map_err(|_| "Could not prepare browser action.")?;
 
         let write_result = {
             let mut stream = self
                 .writer
                 .lock()
                 .map_err(|_| "Browser writer lock poisoned.")?;
-            write_masked_frame(&mut *stream, 0x1, &encoded)
+            if !self.is_connected() || Instant::now() >= deadline {
+                Err("Browser connection unavailable.".into())
+            } else {
+                write_masked_frame(&mut stream, 0x1, &encoded)
+            }
         };
         if let Err(err) = write_result {
             if let Ok(mut guard) = self.pending.lock() {
                 guard.remove(&id);
             }
-            self.closed.store(true, Ordering::Release);
-            return Err(format!("Could not send browser command '{method}': {err}"));
+            self.close();
+            return Err(err);
         }
 
-        let deadline = Instant::now() + timeout;
         loop {
             let now = Instant::now();
             if now >= deadline {
                 if let Ok(mut guard) = self.pending.lock() {
                     guard.remove(&id);
                 }
-                return Err(format!("Browser command '{method}' timed out."));
+                return Err("The browser took too long to respond.".into());
             }
             let wait = (deadline - now).min(Duration::from_millis(150));
             match rx.recv_timeout(wait) {
@@ -288,11 +322,11 @@ impl CdpClient {
     }
 
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        let send_close = !self.closed.swap(true, Ordering::AcqRel);
         if let Ok(mut stream) = self.writer.lock() {
-            let _ = write_masked_frame(&mut *stream, 0x8, &[]);
+            if send_close {
+                let _ = write_masked_frame(&mut stream, 0x8, &[]);
+            }
             let _ = stream.shutdown(Shutdown::Both);
         }
         fail_all_pending(&self.pending, "The minion browser connection closed.");
@@ -322,63 +356,79 @@ fn run_reader_loop(
     mut reader: BufReader<TcpStream>,
     writer: Arc<Mutex<TcpStream>>,
     pending: Arc<Mutex<PendingRpcMap>>,
-    subscribers: Arc<Mutex<Vec<mpsc::SyncSender<CdpEvent>>>>,
+    subscribers: Arc<Mutex<EventSubscribers>>,
     closed: Arc<AtomicBool>,
 ) {
-    let mut fragmented: Vec<u8> = Vec::new();
-    let mut in_fragment = false;
-
+    let mut fragmented = Vec::new();
+    let mut fragment_started: Option<Instant> = None;
+    let mut close_code = 1002u16;
     while !closed.load(Ordering::Acquire) {
-        match read_ws_frame(&mut reader, &closed) {
-            Ok(Some((fin, opcode, payload))) => match opcode {
-                0x8 => {
-                    // Close frame
+        if fragment_started.is_some_and(|t| t.elapsed() > Duration::from_secs(15)) {
+            break;
+        }
+        let Ok(frame) = read_ws_frame(&mut reader, &closed, false) else {
+            break;
+        };
+        let Some((fin, opcode, payload)) = frame else {
+            continue;
+        };
+        match opcode {
+            0x8 => {
+                if payload.len() == 1
+                    || (payload.len() >= 2
+                        && (!matches!(u16::from_be_bytes([payload[0],payload[1]]),1000..=1003|1007..=1014|3000..=4999)
+                            || std::str::from_utf8(&payload[2..]).is_err()))
+                {
                     break;
                 }
-                0x9 => {
-                    // Ping -> reply with masked Pong
+                if !closed.swap(true, Ordering::AcqRel) {
                     if let Ok(mut stream) = writer.lock() {
-                        let _ = write_masked_frame(&mut *stream, 0xA, &payload);
+                        let _ = write_masked_frame(&mut stream, 8, &payload);
                     }
                 }
-                0xA => {
-                    // Pong -> ignore
+                break;
+            }
+            0x9 => {
+                let Ok(mut stream) = writer.lock() else { break };
+                if write_masked_frame(&mut stream, 0xA, &payload).is_err() {
+                    break;
                 }
-                0x1 | 0x2 => {
-                    if fin {
-                        fragmented.clear();
-                        in_fragment = false;
-                        if opcode == 0x1 {
-                            dispatch_cdp_text(&payload, &pending, &subscribers);
-                        }
-                    } else {
-                        fragmented.clear();
-                        if payload.len() > MAX_WS_MESSAGE_BYTES {
-                            break;
-                        }
-                        fragmented.extend_from_slice(&payload);
-                        in_fragment = opcode == 0x1;
-                    }
+                continue;
+            }
+            0xA => continue,
+            0x1 if fragment_started.is_none() => {
+                fragment_started = Some(Instant::now());
+                fragmented = payload;
+            }
+            0 if fragment_started.is_some() => {
+                if fragmented.len() + payload.len() > MAX_WS_MESSAGE_BYTES {
+                    close_code = 1009;
+                    break;
                 }
-                0x0 if in_fragment => {
-                    if fragmented.len() + payload.len() > MAX_WS_MESSAGE_BYTES {
-                        break;
-                    }
-                    fragmented.extend_from_slice(&payload);
-                    if fin {
-                        let full = std::mem::take(&mut fragmented);
-                        in_fragment = false;
-                        dispatch_cdp_text(&full, &pending, &subscribers);
-                    }
-                }
-                _ => {}
-            },
-            Ok(None) => continue,
-            Err(_) => break,
+                fragmented.extend_from_slice(&payload);
+            }
+            2 => {
+                close_code = 1003;
+                break;
+            }
+            _ => break,
+        }
+        if fin {
+            if std::str::from_utf8(&fragmented).is_err() {
+                close_code = 1007;
+                break;
+            }
+            dispatch_cdp_text(&fragmented, &pending, &subscribers);
+            fragment_started = None;
         }
     }
 
-    closed.store(true, Ordering::Release);
+    if !closed.swap(true, Ordering::AcqRel) {
+        if let Ok(mut stream) = writer.lock() {
+            let _ = write_masked_frame(&mut stream, 8, &close_code.to_be_bytes());
+        }
+    }
+    let _ = reader.get_ref().shutdown(Shutdown::Both);
     fail_all_pending(&pending, "The minion browser closed unexpectedly.");
     if let Ok(mut subs) = subscribers.lock() {
         subs.clear();
@@ -388,7 +438,7 @@ fn run_reader_loop(
 fn dispatch_cdp_text(
     bytes: &[u8],
     pending: &Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>,
-    subscribers: &Mutex<Vec<mpsc::SyncSender<CdpEvent>>>,
+    subscribers: &Mutex<EventSubscribers>,
 ) {
     let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
         return;
@@ -396,12 +446,8 @@ fn dispatch_cdp_text(
     if let Some(id) = val.get("id").and_then(Value::as_u64) {
         let sender = pending.lock().ok().and_then(|mut map| map.remove(&id));
         if let Some(tx) = sender {
-            if let Some(err) = val.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Browser command failed.");
-                let _ = tx.send(Err(msg.to_string()));
+            if val.get("error").is_some() {
+                let _ = tx.send(Err("The browser could not complete this action.".into()));
             } else {
                 let result = val.get("result").cloned().unwrap_or_else(|| json!({}));
                 let _ = tx.send(Ok(result));
@@ -411,16 +457,27 @@ fn dispatch_cdp_text(
     }
 
     if let Some(method) = val.get("method").and_then(Value::as_str) {
+        let requests = method == "Fetch.requestPaused";
+        if !requests && !matches!(method, "Page.frameNavigated" | "Runtime.bindingCalled") {
+            return;
+        }
+        // Do not queue request bodies, cookies, or authorization headers.
+        let params = if requests {
+            json!({"requestId":val["params"]["requestId"],"url":val["params"]["request"]["url"],
+                "document":val["params"]["resourceType"]=="Document"})
+        } else {
+            val["params"].clone()
+        };
         let ev = CdpEvent {
             method: method.to_string(),
-            params: val.get("params").cloned().unwrap_or_else(|| json!({})),
+            params,
         };
         if let Ok(mut subs) = subscribers.lock() {
-            subs.retain(|tx| match tx.try_send(ev.clone()) {
-                Ok(()) => true,
-                Err(mpsc::TrySendError::Full(_)) => true,
-                Err(mpsc::TrySendError::Disconnected(_)) => false,
-            });
+            if let Some(tx) = subs.get(&requests) {
+                if tx.try_send(ev).is_err() {
+                    subs.remove(&requests);
+                }
+            }
         }
     }
 }
@@ -431,9 +488,10 @@ fn read_exact_interruptible<R: Read>(
     closed: &AtomicBool,
     allow_idle_before_first_byte: bool,
 ) -> Result<bool, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut filled = 0usize;
     while filled < buf.len() {
-        if closed.load(Ordering::Acquire) {
+        if Instant::now() >= deadline || closed.load(Ordering::Acquire) {
             return Err("closed".into());
         }
         match reader.read(&mut buf[filled..]) {
@@ -460,6 +518,7 @@ fn read_exact_interruptible<R: Read>(
 fn read_ws_frame<R: Read>(
     reader: &mut R,
     closed: &AtomicBool,
+    expect_mask: bool,
 ) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
     let mut header = [0u8; 2];
     if !read_exact_interruptible(reader, &mut header, closed, true)? {
@@ -488,8 +547,13 @@ fn read_ws_frame<R: Read>(
     };
 
     let is_control = (opcode & 0x08) != 0;
-    if is_control && payload_len > 125 {
-        return Err("control frame too large".into());
+    if masked != expect_mask
+        || header[0] & 0x70 != 0
+        || (len_code == 126 && payload_len < 126)
+        || (len_code == 127 && payload_len <= 65535)
+        || (is_control && (!fin || payload_len > 125))
+    {
+        return Err("Invalid WebSocket frame".into());
     }
     if payload_len > MAX_WS_MESSAGE_BYTES {
         return Err("WebSocket message exceeded size limit".into());
@@ -516,7 +580,7 @@ fn read_ws_frame<R: Read>(
     Ok(Some((fin, opcode, payload)))
 }
 
-fn write_masked_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> Result<(), String> {
+fn write_masked_frame(writer: &mut TcpStream, opcode: u8, payload: &[u8]) -> Result<(), String> {
     let mut mask = [0u8; 4];
     fill_os_random(&mut mask)?;
 
@@ -539,11 +603,25 @@ fn write_masked_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> R
         masked_payload.push(b ^ mask[i % 4]);
     }
 
-    writer
-        .write_all(&header)
-        .and_then(|_| writer.write_all(&masked_payload))
-        .and_then(|_| writer.flush())
-        .map_err(|e| format!("WebSocket write error: {e}"))
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for mut bytes in [header.as_slice(), masked_payload.as_slice()] {
+        while !bytes.is_empty() {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("Browser write timed out.")?;
+            writer
+                .set_write_timeout(Some(left))
+                .map_err(|_| "Could not set browser timeout.")?;
+            let n = writer
+                .write(bytes)
+                .map_err(|_| "Browser connection closed.")?;
+            if n == 0 {
+                return Err("Browser connection closed.".into());
+            }
+            bytes = &bytes[n..];
+        }
+    }
+    Ok(())
 }
 
 // Pure-Rust RFC 6455 Sec-WebSocket-Accept (SHA-1 + Base64) — zero external crates.
@@ -574,12 +652,8 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     for chunk in msg.as_chunks::<64>().0 {
         for (i, word) in w.iter_mut().take(16).enumerate() {
             let off = i * 4;
-            *word = u32::from_be_bytes([
-                chunk[off],
-                chunk[off + 1],
-                chunk[off + 2],
-                chunk[off + 3],
-            ]);
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -669,6 +743,40 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_upgrade_and_frame_boundaries() {
+        for bad in [
+            "HTTP/1.1 200 101 bad\r\nConnection: Upgrade",
+            "HTTP/1.1 101 OK",
+            "HTTP/1.1 101 OK\r\nConnection: close",
+            "HTTP/1.1 101 OK\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: key",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            write!(
+                peer,
+                "{bad}\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: key\r\n\r\n"
+            )
+            .unwrap();
+            assert!(verify_handshake(&mut reader, "key", Duration::from_secs(1)).is_err());
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut reader = BufReader::new(listener.accept().unwrap().0);
+        peer.write_all(&vec![b'x'; MAX_HANDSHAKE_HEADER_BYTES + 1])
+            .unwrap();
+        assert!(verify_handshake(&mut reader, "key", Duration::from_secs(1)).is_err());
+        for mut bytes in [
+            &b"\x09\x00"[..],
+            b"\xc1\x00",
+            b"\x81\x80abcd",
+            b"\x81\x7e\x00\x00",
+        ] {
+            assert!(read_ws_frame(&mut bytes, &AtomicBool::new(false), false).is_err());
+        }
+    }
+
+    #[test]
     fn rfc6455_handshake_accept_matches_spec() {
         assert_eq!(
             compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
@@ -716,23 +824,18 @@ mod tests {
                  Connection: Upgrade\r\n\
                  Sec-WebSocket-Accept: {accept}\r\n\r\n"
             );
-            writer.write_all(resp.as_bytes()).expect("handshake resp");
+            writer
+                .write_all(&[resp.as_bytes(), b"\x89\x02hi"].concat())
+                .expect("handshake resp");
             writer.flush().expect("flush");
 
             // Send an unsolicited Ping first and an unsolicited CDP event.
-            write_server_frame(&mut writer, true, 0x9, b"hi");
-            let ev_json = serde_json::to_vec(&json!({
-                "method": "Runtime.bindingCalled",
-                "params": { "name": "__mbotsShowMe", "payload": "{\"kind\":\"click\"}" }
-            }))
-            .expect("ev json");
-            write_server_frame(&mut writer, true, 0x1, &ev_json);
 
             // Read client frames until we see the JSON-RPC text frame (skipping Pong).
             let never_closed = AtomicBool::new(false);
             let req_bytes = loop {
                 if let Some((_, opcode, data)) =
-                    read_ws_frame(&mut reader, &never_closed).expect("read client frame")
+                    read_ws_frame(&mut reader, &never_closed, true).expect("read client frame")
                 {
                     if opcode == 0xA {
                         assert_eq!(data, b"hi");
@@ -746,6 +849,13 @@ mod tests {
             let req: Value = serde_json::from_slice(&req_bytes).expect("parse req");
             let id = req["id"].as_u64().expect("id");
             assert_eq!(req["method"], "Runtime.evaluate");
+
+            let ev_json = serde_json::to_vec(&json!({
+                "method": "Runtime.bindingCalled",
+                "params": { "name": "__mbotsShowMe", "payload": "{\"kind\":\"click\"}" }
+            }))
+            .expect("ev json");
+            write_server_frame(&mut writer, true, 0x1, &ev_json);
 
             // Reply across two fragmented frames to exercise RFC 6455 continuation handling.
             let reply_str = serde_json::to_string(&json!({
@@ -763,7 +873,7 @@ mod tests {
             Duration::from_secs(3),
         )
         .expect("connect");
-        let events = client.subscribe_events().expect("subscribe");
+        let events = client.subscribe_events(false).expect("subscribe");
 
         let reply = client
             .call(

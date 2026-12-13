@@ -1,6 +1,6 @@
 use crate::apps::{build_approval_summary_fields, execute_upstream_tool, humanize_tool_title};
 use crate::browser::{
-    classify_browser_action_risk, classify_workflow_risk, BrowserManager,
+    classify_browser_action_risk, classify_workflow_risk, display_url, BrowserManager,
 };
 use crate::db::{
     ActionApproval, AppToolSummary, ApprovalSummaryField, ConnectedApp, Database, Minion,
@@ -242,7 +242,11 @@ impl McpGatewaySession {
     ) -> Result<Option<Self>, String> {
         let perms = db.list_minion_app_permissions(&minion.id)?;
         let browser_settings = db.get_minion_browser_settings(&minion.id)?;
-        let browser_enabled = browser.is_some() && browser_settings.access_mode != "off";
+        let browser_enabled = browser.is_some()
+            && matches!(
+                browser_settings.access_mode.as_str(),
+                "interactive" | "read_only"
+            );
         if perms.is_empty() && !browser_enabled {
             return Ok(None);
         }
@@ -256,7 +260,11 @@ impl McpGatewaySession {
             all_apps.into_iter().map(|a| (a.id.clone(), a)).collect();
 
         let mut exposed_tools: Vec<ExposedTool> = Vec::new();
-        let mut used_names: HashSet<String> = HashSet::new();
+        // Connected apps must never shadow a built-in browser permission boundary.
+        let mut used_names: HashSet<String> = build_browser_tool_specs(true)
+            .into_iter()
+            .map(|s| s.exposed_name)
+            .collect();
         let mut summary_lines: Vec<String> = Vec::new();
 
         for perm in perms {
@@ -309,12 +317,10 @@ impl McpGatewaySession {
         if browser_enabled {
             let interactive = browser_settings.access_mode == "interactive";
             for spec in build_browser_tool_specs(interactive) {
-                if used_names.insert(spec.exposed_name.clone()) {
-                    exposed_tools.push(spec);
-                }
+                exposed_tools.push(spec);
             }
             let workflows = db.list_browser_workflows(&minion.id).unwrap_or_default();
-            let workflow_lines = if workflows.is_empty() {
+            let workflow_lines = if !interactive || workflows.is_empty() {
                 String::new()
             } else {
                 let list: Vec<String> = workflows
@@ -729,6 +735,10 @@ fn handle_connection(stream: TcpStream, state: Arc<GatewayState>) {
             let tools: Vec<Value> = state
                 .tools
                 .iter()
+                .filter(|t| match &t.target {
+                    ExposedTarget::MinionBrowser{require_interactive,..}=>state.db.browser_access_active(&state.minion.id,*require_interactive).unwrap_or(false),
+                    _=>true,
+                })
                 .map(|t| {
                     let gate_note = if t.tool.risk_level != "read" {
                         " (Pauses for owner Approval Card)"
@@ -1345,16 +1355,26 @@ fn handle_browser_tool_call(
         });
     }
 
+    let _operation = match browser.begin(&state.minion.id) {
+        Ok(op) => op,
+        Err(e) => return mcp_error_result(&e),
+    };
+    let authorized = || {
+        !state.stopped()
+            && state
+                .db
+                .browser_access_active(&state.minion.id, require_interactive)
+                .unwrap_or(false)
+    };
     let settings = match state.db.get_minion_browser_settings(&state.minion.id) {
         Ok(s) => s,
-        Err(err) => return mcp_error_result(&err),
+        Err(_) => return mcp_error_result("Could not check browser settings. Try again."),
     };
-    let custom_path = state
-        .db
-        .get_setting("custom_browser_path")
-        .ok()
-        .flatten();
+    let custom_path = state.db.get_setting("custom_browser_path").ok().flatten();
 
+    if !authorized() {
+        return mcp_error_result("Browser access changed.");
+    }
     match tool_name {
         "browser_open_url" => {
             let url = args
@@ -1371,13 +1391,15 @@ fn handle_browser_tool_call(
                 settings.headless,
                 custom_path.as_deref(),
             ) {
-                Ok(snap) => mcp_text_result(&snap.format_for_agent()),
+                Ok(snap) if authorized() => mcp_text_result(&snap.format_for_agent()),
+                Ok(_) => mcp_error_result("Browser access changed."),
                 Err(err) => mcp_error_result(&err),
             }
         }
         "browser_snapshot" => {
             match browser.snapshot_page(&state.minion.id, settings.headless, custom_path.as_deref()) {
-                Ok(snap) => mcp_text_result(&snap.format_for_agent()),
+                Ok(snap) if authorized() => mcp_text_result(&snap.format_for_agent()),
+                Ok(_) => mcp_error_result("Browser access changed."),
                 Err(err) => mcp_error_result(&err),
             }
         }
@@ -1388,18 +1410,16 @@ fn handle_browser_tool_call(
                 .unwrap_or("down");
             let amount = args.get("amount").and_then(Value::as_i64).unwrap_or(600);
             match browser.scroll_page(&state.minion.id, dir, amount) {
-                Ok(snap) => mcp_text_result(&snap.format_for_agent()),
+                Ok(snap) if authorized() => mcp_text_result(&snap.format_for_agent()),
+                Ok(_) => mcp_error_result("Browser access changed."),
                 Err(err) => mcp_error_result(&err),
             }
         }
-        "browser_screenshot" => match browser.capture_screenshot(&state.minion.id) {
+        "browser_screenshot" => match browser.capture_screenshot(&state.minion.id,false) {
             Ok(data_url) => {
-                let status = browser.get_status(&state.minion.id).ok();
-                let page_label = status
-                    .map(|s| format!("'{}' ({})", s.current_title, s.current_url))
-                    .unwrap_or_else(|| "the active tab".to_string());
+
                 mcp_text_result(&format!(
-                    "Captured PNG screenshot of {page_label} ({} KB).",
+                    "Captured a screenshot of the active page ({} KB).",
                     data_url.len() / 1024
                 ))
             }
@@ -1422,7 +1442,7 @@ fn handle_browser_tool_call(
                                 if w.start_url.is_empty() {
                                     "current page"
                                 } else {
-                                    w.start_url.as_str()
+                                    display_url(&w.start_url)
                                 }
                             )
                         })
@@ -1432,15 +1452,16 @@ fn handle_browser_tool_call(
                         lines.join("\n")
                     ))
                 }
-                Err(err) => mcp_error_result(&err),
+                Err(_) => mcp_error_result("Could not load saved workflows."),
             }
         }
         "browser_type" => {
             let ref_id = args.get("ref").and_then(Value::as_str).unwrap_or("");
-            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            let Some(text)=args.get("text").and_then(Value::as_str) else {return mcp_error_result("Provide the text to enter.");};
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(true);
-            match browser.type_into_ref(&state.minion.id, ref_id, text, clear) {
-                Ok(snap) => mcp_text_result(&snap.format_for_agent()),
+            match browser.type_into_ref(&state.minion.id, ref_id, text, clear,authorized) {
+                Ok(snap) if authorized() => mcp_text_result(&snap.format_for_agent()),
+                Ok(_) => mcp_error_result("Browser access changed."),
                 Err(err) => mcp_error_result(&err),
             }
         }
@@ -1448,7 +1469,7 @@ fn handle_browser_tool_call(
             let ref_id = args.get("ref").and_then(Value::as_str).unwrap_or("");
             let lookup = match browser.lookup_ref(&state.minion.id, ref_id) {
                 Ok(found) => found,
-                Err(err) => return mcp_error_result(&err),
+                Err(_) => return mcp_error_result("Could not load the selected browser action."),
             };
             if let Some((cur_url, cur_title, snap_ref)) = lookup {
                 if let Some(risk_level) = classify_browser_action_risk(
@@ -1461,7 +1482,7 @@ fn handle_browser_tool_call(
                     let fields = vec![
                         ApprovalSummaryField {
                             label: "Website".into(),
-                            value: cur_url,
+                            value: display_url(&cur_url).to_string(),
                         },
                         ApprovalSummaryField {
                             label: "Page".into(),
@@ -1478,61 +1499,59 @@ fn handle_browser_tool_call(
                         &action_title,
                         risk_level,
                         fields,
-                        args,
                         || {
                             browser
-                                .click_ref(&state.minion.id, ref_id)
+                                .click_ref(&state.minion.id, ref_id,authorized)
                                 .map(|s| s.format_for_agent())
                         },
                     );
                 }
             }
-            match browser.click_ref(&state.minion.id, ref_id) {
-                Ok(snap) => mcp_text_result(&snap.format_for_agent()),
+            match browser.click_ref(&state.minion.id, ref_id,authorized) {
+                Ok(snap) if authorized() => mcp_text_result(&snap.format_for_agent()),
+                Ok(_) => mcp_error_result("Browser access changed."),
                 Err(err) => mcp_error_result(&err),
             }
         }
         "browser_press_key" => {
             let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
-            if key.eq_ignore_ascii_case("enter") {
-                let status = browser.get_status(&state.minion.id).ok();
+            if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("space") {
+                let key=if key.eq_ignore_ascii_case("space") {"Space"} else {"Enter"};
+                let website=browser.remember_focus(&state.minion.id);
                 let fields = vec![
                     ApprovalSummaryField {
                         label: "Website".into(),
-                        value: status
-                            .as_ref()
-                            .map(|s| s.current_url.clone())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Current tab".into()),
+                        value: website.clone().unwrap_or_else(|_|"No active page".into()),
                     },
                     ApprovalSummaryField {
                         label: "Action".into(),
-                        value: "Press Enter to submit the active form or search".into(),
+                        value: format!("Press {key} on the active control. This may submit a form."),
                     },
                 ];
                 return run_browser_action_with_approval(
                     state,
                     "browser_press_key",
-                    "Press Enter in Minion Browser",
+                    &format!("Press {key} in Minion Browser"),
                     "write",
                     fields,
-                    args,
                     || {
+                        website?;
                         browser
-                            .press_key(&state.minion.id, "Enter")
+                            .press_key(&state.minion.id, key,authorized)
                             .map(|s| s.format_for_agent())
                     },
                 );
             }
-            match browser.press_key(&state.minion.id, key) {
-                Ok(snap) => mcp_text_result(&snap.format_for_agent()),
+            match browser.press_key(&state.minion.id, key,authorized) {
+                Ok(snap) if authorized() => mcp_text_result(&snap.format_for_agent()),
+                Ok(_) => mcp_error_result("Browser access changed."),
                 Err(err) => mcp_error_result(&err),
             }
         }
         "browser_run_workflow" => {
             let workflows = match state.db.list_browser_workflows(&state.minion.id) {
                 Ok(w) => w,
-                Err(err) => return mcp_error_result(&err),
+                Err(_) => return mcp_error_result("Could not load the selected browser action."),
             };
             let by_id = args
                 .get("workflowId")
@@ -1568,6 +1587,8 @@ fn handle_browser_tool_call(
                     settings.headless,
                     custom_path.as_deref(),
                     false,
+                    || !state.stopped() && state.db.browser_access_active(&state.minion.id,true).unwrap_or(false)
+                        && state.db.get_browser_workflow(&workflow.id).is_ok_and(|w| w==workflow),
                 )?;
                 let _ = state.db.mark_browser_workflow_ran(&workflow.id);
                 Ok(res.summary)
@@ -1584,12 +1605,12 @@ fn handle_browser_tool_call(
                         value: if workflow.start_url.is_empty() {
                             "Current page".into()
                         } else {
-                            workflow.start_url.clone()
+                            display_url(&workflow.start_url).to_string()
                         },
                     },
                     ApprovalSummaryField {
                         label: "Steps".into(),
-                        value: format!("{} recorded step(s)", workflow.steps.len()),
+                        value: format!("{} steps. {}",workflow.steps.len(),workflow.steps.iter().filter(|s|s.kind=="click"||s.kind=="press_key").map(|s|s.label.as_str()).collect::<Vec<_>>().join(" → ")),
                     },
                 ];
                 return run_browser_action_with_approval(
@@ -1598,7 +1619,6 @@ fn handle_browser_tool_call(
                     &format!("Run \"{}\"", workflow.name),
                     risk_level,
                     fields,
-                    args,
                     run_fn,
                 );
             }
@@ -1618,13 +1638,14 @@ fn run_browser_action_with_approval<F>(
     action_title: &str,
     risk_level: &str,
     summary_fields: Vec<ApprovalSummaryField>,
-    args: &Value,
     execute: F,
 ) -> Value
 where
     F: FnOnce() -> Result<String, String>,
 {
-    let arguments_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+    // The approved closure owns the exact arguments. Do not persist arbitrary
+    // model-supplied extra fields or any form contents.
+    let arguments_json = "{}".to_string();
     let approval = match state.db.create_action_approval(&NewActionApproval {
         thread_id: state.context.thread_id.clone(),
         channel_id: state.context.channel_id.clone(),
@@ -1644,7 +1665,7 @@ where
         arguments_json,
     }) {
         Ok(card) => card,
-        Err(err) => return mcp_error_result(&err),
+        Err(_) => return mcp_error_result("Could not request approval. Try again."),
     };
 
     let deadline = Instant::now() + APPROVAL_WAIT_TIMEOUT;
@@ -1655,7 +1676,13 @@ where
     });
 
     let decision = loop {
-        if state.stopped() || Instant::now() >= deadline {
+        if state.stopped()
+            || Instant::now() >= deadline
+            || !state
+                .db
+                .browser_access_active(&state.minion.id, true)
+                .unwrap_or(false)
+        {
             break ApprovalDecision::Cancelled;
         }
         match rx.recv_timeout(Duration::from_millis(120)) {
@@ -1681,9 +1708,20 @@ where
                 kind: "updated".to_string(),
                 approval: running,
             });
-            match execute() {
+            match execute().and_then(|output| {
+                if state.stopped()
+                    || !state
+                        .db
+                        .browser_access_active(&state.minion.id, true)
+                        .unwrap_or(false)
+                {
+                    Err("Browser access changed.".into())
+                } else {
+                    Ok(output)
+                }
+            }) {
                 Ok(output) => {
-                    let preview: String = output.chars().take(400).collect();
+                    let preview = "Browser action completed.".to_string();
                     if let Ok(done) = state.db.update_action_approval_status(
                         &approval.id,
                         "completed",
@@ -1855,9 +1893,7 @@ fn write_http_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use crate::apps::{call_mcp_http_tool, discover_mcp_http_tools};
-    #[cfg(unix)]
     use std::collections::BTreeMap;
 
     #[test]
@@ -2479,14 +2515,62 @@ done
         let res = call_handle.join().unwrap();
         assert!(res.is_err());
 
+        assert_eq!(
+            ev_rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .approval
+                .status,
+            "declined"
+        );
+        let url = gw_int.endpoint().url;
+        let headers = int_headers.clone();
+        let waiting = thread::spawn(move || {
+            call_mcp_http_tool(
+                &url,
+                &headers,
+                "browser_press_key",
+                &json!({"key":"Space","extra":"never persist this"}),
+            )
+        });
+        let pending = ev_rx.recv_timeout(Duration::from_secs(3)).unwrap().approval;
+        assert_eq!(pending.arguments_json, "{}");
         // Live downgrade to read_only blocks interactive calls immediately
         db.set_minion_browser_settings(&minion.id, "read_only", true, "")
+            .unwrap();
+        assert!(waiting.join().unwrap().is_err());
+        assert_eq!(
+            db.get_action_approval(&pending.id).unwrap().status,
+            "cancelled"
+        );
+        assert!(!broker.decide(&pending.id, true, None).unwrap());
+        assert_eq!(
+            discover_mcp_http_tools("mbots", &gw_int.endpoint().url, &int_headers)
+                .unwrap()
+                .len(),
+            5
+        );
+        for tool in [
+            "browser_click",
+            "browser_type",
+            "browser_press_key",
+            "browser_run_workflow",
+        ] {
+            assert!(call_mcp_http_tool(
+                &gw_int.endpoint().url,
+                &int_headers,
+                tool,
+                &json!({"ref":"@e1","key":"Enter","text":"Filter"})
+            )
+            .is_err());
+        }
+        db.set_minion_browser_settings(&minion.id, "off", true, "")
             .unwrap();
         assert!(call_mcp_http_tool(
             &gw_int.endpoint().url,
             &int_headers,
-            "browser_click",
-            &json!({ "ref": "@e1" })
+            "browser_list_workflows",
+            &json!({})
         )
         .is_err());
     }

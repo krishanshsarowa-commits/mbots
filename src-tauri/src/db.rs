@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 6;
+pub const LATEST_SCHEMA_VERSION: u32 = 7;
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
 pub const DEFAULT_PERMISSION_LEVEL: &str = "full";
@@ -2467,7 +2467,10 @@ impl Database {
         let changed = conn
             .execute(
                 "UPDATE action_approvals SET status = 'running'
-                 WHERE id = ?1 AND status = 'approved' AND app_id IS NULL AND EXISTS (
+                 WHERE id = ?1 AND status = 'approved' AND app_id IS NULL
+                   AND app_name = 'Minion Browser'
+                   AND tool_name IN ('browser_click','browser_press_key','browser_run_workflow','browser_type')
+                   AND EXISTS (
                      SELECT 1 FROM minion_browser_settings b
                      WHERE b.minion_id = action_approvals.minion_id
                        AND b.access_mode = 'interactive'
@@ -2838,7 +2841,18 @@ pub fn is_sensitive_field_hint(raw: &str) -> bool {
         "verification code",
         "mfa",
     ];
-    SENSITIVE_HINTS.iter().any(|hint| lower.contains(hint))
+    let compact = lower.replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    SENSITIVE_HINTS
+        .iter()
+        .any(|hint| compact.contains(&hint.replace([' ', '-', '_'], "")))
+        || [
+            "card", "ccnum", "ccname", "ccsc", "cccsc", "ccexp", "authcode",
+        ]
+        .iter()
+        .any(|h| compact.contains(h))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w, "cc" | "pin" | "pan"))
 }
 
 fn clean_optional_browser_url(raw: &str) -> Result<String, String> {
@@ -2846,27 +2860,13 @@ fn clean_optional_browser_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
-        return Err("Enter a valid website address (for example, https://example.com).".into());
-    }
-    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else if trimmed.contains("://") {
-        return Err("Only http:// and https:// website addresses are supported.".into());
-    } else {
-        format!("https://{trimmed}")
-    };
-    let lower = normalized.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err("Only http:// and https:// website addresses are supported.".into());
-    }
-    Ok(normalized)
+    crate::browser::validate_owner_start_url(trimmed)
 }
 
 pub fn scrub_workflow_step(step: &BrowserWorkflowStep) -> Result<BrowserWorkflowStep, String> {
     let kind = step.kind.trim().to_ascii_lowercase();
     if !VALID_WORKFLOW_STEP_KINDS.contains(&kind.as_str()) {
-        return Err(format!("Unsupported workflow step type '{kind}'."));
+        return Err("Unsupported workflow step.".into());
     }
     let id = if step.id.trim().is_empty() {
         generate_id()
@@ -2880,12 +2880,13 @@ pub fn scrub_workflow_step(step: &BrowserWorkflowStep) -> Result<BrowserWorkflow
         .filter(|c| !c.is_control())
         .take(200)
         .collect();
-    let url = step
-        .url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().filter(|c| !c.is_control()).take(2048).collect());
+    let url = if kind == "navigate" {
+        Some(crate::browser::validate_owner_start_url(
+            step.url.as_deref().unwrap_or_default(),
+        )?)
+    } else {
+        None
+    };
     let selector = step
         .selector
         .as_deref()
@@ -2912,41 +2913,55 @@ pub fn scrub_workflow_step(step: &BrowserWorkflowStep) -> Result<BrowserWorkflow
         .map(|s| s.chars().filter(|c| !c.is_control()).take(40).collect());
 
     let looks_sensitive = step.sensitive
-        || is_sensitive_field_hint(&label)
-        || selector.as_deref().is_some_and(is_sensitive_field_hint)
-        || target_name.as_deref().is_some_and(is_sensitive_field_hint);
-
-    let value = if looks_sensitive {
-        None
+        || (matches!(kind.as_str(), "fill" | "select")
+            && (is_sensitive_field_hint(&step.label)
+                || [&step.selector, &step.target_name, &step.role]
+                    .iter()
+                    .any(|s| s.as_deref().is_some_and(is_sensitive_field_hint))
+                || step.value.as_deref().is_some_and(|v| {
+                    let digits = v.replace([' ', '-'], "");
+                    matches!(digits.len(),3..=8|12..=19)
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                })));
+    // Older recordings could copy the value into the display label, selector
+    // or target name. A skipped step needs none of those fields.
+    if looks_sensitive {
+        return Ok(BrowserWorkflowStep {
+            id,
+            kind,
+            label: "Private field skipped".into(),
+            url: None,
+            selector: None,
+            role: None,
+            target_name: None,
+            value: None,
+            key: None,
+            sensitive: true,
+        });
+    }
+    let value = if matches!(kind.as_str(), "fill" | "select") {
+        step.value.as_deref().map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(500)
+                .collect()
+        })
     } else {
-        step.value
-            .as_deref()
-            .map(|s| s.chars().filter(|c| !c.is_control() || *c == '\n').take(500).collect())
+        None
     };
 
     let final_label = if label.is_empty() {
         match kind.as_str() {
             "navigate" => format!("Go to {}", url.as_deref().unwrap_or("website")),
             "click" => format!("Click {}", target_name.as_deref().unwrap_or("button")),
-            "fill" => {
-                if looks_sensitive {
-                    format!(
-                        "Enter private value into {}",
-                        target_name.as_deref().unwrap_or("field")
-                    )
-                } else {
-                    format!("Fill {}", target_name.as_deref().unwrap_or("field"))
-                }
-            }
-            "select" => format!("Select option in {}", target_name.as_deref().unwrap_or("menu")),
+            "fill" => format!("Fill {}", target_name.as_deref().unwrap_or("field")),
+            "select" => format!(
+                "Select option in {}",
+                target_name.as_deref().unwrap_or("menu")
+            ),
             "press_key" => format!("Press {}", key.as_deref().unwrap_or("Enter")),
             _ => "Wait briefly".to_string(),
         }
-    } else if looks_sensitive && kind == "fill" {
-        format!(
-            "Enter private value into {} (not saved)",
-            target_name.as_deref().unwrap_or("protected field")
-        )
     } else {
         label
     };
@@ -3775,6 +3790,49 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 6: {e}"))?;
     }
 
+    if version < 7 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "Could not protect saved browser steps.")?;
+        if read_user_version(&tx).map_err(|_| "Could not check saved browser steps.")? < 7 {
+            let mut rows = tx
+                .prepare("SELECT id, steps_json FROM browser_workflows")
+                .map_err(|_| "Could not read saved browser steps.")?;
+            for row in rows
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| "Could not read saved browser steps.")?
+            {
+                let (id, raw) = row.map_err(|_| "Could not read saved browser steps.")?;
+                let Ok(mut steps) = serde_json::from_str::<Vec<BrowserWorkflowStep>>(&raw) else {
+                    continue;
+                };
+                for step in &mut steps {
+                    if step.kind == "navigate" {
+                        if let Some(url) = &step.url {
+                            step.url = Some(crate::browser::display_url(url).to_string());
+                            step.label = "Open website".into();
+                        }
+                    } else if let Ok(clean) = scrub_workflow_step(step) {
+                        *step = clean;
+                    }
+                }
+                let encoded = serde_json::to_string(&steps)
+                    .map_err(|_| "Could not protect saved browser steps.")?;
+                tx.execute(
+                    "UPDATE browser_workflows SET steps_json=?1 WHERE id=?2",
+                    params![encoded, id],
+                )
+                .map_err(|_| "Could not protect saved browser steps.")?;
+            }
+            tx.execute_batch("PRAGMA user_version = 7;")
+                .map_err(|_| "Could not protect saved browser steps.")?;
+        }
+        tx.commit()
+            .map_err(|_| "Could not protect saved browser steps.")?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -4346,6 +4404,36 @@ mod tests {
     }
 
     #[test]
+    fn scrubs_all_private_step_metadata() {
+        for selector in [
+            "#cardNumber",
+            "input[name=cc-csc]",
+            "#oneTimeCode",
+            "#security_code",
+            "#pin",
+            "#password",
+        ] {
+            let raw = BrowserWorkflowStep {
+                id: "step".into(),
+                kind: "select".into(),
+                label: "Choose private-example".into(),
+                value: Some("private-example".into()),
+                target_name: Some("private-example".into()),
+                selector: Some(selector.into()),
+                role: None,
+                key: None,
+                url: None,
+                sensitive: false,
+            };
+            let clean = scrub_workflow_step(&raw).unwrap();
+            assert!(clean.sensitive);
+            assert!(!serde_json::to_string(&clean)
+                .unwrap()
+                .contains("private-example"));
+        }
+    }
+
+    #[test]
     fn migration_6_browser_settings_workflows_and_password_scrubbing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mbots-v6.db");
@@ -4444,6 +4532,36 @@ mod tests {
         assert!(!wf.steps[1].label.contains("SuperSecretPassword123!"));
         assert_eq!(wf.steps[2].value.as_deref(), Some("Pending"));
 
+        // Simulate a v6 recording that copied a card value into its metadata.
+        let mut legacy = wf.steps.clone();
+        legacy[1].sensitive = false;
+        legacy[1].selector = Some("#cardNumber".into());
+        legacy[1].label = "Type private-example".into();
+        legacy[1].target_name = Some("private-example".into());
+        legacy[1].value = Some("private-example".into());
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "UPDATE browser_workflows SET steps_json=?1 WHERE id=?2",
+                params![serde_json::to_string(&legacy).unwrap(), wf.id],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version=6;").unwrap();
+        }
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let raw: String = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT steps_json FROM browser_workflows WHERE id=?1",
+                [&wf.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!raw.contains("private-example"));
+        assert!(raw.contains("Pending"));
+
         // Atomic browser approval claiming works only while interactive
         let thread = db.list_threads(&minion.id).unwrap().remove(0);
         let card = db
@@ -4467,6 +4585,11 @@ mod tests {
             })
             .unwrap();
         db.update_action_approval_status(&card.id, "approved", None, None, true, false)
+            .unwrap();
+        db.set_minion_browser_settings(&minion.id, "read_only", false, "")
+            .unwrap();
+        assert!(db.claim_approved_browser_action(&card.id).is_err());
+        db.set_minion_browser_settings(&minion.id, "interactive", false, "")
             .unwrap();
         let claimed = db.claim_approved_browser_action(&card.id).unwrap();
         assert_eq!(claimed.status, "running");

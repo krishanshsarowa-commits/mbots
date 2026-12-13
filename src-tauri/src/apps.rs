@@ -969,7 +969,7 @@ pub fn discover_mcp_http_tools(
     Ok(parse_mcp_tools_list(app_slug, result))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub fn call_mcp_http_tool(
     url: &str,
     headers: &BTreeMap<String, String>,
