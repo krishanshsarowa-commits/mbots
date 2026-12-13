@@ -908,6 +908,7 @@ pub fn propose_architect_team_impl(
         memory_md: String::new(),
         user_message: prompt,
         resume_session_id: None,
+        mcp_gateway: None,
     };
 
     let outcome = stream_cli_turn(reservation, &req, |_| {})

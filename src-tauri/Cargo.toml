@@ -25,12 +25,13 @@ rusqlite = { version = "0.34", features = ["bundled", "backup"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 command-group = "5"
 tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }
 
 [profile.release]
 lto = true

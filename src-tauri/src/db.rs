@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 4;
+pub const LATEST_SCHEMA_VERSION: u32 = 5;
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
 pub const DEFAULT_PERMISSION_LEVEL: &str = "full";
 pub const VALID_PERMISSION_LEVELS: &[&str] = &["full", "auto_edits", "ask"];
 pub const VALID_PROVIDER_IDS: &[&str] = &["opencode", "claude", "codex", "antigravity"];
+pub const VALID_APP_KINDS: &[&str] = &["composio", "mcp_http", "mcp_stdio"];
+pub const VALID_APP_ACCESS_MODES: &[&str] = &["read_only", "ask_to_act"];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -155,6 +157,99 @@ pub struct ChannelMessagePage {
     pub messages: Vec<ChannelMessage>,
     pub has_more: bool,
     pub next_before_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppToolSummary {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub risk_level: String, // "read" | "write" | "send" | "money"
+    #[serde(default)]
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedApp {
+    pub id: String,
+    pub kind: String, // "composio" | "mcp_http" | "mcp_stdio"
+    pub slug: String,
+    pub name: String,
+    pub category: String,
+    pub icon_key: String,
+    pub status: String, // "connected" | "needs_auth" | "error" | "disabled"
+    pub config_json: String,
+    pub tools: Vec<AppToolSummary>,
+    pub last_tested_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinionAppPermission {
+    pub minion_id: String,
+    pub app_id: String,
+    pub access_mode: String, // "read_only" | "ask_to_act"
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalSummaryField {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionApproval {
+    pub id: String,
+    pub thread_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub message_id: Option<String>,
+    pub minion_id: Option<String>,
+    pub minion_name: String,
+    pub minion_role_name: String,
+    pub minion_character_id: String,
+    pub minion_palette_id: String,
+    pub app_id: Option<String>,
+    pub app_name: String,
+    pub app_icon_key: String,
+    pub tool_name: String,
+    pub action_title: String,
+    pub risk_level: String, // "send" | "money" | "write"
+    pub summary_fields: Vec<ApprovalSummaryField>,
+    pub arguments_json: String,
+    pub status: String, // "pending" | "approved" | "running" | "completed" | "declined" | "cancelled" | "error"
+    pub decision_note: Option<String>,
+    pub result_summary: Option<String>,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewActionApproval {
+    pub thread_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub message_id: Option<String>,
+    pub minion_id: Option<String>,
+    pub minion_name: String,
+    pub minion_role_name: String,
+    pub minion_character_id: String,
+    pub minion_palette_id: String,
+    pub app_id: Option<String>,
+    pub app_name: String,
+    pub app_icon_key: String,
+    pub tool_name: String,
+    pub action_title: String,
+    pub risk_level: String,
+    pub summary_fields: Vec<ApprovalSummaryField>,
+    pub arguments_json: String,
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -1421,6 +1516,16 @@ impl Database {
             params![now],
         )
         .map_err(|e| format!("Failed to finalize interrupted channel streams: {e}"))?;
+        conn.execute(
+            "UPDATE action_approvals
+             SET status = 'cancelled',
+                 decided_at = COALESCE(decided_at, ?1),
+                 completed_at = COALESCE(completed_at, ?1),
+                 result_summary = COALESCE(result_summary, 'Cancelled when M Bots restarted.')
+             WHERE status IN ('pending', 'approved', 'running')",
+            params![now],
+        )
+        .map_err(|e| format!("Failed to finalize interrupted action approvals: {e}"))?;
         conn.commit()
             .map_err(|_| "Could not recover unfinished replies.".into())
     }
@@ -1958,6 +2063,543 @@ impl Database {
         }
         Ok(msg)
     }
+
+    // ---- Connected Apps & Minion Permissions ----
+
+    pub fn list_connected_apps(&self) -> Result<Vec<ConnectedApp>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, slug, name, category, icon_key, status, config_json,
+                        tools_cache_json, last_tested_at, last_error, created_at, updated_at
+                 FROM connected_apps
+                 ORDER BY created_at ASC, name ASC",
+            )
+            .map_err(|e| format!("Failed to query connected apps: {e}"))?;
+        let rows = stmt
+            .query_map([], map_connected_app_row)
+            .map_err(|e| format!("Failed to read connected apps: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load connected apps: {e}"))
+    }
+
+    pub fn get_connected_app(&self, id: &str) -> Result<ConnectedApp, String> {
+        let conn = self.lock_conn()?;
+        get_connected_app_with_conn(&conn, id)
+    }
+
+    pub fn find_connected_app_by_slug(&self, slug: &str) -> Result<Option<ConnectedApp>, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, kind, slug, name, category, icon_key, status, config_json,
+                    tools_cache_json, last_tested_at, last_error, created_at, updated_at
+             FROM connected_apps
+             WHERE lower(slug) = lower(?1)",
+            params![slug.trim()],
+            map_connected_app_row,
+        )
+        .optional()
+        .map_err(|e| format!("Failed to look up connected app: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_connected_app(
+        &self,
+        kind: &str,
+        slug: &str,
+        name: &str,
+        category: &str,
+        icon_key: &str,
+        status: &str,
+        config_json: &str,
+        tools: &[AppToolSummary],
+        last_tested_at: Option<i64>,
+        last_error: Option<&str>,
+    ) -> Result<ConnectedApp, String> {
+        let clean_kind = kind.trim();
+        if !VALID_APP_KINDS.contains(&clean_kind) {
+            return Err("Unsupported connected app type.".into());
+        }
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.chars().count() > 60 {
+            return Err("App name must be between 1 and 60 characters.".into());
+        }
+        if clean_name.chars().any(char::is_control) {
+            return Err("Keep the app name on one line.".into());
+        }
+        let clean_slug = sanitize_app_slug(slug);
+        if clean_slug.is_empty() {
+            return Err("App identifier is required.".into());
+        }
+        let tools_json = serde_json::to_string(tools)
+            .map_err(|e| format!("Failed to serialize app tools: {e}"))?;
+        let conn = self.lock_conn()?;
+        let id = generate_id();
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO connected_apps
+             (id, kind, slug, name, category, icon_key, status, config_json,
+              tools_cache_json, last_tested_at, last_error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            params![
+                id,
+                clean_kind,
+                clean_slug,
+                clean_name,
+                category.trim(),
+                icon_key.trim(),
+                status.trim(),
+                config_json,
+                tools_json,
+                last_tested_at,
+                last_error,
+                now
+            ],
+        )
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("UNIQUE") {
+                "An app with that name or identifier is already connected.".to_string()
+            } else {
+                format!("Failed to save connected app: {e}")
+            }
+        })?;
+        get_connected_app_with_conn(&conn, &id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_connected_app(
+        &self,
+        id: &str,
+        name: &str,
+        category: &str,
+        icon_key: &str,
+        status: &str,
+        config_json: &str,
+        tools: &[AppToolSummary],
+        last_tested_at: Option<i64>,
+        last_error: Option<&str>,
+    ) -> Result<ConnectedApp, String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.chars().count() > 60 {
+            return Err("App name must be between 1 and 60 characters.".into());
+        }
+        if clean_name.chars().any(char::is_control) {
+            return Err("Keep the app name on one line.".into());
+        }
+        let tools_json = serde_json::to_string(tools)
+            .map_err(|e| format!("Failed to serialize app tools: {e}"))?;
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let changed = conn
+            .execute(
+                "UPDATE connected_apps
+                 SET name = ?1, category = ?2, icon_key = ?3, status = ?4,
+                     config_json = ?5, tools_cache_json = ?6, last_tested_at = ?7,
+                     last_error = ?8, updated_at = ?9
+                 WHERE id = ?10",
+                params![
+                    clean_name,
+                    category.trim(),
+                    icon_key.trim(),
+                    status.trim(),
+                    config_json,
+                    tools_json,
+                    last_tested_at,
+                    last_error,
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| format!("Failed to update connected app: {e}"))?;
+        if changed == 0 {
+            return Err("Connected app was not found.".into());
+        }
+        get_connected_app_with_conn(&conn, id)
+    }
+
+    pub fn update_connected_app_discovery(
+        &self,
+        id: &str,
+        status: &str,
+        tools: &[AppToolSummary],
+        last_error: Option<&str>,
+    ) -> Result<ConnectedApp, String> {
+        let tools_json = serde_json::to_string(tools)
+            .map_err(|e| format!("Failed to serialize app tools: {e}"))?;
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let changed = conn
+            .execute(
+                "UPDATE connected_apps
+                 SET status = ?1, tools_cache_json = ?2, last_tested_at = ?3,
+                     last_error = ?4, updated_at = ?3
+                 WHERE id = ?5",
+                params![status.trim(), tools_json, now, last_error, id],
+            )
+            .map_err(|e| format!("Failed to update app status: {e}"))?;
+        if changed == 0 {
+            return Err("Connected app was not found.".into());
+        }
+        get_connected_app_with_conn(&conn, id)
+    }
+
+    pub fn delete_connected_app(&self, id: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute("DELETE FROM connected_apps WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed to remove connected app: {e}"))?;
+        if changed == 0 {
+            return Err("Connected app was not found.".into());
+        }
+        Ok(())
+    }
+
+    pub fn list_minion_app_permissions(
+        &self,
+        minion_id: &str,
+    ) -> Result<Vec<MinionAppPermission>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT minion_id, app_id, access_mode, updated_at
+                 FROM minion_app_permissions
+                 WHERE minion_id = ?1
+                 ORDER BY app_id ASC",
+            )
+            .map_err(|e| format!("Failed to query minion app permissions: {e}"))?;
+        let rows = stmt
+            .query_map(params![minion_id], map_minion_app_permission_row)
+            .map_err(|e| format!("Failed to read minion app permissions: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load minion app permissions: {e}"))
+    }
+
+    pub fn list_all_minion_app_permissions(&self) -> Result<Vec<MinionAppPermission>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT minion_id, app_id, access_mode, updated_at
+                 FROM minion_app_permissions
+                 ORDER BY minion_id ASC, app_id ASC",
+            )
+            .map_err(|e| format!("Failed to query all minion app permissions: {e}"))?;
+        let rows = stmt
+            .query_map([], map_minion_app_permission_row)
+            .map_err(|e| format!("Failed to read all minion app permissions: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load all minion app permissions: {e}"))
+    }
+
+    pub fn set_minion_app_permission(
+        &self,
+        minion_id: &str,
+        app_id: &str,
+        access_mode: &str,
+    ) -> Result<Option<MinionAppPermission>, String> {
+        let conn = self.lock_conn()?;
+        let _ = get_minion_with_conn(&conn, minion_id)?;
+        let _ = get_connected_app_with_conn(&conn, app_id)?;
+        let mode = access_mode.trim();
+        if mode == "off" || mode.is_empty() {
+            conn.execute(
+                "DELETE FROM minion_app_permissions WHERE minion_id = ?1 AND app_id = ?2",
+                params![minion_id, app_id],
+            )
+            .map_err(|e| format!("Failed to turn off app for minion: {e}"))?;
+            return Ok(None);
+        }
+        if !VALID_APP_ACCESS_MODES.contains(&mode) {
+            return Err("Unsupported app access level. Choose Off, Read only, or Can act.".into());
+        }
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO minion_app_permissions (minion_id, app_id, access_mode, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(minion_id, app_id) DO UPDATE SET
+               access_mode = excluded.access_mode,
+               updated_at = excluded.updated_at",
+            params![minion_id, app_id, mode, now],
+        )
+        .map_err(|e| format!("Failed to save app access level: {e}"))?;
+        Ok(Some(MinionAppPermission {
+            minion_id: minion_id.to_string(),
+            app_id: app_id.to_string(),
+            access_mode: mode.to_string(),
+            updated_at: now,
+        }))
+    }
+
+    // ---- Action Approvals ----
+
+    pub fn create_action_approval(
+        &self,
+        input: &NewActionApproval,
+    ) -> Result<ActionApproval, String> {
+        let conn = self.lock_conn()?;
+        let id = generate_id();
+        let now = now_unix_ms();
+        let fields_json = serde_json::to_string(&input.summary_fields)
+            .map_err(|e| format!("Failed to serialize approval summary: {e}"))?;
+        let risk = if matches!(input.risk_level.as_str(), "send" | "money" | "write") {
+            input.risk_level.as_str()
+        } else {
+            "write"
+        };
+        conn.execute(
+            "INSERT INTO action_approvals
+             (id, thread_id, channel_id, message_id, minion_id, minion_name,
+              minion_role_name, minion_character_id, minion_palette_id,
+              app_id, app_name, app_icon_key, tool_name, action_title,
+              risk_level, summary_fields_json, arguments_json, status,
+              decision_note, result_summary, created_at, decided_at, completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, 'pending', NULL, NULL, ?18, NULL, NULL)",
+            params![
+                id,
+                input.thread_id,
+                input.channel_id,
+                input.message_id,
+                input.minion_id,
+                input.minion_name,
+                input.minion_role_name,
+                input.minion_character_id,
+                input.minion_palette_id,
+                input.app_id,
+                input.app_name,
+                input.app_icon_key,
+                input.tool_name,
+                input.action_title,
+                risk,
+                fields_json,
+                input.arguments_json,
+                now
+            ],
+        )
+        .map_err(|e| format!("Failed to create approval card: {e}"))?;
+        get_action_approval_with_conn(&conn, &id)
+    }
+
+    pub fn get_action_approval(&self, id: &str) -> Result<ActionApproval, String> {
+        let conn = self.lock_conn()?;
+        get_action_approval_with_conn(&conn, id)
+    }
+
+    pub fn update_action_approval_status(
+        &self,
+        id: &str,
+        status: &str,
+        decision_note: Option<&str>,
+        result_summary: Option<&str>,
+        mark_decided: bool,
+        mark_completed: bool,
+    ) -> Result<ActionApproval, String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let decided_at = mark_decided.then_some(now);
+        let completed_at = mark_completed.then_some(now);
+        let clean_note = decision_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(500).collect::<String>());
+        let clean_result = result_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(1500).collect::<String>());
+        let changed = conn
+            .execute(
+                "UPDATE action_approvals
+                 SET status = ?1,
+                     decision_note = COALESCE(?2, decision_note),
+                     result_summary = COALESCE(?3, result_summary),
+                     decided_at = COALESCE(decided_at, ?4),
+                     completed_at = COALESCE(completed_at, ?5)
+                 WHERE id = ?6",
+                params![status, clean_note, clean_result, decided_at, completed_at, id],
+            )
+            .map_err(|e| format!("Failed to update approval card: {e}"))?;
+        if changed == 0 {
+            return Err("Approval card was not found.".into());
+        }
+        get_action_approval_with_conn(&conn, id)
+    }
+
+    pub fn list_thread_approvals(&self, thread_id: &str) -> Result<Vec<ActionApproval>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, thread_id, channel_id, message_id, minion_id, minion_name,
+                        minion_role_name, minion_character_id, minion_palette_id,
+                        app_id, app_name, app_icon_key, tool_name, action_title,
+                        risk_level, summary_fields_json, arguments_json, status,
+                        decision_note, result_summary, created_at, decided_at, completed_at
+                 FROM action_approvals
+                 WHERE thread_id = ?1
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT 100",
+            )
+            .map_err(|e| format!("Failed to query thread approvals: {e}"))?;
+        let rows = stmt
+            .query_map(params![thread_id], map_action_approval_row)
+            .map_err(|e| format!("Failed to read thread approvals: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load thread approvals: {e}"))
+    }
+
+    pub fn list_channel_approvals(&self, channel_id: &str) -> Result<Vec<ActionApproval>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, thread_id, channel_id, message_id, minion_id, minion_name,
+                        minion_role_name, minion_character_id, minion_palette_id,
+                        app_id, app_name, app_icon_key, tool_name, action_title,
+                        risk_level, summary_fields_json, arguments_json, status,
+                        decision_note, result_summary, created_at, decided_at, completed_at
+                 FROM action_approvals
+                 WHERE channel_id = ?1
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT 100",
+            )
+            .map_err(|e| format!("Failed to query channel approvals: {e}"))?;
+        let rows = stmt
+            .query_map(params![channel_id], map_action_approval_row)
+            .map_err(|e| format!("Failed to read channel approvals: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load channel approvals: {e}"))
+    }
+
+    pub fn list_pending_approvals(&self) -> Result<Vec<ActionApproval>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, thread_id, channel_id, message_id, minion_id, minion_name,
+                        minion_role_name, minion_character_id, minion_palette_id,
+                        app_id, app_name, app_icon_key, tool_name, action_title,
+                        risk_level, summary_fields_json, arguments_json, status,
+                        decision_note, result_summary, created_at, decided_at, completed_at
+                 FROM action_approvals
+                 WHERE status IN ('pending', 'approved', 'running')
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT 100",
+            )
+            .map_err(|e| format!("Failed to query pending approvals: {e}"))?;
+        let rows = stmt
+            .query_map([], map_action_approval_row)
+            .map_err(|e| format!("Failed to read pending approvals: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load pending approvals: {e}"))
+    }
+}
+
+pub fn sanitize_app_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash && matches!(ch, '-' | '_' | ' ' | '.') {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn map_connected_app_row(row: &rusqlite::Row<'_>) -> Result<ConnectedApp, rusqlite::Error> {
+    let tools_json: String = row.get(8)?;
+    let tools = serde_json::from_str::<Vec<AppToolSummary>>(&tools_json).unwrap_or_default();
+    Ok(ConnectedApp {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        slug: row.get(2)?,
+        name: row.get(3)?,
+        category: row.get(4)?,
+        icon_key: row.get(5)?,
+        status: row.get(6)?,
+        config_json: row.get(7)?,
+        tools,
+        last_tested_at: row.get(9)?,
+        last_error: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+fn get_connected_app_with_conn(conn: &Connection, id: &str) -> Result<ConnectedApp, String> {
+    conn.query_row(
+        "SELECT id, kind, slug, name, category, icon_key, status, config_json,
+                tools_cache_json, last_tested_at, last_error, created_at, updated_at
+         FROM connected_apps
+         WHERE id = ?1",
+        params![id],
+        map_connected_app_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load connected app '{id}': {e}"))?
+    .ok_or_else(|| "Connected app was not found.".to_string())
+}
+
+fn map_minion_app_permission_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<MinionAppPermission, rusqlite::Error> {
+    Ok(MinionAppPermission {
+        minion_id: row.get(0)?,
+        app_id: row.get(1)?,
+        access_mode: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
+}
+
+fn map_action_approval_row(row: &rusqlite::Row<'_>) -> Result<ActionApproval, rusqlite::Error> {
+    let fields_json: String = row.get(15)?;
+    let summary_fields =
+        serde_json::from_str::<Vec<ApprovalSummaryField>>(&fields_json).unwrap_or_default();
+    Ok(ActionApproval {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        channel_id: row.get(2)?,
+        message_id: row.get(3)?,
+        minion_id: row.get(4)?,
+        minion_name: row.get(5)?,
+        minion_role_name: row.get(6)?,
+        minion_character_id: row.get(7)?,
+        minion_palette_id: row.get(8)?,
+        app_id: row.get(9)?,
+        app_name: row.get(10)?,
+        app_icon_key: row.get(11)?,
+        tool_name: row.get(12)?,
+        action_title: row.get(13)?,
+        risk_level: row.get(14)?,
+        summary_fields,
+        arguments_json: row.get(16)?,
+        status: row.get(17)?,
+        decision_note: row.get(18)?,
+        result_summary: row.get(19)?,
+        created_at: row.get(20)?,
+        decided_at: row.get(21)?,
+        completed_at: row.get(22)?,
+    })
+}
+
+fn get_action_approval_with_conn(conn: &Connection, id: &str) -> Result<ActionApproval, String> {
+    conn.query_row(
+        "SELECT id, thread_id, channel_id, message_id, minion_id, minion_name,
+                minion_role_name, minion_character_id, minion_palette_id,
+                app_id, app_name, app_icon_key, tool_name, action_title,
+                risk_level, summary_fields_json, arguments_json, status,
+                decision_note, result_summary, created_at, decided_at, completed_at
+         FROM action_approvals
+         WHERE id = ?1",
+        params![id],
+        map_action_approval_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load approval card '{id}': {e}"))?
+    .ok_or_else(|| "Approval card was not found.".to_string())
 }
 
 fn map_role_row(row: &rusqlite::Row<'_>) -> Result<Role, rusqlite::Error> {
@@ -2474,6 +3116,81 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 4: {e}"))?;
     }
 
+    if version < 5 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 5: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 5: {e}"))?;
+        if version < 5 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS connected_apps (
+                     id TEXT PRIMARY KEY,
+                     kind TEXT NOT NULL,
+                     slug TEXT NOT NULL UNIQUE,
+                     name TEXT NOT NULL,
+                     category TEXT NOT NULL DEFAULT 'custom',
+                     icon_key TEXT NOT NULL DEFAULT 'plug',
+                     status TEXT NOT NULL DEFAULT 'needs_auth',
+                     config_json TEXT NOT NULL DEFAULT '{}',
+                     tools_cache_json TEXT NOT NULL DEFAULT '[]',
+                     last_tested_at INTEGER,
+                     last_error TEXT,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS minion_app_permissions (
+                     minion_id TEXT NOT NULL REFERENCES minions(id) ON DELETE CASCADE,
+                     app_id TEXT NOT NULL REFERENCES connected_apps(id) ON DELETE CASCADE,
+                     access_mode TEXT NOT NULL DEFAULT 'read_only',
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (minion_id, app_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_minion_app_permissions_app
+                     ON minion_app_permissions(app_id);
+
+                 CREATE TABLE IF NOT EXISTS action_approvals (
+                     id TEXT PRIMARY KEY,
+                     thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+                     channel_id TEXT REFERENCES channels(id) ON DELETE CASCADE,
+                     message_id TEXT,
+                     minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     minion_name TEXT NOT NULL,
+                     minion_role_name TEXT NOT NULL DEFAULT 'Teammate',
+                     minion_character_id TEXT NOT NULL DEFAULT 'cobalt',
+                     minion_palette_id TEXT NOT NULL DEFAULT 'indigo',
+                     app_id TEXT REFERENCES connected_apps(id) ON DELETE SET NULL,
+                     app_name TEXT NOT NULL,
+                     app_icon_key TEXT NOT NULL DEFAULT 'plug',
+                     tool_name TEXT NOT NULL,
+                     action_title TEXT NOT NULL,
+                     risk_level TEXT NOT NULL DEFAULT 'write',
+                     summary_fields_json TEXT NOT NULL DEFAULT '[]',
+                     arguments_json TEXT NOT NULL DEFAULT '{}',
+                     status TEXT NOT NULL DEFAULT 'pending',
+                     decision_note TEXT,
+                     result_summary TEXT,
+                     created_at INTEGER NOT NULL,
+                     decided_at INTEGER,
+                     completed_at INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_action_approvals_thread
+                     ON action_approvals(thread_id);
+                 CREATE INDEX IF NOT EXISTS idx_action_approvals_channel
+                     ON action_approvals(channel_id);
+                 CREATE INDEX IF NOT EXISTS idx_action_approvals_status
+                     ON action_approvals(status);
+
+                 PRAGMA user_version = 5;",
+            )
+            .map_err(|e| format!("failed to apply migration 5 schema: {e}"))?;
+            version = 5;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 5: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -2784,7 +3501,7 @@ mod tests {
             let other = scope.spawn(|| Database::open(&path).unwrap());
             (Database::open(&path).unwrap(), other.join().unwrap())
         });
-        assert_eq!(one.schema_version().unwrap(), 4);
+        assert_eq!(one.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(one.get_minion(&a.id).unwrap(), before);
         assert_eq!(
             one.list_messages(&thread.id, 10, None).unwrap().messages[0].content,
@@ -2811,7 +3528,7 @@ mod tests {
     #[test]
     fn org_chart_cycles_delegations_and_channels() {
         let db = Database::open_in_memory().expect("open db");
-        assert_eq!(db.schema_version().expect("version"), 4);
+        assert_eq!(db.schema_version().expect("version"), LATEST_SCHEMA_VERSION);
 
         let ceo = db
             .hire_transaction(|tx| {
@@ -2953,5 +3670,94 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn connected_apps_permissions_approvals_and_v4_to_v5_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-upgrade.db");
+        let db = Database::open(&path).unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Bramble", "sales", "bramble", "mint", "bramble", 100, None, None, None)
+            })
+            .unwrap();
+        // Roll back to v4 schema and reopen to verify v4 -> v5 migration preserves data
+        db.lock_conn()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE action_approvals;
+                 DROP TABLE minion_app_permissions;
+                 DROP TABLE connected_apps;
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(db.get_minion(&minion.id).unwrap().name, "Bramble");
+
+        let app = db
+            .create_connected_app(
+                "mcp_http",
+                "gmail",
+                "Gmail",
+                "email",
+                "mail",
+                "connected",
+                r#"{"url":"https://example.com/mcp"}"#,
+                &[],
+                Some(1234),
+                None,
+            )
+            .unwrap();
+        let perm = db
+            .set_minion_app_permission(&minion.id, &app.id, "read_only")
+            .unwrap()
+            .unwrap();
+        assert_eq!(perm.access_mode, "read_only");
+        let perm2 = db
+            .set_minion_app_permission(&minion.id, &app.id, "ask_to_act")
+            .unwrap()
+            .unwrap();
+        assert_eq!(perm2.access_mode, "ask_to_act");
+
+        let thread = db.list_threads(&minion.id).unwrap().remove(0);
+        let card = db
+            .create_action_approval(&NewActionApproval {
+                thread_id: Some(thread.id.clone()),
+                channel_id: None,
+                message_id: None,
+                minion_id: Some(minion.id.clone()),
+                minion_name: "Bramble".into(),
+                minion_role_name: "Sales Executive".into(),
+                minion_character_id: "bramble".into(),
+                minion_palette_id: "mint".into(),
+                app_id: Some(app.id.clone()),
+                app_name: "Gmail".into(),
+                app_icon_key: "mail".into(),
+                tool_name: "gmail_send_email".into(),
+                action_title: "Send Email".into(),
+                risk_level: "send".into(),
+                summary_fields: vec![ApprovalSummaryField {
+                    label: "To".into(),
+                    value: "sarah@acme.co".into(),
+                }],
+                arguments_json: r#"{"to":"sarah@acme.co"}"#.into(),
+            })
+            .unwrap();
+        assert_eq!(card.status, "pending");
+        assert_eq!(db.list_pending_approvals().unwrap().len(), 1);
+
+        // App restart recovery marks pending approvals cancelled
+        db.mark_interrupted_streams_stopped().unwrap();
+        assert!(db.list_pending_approvals().unwrap().is_empty());
+        assert_eq!(db.get_action_approval(&card.id).unwrap().status, "cancelled");
+
+        // Deleting app cascades permissions but preserves approval audit history
+        db.delete_connected_app(&app.id).unwrap();
+        assert!(db.list_minion_app_permissions(&minion.id).unwrap().is_empty());
+        assert_eq!(db.list_thread_approvals(&thread.id).unwrap().len(), 1);
     }
 }
