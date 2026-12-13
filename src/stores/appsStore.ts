@@ -34,6 +34,7 @@ interface AppsState {
   permissionsByMinionId: Record<string, Record<string, 'read_only' | 'ask_to_act'>>;
   approvalsByThreadId: Record<string, ActionApproval[]>;
   approvalsByChannelId: Record<string, ActionApproval[]>;
+  briefingApprovals: ActionApproval[];
   pendingApprovals: ActionApproval[];
   loaded: boolean;
 
@@ -97,7 +98,7 @@ function isApprovalPending(status: ActionApproval['status']): boolean {
 function currentCard(state: AppsState, card: ActionApproval) {
   const list = card.threadId
     ? state.approvalsByThreadId[card.threadId]
-    : state.approvalsByChannelId[card.channelId ?? ''];
+    : card.channelId ? state.approvalsByChannelId[card.channelId] : state.briefingApprovals;
   return list?.find((a) => a.id === card.id);
 }
 
@@ -108,6 +109,7 @@ const initialState = {
   permissionsByMinionId: {} as Record<string, Record<string, 'read_only' | 'ask_to_act'>>,
   approvalsByThreadId: {} as Record<string, ActionApproval[]>,
   approvalsByChannelId: {} as Record<string, ActionApproval[]>,
+  briefingApprovals: [] as ActionApproval[],
   pendingApprovals: [] as ActionApproval[],
   loaded: false,
 };
@@ -273,6 +275,9 @@ export const useAppsStore = create<AppsState>((set) => ({
         : state.pendingApprovals.filter((a) => a.id !== card.id);
 
       return {
+        briefingApprovals: !card.channelId && !card.threadId
+          ? upsertApproval(state.briefingApprovals, card).slice(-100)
+          : state.briefingApprovals,
         approvalsByThreadId: nextByThread,
         approvalsByChannelId: nextByChannel,
         pendingApprovals: nextPending,

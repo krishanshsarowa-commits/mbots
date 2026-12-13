@@ -1,5 +1,6 @@
 // Browser preview fallback for Scheduled Automations, Backup Models & Morning Briefing (B7).
 // Desktop scheduling, failover, finish checks, and autostart live in Rust (`src-tauri/src/scheduler.rs`).
+import { getSetting } from './tauri';
 import type {
   ActionApproval,
   Automation,
@@ -30,7 +31,7 @@ const PREVIEW_TEMPLATES: readonly StarterAutomationTemplate[] = [
     scheduleDays: [],
     prompt:
       'Prepare a crisp morning financial brief covering current cash position, any overdue invoices or bills due this week, and the top 3 financial actions for today.',
-    requiredTerms: ['cash', 'invoice', 'priorit'],
+    requiredTerms: ['cash', 'invoice', 'priorities'],
     checkInstructions: 'Include clear totals and concrete next steps.',
   },
   {
@@ -82,7 +83,7 @@ function computePreviewNextRun(
     return fromMs + Math.max(1, Math.min(24, intervalHours || 4)) * 3_600_000;
   }
   const [hhRaw, mmRaw] = (time || '08:00').split(':');
-  const hh = Math.max(0, Math.min(23, Number(hhRaw) || 8));
+  const hh = Math.max(0, Math.min(23, Number(hhRaw)));
   const mm = Math.max(0, Math.min(59, Number(mmRaw) || 0));
   const d = new Date(fromMs);
   for (let offset = 0; offset <= 32; offset += 1) {
@@ -124,7 +125,15 @@ export async function saveAutomation(
   const now = Date.now();
   const enabled = input.enabled ?? true;
   const scheduleTime = (input.scheduleTime || '08:00').trim();
-  const scheduleDays = input.scheduleDays ?? (input.scheduleKind === 'weekly' ? [1] : input.scheduleKind === 'monthly' ? [1] : []);
+  if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(scheduleTime)) throw new Error('Choose a valid time.');
+  if (input.workflowId && !db.browserWorkflows.some((w) => w.id === input.workflowId && w.minionId === input.minionId)) {
+    throw new Error('Choose a Show Me workflow that belongs to this teammate.');
+  }
+  const days = input.scheduleDays ?? [];
+  const scheduleDays = input.scheduleKind === 'weekly'
+    ? [...new Set(days.filter((d) => d >= 0 && d <= 6))].sort((a, b) => a - b)
+    : input.scheduleKind === 'monthly' ? [Math.min(28, Math.max(1, days[0] ?? 1))] : [];
+  if (input.scheduleKind === 'weekly' && !scheduleDays.length) scheduleDays.push(1);
   const intervalHours = Math.max(1, Math.min(24, input.intervalHours ?? 4));
   const nextRunAt = enabled
     ? computePreviewNextRun(input.scheduleKind, scheduleTime, scheduleDays, intervalHours, now)
@@ -221,11 +230,26 @@ export async function deleteAutomation(
   id: string,
 ): Promise<void> {
   const db = readBrowserDb();
+  if (db.automationRuns.some((r) => r.automationId === id && r.completedAt === null)) {
+    throw new Error('Stop the active run before deleting this schedule.');
+  }
   writeBrowserDb({
     ...db,
     automations: db.automations.filter((a) => a.id !== id),
     automationRuns: db.automationRuns.filter((r) => r.automationId !== id),
   });
+}
+
+function deliverSummary(db: ReturnType<BrowserRuntime['readBrowserDb']>, run: AutomationRun) {
+  if (!run.threadId || !run.messageId || run.status !== 'completed') return;
+  const messages = db.messagesByThreadId[run.threadId];
+  if (!messages || messages.some((m) => m.id === run.messageId)) return;
+  db.messagesByThreadId[run.threadId] = [...messages, {
+    id: run.messageId, threadId: run.threadId, role: 'assistant',
+    content: run.summaryMarkdown, thinking: null, toolEvents: [], status: 'completed',
+    providerId: run.providerId, modelId: run.modelId, errorText: null,
+    createdAt: run.startedAt, completedAt: run.completedAt,
+  }];
 }
 
 export async function runAutomationNow(
@@ -240,19 +264,40 @@ export async function runAutomationNow(
   id: string,
   detectedDefault: CliProviderId | null = null,
 ): Promise<AutomationRun> {
+  const globalId = await getSetting('backup_provider');
+  const globalBackup = globalId && Object.hasOwn(PREVIEW_PROVIDER_NAMES, globalId)
+    ? globalId as CliProviderId : null;
+  const globalModel = globalBackup ? await getSetting(`backup_model:${globalBackup}`) : null;
   const db = readBrowserDb();
   const auto = db.automations.find((a) => a.id === id);
   if (!auto) throw new Error('Automation was not found.');
   const minion = db.minions.find((m) => m.id === auto.minionId);
   if (!minion) throw new Error('Teammate was not found.');
   const role = db.roles.find((r) => r.id === minion.roleId);
-  const mainThread = (db.threadsByMinionId[minion.id] ?? []).find((t) => t.isMain) ?? null;
+  if (db.automationRuns.some((r) => r.automationId === id && r.completedAt === null)) {
+    throw new Error('This automation is already running.');
+  }
+  const threads = db.threadsByMinionId[minion.id] ?? [];
+  let target = auto.deliveryMode === 'briefing_only' ? null : threads.find((t) => t.isMain);
+  if (auto.deliveryMode === 'dedicated_thread' && target) {
+    const title = `Schedule: ${auto.name.slice(0, 70)}`;
+    target = threads.find((t) => t.title === title) ?? {
+      ...target, id: randomHexId(), title, isMain: false, messageCount: 0,
+      cliProvider: null, cliSessionId: null, createdAt: Date.now(), updatedAt: Date.now(),
+    };
+    if (!db.messagesByThreadId[target.id]) {
+      db.messagesByThreadId[target.id] = [];
+      db.threadsByMinionId[minion.id] = [...threads, target];
+    }
+  }
 
   const now = Date.now();
   const primaryProvider = minion.providerId ?? detectedDefault ?? 'codex';
-  const useBackupPreview = Boolean(minion.backupProviderId) && /\b(backup|failover|cash)\b/i.test(auto.name + ' ' + auto.prompt);
-  const finalProvider = useBackupPreview ? (minion.backupProviderId ?? primaryProvider) : primaryProvider;
-  const finalModel = useBackupPreview ? minion.backupModelId : minion.modelId;
+  const backup = minion.backupProviderId ?? globalBackup;
+  const model = minion.backupProviderId ? minion.backupModelId : globalModel || null;
+  const useBackupPreview = Boolean(backup && (backup !== primaryProvider || model !== minion.modelId)) && /\b(backup|failover|cash)\b/i.test(auto.name + ' ' + auto.prompt);
+  const finalProvider = useBackupPreview ? (backup ?? primaryProvider) : primaryProvider;
+  const finalModel = useBackupPreview ? model : minion.modelId;
 
   const runId = randomHexId();
   const started: AutomationRun = {
@@ -274,8 +319,8 @@ export async function runAutomationNow(
     finishCheckSummary: null,
     retryCount: 0,
     summaryMarkdown: '',
-    threadId: mainThread?.id ?? null,
-    messageId: null,
+    threadId: target?.id ?? null,
+    messageId: randomHexId(),
     errorText: null,
     acknowledgedAt: null,
     startedAt: now,
@@ -295,6 +340,7 @@ export async function runAutomationNow(
 
   setTimeout(() => {
     const cur = readBrowserDb();
+    if (!cur.automationRuns.some((r) => r.id === runId && r.status === 'running')) return;
     const wf = auto.workflowId ? cur.browserWorkflows.find((w) => w.id === auto.workflowId) : null;
     const terms = auto.finishCheck.requiredTerms;
     const termNote = terms.length > 0 ? `Covered: ${terms.join(', ')}.` : '';
@@ -305,12 +351,12 @@ export async function runAutomationNow(
         : `**${auto.name} — ready for your morning review**\n- Key leads and status checked cleanly overnight.\n- Next follow-up priorities prepared and waiting for your approval before sending externally. ${termNote}`;
 
     let createdApproval: ActionApproval | null = null;
-    if (wantsOvernightApproval && mainThread) {
+    if (wantsOvernightApproval) {
       createdApproval = {
         id: randomHexId(),
-        threadId: mainThread.id,
+        threadId: started.threadId,
         channelId: null,
-        messageId: null,
+        messageId: started.messageId,
         minionId: minion.id,
         minionName: minion.name,
         minionRoleName: role?.name ?? 'Teammate',
@@ -341,39 +387,23 @@ export async function runAutomationNow(
         completedAt: null,
       };
       const approvalId = createdApproval.id;
-      browserPendingApprovalResolvers.set(approvalId, (approved, note) => {
+      browserPendingApprovalResolvers.set(approvalId, (approved) => {
         const latest = readBrowserDb();
-        const doneStatus = approved ? 'completed' : 'declined';
-        const updatedCard = latest.actionApprovals.find((c) => c.id === approvalId);
-        if (updatedCard) {
-          const nextCard: ActionApproval = {
-            ...updatedCard,
-            status: doneStatus,
-            decisionNote: approved ? null : (note?.trim() || null),
-            resultSummary: approved
-              ? 'Completed after your morning briefing approval.'
-              : 'Declined in Morning Briefing.',
-            decidedAt: Date.now(),
-            completedAt: Date.now(),
-          };
-          const nextRuns = latest.automationRuns.map((r) =>
-            r.id === runId
-              ? {
-                  ...r,
-                  status: approved ? ('completed' as const) : ('stopped' as const),
-                  completedAt: Date.now(),
-                }
-              : r,
-          );
-          writeBrowserDb({
-            ...latest,
-            automationRuns: nextRuns,
-            actionApprovals: latest.actionApprovals.map((c) => (c.id === approvalId ? nextCard : c)),
-          });
-          emitBrowserApprovalEvent({ kind: 'updated', approval: nextCard });
-          const nextRun = nextRuns.find((r) => r.id === runId);
-          if (nextRun) emitBrowserAutomationEvent({ kind: 'run_updated', run: nextRun });
-        }
+        const waiting = latest.automationRuns.find((r) => r.id === runId && r.status === 'needs_approval');
+        if (!waiting) return;
+        const nextRun: AutomationRun = {
+          ...waiting, status: approved ? 'completed' : 'stopped', completedAt: Date.now(),
+          finishCheckPassed: approved ? true : null,
+          finishCheckSummary: approved ? 'Finish checks passed.' : null,
+        };
+        // The approval store has already persisted the owner's decision or revocation.
+        deliverSummary(latest, nextRun);
+        writeBrowserDb({
+          ...latest,
+          automations: latest.automations.map((a) => a.id === id ? { ...a, lastStatus: nextRun.status } : a),
+          automationRuns: latest.automationRuns.map((r) => r.id === runId ? nextRun : r),
+        });
+        emitBrowserAutomationEvent({ kind: 'run_updated', run: nextRun });
       });
     }
 
@@ -384,20 +414,21 @@ export async function runAutomationNow(
       backupReason: useBackupPreview
         ? `Primary ${PREVIEW_PROVIDER_NAMES[primaryProvider]} was busy — finished cleanly with backup ${PREVIEW_PROVIDER_NAMES[finalProvider]}.`
         : null,
-      finishCheckPassed: true,
-      finishCheckSummary:
+      finishCheckPassed: createdApproval ? null : true,
+      finishCheckSummary: createdApproval ? null :
         terms.length > 0
           ? `All ${terms.length + 1} finish checks passed.`
           : 'Deliverable check passed.',
       retryCount: 0,
       summaryMarkdown,
-      completedAt: Date.now(),
+      completedAt: createdApproval ? null : Date.now(),
     };
 
+    deliverSummary(cur, finished);
     writeBrowserDb({
       ...cur,
       automations: cur.automations.map((a) =>
-        a.id === auto.id ? { ...a, lastRunAt: finished.completedAt, lastStatus: finished.status } : a,
+        a.id === auto.id ? { ...a, lastRunAt: finished.startedAt, lastStatus: finished.status } : a,
       ),
       automationRuns: cur.automationRuns.map((r) => (r.id === runId ? finished : r)),
       actionApprovals: createdApproval
@@ -414,17 +445,27 @@ export async function runAutomationNow(
 }
 
 export async function stopAutomationRun(
-  { readBrowserDb, writeBrowserDb, emitBrowserAutomationEvent }: BrowserRuntime,
+  { readBrowserDb, writeBrowserDb, emitBrowserAutomationEvent, emitBrowserApprovalEvent, browserPendingApprovalResolvers }: BrowserRuntime,
   runId: string,
 ): Promise<boolean> {
   const db = readBrowserDb();
-  const target = db.automationRuns.find((r) => r.id === runId && r.status === 'running');
+  const target = db.automationRuns.find((r) => r.id === runId && r.completedAt === null);
   if (!target) return false;
   const stopped: AutomationRun = { ...target, status: 'stopped', completedAt: Date.now() };
+  const cancelled: ActionApproval[] = [];
+  const actionApprovals = db.actionApprovals.map((card) => {
+    if (!target.messageId || card.messageId !== target.messageId || card.status !== 'pending') return card;
+    browserPendingApprovalResolvers.delete(card.id);
+    const updated: ActionApproval = { ...card, status: 'cancelled', completedAt: Date.now() };
+    cancelled.push(updated);
+    return updated;
+  });
   writeBrowserDb({
-    ...db,
+    ...db, actionApprovals,
+    automations: db.automations.map((a) => a.id === target.automationId ? { ...a, lastStatus: 'stopped' } : a),
     automationRuns: db.automationRuns.map((r) => (r.id === runId ? stopped : r)),
   });
+  cancelled.forEach((approval) => emitBrowserApprovalEvent({ kind: 'updated', approval }));
   emitBrowserAutomationEvent({ kind: 'run_updated', run: stopped });
   return true;
 }
@@ -451,11 +492,11 @@ export async function getMorningBriefing(
   const pendingApprovals = db.actionApprovals.filter(
     (a) => a.status === 'pending' || a.status === 'approved' || a.status === 'running',
   );
-  const completedCount = runs.filter((r) => r.status === 'completed').length;
-  const backupUsedCount = runs.filter((r) => r.usedBackupModel).length;
+  const completedCount = runs.filter((r) => r.triggerKind !== 'briefing' && r.status === 'completed').length;
+  const backupUsedCount = runs.filter((r) => r.usedBackupModel && r.status === 'completed').length;
   const needsApprovalCount = runs.filter((r) => r.status === 'needs_approval').length;
   const failedCount = runs.filter((r) => r.status === 'failed').length;
-  const unreadRuns = runs.filter((r) => r.acknowledgedAt === null && r.status !== 'running').length;
+  const unreadRuns = runs.filter((r) => r.acknowledgedAt === null && r.completedAt !== null).length;
   const latestDigest = runs.find((r) => r.triggerKind === 'briefing' && r.status === 'completed') ?? null;
 
   const hour = new Date().getHours();
@@ -480,10 +521,10 @@ export async function acknowledgeBriefingRuns(
 ): Promise<number> {
   const db = readBrowserDb();
   const now = Date.now();
-  const idSet = runIds && runIds.length > 0 ? new Set(runIds) : null;
+  const idSet = runIds ? new Set(runIds) : null;
   let count = 0;
   const nextRuns = db.automationRuns.map((r) => {
-    if (r.acknowledgedAt !== null || r.status === 'running') return r;
+    if (r.acknowledgedAt !== null || r.completedAt === null) return r;
     if (idSet && !idSet.has(r.id)) return r;
     count += 1;
     return { ...r, acknowledgedAt: now };
@@ -546,7 +587,7 @@ export async function getAutostartStatus({ readBrowserDb }: BrowserRuntime): Pro
     enabled,
     note: enabled
       ? 'M Bots starts automatically when you sign in so schedules stay on time.'
-      : 'Turn on so M Bots starts quietly when you sign in and runs your schedules.',
+      : 'Turn on so M Bots starts when you sign in and runs your schedules.',
   };
 }
 

@@ -6,7 +6,7 @@ import type { Channel, Minion, Role } from '../lib/api';
 import { formatRelativeTime } from '../lib/starterPrompts';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
 import { useAppsStore } from '../stores/appsStore';
-import { useAutomationsStore } from '../stores/automationsStore';
+import { useScheduleCounts } from '../stores/scheduleCounts';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
@@ -216,15 +216,7 @@ export function Sidebar({
   const activeChannelIds = useChannelsStore((state) => state.activeChannelIds);
   const roles = useRolesStore((state) => state.roles);
   const pendingApprovals = useAppsStore((state) => state.pendingApprovals);
-  const activeAutomationsCount = useAutomationsStore(
-    (state) => state.automations.filter((a) => a.enabled).length,
-  );
-  const briefingUnreadRuns = useAutomationsStore(
-    (state) =>
-      (state.briefing?.runs ?? []).filter(
-        (r) => r.acknowledgedAt === null && r.status !== 'running',
-      ).length,
-  );
+  const { active: activeAutomationsCount, unread: briefingUnreadRuns } = useScheduleCounts();
   const briefingUnreadCount = briefingUnreadRuns + pendingApprovals.length;
   // Delegated requests belong to the manager's conversation.
   const threads = useChatStore((state) => state.threadsByMinionId);
@@ -365,7 +357,7 @@ export function Sidebar({
       className="w-sidebar shrink-0 h-full flex flex-col border-r border-border-subtle bg-sidebar select-none"
     >
       {/* Top bar */}
-      <header className="h-14 shrink-0 px-3 flex items-center justify-between gap-2 border-b border-border-subtle">
+      <header className="h-14 shrink-0 px-2 lg:px-3 flex items-center justify-between gap-1 border-b border-border-subtle">
         <div className="flex items-center gap-2.5">
           <ProfileMenu
             onOpenBriefing={onOpenBriefing}
@@ -376,7 +368,7 @@ export function Sidebar({
             onOpenRoles={onOpenRoles}
             onOpenProviders={onOpenProviders}
           />
-          <span className="text-sm font-semibold tracking-tight text-fg-primary">
+          <span className="whitespace-nowrap text-sm font-semibold tracking-tight text-fg-primary">
             M Bots
           </span>
         </div>
@@ -420,15 +412,16 @@ export function Sidebar({
 
       {/* Morning Briefing & Automations quick switch */}
       {onOpenBriefing || onOpenAutomations ? (
-        <div className="px-2.5 py-2 shrink-0 grid grid-cols-2 gap-1.5 border-b border-border-subtle">
+        <div className="px-2.5 py-2 shrink-0 grid grid-cols-[0.85fr_1.15fr] lg:grid-cols-2 gap-1.5 border-b border-border-subtle">
           {onOpenBriefing ? (
             <button
               type="button"
               aria-label="Open Morning Briefing"
+              aria-description={briefingUnreadCount ? `${briefingUnreadCount} unread updates` : undefined}
               aria-pressed={activeWorkspace === 'briefing'}
               onClick={onOpenBriefing}
               className={cn(
-                'relative flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors duration-fast',
+                'relative flex items-center justify-center gap-1 lg:gap-1.5 rounded-lg border px-1 lg:px-2 py-1.5 text-xs font-medium transition-colors duration-fast',
                 activeWorkspace === 'briefing'
                   ? 'border-accent/40 bg-accent-subtle text-accent dark:text-indigo-300'
                   : 'border-border-subtle bg-surface/80 text-fg-secondary hover:bg-hover hover:text-fg-primary',
@@ -439,7 +432,7 @@ export function Sidebar({
               {briefingUnreadCount > 0 ? (
                 <span
                   aria-label={`${briefingUnreadCount} unread briefing updates`}
-                  className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-4 text-white"
+                  className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-amber-200 px-1 text-[10px] font-semibold leading-4 text-amber-950 dark:bg-amber-400"
                 >
                   {briefingUnreadCount > 9 ? '9+' : briefingUnreadCount}
                 </span>
@@ -450,10 +443,11 @@ export function Sidebar({
             <button
               type="button"
               aria-label="Open Automations"
+              aria-description={`${activeAutomationsCount} active schedules`}
               aria-pressed={activeWorkspace === 'automations'}
               onClick={onOpenAutomations}
               className={cn(
-                'flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors duration-fast',
+                'flex items-center justify-center gap-1 lg:gap-1.5 rounded-lg border px-1 lg:px-2 py-1.5 text-xs font-medium transition-colors duration-fast',
                 activeWorkspace === 'automations'
                   ? 'border-accent/40 bg-accent-subtle text-accent dark:text-indigo-300'
                   : 'border-border-subtle bg-surface/80 text-fg-secondary hover:bg-hover hover:text-fg-primary',
@@ -463,7 +457,7 @@ export function Sidebar({
               <span className="truncate">Automations</span>
               {activeAutomationsCount > 0 ? (
                 <span className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-semibold leading-4 text-emerald-700 dark:text-emerald-300">
-                  {activeAutomationsCount}
+                  {activeAutomationsCount > 9 ? '9+' : activeAutomationsCount}
                 </span>
               ) : null}
             </button>

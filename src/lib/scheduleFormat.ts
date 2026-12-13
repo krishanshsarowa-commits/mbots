@@ -29,9 +29,8 @@ export function formatScheduleSummary(
     case 'weekdays':
       return `Weekdays at ${clock}`;
     case 'weekly': {
-      const names = (days.length > 0 ? days : [1]).map(
-        (d) => WEEKDAYS.find((w) => w.id === d)?.short ?? 'Mon',
-      );
+      const names = WEEKDAYS.filter((w) => days.includes(w.id)).map((w) => w.short);
+      if (!names.length) names.push('Mon');
       return `Every ${names.join(', ')} at ${clock}`;
     }
     case 'interval_hours':

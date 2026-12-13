@@ -46,6 +46,7 @@ export interface ChatState {
   threadAccessOrder: string[];
   loadThreads: (minionId: string) => Promise<Thread[]>;
   selectThread: (minionId: string, threadId: string) => Promise<void>;
+  refreshScheduledMessages: (threadId: string) => Promise<void>;
   loadMessages: (threadId: string) => Promise<void>;
   loadOlderMessages: (threadId: string) => Promise<void>;
   createThread: (minionId: string, title: string) => Promise<Thread>;
@@ -270,6 +271,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
       throw err;
     }
+  },
+
+  refreshScheduledMessages: async (threadId) => {
+    // Scheduled turns have no chat stream. Merge the latest page into an open
+    // thread without discarding older pages, drafts or live interactive replies.
+    if (pendingPages.has(threadId)) {
+      pendingPages.delete(threadId);
+      await get().loadMessages(threadId);
+      return;
+    }
+    if (!get().messagesByThreadId[threadId]) return;
+    const page = await apiListMessages(threadId, PAGE_SIZE);
+    set((state) => {
+      const cached = state.messagesByThreadId[threadId];
+      if (!cached || state.streamingByThreadId[threadId]) return state;
+      const ids = new Set(page.messages.map((message) => message.id));
+      const messages = [...cached.filter((m) => !ids.has(m.id)), ...page.messages];
+      return { messagesByThreadId: { ...state.messagesByThreadId, [threadId]: messages } };
+    });
   },
 
   loadMessages: async (threadId) => {

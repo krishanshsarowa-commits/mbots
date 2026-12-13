@@ -56,6 +56,7 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
 
   hydrateProviders: async () => {
     if (get().loading) return;
+    const initial = get();
     set({ loading: true });
     try {
       const [savedDefault, savedBackup, ...allModels] = await Promise.all([
@@ -82,15 +83,16 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
         ? savedBackup
         : null;
 
-      set({
+      // Detection may finish after the owner has already changed a setting.
+      set((state) => ({
         providers,
-        defaultProviderId,
-        backupProviderId,
-        defaultModels,
-        backupModels,
+        defaultProviderId: initial.defaultProviderId === state.defaultProviderId ? defaultProviderId : state.defaultProviderId,
+        backupProviderId: initial.backupProviderId === state.backupProviderId ? backupProviderId : state.backupProviderId,
+        defaultModels: initial.defaultModels === state.defaultModels ? defaultModels : state.defaultModels,
+        backupModels: initial.backupModels === state.backupModels ? backupModels : state.backupModels,
         loading: false,
         loaded: true,
-      });
+      }));
     } catch {
       set({ loading: false, loaded: true });
     }

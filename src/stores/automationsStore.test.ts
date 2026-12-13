@@ -1,5 +1,11 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { resetBrowserApiState } from '../lib/api';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { decideActionApproval, listThreads, resetBrowserApiState } from '../lib/api';
+import * as commands from '../lib/automationApi';
+import { formatScheduleSummary } from '../lib/scheduleFormat';
+import { useProvidersStore } from './providersStore';
+import { useChatStore } from './chatStore';
+import { useScheduleCounts } from './scheduleCounts';
+import { setSetting } from '../lib/tauri';
 import { useAppsStore } from './appsStore';
 import {
   ensureAutomationEventSubscription,
@@ -10,6 +16,13 @@ import { useMinionsStore } from './minionsStore';
 import { useRolesStore } from './rolesStore';
 
 describe('automationsStore', () => {
+  afterEach(() => {
+    teardownAutomationEventSubscription();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    window.localStorage.clear();
+  });
+
   beforeEach(async () => {
     teardownAutomationEventSubscription();
     resetBrowserApiState();
@@ -32,6 +45,7 @@ describe('automationsStore', () => {
 
     await useAutomationsStore.getState().loadAutomationsData();
     expect(useAutomationsStore.getState().templates.length).toBeGreaterThanOrEqual(4);
+    expect(useAutomationsStore.getState().templates[0]?.requiredTerms).toContain('priorities');
 
     const saved = await useAutomationsStore.getState().saveAutomationItem({
       minionId: mochi.id,
@@ -82,5 +96,101 @@ describe('automationsStore', () => {
     await useAutomationsStore.getState().removeAutomation(saved.id);
     expect(useAutomationsStore.getState().automations).toHaveLength(0);
     teardownAutomationEventSubscription();
+  });
+
+  it('prevents double starts and late completions after Stop, including pending briefing-only approvals', async () => {
+    const teammate = await useMinionsStore.getState().hireMinion({
+      name: 'Bramble', roleId: 'sales', characterId: 'bramble', paletteId: 'amber',
+    });
+    await ensureAutomationEventSubscription();
+    const store = useAutomationsStore.getState();
+    const saved = await store.saveAutomationItem({
+      minionId: teammate.id, name: 'Supplier order', prompt: 'Send a supplier order',
+      deliveryMode: 'briefing_only', scheduleKind: 'weekly', scheduleDays: [0, 3, 3, 1],
+      scheduleTime: '00:00',
+    });
+    expect(saved.scheduleDays).toEqual([0, 1, 3]);
+    expect(new Date(saved.nextRunAt!).getHours()).toBe(0);
+    expect(formatScheduleSummary('weekly', '00:00', saved.scheduleDays, 1)).toBe('Every Mon, Wed, Sun at 12:00 AM');
+    vi.useFakeTimers();
+    const first = await store.triggerRunNow(saved.id);
+    expect(await store.stopRun(first.id)).toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await store.refreshBriefing()).runs[0]?.status).toBe('stopped');
+    const next = await store.triggerRunNow(saved.id);
+    await vi.advanceTimersByTimeAsync(100);
+    const pending = await store.refreshBriefing();
+    const card = pending.pendingApprovals[0]!;
+    expect(card.threadId).toBeNull();
+    const apps = useAppsStore.getState();
+    apps.applyApprovalEvent({ kind: 'updated', approval: { ...card, status: 'cancelled' } });
+    apps.applyApprovalEvent({ kind: 'requested', approval: card });
+    expect(useAppsStore.getState().pendingApprovals).toHaveLength(0);
+    expect(pending.runs[0]?.completedAt).toBeNull();
+    expect(pending.unreadCount).toBe(2);
+    await expect(store.triggerRunNow(saved.id)).rejects.toThrow(/already running/i);
+    await expect(store.removeAutomation(saved.id)).rejects.toThrow(/stop/i);
+    await store.markBriefingRead([]);
+    expect(useScheduleCounts.getState().unread).toBe(1);
+    await store.markBriefingRead();
+    expect(useScheduleCounts.getState().unread).toBe(0);
+    expect(await store.stopRun(next.id)).toBe(true);
+    expect((await decideActionApproval(pending.pendingApprovals[0]!.id, true)).status).toBe('cancelled');
+    const final = await store.refreshBriefing();
+    expect(final.pendingApprovals).toHaveLength(0);
+    expect(final.runs[0]?.status).toBe('stopped');
+    expect(useAutomationsStore.getState().automations[0]?.lastStatus).toBe('stopped');
+  });
+
+  it('keeps a newer snapshot and completed event when old requests arrive late', async () => {
+    const store = useAutomationsStore.getState();
+    const initial = await store.refreshBriefing();
+    let release!: (value: typeof initial) => void;
+    vi.spyOn(commands, 'getMorningBriefing').mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const slow = store.refreshBriefing();
+    await store.refreshBriefing();
+    release({ ...initial, greeting: 'Stale' });
+    await slow;
+    expect(useAutomationsStore.getState().briefing?.greeting).not.toBe('Stale');
+    await useMinionsStore.getState().hireMinion({
+      name: 'Mochi', roleId: 'cfo', characterId: 'mochi', paletteId: 'mint',
+    });
+    const digest = await store.generateDigest();
+    expect(useScheduleCounts.getState().unread).toBe(1);
+    expect(useAutomationsStore.getState().briefing?.completedCount).toBe(0);
+    store.applyAutomationEvent({ kind: 'run_started', run: { ...digest, status: 'running', completedAt: null } });
+    expect(useAutomationsStore.getState().runs[0]?.status).toBe('completed');
+    await store.markBriefingRead([digest.id]);
+    expect(useScheduleCounts.getState().unread).toBe(0);
+  });
+
+  it('preserves a backup chosen during detection and delivers to a cached dedicated topic', async () => {
+    const providers = useProvidersStore.getState();
+    providers.reset();
+    await setSetting('backup_provider', 'claude');
+    const loading = providers.hydrateProviders();
+    await providers.setBackupProvider('opencode');
+    await loading;
+    expect(useProvidersStore.getState().backupProviderId).toBe('opencode');
+    await providers.setBackupModel('opencode', 'custom');
+    const teammate = await useMinionsStore.getState().hireMinion({
+      name: 'Mochi', roleId: 'cfo', characterId: 'mochi', paletteId: 'mint',
+    });
+    await ensureAutomationEventSubscription();
+    const store = useAutomationsStore.getState();
+    const saved = await store.saveAutomationItem({
+      minionId: teammate.id, name: 'Cash', prompt: 'Check cash',
+      deliveryMode: 'dedicated_thread', scheduleKind: 'monthly', scheduleDays: [31],
+    });
+    expect(saved.scheduleDays).toEqual([28]);
+    const run = await store.triggerRunNow(saved.id, 'codex');
+    const threads = await listThreads(teammate.id);
+    expect(threads.find((t) => t.id === run.threadId)?.title).toBe('Schedule: Cash');
+    await useChatStore.getState().selectThread(teammate.id, run.threadId!);
+    await vi.waitFor(() => expect(useChatStore.getState().messagesByThreadId[run.threadId!]).toHaveLength(1));
+    const final = await store.refreshBriefing();
+    expect(final.runs[0]).toMatchObject({ usedBackupModel: true, providerId: 'opencode', modelId: 'custom' });
+    await useChatStore.getState().refreshScheduledMessages(run.threadId!);
+    expect(useChatStore.getState().messagesByThreadId[run.threadId!]).toHaveLength(1);
   });
 });

@@ -10,11 +10,6 @@ import {
   useAppsStore,
 } from './stores/appsStore';
 import {
-  ensureAutomationEventSubscription,
-  teardownAutomationEventSubscription,
-  useAutomationsStore,
-} from './stores/automationsStore';
-import {
   ensureChannelEventSubscription,
   teardownChannelEventSubscription,
   useChannelsStore,
@@ -105,13 +100,17 @@ export function App() {
     closeProfile();
   }, [closeProfile]);
   const openMinionChat = useCallback(
-    (minionId: string) => {
+    (minionId: string, threadId?: string) => {
+      if (threadId) {
+        void useChatStore.getState().selectThread(minionId, threadId)
+          .catch((err) => showToast(formatApiError(err)));
+      }
       setWorkspaceView(null);
       selectChannel(null);
       selectMinion(minionId);
       closeProfile();
     },
-    [closeProfile, selectChannel, selectMinion],
+    [closeProfile, selectChannel, selectMinion, showToast],
   );
 
   useEffect(() => {
@@ -141,6 +140,7 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let teardownAutomations: (() => void) | undefined;
     let teardownBrowser: (() => void) | undefined;
     // Share the first paint across Strict Mode remounts. Keep live events
     // subscribed above so a fast reply cannot slip through during hydration.
@@ -155,10 +155,12 @@ export function App() {
       if (cancelled) return;
       void hydrateProviders();
       void loadApps().catch((err) => showToast(formatApiError(err)));
-      void Promise.all([
-        ensureAutomationEventSubscription(),
-        useAutomationsStore.getState().loadAutomationsData(),
-      ]).catch((err) => {
+      void import('./stores/automationsStore').then(async (store) => {
+        if (cancelled) return;
+        teardownAutomations = store.teardownAutomationEventSubscription;
+        await store.ensureAutomationEventSubscription();
+        if (!cancelled) await store.useAutomationsStore.getState().loadAutomationsData();
+      }).catch((err) => {
         if (!cancelled) showToast(formatApiError(err));
       });
       void import('./stores/browserStore').then(async (browser) => {
@@ -174,7 +176,7 @@ export function App() {
     return () => {
       cancelled = true;
       teardownBrowser?.();
-      teardownAutomationEventSubscription();
+      teardownAutomations?.();
     };
   }, [hydrateProviders, loadApps, showToast]);
 

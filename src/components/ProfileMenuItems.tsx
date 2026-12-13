@@ -13,7 +13,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useAppsStore } from '../stores/appsStore';
-import { useAutomationsStore } from '../stores/automationsStore';
+import { useScheduleCounts } from '../stores/scheduleCounts';
 import { useProvidersStore } from '../stores/providersStore';
 import { useThemeStore, type ThemePreference } from '../stores/themeStore';
 import { cn } from '../ui';
@@ -46,10 +46,8 @@ export function ProfileMenuItems({
   const connectedAppCount = useAppsStore(
     (state) => state.apps.filter((a) => a.status === 'connected').length,
   );
-  const activeAutomationsCount = useAutomationsStore(
-    (state) => state.automations.filter((a) => a.enabled).length,
-  );
-  const briefingUnread = useAutomationsStore((state) => state.briefing?.unreadCount ?? 0);
+  const { active: activeAutomationsCount, unread } = useScheduleCounts();
+  const briefingUnread = unread + useAppsStore((state) => state.pendingApprovals.length);
 
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => {

@@ -896,7 +896,7 @@ const browserDelegationListeners = new Set<(event: TeamDelegationEvent) => void>
 const browserChannelListeners = new Set<(event: ChannelStreamEvent) => void>();
 const browserApprovalListeners = new Set<(event: ActionApprovalEvent) => void>();
 const browserUiListeners = new Set<(event: BrowserUiEvent) => void>();
-const browserAutomationListeners = new Set<(event: AutomationUiEvent) => void>();
+export const browserAutomationListeners = new Set<(event: AutomationUiEvent) => void>();
 const browserPendingApprovalResolvers = new Map<
   string,
   (approved: boolean, note?: string | null) => void
@@ -1643,11 +1643,19 @@ export async function letGoMinion(id: string): Promise<void> {
   }
   const minionBrowserSettings = { ...db.minionBrowserSettings };
   delete minionBrowserSettings[id];
+  for (const card of db.actionApprovals) {
+    if (card.minionId === id && card.status === 'pending') {
+      browserPendingApprovalResolvers.delete(card.id);
+      emitBrowserApprovalEvent({ kind: 'updated', approval: { ...card, status: 'cancelled', completedAt: Date.now() } });
+    }
+  }
   writeBrowserDb({
     ...db,
     minionBrowserSettings,
     browserWorkflows: db.browserWorkflows.filter((w) => w.minionId !== id),
     automations: db.automations.filter((a) => a.minionId !== id),
+    automationRuns: db.automationRuns.filter((run) => run.minionId !== id),
+    actionApprovals: db.actionApprovals.filter((card) => card.minionId !== id || card.status !== 'pending'),
     minions: db.minions
       .filter((m) => m.id !== id)
       .map((m) => (m.managerId === id ? { ...m, managerId: null } : m)),
@@ -1957,7 +1965,7 @@ export async function listMessages(
   };
 }
 
-const browserRuntime = {
+export const browserRuntime = {
   browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders, slugifyName,
   emitBrowserChatEvent, emitBrowserDelegationEvent, emitBrowserChannelEvent,
   emitBrowserApprovalEvent, emitBrowserUiEvent, emitBrowserAutomationEvent,
@@ -2774,130 +2782,4 @@ export async function subscribeBrowserEvents(
 // Scheduled Automations & Morning Briefing (B7)
 // ---------------------------------------------------------------------------
 
-export async function listStarterAutomationTemplates(): Promise<StarterAutomationTemplate[]> {
-  if (isTauriEnvironment()) {
-    return invoke<StarterAutomationTemplate[]>('list_starter_automation_templates');
-  }
-  return (await import('./browserAutomations')).listStarterAutomationTemplates();
-}
-
-export async function listAutomations(): Promise<Automation[]> {
-  if (isTauriEnvironment()) {
-    return invoke<Automation[]>('list_automations');
-  }
-  return (await import('./browserAutomations')).listAutomations(browserRuntime);
-}
-
-export async function saveAutomation(input: SaveAutomationInput): Promise<Automation> {
-  if (isTauriEnvironment()) {
-    return invoke<Automation>('save_automation', { input });
-  }
-  return (await import('./browserAutomations')).saveAutomation(browserRuntime, input);
-}
-
-export async function setAutomationEnabled(id: string, enabled: boolean): Promise<Automation> {
-  if (isTauriEnvironment()) {
-    return invoke<Automation>('set_automation_enabled', { id, enabled });
-  }
-  return (await import('./browserAutomations')).setAutomationEnabled(browserRuntime, id, enabled);
-}
-
-export async function deleteAutomation(id: string): Promise<void> {
-  if (isTauriEnvironment()) {
-    await invoke<void>('delete_automation', { id });
-    return;
-  }
-  return (await import('./browserAutomations')).deleteAutomation(browserRuntime, id);
-}
-
-export async function runAutomationNow(
-  id: string,
-  detectedDefault: CliProviderId | null = null,
-): Promise<AutomationRun> {
-  if (isTauriEnvironment()) {
-    return invoke<AutomationRun>('run_automation_now', { id, detectedDefault });
-  }
-  return (await import('./browserAutomations')).runAutomationNow(
-    browserRuntime,
-    id,
-    detectedDefault,
-  );
-}
-
-export async function stopAutomationRun(runId: string): Promise<boolean> {
-  if (isTauriEnvironment()) {
-    return invoke<boolean>('stop_automation_run', { runId });
-  }
-  return (await import('./browserAutomations')).stopAutomationRun(browserRuntime, runId);
-}
-
-export async function listAutomationRuns(
-  automationId?: string | null,
-  limit = 30,
-): Promise<AutomationRun[]> {
-  if (isTauriEnvironment()) {
-    return invoke<AutomationRun[]>('list_automation_runs', {
-      automationId: automationId ?? null,
-      limit,
-    });
-  }
-  return (await import('./browserAutomations')).listAutomationRuns(
-    browserRuntime,
-    automationId,
-    limit,
-  );
-}
-
-export async function getMorningBriefing(hoursBack = 24): Promise<MorningBriefingSnapshot> {
-  if (isTauriEnvironment()) {
-    return invoke<MorningBriefingSnapshot>('get_morning_briefing', { hoursBack });
-  }
-  return (await import('./browserAutomations')).getMorningBriefing(browserRuntime, hoursBack);
-}
-
-export async function acknowledgeBriefingRuns(runIds?: string[] | null): Promise<number> {
-  if (isTauriEnvironment()) {
-    return invoke<number>('acknowledge_briefing_runs', { runIds: runIds ?? null });
-  }
-  return (await import('./browserAutomations')).acknowledgeBriefingRuns(browserRuntime, runIds);
-}
-
-export async function generateMorningBriefing(
-  detectedDefault: CliProviderId | null = null,
-): Promise<AutomationRun> {
-  if (isTauriEnvironment()) {
-    return invoke<AutomationRun>('generate_morning_briefing', { detectedDefault });
-  }
-  return (await import('./browserAutomations')).generateMorningBriefing(
-    browserRuntime,
-    detectedDefault,
-  );
-}
-
-export async function getAutostartStatus(): Promise<AutostartStatus> {
-  if (isTauriEnvironment()) {
-    return invoke<AutostartStatus>('get_autostart_status');
-  }
-  return (await import('./browserAutomations')).getAutostartStatus(browserRuntime);
-}
-
-export async function setAutostartEnabled(enabled: boolean): Promise<AutostartStatus> {
-  if (isTauriEnvironment()) {
-    return invoke<AutostartStatus>('set_autostart_enabled', { enabled });
-  }
-  return (await import('./browserAutomations')).setAutostartEnabled(browserRuntime, enabled);
-}
-
-export async function subscribeAutomationEvents(
-  handler: (event: AutomationUiEvent) => void,
-): Promise<() => void> {
-  if (isTauriEnvironment()) {
-    return listen<AutomationUiEvent>('automations:event', (ev) => {
-      handler(ev.payload);
-    });
-  }
-  browserAutomationListeners.add(handler);
-  return () => {
-    browserAutomationListeners.delete(handler);
-  };
-}
+export * from './automationApi';

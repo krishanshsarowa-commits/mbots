@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import { useScheduleCounts } from './scheduleCounts';
+import { useChatStore } from './chatStore';
 import {
   acknowledgeBriefingRuns,
   deleteAutomation,
@@ -14,6 +16,8 @@ import {
   setAutostartEnabled,
   stopAutomationRun,
   subscribeAutomationEvents,
+} from '../lib/automationApi';
+import {
   type Automation,
   type AutomationRun,
   type AutomationUiEvent,
@@ -59,35 +63,34 @@ const initialState = {
   loaded: false,
 };
 
+let snapshotVersion = 0;
+let loadVersion = 0;
+let autostartVersion = 0;
+
 export const useAutomationsStore = create<AutomationsState>((set, get) => ({
   ...initialState,
 
   loadAutomationsData: async () => {
-    const [templates, automations, runs, briefing, autostart] = await Promise.all([
+    const load = ++loadVersion;
+    const startup = ++autostartVersion;
+    const [templates, autostart] = await Promise.all([
       listStarterAutomationTemplates(),
-      listAutomations(),
-      listAutomationRuns(null, 40),
-      getMorningBriefing(24),
       getAutostartStatus(),
+      get().refreshBriefing(),
     ]);
-    set({
-      templates,
-      automations,
-      runs,
-      briefing,
-      autostart,
-      loaded: true,
-    });
+    if (load !== loadVersion) return;
+    set({ templates, ...(startup === autostartVersion && { autostart }), loaded: true });
   },
 
   refreshBriefing: async () => {
+    const version = ++snapshotVersion;
     const [briefing, runs, automations] = await Promise.all([
       getMorningBriefing(24),
       listAutomationRuns(null, 40),
       listAutomations(),
     ]);
-    set({ briefing, runs, automations });
-    return briefing;
+    if (version === snapshotVersion) set({ briefing, runs, automations });
+    return get().briefing ?? briefing;
   },
 
   saveAutomationItem: async (input) => {
@@ -100,6 +103,7 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
           : [saved, ...state.automations],
       };
     });
+    void get().refreshBriefing().catch(() => {});
     return saved;
   },
 
@@ -108,6 +112,7 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
     set((state) => ({
       automations: state.automations.map((a) => (a.id === id ? updated : a)),
     }));
+    void get().refreshBriefing().catch(() => {});
     return updated;
   },
 
@@ -122,9 +127,9 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
 
   triggerRunNow: async (id, detectedDefault = null) => {
     const run = await runAutomationNow(id, detectedDefault);
-    set((state) => ({
-      runs: [run, ...state.runs.filter((r) => r.id !== run.id)].slice(0, 50),
-    }));
+    // A fast completion event can arrive before the command acknowledgement.
+    set((state) => state.runs.some((r) => r.id === run.id)
+      ? state : { runs: [run, ...state.runs].slice(0, 50) });
     return run;
   },
 
@@ -146,23 +151,41 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
   },
 
   toggleAutostart: async (enabled) => {
+    const version = ++autostartVersion;
     const autostart = await setAutostartEnabled(enabled);
-    set({ autostart });
+    if (version === autostartVersion) set({ autostart });
     return autostart;
   },
 
   applyAutomationEvent: (event) => {
     const run = event.run;
     if (run) {
-      set((state) => ({
-        runs: [run, ...state.runs.filter((r) => r.id !== run.id)].slice(0, 50),
-      }));
+      set((state) => {
+        const current = state.runs.find((r) => r.id === run.id);
+        if (current && (current.completedAt !== null || event.kind === 'run_started')) return state;
+        return { runs: [run, ...state.runs.filter((r) => r.id !== run.id)].slice(0, 50) };
+      });
+      if (run.threadId && run.completedAt !== null) {
+        void useChatStore.getState().refreshScheduledMessages(run.threadId).catch(() => {});
+      }
     }
     void get().refreshBriefing().catch(() => {});
   },
 
-  reset: () => set({ ...initialState }),
+  reset: () => {
+    loadVersion += 1;
+    autostartVersion += 1;
+    snapshotVersion += 1;
+    set({ ...initialState });
+  },
 }));
+
+useAutomationsStore.subscribe(({ automations, briefing }) => {
+  useScheduleCounts.setState({
+    active: automations.filter((a) => a.enabled).length,
+    unread: (briefing?.runs ?? []).filter((r) => r.acknowledgedAt === null && r.completedAt !== null).length,
+  });
+});
 
 let subPromise: Promise<void> | null = null;
 let unsubFn: (() => void) | null = null;
@@ -172,7 +195,7 @@ export function ensureAutomationEventSubscription(): Promise<void> {
   if (subPromise) return subPromise;
   const epoch = subEpoch;
   subPromise = subscribeAutomationEvents((ev) => {
-    useAutomationsStore.getState().applyAutomationEvent(ev);
+    if (epoch === subEpoch) useAutomationsStore.getState().applyAutomationEvent(ev);
   })
     .then((unsub) => {
       if (epoch !== subEpoch) {
