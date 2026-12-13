@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import {
   formatApiError,
+  type ActionApproval,
   type Channel,
   type ChannelMessage,
   type Minion,
@@ -39,18 +40,21 @@ import {
   type ToolEvent,
 } from '../lib/api';
 import { plainText } from '../lib/ownerText';
+import { useAppsStore } from '../stores/appsStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, AvatarGroup, Button, RoleBadge, cn } from '../ui';
+import { ActionApprovalCard } from './ActionApprovalCard';
 
 const MarkdownContent = lazy(() =>
   import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
 );
 
 const EMPTY_CHANNEL_MESSAGES: ChannelMessage[] = [];
+const EMPTY_CHANNEL_APPROVALS: ActionApproval[] = [];
 
 function ChannelAvatarBadge({ members, busy }: { members: Minion[]; busy?: boolean }) {
   if (members.length === 0) {
@@ -280,6 +284,24 @@ export function ChannelWorkspace({
   const loadOlderChannelMessages = useChannelsStore((state) => state.loadOlderChannelMessages);
   const sendChannelMessage = useChannelsStore((state) => state.sendChannelMessage);
   const stopChannelGeneration = useChannelsStore((state) => state.stopChannelGeneration);
+  const channelApprovals = useAppsStore(
+    (state) => state.approvalsByChannelId[channel.id] ?? EMPTY_CHANNEL_APPROVALS,
+  );
+  const loadChannelApprovals = useAppsStore((state) => state.loadChannelApprovals);
+  const approvalsByMessageId = useMemo(() => {
+    const map = new Map<string, ActionApproval[]>();
+    for (const card of channelApprovals) {
+      if (!card.messageId) continue;
+      const list = map.get(card.messageId) ?? [];
+      list.push(card);
+      map.set(card.messageId, list);
+    }
+    return map;
+  }, [channelApprovals]);
+  const unlinkedChannelApprovals = useMemo(() => {
+    const ids = new Set(messages.map((m) => m.id));
+    return channelApprovals.filter((card) => !card.messageId || !ids.has(card.messageId));
+  }, [channelApprovals, messages]);
 
   const [sending, setSending] = useState(false);
   const [showLatest, setShowLatest] = useState(false);
@@ -352,7 +374,8 @@ export function ChannelWorkspace({
 
   useEffect(() => {
     void loadChannelMessages(channel.id).catch((err) => showToast(formatApiError(err)));
-  }, [channel.id, loadChannelMessages, showToast]);
+    void loadChannelApprovals(channel.id).catch(() => {});
+  }, [channel.id, loadChannelApprovals, loadChannelMessages, showToast]);
 
   useEffect(() => {
     const el = composerRef.current;
@@ -382,7 +405,7 @@ export function ChannelWorkspace({
     } else if (stickToBottomRef.current && messages.length > 0) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages, loadingOlder]);
+  }, [messages, loadingOlder, channelApprovals]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -623,14 +646,32 @@ export function ChannelWorkspace({
             </div>
           ) : (
             <div className="space-y-4">
-              {messages.map((msg) => (
-                <ChannelMessageRow
-                  key={msg.id}
-                  message={msg}
-                  roleToneMap={roleByNameLower}
-                  onOpenProviders={onOpenProviders}
-                />
-              ))}
+              {messages.map((msg) => {
+                const msgApprovals = approvalsByMessageId.get(msg.id) ?? EMPTY_CHANNEL_APPROVALS;
+                return (
+                  <div key={msg.id} className="space-y-2">
+                    <ChannelMessageRow
+                      message={msg}
+                      roleToneMap={roleByNameLower}
+                      onOpenProviders={onOpenProviders}
+                    />
+                    {msgApprovals.length > 0 ? (
+                      <div className="pl-11 space-y-2">
+                        {msgApprovals.map((card) => (
+                          <ActionApprovalCard key={card.id} approval={card} />
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+              {unlinkedChannelApprovals.length > 0 ? (
+                <div className="space-y-2">
+                  {unlinkedChannelApprovals.map((card) => (
+                    <ActionApprovalCard key={card.id} approval={card} />
+                  ))}
+                </div>
+              ) : null}
             </div>
           )}
         </div>

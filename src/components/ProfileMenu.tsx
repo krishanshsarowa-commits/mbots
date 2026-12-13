@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Briefcase, Check, Cpu, GitFork, Monitor, Moon, Sparkles, Sun, User } from 'lucide-react';
+import { Briefcase, Check, Cpu, GitFork, Monitor, Moon, Plug, Sparkles, Sun, User } from 'lucide-react';
+import { useAppsStore } from '../stores/appsStore';
 import { useProvidersStore } from '../stores/providersStore';
 import { useThemeStore, type ThemePreference } from '../stores/themeStore';
 import { IconButton, cn } from '../ui';
@@ -17,6 +18,7 @@ const THEME_OPTIONS: ReadonlyArray<{
 export interface ProfileMenuProps {
   onOpenArchitect: () => void;
   onOpenOrgChart: () => void;
+  onOpenApps: () => void;
   onOpenRoles: () => void;
   onOpenProviders: () => void;
 }
@@ -24,6 +26,7 @@ export interface ProfileMenuProps {
 export function ProfileMenu({
   onOpenArchitect,
   onOpenOrgChart,
+  onOpenApps,
   onOpenRoles,
   onOpenProviders,
 }: ProfileMenuProps) {
@@ -34,6 +37,9 @@ export function ProfileMenu({
   const providers = useProvidersStore((state) => state.providers);
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const hasReadyProvider = providers.some((p) => p.ready);
+  const connectedAppCount = useAppsStore(
+    (state) => state.apps.filter((a) => a.status === 'connected').length,
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -111,6 +117,26 @@ export function ProfileMenu({
           >
             <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Team org chart</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              containerRef.current?.querySelector('button')?.focus();
+              onOpenApps();
+            }}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+          >
+            <span className="flex items-center gap-2">
+              <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Connected Apps</span>
+            </span>
+            {connectedAppCount > 0 ? (
+              <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-2xs font-semibold text-emerald-700 dark:text-emerald-300">
+                {connectedAppCount}
+              </span>
+            ) : null}
           </button>
           <button
             type="button"

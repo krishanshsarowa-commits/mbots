@@ -1,7 +1,7 @@
 // Browser-only simulated replies. Desktop sends go directly to the native runtime.
 import type {
-  BrowserRuntime, ChannelMessage, ChatMessage, CliProviderId, DelegationRecord, Minion,
-  SendChannelMessageAck, SendMessageAck, Thread,
+  ActionApproval, BrowserRuntime, ChannelMessage, ChatMessage, CliProviderId, ConnectedApp,
+  DelegationRecord, Minion, SendChannelMessageAck, SendMessageAck, Thread,
 } from './api';
 import { plainText, wordPreview } from './ownerText';
 
@@ -54,6 +54,7 @@ export async function browserSendMessage(
   const {
     browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders,
     makePreviewSnippet, emitBrowserDelegationEvent, emitBrowserChatEvent,
+    emitBrowserApprovalEvent, browserPendingApprovalResolvers,
   } = runtime;
   const trimmed = content.trim();
   if (!trimmed) throw new Error('Please write a message first.');
@@ -143,6 +144,165 @@ export async function browserSendMessage(
   const minionId = ownerMinion.id;
   const minionName = ownerMinion.name;
   const threadTitle = ownerThread.title;
+
+  // Browser preview: if this minion has an enabled `ask_to_act` app and the prompt asks for an external action,
+  // pause for a real interactive Approval Card before completing the turn!
+  const actAppIds = new Set(
+    db.minionAppPermissions
+      .filter((p) => p.minionId === minionId && p.accessMode === 'ask_to_act')
+      .map((p) => p.appId),
+  );
+  const actApps = db.connectedApps.filter((a) => a.status === 'connected' && actAppIds.has(a.id));
+  const wantsEmail = /\b(email|send|outreach|proposal|quote|follow[- ]?up)\b/i.test(trimmed);
+  const wantsMoney = /\b(invoice|refund|charge|pay|payout|bill|stripe|quickbooks)\b/i.test(trimmed);
+  const wantsPost = /\b(slack|post|announce|notify|message)\b/i.test(trimmed);
+  const pickActionApp = (): ConnectedApp | null => {
+    if (actApps.length === 0) return null;
+    if (wantsMoney) return actApps.find((a) => a.category === 'payments' || a.category === 'accounting') ?? null;
+    if (wantsEmail) return actApps.find((a) => a.category === 'email') ?? actApps[0] ?? null;
+    if (wantsPost) return actApps.find((a) => a.category === 'messaging') ?? null;
+    return null;
+  };
+  const gatedApp = !hasDelegations ? pickActionApp() : null;
+
+  if (gatedApp) {
+    const isMoney = gatedApp.category === 'payments' || gatedApp.category === 'accounting' || wantsMoney;
+    const isSend = !isMoney && (gatedApp.category === 'email' || gatedApp.category === 'messaging' || wantsEmail || wantsPost);
+    const riskLevel: 'send' | 'money' | 'write' = isMoney ? 'money' : isSend ? 'send' : 'write';
+    const actionTitle = isMoney
+      ? /\brefund\b/i.test(trimmed)
+        ? 'Create Refund'
+        : 'Create Invoice'
+      : gatedApp.category === 'messaging'
+        ? 'Post Message'
+        : gatedApp.category === 'email'
+          ? 'Send Email'
+          : `Update ${gatedApp.name}`;
+    const toolName = isMoney
+      ? `${gatedApp.slug}_create_invoice`
+      : gatedApp.category === 'messaging'
+        ? `${gatedApp.slug}_post_message`
+        : `${gatedApp.slug}_send_email`;
+    const summaryFields = isMoney
+      ? [
+          { label: 'Customer', value: 'Acme Co (billing@acme.co)' },
+          { label: 'Amount', value: '$450.00 USD' },
+          { label: 'Description', value: 'Q3 onboarding & pilot retainer' },
+        ]
+      : gatedApp.category === 'messaging'
+        ? [
+            { label: 'Channel', value: '#launch-updates' },
+            { label: 'Message', value: 'Pilot invitations go out Monday at 9 AM with 10 early customers.' },
+          ]
+        : [
+            { label: 'To', value: 'sarah@acme.co' },
+            { label: 'Subject', value: 'Q3 Launch Proposal & Pilot Timeline' },
+            { label: 'Message', value: 'Hi Sarah, attached is our Q3 pilot plan and pricing breakdown. Happy to walk through it Thursday.' },
+          ];
+
+    const approvalId = randomHexId();
+    const card: ActionApproval = {
+      id: approvalId,
+      threadId,
+      channelId: null,
+      messageId: assistantMessage.id,
+      minionId,
+      minionName,
+      minionRoleName: roleName,
+      minionCharacterId: ownerMinion.characterId,
+      minionPaletteId: ownerMinion.paletteId,
+      appId: gatedApp.id,
+      appName: gatedApp.name,
+      appIconKey: gatedApp.iconKey,
+      toolName,
+      actionTitle,
+      riskLevel,
+      summaryFields,
+      argumentsJson: JSON.stringify(
+        Object.fromEntries(summaryFields.map((f) => [f.label.toLowerCase(), f.value])),
+      ),
+      status: 'pending',
+      decisionNote: null,
+      resultSummary: null,
+      createdAt: Date.now(),
+      decidedAt: null,
+      completedAt: null,
+    };
+
+    const finishAfterDecision = (approved: boolean, note?: string | null) => {
+      browserActiveTimers.delete(threadId);
+      const latestDb = readBrowserDb();
+      const finishedAt = Date.now();
+      const finalText = approved
+        ? `Done — I ran **${actionTitle}** in **${gatedApp.name}** after your approval.\n\n- **Summary:** ${summaryFields.map((f) => `${f.label}: ${f.value}`).slice(0, 2).join(' · ')}\n- **Next step:** I’ll keep an eye out for any reply or follow-up.`
+        : `Understood — I did **not** run **${actionTitle}** in **${gatedApp.name}**.${note ? ` I noted your feedback: *“${note}”*.` : ''} Let me know how you’d like to adjust the details first.`;
+      const finalMsg: ChatMessage = {
+        ...assistantMessage,
+        content: finalText,
+        thinking: `Prepared ${actionTitle} in ${gatedApp.name} and waited for owner approval.`,
+        status: 'completed',
+        completedAt: finishedAt,
+      };
+      const msgs = (latestDb.messagesByThreadId[threadId] ?? []).map((m) =>
+        m.id === assistantMessage.id ? finalMsg : m,
+      );
+      const updatedMinions = latestDb.minions.map((m) =>
+        m.id === minionId
+          ? {
+              ...m,
+              lastMessagePreview: makePreviewSnippet(finalText),
+              lastMessageAt: finishedAt,
+              updatedAt: finishedAt,
+            }
+          : m,
+      );
+      writeBrowserDb({
+        ...latestDb,
+        minions: updatedMinions,
+        messagesByThreadId: { ...latestDb.messagesByThreadId, [threadId]: msgs },
+      });
+      emitBrowserChatEvent({
+        kind: 'done',
+        threadId,
+        minionId,
+        messageId: assistantMessage.id,
+        delta: null,
+        toolEvent: null,
+        message: finalMsg,
+        error: null,
+      });
+    };
+
+    browserPendingApprovalResolvers.set(approvalId, finishAfterDecision);
+
+    timers.push(
+      setTimeout(() => {
+        const cur = readBrowserDb();
+        writeBrowserDb({
+          ...cur,
+          actionApprovals: [...cur.actionApprovals, card],
+        });
+        emitBrowserChatEvent({
+          kind: 'delta',
+          threadId,
+          minionId,
+          messageId: assistantMessage.id,
+          delta: `I prepared **${actionTitle}** in **${gatedApp.name}**. Review the approval card below before I run it.`,
+          toolEvent: null,
+          message: null,
+          error: null,
+        });
+        emitBrowserApprovalEvent({ kind: 'requested', approval: card });
+      }, 45),
+    );
+    browserActiveTimers.set(threadId, timers);
+    return {
+      userMessage,
+      assistantMessage,
+      providerId: readyProvider.id,
+      modelId: ownerMinion.modelId,
+    };
+  }
 
   let streamOffsetMs = 60;
   const launch = /\blaunch\b/i.test(trimmed);

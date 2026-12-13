@@ -1,10 +1,11 @@
 import { useShallow } from 'zustand/react/shallow';
 import { plainText } from '../lib/ownerText';
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { GitFork, Hash, Plus, Search, Sparkles, X } from 'lucide-react';
+import { GitFork, Hash, Plug, Plus, Search, Sparkles, X } from 'lucide-react';
 import type { Channel, Minion, Role } from '../lib/api';
 import { formatRelativeTime } from '../lib/starterPrompts';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
+import { useAppsStore } from '../stores/appsStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
@@ -25,6 +26,7 @@ export interface SidebarProps {
   onOpenHire: () => void;
   onOpenArchitect: () => void;
   onOpenOrgChart: () => void;
+  onOpenApps: () => void;
   onOpenNewChannel: () => void;
   onOpenRoles: () => void;
   onOpenProviders: () => void;
@@ -175,6 +177,7 @@ export function Sidebar({
   onOpenHire,
   onOpenArchitect,
   onOpenOrgChart,
+  onOpenApps,
   onOpenNewChannel,
   onOpenRoles,
   onOpenProviders,
@@ -189,6 +192,7 @@ export function Sidebar({
   const selectChannel = useChannelsStore((state) => state.selectChannel);
   const activeChannelIds = useChannelsStore((state) => state.activeChannelIds);
   const roles = useRolesStore((state) => state.roles);
+  const pendingApprovals = useAppsStore((state) => state.pendingApprovals);
   const activeMinionIds = useChatStore(useShallow((state) =>
     new Set(Object.values(state.streamingByThreadId).map((buffer) => buffer.minionId)),
   ));
@@ -317,6 +321,7 @@ export function Sidebar({
           <ProfileMenu
             onOpenArchitect={onOpenArchitect}
             onOpenOrgChart={onOpenOrgChart}
+            onOpenApps={onOpenApps}
             onOpenRoles={onOpenRoles}
             onOpenProviders={onOpenProviders}
           />
@@ -334,6 +339,21 @@ export function Sidebar({
           >
             <Search className="h-4 w-4" />
           </IconButton>
+          <div className="relative">
+            <IconButton
+              aria-label="Open Connected Apps"
+              title="Connected Apps"
+              onClick={onOpenApps}
+            >
+              <Plug className="h-4 w-4" />
+            </IconButton>
+            {pendingApprovals.length > 0 ? (
+              <span
+                aria-label={`${pendingApprovals.length} pending approval`}
+                className="pointer-events-none absolute right-1 top-1 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-sidebar"
+              />
+            ) : null}
+          </div>
           <IconButton
             aria-label="Build team with Architect"
             title="Team Architect"

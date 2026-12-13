@@ -24,6 +24,7 @@ import {
   History,
   Loader2,
   MessageSquare,
+  Plug,
   RotateCcw,
   Shield,
   SlidersHorizontal,
@@ -35,6 +36,7 @@ import {
 } from 'lucide-react';
 import {
   formatApiError,
+  type ActionApproval,
   type ChatMessage,
   type DelegationRecord,
   type Minion,
@@ -48,6 +50,7 @@ import {
   PERMISSION_OPTIONS,
 } from '../lib/starterPrompts';
 import { plainText, wordPreview } from '../lib/ownerText';
+import { useAppsStore } from '../stores/appsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
@@ -57,6 +60,7 @@ import {
 } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, IconButton, RoleBadge, cn } from '../ui';
+import { ActionApprovalCard } from './ActionApprovalCard';
 import { ThreadsDrawer } from './ThreadsDrawer';
 
 const MarkdownContent = lazy(() =>
@@ -65,11 +69,13 @@ const MarkdownContent = lazy(() =>
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const EMPTY_DELEGATIONS: DelegationRecord[] = [];
+const EMPTY_APPROVALS: ActionApproval[] = [];
 
 export interface ChatWorkspaceProps {
   minion: Minion;
   role: Role | undefined;
   onOpenProfile: () => void;
+  onOpenMinionApps?: () => void;
   onOpenProviders: () => void;
   onOpenOrgChart?: () => void;
 }
@@ -424,10 +430,21 @@ export function ChatWorkspace({
   minion,
   role,
   onOpenProfile,
+  onOpenMinionApps,
   onOpenProviders,
   onOpenOrgChart,
 }: ChatWorkspaceProps) {
   const allMinions = useMinionsStore((state) => state.minions);
+  const connectedApps = useAppsStore((state) => state.apps);
+  const minionAppPerms = useAppsStore((state) => state.permissionsByMinionId[minion.id]);
+  const loadThreadApprovals = useAppsStore((state) => state.loadThreadApprovals);
+  const enabledAppCount = useMemo(
+    () =>
+      connectedApps.filter(
+        (a) => a.status === 'connected' && Boolean(minionAppPerms?.[a.id]),
+      ).length,
+    [connectedApps, minionAppPerms],
+  );
   const directReportCount = useMemo(
     () => allMinions.filter((m) => m.managerId === minion.id).length,
     [allMinions, minion.id],
@@ -436,6 +453,29 @@ export function ChatWorkspace({
   const activeThreadId = useChatStore(
     (state) => state.activeThreadIdByMinionId[minion.id],
   );
+  const threadApprovals = useAppsStore((state) =>
+    activeThreadId
+      ? (state.approvalsByThreadId[activeThreadId] ?? EMPTY_APPROVALS)
+      : EMPTY_APPROVALS,
+  );
+  const approvalsByMessageId = useMemo(() => {
+    const map = new Map<string, ActionApproval[]>();
+    for (const card of threadApprovals) {
+      if (!card.messageId) continue;
+      const list = map.get(card.messageId) ?? [];
+      list.push(card);
+      map.set(card.messageId, list);
+    }
+    return map;
+  }, [threadApprovals]);
+  const unlinkedApprovals = useMemo(() => {
+    const msgIds = new Set(
+      (activeThreadId ? (useChatStore.getState().messagesByThreadId[activeThreadId] ?? []) : []).map(
+        (m) => m.id,
+      ),
+    );
+    return threadApprovals.filter((card) => !card.messageId || !msgIds.has(card.messageId));
+  }, [activeThreadId, threadApprovals]);
   const messages = useChatStore((state) =>
     activeThreadId ? (state.messagesByThreadId[activeThreadId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
@@ -524,6 +564,11 @@ export function ChatWorkspace({
 
   useEffect(openConversation, [openConversation]);
 
+  useEffect(() => {
+    if (!activeThreadId) return;
+    void loadThreadApprovals(activeThreadId).catch(() => {});
+  }, [activeThreadId, loadThreadApprovals]);
+
   const closeThreads = () => {
     setThreadsOpen(false);
     threadButtonRef.current?.focus();
@@ -582,7 +627,7 @@ export function ChatWorkspace({
     } else if (stickToBottomRef.current && messages.length > 0) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeThreadId, loadingOlder, messages, threadDelegations]);
+  }, [activeThreadId, loadingOlder, messages, threadDelegations, threadApprovals]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -701,6 +746,19 @@ export function ChatWorkspace({
                   >
                     <GitFork className="h-2.5 w-2.5" aria-hidden="true" />
                     <span>Manages {directReportCount}</span>
+                  </button>
+                ) : null}
+                {enabledAppCount > 0 && onOpenMinionApps ? (
+                  <button
+                    type="button"
+                    onClick={onOpenMinionApps}
+                    title="Manage connected apps for this minion"
+                    className="hidden min-[900px]:inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-2xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors duration-fast"
+                  >
+                    <Plug className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>
+                      {enabledAppCount} {enabledAppCount === 1 ? 'app' : 'apps'}
+                    </span>
                   </button>
                 ) : null}
               </div>
@@ -947,17 +1005,33 @@ export function ChatWorkspace({
                       retryHandler = () => void handleSendText(prevUser.content);
                     }
                   }
+                  const msgApprovals = approvalsByMessageId.get(msg.id) ?? EMPTY_APPROVALS;
                   return (
-                    <MessageRow
-                      key={msg.id}
-                      message={msg}
-                      minion={minion}
-                      delegations={delegationsByMessageId.get(msg.id) ?? EMPTY_DELEGATIONS}
-                      onRetry={retryHandler}
-                      onOpenProviders={onOpenProviders}
-                    />
+                    <div key={msg.id} className="space-y-2">
+                      <MessageRow
+                        message={msg}
+                        minion={minion}
+                        delegations={delegationsByMessageId.get(msg.id) ?? EMPTY_DELEGATIONS}
+                        onRetry={retryHandler}
+                        onOpenProviders={onOpenProviders}
+                      />
+                      {msgApprovals.length > 0 ? (
+                        <div className="pl-11 space-y-2">
+                          {msgApprovals.map((card) => (
+                            <ActionApprovalCard key={card.id} approval={card} />
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
                   );
                 })}
+                {unlinkedApprovals.length > 0 ? (
+                  <div className="space-y-2">
+                    {unlinkedApprovals.map((card) => (
+                      <ActionApprovalCard key={card.id} approval={card} />
+                    ))}
+                  </div>
+                ) : null}
               </div>
             )}
           </div>
