@@ -1518,10 +1518,10 @@ impl Database {
         .map_err(|e| format!("Failed to finalize interrupted channel streams: {e}"))?;
         conn.execute(
             "UPDATE action_approvals
-             SET status = 'cancelled',
+             SET status = CASE WHEN status = 'running' THEN 'error' ELSE 'cancelled' END,
                  decided_at = COALESCE(decided_at, ?1),
                  completed_at = COALESCE(completed_at, ?1),
-                 result_summary = COALESCE(result_summary, 'Cancelled when M Bots restarted.')
+                 result_summary = COALESCE(result_summary, CASE WHEN status = 'running' THEN 'M Bots restarted. Check the app before trying again.' ELSE 'Cancelled when M Bots restarted.' END)
              WHERE status IN ('pending', 'approved', 'running')",
             params![now],
         )
@@ -2196,7 +2196,7 @@ impl Database {
                 "UPDATE connected_apps
                  SET name = ?1, category = ?2, icon_key = ?3, status = ?4,
                      config_json = ?5, tools_cache_json = ?6, last_tested_at = ?7,
-                     last_error = ?8, updated_at = ?9
+                     last_error = ?8, updated_at = MAX(updated_at + 1, ?9)
                  WHERE id = ?10",
                 params![
                     clean_name,
@@ -2233,7 +2233,7 @@ impl Database {
             .execute(
                 "UPDATE connected_apps
                  SET status = ?1, tools_cache_json = ?2, last_tested_at = ?3,
-                     last_error = ?4, updated_at = ?3
+                     last_error = ?4, updated_at = MAX(updated_at + 1, ?3)
                  WHERE id = ?5",
                 params![status.trim(), tools_json, now, last_error, id],
             )
@@ -2385,6 +2385,33 @@ impl Database {
         get_action_approval_with_conn(&conn, id)
     }
 
+    pub fn app_access_active(&self, minion: &str, app: &str, revision: i64, write: bool) -> Result<bool, String> {
+        self.lock_conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM minion_app_permissions p JOIN connected_apps a ON a.id = p.app_id
+             WHERE p.minion_id = ?1 AND a.id = ?2 AND a.updated_at = ?3 AND a.status = 'connected'
+               AND (p.access_mode = 'ask_to_act' OR (NOT ?4 AND p.access_mode = 'read_only')))",
+            params![minion, app, revision, write], |row| row.get(0)
+        ).map_err(|_| "Could not verify app access.".into())
+    }
+
+    // The conditional update is the dispatch boundary. A deleted card, a new
+    // server configuration, or revoked access must never reach the connector.
+    pub fn claim_approved_action(&self, id: &str, app_revision: i64) -> Result<ActionApproval, String> {
+        let conn = self.lock_conn()?;
+        let changed = conn.execute(
+            "UPDATE action_approvals SET status = 'running'
+             WHERE id = ?1 AND status = 'approved' AND EXISTS (
+                 SELECT 1 FROM minion_app_permissions p
+                 JOIN connected_apps a ON a.id = p.app_id
+                 WHERE p.minion_id = action_approvals.minion_id
+                   AND p.app_id = action_approvals.app_id AND p.access_mode = 'ask_to_act'
+                   AND a.status = 'connected' AND a.updated_at = ?2
+             )", params![id, app_revision]
+        ).map_err(|_| "Could not verify approval.")?;
+        if changed != 1 { return Err("This action is no longer available.".into()); }
+        get_action_approval_with_conn(&conn, id)
+    }
+
     pub fn update_action_approval_status(
         &self,
         id: &str,
@@ -2414,7 +2441,11 @@ impl Database {
                      result_summary = COALESCE(?3, result_summary),
                      decided_at = COALESCE(decided_at, ?4),
                      completed_at = COALESCE(completed_at, ?5)
-                 WHERE id = ?6",
+                 WHERE id = ?6 AND (
+                     (status = 'pending' AND ?1 IN ('approved', 'declined', 'cancelled')) OR
+                     (status = 'approved' AND ?1 = 'cancelled') OR
+                     (status = 'running' AND ?1 IN ('completed', 'error'))
+                 )",
                 params![status, clean_note, clean_result, decided_at, completed_at, id],
             )
             .map_err(|e| format!("Failed to update approval card: {e}"))?;

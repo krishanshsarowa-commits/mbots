@@ -588,6 +588,7 @@ fn execute_delegating_minion(
             self_role_name,
             crate::mcp_gateway::ApprovalContext {
                 run_key: reservation.run_key().to_string(),
+                cancelled: reservation.cancellation_flag(),
                 thread_id: Some(thread_id.to_string()),
                 channel_id: None,
                 message_id: Some(parent_message_id.to_string()),
@@ -1160,6 +1161,7 @@ pub fn run_channel_turn<FEvent>(
                         role,
                         crate::mcp_gateway::ApprovalContext {
                             run_key: child.run_key().to_string(),
+                            cancelled: child.cancellation_flag(),
                             thread_id: None,
                             channel_id: Some(channel.id.clone()),
                             message_id: Some(msg.id.clone()),

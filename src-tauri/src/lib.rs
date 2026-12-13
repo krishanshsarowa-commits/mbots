@@ -180,10 +180,10 @@ struct ConnectComposioAppInput {
 #[serde(rename_all = "camelCase")]
 struct ConnectComposioAppResult {
     app: ConnectedApp,
-    auth_url: Option<String>,
+    sign_in_opened: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DirectMcpAppInput {
     id: Option<String>,
@@ -496,8 +496,8 @@ fn update_channel(
         .any(|id| !updated.member_ids.contains(id))
     {
         let key = format!("channel:{}", input.id);
-        broker.cancel_run(&key);
         runtime.cancel_thread(&key);
+        broker.cancel_run(&key);
     }
     Ok(updated)
 }
@@ -510,8 +510,8 @@ fn delete_channel(
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
 ) -> Result<(), String> {
     let key = format!("channel:{id}");
-    broker.cancel_run(&key);
     runtime.cancel_thread(&key);
+    broker.cancel_run(&key);
     db.delete_channel(&id).map_err(team_error)
 }
 
@@ -533,8 +533,9 @@ fn stop_channel_generation(
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
 ) -> Result<bool, String> {
     let key = format!("channel:{channel_id}");
+    let stopped = runtime.cancel_thread(&key);
     broker.cancel_run(&key);
-    Ok(runtime.cancel_thread(&key))
+    Ok(stopped)
 }
 
 #[tauri::command]
@@ -625,8 +626,8 @@ fn let_go_minion(
 ) -> Result<(), String> {
     if let Ok(threads) = db.list_threads(&id) {
         for thread in threads {
-            broker.cancel_run(&thread.id);
             runtime.cancel_thread(&thread.id);
+            broker.cancel_run(&thread.id);
         }
     }
     // Stop current work, then catch any tasks registered while moving the folder.
@@ -706,8 +707,8 @@ fn delete_thread(
     if db.get_thread(&thread_id)?.is_main {
         return Err("The Main chat cannot be deleted.".into());
     }
-    broker.cancel_run(&thread_id);
     runtime.cancel_thread(&thread_id);
+    broker.cancel_run(&thread_id);
     db.delete_thread(&thread_id)
 }
 
@@ -727,8 +728,9 @@ fn stop_generation(
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
 ) -> Result<bool, String> {
+    let stopped = runtime.cancel_thread(&thread_id);
     broker.cancel_run(&thread_id);
-    Ok(runtime.cancel_thread(&thread_id))
+    Ok(stopped)
 }
 
 #[tauri::command]
@@ -1047,7 +1049,12 @@ fn send_message(
     })
 }
 
-// ---- Connected Apps & Approval Cards (B5) ----
+// A discovery response must never overwrite a newer endpoint or its credentials.
+static APP_SETTINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn edit_app_settings() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    APP_SETTINGS.try_lock()
+        .map_err(|_| "Another app is being checked. Please try again shortly.".into())
+}
 
 #[tauri::command]
 fn list_starter_apps() -> Vec<StarterAppCatalogItem> {
@@ -1064,16 +1071,24 @@ fn get_composio_status(
 #[tauri::command]
 async fn set_composio_api_key(
     api_key: String,
+    db: tauri::State<'_, Arc<Database>>,
     secrets: tauri::State<'_, Arc<SecretStore>>,
 ) -> Result<ComposioConfigStatus, String> {
     let secrets = Arc::clone(secrets.inner());
+    let db = Arc::clone(db.inner());
     tauri::async_runtime::spawn_blocking(move || {
+        let _settings = edit_app_settings()?;
         let trimmed = api_key.trim().to_string();
+        if !trimmed.is_empty() { verify_composio_api_key(&trimmed)?; }
+        if secrets.get(COMPOSIO_API_KEY_SECRET)?.as_deref() != Some(&trimmed) {
+            for app in db.list_connected_apps()?.iter().filter(|app| app.kind == "composio") {
+                db.update_connected_app_discovery(&app.id, "needs_auth", &[], None)?;
+            }
+        }
         if trimmed.is_empty() {
             secrets.delete(COMPOSIO_API_KEY_SECRET)?;
             return composio_status(&secrets);
         }
-        verify_composio_api_key(&trimmed)?;
         secrets.set(COMPOSIO_API_KEY_SECRET, &trimmed)?;
         composio_status(&secrets)
     })
@@ -1096,6 +1111,7 @@ async fn connect_composio_app(
     let db = Arc::clone(db.inner());
     let secrets = Arc::clone(secrets.inner());
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _settings = edit_app_settings()?;
         let api_key = secrets
             .get(COMPOSIO_API_KEY_SECRET)?
             .ok_or_else(|| "Save your Composio API key first to connect starter business apps.".to_string())?;
@@ -1123,13 +1139,15 @@ async fn connect_composio_app(
         let cfg = ComposioAppConfig {
             toolkit,
             connected_account_id: account_id,
-            auth_url: auth_url.clone(),
         };
         let cfg_json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into());
         let status = if is_active { "connected" } else { "needs_auth" };
         let tested = Some(db::now_unix_ms());
 
         let app = if let Some(existing) = db.find_connected_app_by_slug(&slug)? {
+            if existing.kind != "composio" {
+                return Err("Another connected app already uses that name.".into());
+            }
             db.update_connected_app(
                 &existing.id,
                 &input.name,
@@ -1155,17 +1173,18 @@ async fn connect_composio_app(
                 None,
             )?
         };
-        Ok::<_, String>(ConnectComposioAppResult { app, auth_url })
+        Ok::<_, String>((app, auth_url))
     })
     .await
     .map_err(|_| "Could not start app connection. Try again.".to_string())??;
 
-    if let Some(ref url) = result.auth_url {
-        if url.starts_with("https://") {
-            let _ = app_handle.opener().open_url(url, None::<&str>);
-        }
-    }
-    Ok(result)
+    let (app, auth_url) = result;
+    let sign_in_opened = if let Some(url) = auth_url {
+        if !url.starts_with("https://") { return Err("Invalid sign-in link.".into()); }
+        app_handle.opener().open_url(url, None::<&str>).map_err(|_| "Could not open the sign-in page.")?;
+        true
+    } else { false };
+    Ok(ConnectComposioAppResult { app, sign_in_opened })
 }
 
 #[tauri::command]
@@ -1177,6 +1196,7 @@ async fn save_direct_mcp_app(
     let db = Arc::clone(db.inner());
     let secrets = Arc::clone(secrets.inner());
     tauri::async_runtime::spawn_blocking(move || {
+        let _settings = edit_app_settings()?;
         let kind = input.kind.trim().to_string();
         if kind != "mcp_http" && kind != "mcp_stdio" {
             return Err("Choose either a Remote MCP URL or Local MCP Command.".into());
@@ -1243,16 +1263,28 @@ async fn save_direct_mcp_app(
 
         let saved = if let Some(ref existing_id) = input.id {
             let prev = db.get_connected_app(existing_id)?;
+            if prev.kind != kind {
+                return Err("Add a new server to change the connection type.".into());
+            }
+            if !replace_secrets && prev.config_json != cfg_json {
+                return Err("Enter credentials again or clear them when changing the server.".into());
+            }
+            // Invalidate the old destination before rotating credentials.
+            // Even a failed save cannot reuse the old secret at the new address.
+            if replace_secrets {
+                db.update_connected_app_discovery(existing_id, "needs_auth", &[], None)?;
+                secrets.delete_prefix(&format!("app:{existing_id}:"))?;
+            }
             db.update_connected_app(
                 existing_id,
                 &input.name,
                 &category,
                 &icon_key,
-                &prev.status,
+                "needs_auth",
                 &cfg_json,
-                &prev.tools,
-                prev.last_tested_at,
-                prev.last_error.as_deref(),
+                &[],
+                None,
+                None,
             )?
         } else {
             let base_slug = sanitize_app_slug(&input.name);
@@ -1314,6 +1346,7 @@ async fn test_connected_app(
     let db = Arc::clone(db.inner());
     let secrets = Arc::clone(secrets.inner());
     tauri::async_runtime::spawn_blocking(move || {
+        let _settings = edit_app_settings()?;
         let app = db.get_connected_app(&app_id)?;
         match test_and_discover_app(&secrets, &app) {
             Ok((status, next_cfg, tools)) => db.update_connected_app(
@@ -1340,7 +1373,8 @@ fn delete_connected_app(
     db: tauri::State<'_, Arc<Database>>,
     secrets: tauri::State<'_, Arc<SecretStore>>,
 ) -> Result<(), String> {
-    let _ = secrets.delete_prefix(&format!("app:{app_id}:"));
+    let _settings = edit_app_settings()?;
+    secrets.delete_prefix(&format!("app:{app_id}:"))?;
     db.delete_connected_app(&app_id)
 }
 
@@ -1397,58 +1431,15 @@ fn decide_action_approval(
     approval_id: String,
     approved: bool,
     note: Option<String>,
-    app: tauri::AppHandle,
     db: tauri::State<'_, Arc<Database>>,
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
 ) -> Result<ActionApproval, String> {
-    let current = db.get_action_approval(&approval_id)?;
-    if current.status != "pending" {
-        return Ok(current);
+    let delivered = broker.decide(&approval_id, approved, note)?;
+    let card = db.get_action_approval(&approval_id)?;
+    if !delivered && card.status == "pending" {
+        return Err("This approval request is no longer waiting.".into());
     }
-    let delivered = broker.decide(&approval_id, approved, note.clone())?;
-    if delivered {
-        let next_status = if approved { "approved" } else { "declined" };
-        let updated = db.update_action_approval_status(
-            &approval_id,
-            next_status,
-            note.as_deref(),
-            None,
-            true,
-            !approved,
-        )?;
-        let _ = app.emit(
-            ACTIONS_EVENT_NAME,
-            ActionApprovalEvent {
-                kind: "updated".to_string(),
-                approval: updated.clone(),
-            },
-        );
-        Ok(updated)
-    } else {
-        // Stale approval whose turn is no longer waiting: safely cancel/decline without executing.
-        let status = if approved { "cancelled" } else { "declined" };
-        let summary = if approved {
-            "This request expired before it could be run."
-        } else {
-            "Declined by owner."
-        };
-        let updated = db.update_action_approval_status(
-            &approval_id,
-            status,
-            note.as_deref(),
-            Some(summary),
-            true,
-            true,
-        )?;
-        let _ = app.emit(
-            ACTIONS_EVENT_NAME,
-            ActionApprovalEvent {
-                kind: "updated".to_string(),
-                approval: updated.clone(),
-            },
-        );
-        Ok(updated)
-    }
+    Ok(card)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

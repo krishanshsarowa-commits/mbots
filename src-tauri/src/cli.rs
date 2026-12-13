@@ -181,7 +181,7 @@ pub struct CliTurnOutcome {
 
 #[derive(Default)]
 struct ActiveRun {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     child: Mutex<Option<GroupChild>>,
 }
 
@@ -252,6 +252,10 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    pub fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.run.cancelled)
+    }
+
     pub fn run_key(&self) -> &str {
         &self.id
     }
@@ -1589,7 +1593,8 @@ fn write_ephemeral_mcp_json(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "Could not protect the temporary app settings.")?;
     }
     let payload = serde_json::json!({
         "mcpServers": {
@@ -2166,6 +2171,25 @@ mod tests {
         assert_eq!(args[0], "exec");
         assert_eq!(args[1], "resume");
         assert!(args.contains(&"sandbox_mode=\"read-only\"".to_string()));
+
+        let endpoint = crate::mcp_gateway::McpGatewayEndpoint {
+            url: "http://127.0.0.1:1234/mcp".into(),
+            bearer_token: "private-token".into(),
+        };
+        codex_resume.mcp_gateway = Some(endpoint.clone());
+        let (args, _) = build_cli_invocation(Path::new("codex"), &codex_resume);
+        assert_eq!(&args[args.len()-2..], ["sess-1", "-"]);
+        assert!(args.iter().any(|a| a.contains("MBOTS_MCP_TOKEN")));
+        assert!(!args.join(" ").contains(&endpoint.bearer_token));
+        let file = write_ephemeral_mcp_json(&endpoint).unwrap();
+        let path = file.path().to_owned();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.as_file().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(file);
+        assert!(!path.exists());
 
         // Claude full vs ask
         let mut claude_req = base_req.clone();

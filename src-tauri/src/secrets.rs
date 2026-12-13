@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+const MAX_STORE_BYTES: u64 = 8 * 1024 * 1024;
 const SECRETS_FILE_NAME: &str = "secrets.bin";
 
 pub struct SecretStore {
@@ -18,13 +19,19 @@ impl SecretStore {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, String> {
-        let _guard = self.lock.lock().map_err(|_| "Secret store lock poisoned.")?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "Secret store lock poisoned.")?;
         let map = self.read_map_locked()?;
         Ok(map.get(key).cloned())
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        let _guard = self.lock.lock().map_err(|_| "Secret store lock poisoned.")?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "Secret store lock poisoned.")?;
         let mut map = self.read_map_locked()?;
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -36,7 +43,10 @@ impl SecretStore {
     }
 
     pub fn delete(&self, key: &str) -> Result<(), String> {
-        let _guard = self.lock.lock().map_err(|_| "Secret store lock poisoned.")?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "Secret store lock poisoned.")?;
         let mut map = self.read_map_locked()?;
         if map.remove(key).is_some() {
             self.write_map_locked(&map)?;
@@ -45,7 +55,10 @@ impl SecretStore {
     }
 
     pub fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
-        let _guard = self.lock.lock().map_err(|_| "Secret store lock poisoned.")?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "Secret store lock poisoned.")?;
         let mut map = self.read_map_locked()?;
         let before = map.len();
         map.retain(|k, _| !k.starts_with(prefix));
@@ -56,12 +69,49 @@ impl SecretStore {
     }
 
     fn read_map_locked(&self) -> Result<BTreeMap<String, String>, String> {
-        if !self.path.exists() {
-            return Ok(BTreeMap::new());
+        use std::io::Read;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        reject_symlink(&self.path)?;
-        let raw = std::fs::read(&self.path)
-            .map_err(|_| "Could not read saved app credentials.".to_string())?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(_) => return Err("Could not open saved app credentials safely.".into()),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|_| "Could not inspect saved credentials.")?;
+        if !meta.is_file() {
+            return Err("Refused to access an unsafe credentials path.".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1
+                || meta.mode() & 0o077 != 0
+                || meta.uid() != unsafe { libc::geteuid() }
+            {
+                return Err("Saved app credentials must be private to your account.".into());
+            }
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_STORE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| "Could not read saved app credentials.")?;
+        if raw.len() as u64 > MAX_STORE_BYTES {
+            return Err("The credentials file is too large.".into());
+        }
         if raw.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -81,6 +131,9 @@ impl SecretStore {
         let json = serde_json::to_vec(map)
             .map_err(|_| "Could not serialize app credentials.".to_string())?;
         let protected = protect_bytes(&json)?;
+        if protected.len() as u64 > MAX_STORE_BYTES {
+            return Err("The credentials file is too large.".into());
+        }
         write_private_atomic(&self.path, &protected)
     }
 }
@@ -88,7 +141,7 @@ impl SecretStore {
 pub fn mask_secret(raw: &str) -> String {
     let trimmed = raw.trim();
     let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 6 {
+    if chars.len() <= 12 {
         return "••••••".to_string();
     }
     let prefix: String = chars.iter().take(4).collect();
@@ -145,7 +198,8 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|_| "Could not lock down credentials permissions.".to_string())?;
     }
 
@@ -199,10 +253,10 @@ fn unprotect_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(windows)]
 fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
 
     let input = CRYPT_INTEGER_BLOB {
         cbData: plain.len() as u32,
@@ -236,10 +290,10 @@ fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(windows)]
 fn unprotect_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
 
     let input = CRYPT_INTEGER_BLOB {
         cbData: raw.len() as u32,
@@ -275,6 +329,24 @@ fn unprotect_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn refuses_links_and_special_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(dir.path().to_owned());
+        store.set("key", "value").unwrap();
+        let other = dir.path().join("other");
+        std::fs::hard_link(&store.path, &other).unwrap();
+        assert!(store.set("key", "changed").is_err());
+        std::fs::remove_file(&store.path).unwrap();
+        std::os::unix::fs::symlink(&other, &store.path).unwrap();
+        assert!(store.get("key").is_err());
+        std::fs::remove_file(&store.path).unwrap();
+        std::fs::create_dir(&store.path).unwrap();
+        assert!(store.get("key").is_err());
+        assert_eq!(mask_secret("12345678"), "••••••");
+    }
+
     #[test]
     fn secret_store_round_trips_masks_and_restricts_permissions() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -302,7 +374,9 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        store.set("app:abc:headers", r#"{"Authorization":"Bearer x"}"#).unwrap();
+        store
+            .set("app:abc:headers", r#"{"Authorization":"Bearer x"}"#)
+            .unwrap();
         store.delete_prefix("app:abc:").unwrap();
         assert_eq!(store.get("app:abc:headers").unwrap(), None);
         assert!(store.get("composio_api_key").unwrap().is_some());
