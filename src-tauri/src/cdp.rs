@@ -801,6 +801,9 @@ mod tests {
 
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             let mut writer = stream.try_clone().expect("clone");
             let mut reader = BufReader::new(stream);
             let mut ws_key = String::new();
@@ -829,24 +832,30 @@ mod tests {
                 .expect("handshake resp");
             writer.flush().expect("flush");
 
-            // Send an unsolicited Ping first and an unsolicited CDP event.
-
-            // Read client frames until we see the JSON-RPC text frame (skipping Pong).
+            // The reader and the caller may acquire the writer in either order.
+            // Drain both frames so closing a socket with an unread pong cannot
+            // reset the connection and discard the fragmented reply.
             let never_closed = AtomicBool::new(false);
-            let req_bytes = loop {
-                if let Some((_, opcode, data)) =
-                    read_ws_frame(&mut reader, &never_closed, true).expect("read client frame")
-                {
-                    if opcode == 0xA {
+            let mut request = None;
+            let mut received_pong = false;
+            for _ in 0..2 {
+                let (fin, opcode, data) = read_ws_frame(&mut reader, &never_closed, true)
+                    .expect("read masked frame")
+                    .expect("expected a client frame");
+                assert!(fin);
+                match opcode {
+                    0xA => {
                         assert_eq!(data, b"hi");
-                        continue;
+                        received_pong = true;
                     }
-                    if opcode == 0x1 {
-                        break data;
+                    0x1 => {
+                        request = Some(serde_json::from_slice::<Value>(&data).expect("parse req"))
                     }
+                    _ => panic!("unexpected client frame"),
                 }
-            };
-            let req: Value = serde_json::from_slice(&req_bytes).expect("parse req");
+            }
+            assert!(received_pong);
+            let req = request.expect("missing client request");
             let id = req["id"].as_u64().expect("id");
             assert_eq!(req["method"], "Runtime.evaluate");
 
@@ -866,6 +875,12 @@ mod tests {
             let split = reply_str.len() / 2;
             write_server_frame(&mut writer, false, 0x1, &reply_str.as_bytes()[..split]);
             write_server_frame(&mut writer, true, 0x0, &reply_str.as_bytes()[split..]);
+            let normal_close = 1000u16.to_be_bytes();
+            write_server_frame(&mut writer, true, 0x8, &normal_close);
+            assert_eq!(
+                read_ws_frame(&mut reader, &never_closed, true).unwrap(),
+                Some((true, 0x8, normal_close.to_vec()))
+            );
         });
 
         let client = CdpClient::connect(
@@ -890,7 +905,8 @@ mod tests {
         assert_eq!(ev.method, "Runtime.bindingCalled");
         assert_eq!(ev.params["name"], "__mbotsShowMe");
 
-        client.close();
         server.join().expect("server join");
+        client.close();
+        assert!(!client.is_connected());
     }
 }
