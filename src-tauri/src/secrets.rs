@@ -214,7 +214,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     use std::io::Read;
     let mut f = std::fs::File::open("/dev/urandom")
         .map_err(|_| "Could not generate a secure session token.".to_string())?;
@@ -223,7 +223,7 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     use windows_sys::Win32::Security::Cryptography::{
         BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     };

@@ -17,6 +17,7 @@ import {
 import {
   ensureChatEventSubscription,
   teardownChatEventSubscription,
+  useChatStore,
 } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
 import { useProvidersStore } from './stores/providersStore';
@@ -69,6 +70,7 @@ export function App() {
   const selectedChannelId = useChannelsStore((state) => state.selectedChannelId);
   const selectChannel = useChannelsStore((state) => state.selectChannel);
   const loadApps = useAppsStore((state) => state.loadApps);
+  const [browserReady, setBrowserReady] = useState(false);
   const hydrateProviders = useProvidersStore((state) => state.hydrateProviders);
   const showToast = useToastStore((state) => state.showToast);
 
@@ -81,7 +83,7 @@ export function App() {
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [profileId, setProfileId] = useState<string | null>(null);
-  const [profileTab, setProfileTab] = useState<'instructions' | 'apps'>('instructions');
+  const [profileTab, setProfileTab] = useState<'instructions' | 'apps' | 'browser'>('instructions');
   const closeProfile = useCallback(() => {
     setProfileId(null);
     setProfileTab('instructions');
@@ -114,6 +116,7 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let teardownBrowser: (() => void) | undefined;
     // Share the first paint across Strict Mode remounts. Keep live events
     // subscribed above so a fast reply cannot slip through during hydration.
     ready ??= (async () => {
@@ -127,9 +130,19 @@ export function App() {
       if (cancelled) return;
       void hydrateProviders();
       void loadApps().catch((err) => showToast(formatApiError(err)));
+      void import('./stores/browserStore').then(async (browser) => {
+        if (cancelled) return;
+        teardownBrowser = browser.teardownBrowserEventSubscription;
+        setBrowserReady(true);
+        await Promise.all([
+          browser.ensureBrowserEventSubscription(),
+          browser.useBrowserStore.getState().loadBrowserData(),
+        ]);
+      }).catch((err) => { if (!cancelled) showToast(formatApiError(err)); });
     });
     return () => {
       cancelled = true;
+      teardownBrowser?.();
     };
   }, [hydrateProviders, loadApps, showToast]);
 
@@ -191,6 +204,16 @@ export function App() {
               onBackToChat={closeProfile}
               onOpenProviders={() => setProvidersModalOpen(true)}
               onOpenApps={() => setAppsModalOpen(true)}
+              onAskInChat={(prompt) => {
+                const state = useChatStore.getState();
+                const threadId =
+                  state.activeThreadIdByMinionId[selectedMinion.id] ??
+                  state.threadsByMinionId[selectedMinion.id]?.[0]?.id;
+                if (threadId) {
+                  state.setDraft(threadId, prompt);
+                }
+                closeProfile();
+              }}
             />
           </Suspense>
         ) : (
@@ -206,6 +229,10 @@ export function App() {
               setProfileTab('apps');
               setProfileId(selectedMinion.id);
             }}
+            onOpenMinionBrowser={browserReady ? () => {
+              setProfileTab('browser');
+              setProfileId(selectedMinion.id);
+            } : undefined}
             onOpenProviders={() => setProvidersModalOpen(true)}
             onOpenOrgChart={() => setOrgChartModalOpen(true)}
           />

@@ -588,7 +588,7 @@ pub fn truncate_single_line(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -598,7 +598,7 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-fn open_document(path: &Path, append: bool) -> std::io::Result<File> {
+pub(crate) fn open_document(path: &Path, append: bool) -> std::io::Result<File> {
     let mut options = fs::OpenOptions::new();
     options.read(!append).append(append).create(append);
     #[cfg(unix)]

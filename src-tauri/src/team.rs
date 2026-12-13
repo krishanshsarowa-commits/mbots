@@ -463,6 +463,7 @@ fn finish_reply(mut outcome: CliTurnOutcome) -> CliTurnOutcome {
 pub struct ActionRuntimeHooks {
     pub secrets: Arc<crate::secrets::SecretStore>,
     pub broker: Arc<crate::mcp_gateway::ApprovalBroker>,
+    pub browser: Option<Arc<crate::browser::BrowserManager>>,
     pub on_approval: Arc<dyn Fn(crate::mcp_gateway::ActionApprovalEvent) + Send + Sync>,
 }
 
@@ -584,6 +585,7 @@ fn execute_delegating_minion(
             &hooks.secrets,
             workspace,
             &hooks.broker,
+            hooks.browser.as_ref(),
             minion,
             self_role_name,
             crate::mcp_gateway::ApprovalContext {
@@ -1157,6 +1159,7 @@ pub fn run_channel_turn<FEvent>(
                         &hooks.secrets,
                         workspace,
                         &hooks.broker,
+                        hooks.browser.as_ref(),
                         &current,
                         role,
                         crate::mcp_gateway::ApprovalContext {

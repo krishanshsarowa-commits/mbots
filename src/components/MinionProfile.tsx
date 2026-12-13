@@ -8,6 +8,7 @@ import {
   Cpu,
   FolderOpen,
   GitFork,
+  Globe,
   Pencil,
   Pin,
   PinOff,
@@ -33,6 +34,7 @@ import {
 import { PERMISSION_OPTIONS } from '../lib/starterPrompts';
 import { isTauriEnvironment } from '../lib/tauri';
 import { useAppsStore } from '../stores/appsStore';
+import { useBrowserStore } from '../stores/browserStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
@@ -44,8 +46,11 @@ import { EditMinionModal } from './EditMinionModal';
 const MarkdownContent = lazy(() =>
   import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
 );
+const BrowserSettingsPanel = lazy(() =>
+  import('./BrowserSettingsPanel').then((m) => ({ default: m.BrowserSettingsPanel })),
+);
 
-type ProfileTab = 'instructions' | 'apps' | 'memory' | 'activity';
+type ProfileTab = 'instructions' | 'apps' | 'browser' | 'memory' | 'activity';
 
 export interface MinionProfileProps {
   minion: Minion;
@@ -54,6 +59,7 @@ export interface MinionProfileProps {
   onBackToChat?: () => void;
   onOpenProviders?: () => void;
   onOpenApps?: () => void;
+  onAskInChat?: (prompt: string) => void;
 }
 
 export function MinionProfile({
@@ -63,6 +69,7 @@ export function MinionProfile({
   onBackToChat,
   onOpenProviders,
   onOpenApps,
+  onAskInChat,
 }: MinionProfileProps) {
   const cachedInstructions = useMinionsStore(
     (state) => state.instructionsCache[minion.id],
@@ -83,6 +90,8 @@ export function MinionProfile({
     (state) => state.permissionsByMinionId[minion.id],
   );
   const setMinionAppAccess = useAppsStore((state) => state.setMinionAppAccess);
+  const browserSettings = useBrowserStore((state) => state.settingsByMinionId[minion.id]);
+  const browserWorkflows = useBrowserStore((state) => state.workflowsByMinionId[minion.id]);
   const showToast = useToastStore((state) => state.showToast);
 
   const editorId = useId();
@@ -366,6 +375,7 @@ export function MinionProfile({
       const removedName = minion.name;
       await letGoMinion(minion.id);
       clearMinionState(minion.id);
+      useBrowserStore.getState().clearMinionBrowserState(minion.id);
       useChannelsStore.getState().removeMinionFromChannels(minion.id);
       setLetGoOpen(false);
       showToast(`${removedName} moved to Let go`);
@@ -612,6 +622,17 @@ export function MinionProfile({
                   Icon: Plug,
                   badge: enabledAppsCount > 0 ? enabledAppsCount : null,
                 },
+                {
+                  id: 'browser',
+                  label: 'Browser',
+                  Icon: Globe,
+                  badge:
+                    (browserWorkflows?.length ?? 0) > 0
+                      ? browserWorkflows!.length
+                      : browserSettings && browserSettings.accessMode !== 'off'
+                        ? 'On'
+                        : null,
+                },
                 { id: 'memory', label: 'Memory', Icon: Brain, badge: null },
                 { id: 'activity', label: 'Activity log', Icon: Clock, badge: null },
               ] as const
@@ -825,6 +846,16 @@ export function MinionProfile({
                 </div>
               )}
             </>
+          ) : activeTab === 'browser' ? (
+            <Suspense
+              fallback={
+                <div className="py-8 text-center text-xs text-fg-muted">
+                  Loading browser settings…
+                </div>
+              }
+            >
+              <BrowserSettingsPanel key={minion.id} minion={minion} onAskInChat={onAskInChat} />
+            </Suspense>
           ) : activeTab === 'memory' ? (
             <>
               <div className="flex items-center justify-between gap-3 flex-wrap">

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 5;
+pub const LATEST_SCHEMA_VERSION: u32 = 7;
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
 pub const DEFAULT_PERMISSION_LEVEL: &str = "full";
@@ -19,6 +19,9 @@ pub const VALID_PERMISSION_LEVELS: &[&str] = &["full", "auto_edits", "ask"];
 pub const VALID_PROVIDER_IDS: &[&str] = &["opencode", "claude", "codex", "antigravity"];
 pub const VALID_APP_KINDS: &[&str] = &["composio", "mcp_http", "mcp_stdio"];
 pub const VALID_APP_ACCESS_MODES: &[&str] = &["read_only", "ask_to_act"];
+pub const VALID_BROWSER_ACCESS_MODES: &[&str] = &["off", "read_only", "interactive"];
+pub const VALID_WORKFLOW_STEP_KINDS: &[&str] =
+    &["navigate", "click", "fill", "select", "press_key", "wait"];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -250,6 +253,52 @@ pub struct NewActionApproval {
     pub risk_level: String,
     pub summary_fields: Vec<ApprovalSummaryField>,
     pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinionBrowserSettings {
+    pub minion_id: String,
+    pub access_mode: String, // "off" | "read_only" | "interactive"
+    pub headless: bool,
+    pub start_url: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserWorkflowStep {
+    pub id: String,
+    pub kind: String, // "navigate" | "click" | "fill" | "select" | "press_key" | "wait"
+    pub label: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub target_name: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub sensitive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserWorkflow {
+    pub id: String,
+    pub minion_id: String,
+    pub name: String,
+    pub description: String,
+    pub start_url: String,
+    pub steps: Vec<BrowserWorkflowStep>,
+    pub last_run_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -2412,6 +2461,29 @@ impl Database {
         get_action_approval_with_conn(&conn, id)
     }
 
+    // Atomic single-use dispatch boundary for Minion Browser interactive actions.
+    pub fn claim_approved_browser_action(&self, id: &str) -> Result<ActionApproval, String> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE action_approvals SET status = 'running'
+                 WHERE id = ?1 AND status = 'approved' AND app_id IS NULL
+                   AND app_name = 'Minion Browser'
+                   AND tool_name IN ('browser_click','browser_press_key','browser_run_workflow','browser_type')
+                   AND EXISTS (
+                     SELECT 1 FROM minion_browser_settings b
+                     WHERE b.minion_id = action_approvals.minion_id
+                       AND b.access_mode = 'interactive'
+                 )",
+                params![id],
+            )
+            .map_err(|_| "Could not verify browser action approval.")?;
+        if changed != 1 {
+            return Err("This browser action is no longer available.".into());
+        }
+        get_action_approval_with_conn(&conn, id)
+    }
+
     pub fn update_action_approval_status(
         &self,
         id: &str,
@@ -2520,6 +2592,463 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Failed to load pending approvals: {e}"))
     }
+
+    // ---- Minion Browser Settings & Show Me Workflows (B6) ----
+
+    pub fn get_minion_browser_settings(
+        &self,
+        minion_id: &str,
+    ) -> Result<MinionBrowserSettings, String> {
+        let conn = self.lock_conn()?;
+        let _ = get_minion_with_conn(&conn, minion_id)?;
+        let existing = conn
+            .query_row(
+                "SELECT minion_id, access_mode, headless, start_url, updated_at
+                 FROM minion_browser_settings
+                 WHERE minion_id = ?1",
+                params![minion_id],
+                map_minion_browser_settings_row,
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read browser settings: {e}"))?;
+        Ok(existing.unwrap_or_else(|| MinionBrowserSettings {
+            minion_id: minion_id.to_string(),
+            access_mode: "off".to_string(),
+            headless: false,
+            start_url: String::new(),
+            updated_at: 0,
+        }))
+    }
+
+    pub fn list_all_minion_browser_settings(&self) -> Result<Vec<MinionBrowserSettings>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT minion_id, access_mode, headless, start_url, updated_at
+                 FROM minion_browser_settings
+                 ORDER BY minion_id ASC",
+            )
+            .map_err(|e| format!("Failed to query browser settings: {e}"))?;
+        let rows = stmt
+            .query_map([], map_minion_browser_settings_row)
+            .map_err(|e| format!("Failed to read browser settings: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load browser settings: {e}"))
+    }
+
+    pub fn set_minion_browser_settings(
+        &self,
+        minion_id: &str,
+        access_mode: &str,
+        headless: bool,
+        start_url: &str,
+    ) -> Result<MinionBrowserSettings, String> {
+        let clean_mode = access_mode.trim();
+        if !VALID_BROWSER_ACCESS_MODES.contains(&clean_mode) {
+            return Err("Choose Off, Browse & read, or Can interact for browser access.".into());
+        }
+        let clean_url = clean_optional_browser_url(start_url)?;
+        let conn = self.lock_conn()?;
+        let _ = get_minion_with_conn(&conn, minion_id)?;
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO minion_browser_settings (minion_id, access_mode, headless, start_url, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(minion_id) DO UPDATE SET
+                 access_mode = excluded.access_mode,
+                 headless = excluded.headless,
+                 start_url = excluded.start_url,
+                 updated_at = MAX(minion_browser_settings.updated_at + 1, excluded.updated_at)",
+            params![minion_id, clean_mode, if headless { 1 } else { 0 }, clean_url, now],
+        )
+        .map_err(|e| format!("Failed to save browser settings: {e}"))?;
+        conn.query_row(
+            "SELECT minion_id, access_mode, headless, start_url, updated_at
+             FROM minion_browser_settings
+             WHERE minion_id = ?1",
+            params![minion_id],
+            map_minion_browser_settings_row,
+        )
+        .map_err(|e| format!("Failed to reload browser settings: {e}"))
+    }
+
+    pub fn browser_access_active(
+        &self,
+        minion_id: &str,
+        require_interactive: bool,
+    ) -> Result<bool, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM minion_browser_settings
+                 WHERE minion_id = ?1
+                   AND (access_mode = 'interactive' OR (NOT ?2 AND access_mode = 'read_only'))
+             )",
+            params![minion_id, require_interactive],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Could not verify browser access.".into())
+    }
+
+    pub fn list_browser_workflows(&self, minion_id: &str) -> Result<Vec<BrowserWorkflow>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, minion_id, name, description, start_url, steps_json,
+                        last_run_at, created_at, updated_at
+                 FROM browser_workflows
+                 WHERE minion_id = ?1
+                 ORDER BY updated_at DESC, created_at DESC",
+            )
+            .map_err(|e| format!("Failed to query saved workflows: {e}"))?;
+        let rows = stmt
+            .query_map(params![minion_id], map_browser_workflow_row)
+            .map_err(|e| format!("Failed to read saved workflows: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load saved workflows: {e}"))
+    }
+
+    pub fn list_all_browser_workflows(&self) -> Result<Vec<BrowserWorkflow>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, minion_id, name, description, start_url, steps_json,
+                        last_run_at, created_at, updated_at
+                 FROM browser_workflows
+                 ORDER BY updated_at DESC, created_at DESC",
+            )
+            .map_err(|e| format!("Failed to query saved workflows: {e}"))?;
+        let rows = stmt
+            .query_map([], map_browser_workflow_row)
+            .map_err(|e| format!("Failed to read saved workflows: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load saved workflows: {e}"))
+    }
+
+    pub fn get_browser_workflow(&self, id: &str) -> Result<BrowserWorkflow, String> {
+        let conn = self.lock_conn()?;
+        get_browser_workflow_with_conn(&conn, id)
+    }
+
+    pub fn create_browser_workflow(
+        &self,
+        minion_id: &str,
+        name: &str,
+        description: &str,
+        start_url: &str,
+        steps: &[BrowserWorkflowStep],
+    ) -> Result<BrowserWorkflow, String> {
+        let (clean_name, clean_desc, clean_url, clean_steps) =
+            validate_workflow_fields(name, description, start_url, steps)?;
+        let steps_json = serde_json::to_string(&clean_steps)
+            .map_err(|e| format!("Failed to encode workflow steps: {e}"))?;
+        let conn = self.lock_conn()?;
+        let _ = get_minion_with_conn(&conn, minion_id)?;
+        let id = generate_id();
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO browser_workflows
+             (id, minion_id, name, description, start_url, steps_json, last_run_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
+            params![id, minion_id, clean_name, clean_desc, clean_url, steps_json, now],
+        )
+        .map_err(|e| format!("Failed to save workflow: {e}"))?;
+        get_browser_workflow_with_conn(&conn, &id)
+    }
+
+    pub fn update_browser_workflow(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        start_url: &str,
+        steps: &[BrowserWorkflowStep],
+    ) -> Result<BrowserWorkflow, String> {
+        let (clean_name, clean_desc, clean_url, clean_steps) =
+            validate_workflow_fields(name, description, start_url, steps)?;
+        let steps_json = serde_json::to_string(&clean_steps)
+            .map_err(|e| format!("Failed to encode workflow steps: {e}"))?;
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let changed = conn
+            .execute(
+                "UPDATE browser_workflows
+                 SET name = ?1, description = ?2, start_url = ?3, steps_json = ?4,
+                     updated_at = MAX(updated_at + 1, ?5)
+                 WHERE id = ?6",
+                params![clean_name, clean_desc, clean_url, steps_json, now, id],
+            )
+            .map_err(|e| format!("Failed to update workflow: {e}"))?;
+        if changed == 0 {
+            return Err("Saved workflow was not found.".into());
+        }
+        get_browser_workflow_with_conn(&conn, id)
+    }
+
+    pub fn mark_browser_workflow_ran(&self, id: &str) -> Result<BrowserWorkflow, String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let changed = conn
+            .execute(
+                "UPDATE browser_workflows SET last_run_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| format!("Failed to record workflow run: {e}"))?;
+        if changed == 0 {
+            return Err("Saved workflow was not found.".into());
+        }
+        get_browser_workflow_with_conn(&conn, id)
+    }
+
+    pub fn delete_browser_workflow(&self, id: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute("DELETE FROM browser_workflows WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed to delete workflow: {e}"))?;
+        if changed == 0 {
+            return Err("Saved workflow was not found.".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn is_sensitive_field_hint(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    const SENSITIVE_HINTS: &[&str] = &[
+        "password",
+        "passcode",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "api key",
+        "apikey",
+        "api_key",
+        "cvv",
+        "cvc",
+        "security code",
+        "card number",
+        "credit card",
+        "debit card",
+        "ssn",
+        "social security",
+        "routing number",
+        "account number",
+        "pin code",
+        "one-time",
+        "otp",
+        "2fa",
+        "verification code",
+        "mfa",
+    ];
+    let compact = lower.replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    SENSITIVE_HINTS
+        .iter()
+        .any(|hint| compact.contains(&hint.replace([' ', '-', '_'], "")))
+        || [
+            "card", "ccnum", "ccname", "ccsc", "cccsc", "ccexp", "authcode",
+        ]
+        .iter()
+        .any(|h| compact.contains(h))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w, "cc" | "pin" | "pan"))
+}
+
+fn clean_optional_browser_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    crate::browser::validate_owner_start_url(trimmed)
+}
+
+pub fn scrub_workflow_step(step: &BrowserWorkflowStep) -> Result<BrowserWorkflowStep, String> {
+    let kind = step.kind.trim().to_ascii_lowercase();
+    if !VALID_WORKFLOW_STEP_KINDS.contains(&kind.as_str()) {
+        return Err("Unsupported workflow step.".into());
+    }
+    let id = if step.id.trim().is_empty() {
+        generate_id()
+    } else {
+        step.id.trim().chars().take(64).collect()
+    };
+    let label: String = step
+        .label
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    let url = if kind == "navigate" {
+        Some(crate::browser::validate_owner_start_url(
+            step.url.as_deref().unwrap_or_default(),
+        )?)
+    } else {
+        None
+    };
+    let selector = step
+        .selector
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(500).collect());
+    let role = step
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(60).collect());
+    let target_name = step
+        .target_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(200).collect());
+    let key = step
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(40).collect());
+
+    let looks_sensitive = step.sensitive
+        || (matches!(kind.as_str(), "fill" | "select")
+            && (is_sensitive_field_hint(&step.label)
+                || [&step.selector, &step.target_name, &step.role]
+                    .iter()
+                    .any(|s| s.as_deref().is_some_and(is_sensitive_field_hint))
+                || step.value.as_deref().is_some_and(|v| {
+                    let digits = v.replace([' ', '-'], "");
+                    matches!(digits.len(),3..=8|12..=19)
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                })));
+    // Older recordings could copy the value into the display label, selector
+    // or target name. A skipped step needs none of those fields.
+    if looks_sensitive {
+        return Ok(BrowserWorkflowStep {
+            id,
+            kind,
+            label: "Private field skipped".into(),
+            url: None,
+            selector: None,
+            role: None,
+            target_name: None,
+            value: None,
+            key: None,
+            sensitive: true,
+        });
+    }
+    let value = if matches!(kind.as_str(), "fill" | "select") {
+        step.value.as_deref().map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(500)
+                .collect()
+        })
+    } else {
+        None
+    };
+
+    let final_label = if label.is_empty() {
+        match kind.as_str() {
+            "navigate" => format!("Go to {}", url.as_deref().unwrap_or("website")),
+            "click" => format!("Click {}", target_name.as_deref().unwrap_or("button")),
+            "fill" => format!("Fill {}", target_name.as_deref().unwrap_or("field")),
+            "select" => format!(
+                "Select option in {}",
+                target_name.as_deref().unwrap_or("menu")
+            ),
+            "press_key" => format!("Press {}", key.as_deref().unwrap_or("Enter")),
+            _ => "Wait briefly".to_string(),
+        }
+    } else {
+        label
+    };
+
+    Ok(BrowserWorkflowStep {
+        id,
+        kind,
+        label: final_label,
+        url,
+        selector,
+        role,
+        target_name,
+        value,
+        key,
+        sensitive: looks_sensitive,
+    })
+}
+
+fn validate_workflow_fields(
+    name: &str,
+    description: &str,
+    start_url: &str,
+    steps: &[BrowserWorkflowStep],
+) -> Result<(String, String, String, Vec<BrowserWorkflowStep>), String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() || clean_name.chars().count() > 80 {
+        return Err("Workflow name must be between 1 and 80 characters.".into());
+    }
+    if clean_name.chars().any(char::is_control) {
+        return Err("Keep the workflow name on one line.".into());
+    }
+    let clean_desc: String = description.trim().chars().take(400).collect();
+    let clean_url = clean_optional_browser_url(start_url)?;
+    if steps.is_empty() {
+        return Err("Record or add at least one step before saving this workflow.".into());
+    }
+    if steps.len() > 100 {
+        return Err("A workflow can hold up to 100 steps.".into());
+    }
+    let mut clean_steps = Vec::with_capacity(steps.len());
+    for step in steps {
+        clean_steps.push(scrub_workflow_step(step)?);
+    }
+    Ok((clean_name.to_string(), clean_desc, clean_url, clean_steps))
+}
+
+fn map_minion_browser_settings_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<MinionBrowserSettings, rusqlite::Error> {
+    let headless_int: i64 = row.get(2)?;
+    Ok(MinionBrowserSettings {
+        minion_id: row.get(0)?,
+        access_mode: row.get(1)?,
+        headless: headless_int != 0,
+        start_url: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
+}
+
+fn map_browser_workflow_row(row: &rusqlite::Row<'_>) -> Result<BrowserWorkflow, rusqlite::Error> {
+    let steps_json: String = row.get(5)?;
+    let steps = serde_json::from_str::<Vec<BrowserWorkflowStep>>(&steps_json).unwrap_or_default();
+    Ok(BrowserWorkflow {
+        id: row.get(0)?,
+        minion_id: row.get(1)?,
+        name: row.get(2)?,
+        description: row.get(3)?,
+        start_url: row.get(4)?,
+        steps,
+        last_run_at: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn get_browser_workflow_with_conn(conn: &Connection, id: &str) -> Result<BrowserWorkflow, String> {
+    conn.query_row(
+        "SELECT id, minion_id, name, description, start_url, steps_json,
+                last_run_at, created_at, updated_at
+         FROM browser_workflows
+         WHERE id = ?1",
+        params![id],
+        map_browser_workflow_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load saved workflow '{id}': {e}"))?
+    .ok_or_else(|| "Saved workflow was not found.".to_string())
 }
 
 pub fn sanitize_app_slug(raw: &str) -> String {
@@ -3222,6 +3751,88 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 5: {e}"))?;
     }
 
+    if version < 6 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 6: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 6: {e}"))?;
+        if version < 6 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS minion_browser_settings (
+                     minion_id TEXT PRIMARY KEY REFERENCES minions(id) ON DELETE CASCADE,
+                     access_mode TEXT NOT NULL DEFAULT 'off',
+                     headless INTEGER NOT NULL DEFAULT 0,
+                     start_url TEXT NOT NULL DEFAULT '',
+                     updated_at INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS browser_workflows (
+                     id TEXT PRIMARY KEY,
+                     minion_id TEXT NOT NULL REFERENCES minions(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT '',
+                     start_url TEXT NOT NULL DEFAULT '',
+                     steps_json TEXT NOT NULL DEFAULT '[]',
+                     last_run_at INTEGER,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_browser_workflows_minion
+                     ON browser_workflows(minion_id, updated_at DESC);
+
+                 PRAGMA user_version = 6;",
+            )
+            .map_err(|e| format!("failed to apply migration 6 schema: {e}"))?;
+            version = 6;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 6: {e}"))?;
+    }
+
+    if version < 7 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "Could not protect saved browser steps.")?;
+        if read_user_version(&tx).map_err(|_| "Could not check saved browser steps.")? < 7 {
+            let mut rows = tx
+                .prepare("SELECT id, steps_json FROM browser_workflows")
+                .map_err(|_| "Could not read saved browser steps.")?;
+            for row in rows
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| "Could not read saved browser steps.")?
+            {
+                let (id, raw) = row.map_err(|_| "Could not read saved browser steps.")?;
+                let Ok(mut steps) = serde_json::from_str::<Vec<BrowserWorkflowStep>>(&raw) else {
+                    continue;
+                };
+                for step in &mut steps {
+                    if step.kind == "navigate" {
+                        if let Some(url) = &step.url {
+                            step.url = Some(crate::browser::display_url(url).to_string());
+                            step.label = "Open website".into();
+                        }
+                    } else if let Ok(clean) = scrub_workflow_step(step) {
+                        *step = clean;
+                    }
+                }
+                let encoded = serde_json::to_string(&steps)
+                    .map_err(|_| "Could not protect saved browser steps.")?;
+                tx.execute(
+                    "UPDATE browser_workflows SET steps_json=?1 WHERE id=?2",
+                    params![encoded, id],
+                )
+                .map_err(|_| "Could not protect saved browser steps.")?;
+            }
+            tx.execute_batch("PRAGMA user_version = 7;")
+                .map_err(|_| "Could not protect saved browser steps.")?;
+        }
+        tx.commit()
+            .map_err(|_| "Could not protect saved browser steps.")?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -3790,5 +4401,199 @@ mod tests {
         db.delete_connected_app(&app.id).unwrap();
         assert!(db.list_minion_app_permissions(&minion.id).unwrap().is_empty());
         assert_eq!(db.list_thread_approvals(&thread.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scrubs_all_private_step_metadata() {
+        for selector in [
+            "#cardNumber",
+            "input[name=cc-csc]",
+            "#oneTimeCode",
+            "#security_code",
+            "#pin",
+            "#password",
+        ] {
+            let raw = BrowserWorkflowStep {
+                id: "step".into(),
+                kind: "select".into(),
+                label: "Choose private-example".into(),
+                value: Some("private-example".into()),
+                target_name: Some("private-example".into()),
+                selector: Some(selector.into()),
+                role: None,
+                key: None,
+                url: None,
+                sensitive: false,
+            };
+            let clean = scrub_workflow_step(&raw).unwrap();
+            assert!(clean.sensitive);
+            assert!(!serde_json::to_string(&clean)
+                .unwrap()
+                .contains("private-example"));
+        }
+    }
+
+    #[test]
+    fn migration_6_browser_settings_workflows_and_password_scrubbing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots-v6.db");
+        let db = Database::open(&path).unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Bramble", "sales", "bramble", "mint", "bramble", 100, None, None, None)
+            })
+            .unwrap();
+        // Simulate upgrading an existing v5 database
+        db.lock_conn()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE browser_workflows;
+                 DROP TABLE minion_browser_settings;
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(db.get_minion(&minion.id).unwrap().name, "Bramble");
+
+        // Defaults to Off & visible window
+        let def = db.get_minion_browser_settings(&minion.id).unwrap();
+        assert_eq!(def.access_mode, "off");
+        assert!(!def.headless);
+        assert!(!db.browser_access_active(&minion.id, false).unwrap());
+
+        let ro = db
+            .set_minion_browser_settings(&minion.id, "read_only", true, "portal.example.com")
+            .unwrap();
+        assert_eq!(ro.access_mode, "read_only");
+        assert!(ro.headless);
+        assert_eq!(ro.start_url, "https://portal.example.com");
+        assert!(db.browser_access_active(&minion.id, false).unwrap());
+        assert!(!db.browser_access_active(&minion.id, true).unwrap());
+
+        let inter = db
+            .set_minion_browser_settings(&minion.id, "interactive", false, "https://portal.example.com")
+            .unwrap();
+        assert_eq!(inter.access_mode, "interactive");
+        assert!(db.browser_access_active(&minion.id, true).unwrap());
+
+        // Saving a Show Me workflow strips any password or CVV values automatically
+        let wf = db
+            .create_browser_workflow(
+                &minion.id,
+                "Check weekly supplier orders",
+                "Opens the supplier portal and filters pending orders",
+                "https://portal.example.com/orders",
+                &[
+                    BrowserWorkflowStep {
+                        id: "s1".into(),
+                        kind: "navigate".into(),
+                        label: "Go to portal.example.com/orders".into(),
+                        url: Some("https://portal.example.com/orders".into()),
+                        selector: None,
+                        role: None,
+                        target_name: None,
+                        value: None,
+                        key: None,
+                        sensitive: false,
+                    },
+                    BrowserWorkflowStep {
+                        id: "s2".into(),
+                        kind: "fill".into(),
+                        label: "Type password".into(),
+                        url: None,
+                        selector: Some("#portal-password".into()),
+                        role: Some("textbox".into()),
+                        target_name: Some("Portal Password".into()),
+                        value: Some("SuperSecretPassword123!".into()),
+                        key: None,
+                        sensitive: false,
+                    },
+                    BrowserWorkflowStep {
+                        id: "s3".into(),
+                        kind: "fill".into(),
+                        label: "Filter orders".into(),
+                        url: None,
+                        selector: Some("#filter".into()),
+                        role: Some("textbox".into()),
+                        target_name: Some("Status Filter".into()),
+                        value: Some("Pending".into()),
+                        key: None,
+                        sensitive: false,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(wf.steps.len(), 3);
+        assert!(wf.steps[1].sensitive);
+        assert_eq!(wf.steps[1].value, None);
+        assert!(!wf.steps[1].label.contains("SuperSecretPassword123!"));
+        assert_eq!(wf.steps[2].value.as_deref(), Some("Pending"));
+
+        // Simulate a v6 recording that copied a card value into its metadata.
+        let mut legacy = wf.steps.clone();
+        legacy[1].sensitive = false;
+        legacy[1].selector = Some("#cardNumber".into());
+        legacy[1].label = "Type private-example".into();
+        legacy[1].target_name = Some("private-example".into());
+        legacy[1].value = Some("private-example".into());
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "UPDATE browser_workflows SET steps_json=?1 WHERE id=?2",
+                params![serde_json::to_string(&legacy).unwrap(), wf.id],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version=6;").unwrap();
+        }
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let raw: String = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT steps_json FROM browser_workflows WHERE id=?1",
+                [&wf.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!raw.contains("private-example"));
+        assert!(raw.contains("Pending"));
+
+        // Atomic browser approval claiming works only while interactive
+        let thread = db.list_threads(&minion.id).unwrap().remove(0);
+        let card = db
+            .create_action_approval(&NewActionApproval {
+                thread_id: Some(thread.id.clone()),
+                channel_id: None,
+                message_id: None,
+                minion_id: Some(minion.id.clone()),
+                minion_name: "Bramble".into(),
+                minion_role_name: "Sales Executive".into(),
+                minion_character_id: "bramble".into(),
+                minion_palette_id: "mint".into(),
+                app_id: None,
+                app_name: "Minion Browser".into(),
+                app_icon_key: "globe".into(),
+                tool_name: "browser_click".into(),
+                action_title: "Click \"Pay Invoice\"".into(),
+                risk_level: "money".into(),
+                summary_fields: vec![],
+                arguments_json: r#"{"ref":"@e4"}"#.into(),
+            })
+            .unwrap();
+        db.update_action_approval_status(&card.id, "approved", None, None, true, false)
+            .unwrap();
+        db.set_minion_browser_settings(&minion.id, "read_only", false, "")
+            .unwrap();
+        assert!(db.claim_approved_browser_action(&card.id).is_err());
+        db.set_minion_browser_settings(&minion.id, "interactive", false, "")
+            .unwrap();
+        let claimed = db.claim_approved_browser_action(&card.id).unwrap();
+        assert_eq!(claimed.status, "running");
+        // Single-use: claiming twice fails
+        assert!(db.claim_approved_browser_action(&card.id).is_err());
     }
 }

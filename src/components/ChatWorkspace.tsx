@@ -61,6 +61,8 @@ import {
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, IconButton, RoleBadge, cn } from '../ui';
 
+const BrowserShortcut = lazy(() => import('./BrowserShortcut'));
+
 const ThreadsDrawer = lazy(() =>
   import('./ThreadsDrawer').then((m) => ({ default: m.ThreadsDrawer })),
 );
@@ -82,6 +84,7 @@ export interface ChatWorkspaceProps {
   role: Role | undefined;
   onOpenProfile: () => void;
   onOpenMinionApps?: () => void;
+  onOpenMinionBrowser?: () => void;
   onOpenProviders: () => void;
   onOpenOrgChart?: () => void;
 }
@@ -437,6 +440,7 @@ export function ChatWorkspace({
   role,
   onOpenProfile,
   onOpenMinionApps,
+  onOpenMinionBrowser,
   onOpenProviders,
   onOpenOrgChart,
 }: ChatWorkspaceProps) {
@@ -762,6 +766,11 @@ export function ChatWorkspace({
                       {enabledAppCount} {enabledAppCount === 1 ? 'app' : 'apps'}
                     </span>
                   </button>
+                ) : null}
+                {onOpenMinionBrowser ? (
+                  <Suspense fallback={null}>
+                    <BrowserShortcut minion={minion} onOpenMinionBrowser={onOpenMinionBrowser} />
+                  </Suspense>
                 ) : null}
               </div>
               {activeThread && !activeThread.isMain ? (

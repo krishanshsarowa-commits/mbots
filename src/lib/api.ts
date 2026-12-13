@@ -432,6 +432,102 @@ export interface DirectMcpAppInput {
   replaceSecrets?: boolean;
 }
 
+// ---- Minion Browser & Show Me Workflows (B6) ----
+
+export type BrowserAccessMode = 'off' | 'read_only' | 'interactive';
+
+export interface DetectedBrowser {
+  kind: 'chrome' | 'edge' | 'brave' | 'chromium' | 'custom' | string;
+  name: string;
+  path: string;
+}
+
+export interface MinionBrowserSettings {
+  minionId: string;
+  accessMode: BrowserAccessMode;
+  headless: boolean;
+  startUrl: string;
+  updatedAt: number;
+}
+
+export interface MinionBrowserStatus {
+  minionId: string;
+  running: boolean;
+  headless: boolean;
+  recording: boolean;
+  currentUrl: string;
+  currentTitle: string;
+  recordedStepsCount: number;
+  profileExists: boolean;
+}
+
+export type BrowserWorkflowStepKind =
+  | 'navigate'
+  | 'click'
+  | 'fill'
+  | 'select'
+  | 'press_key'
+  | 'wait';
+
+export interface BrowserWorkflowStep {
+  id: string;
+  kind: BrowserWorkflowStepKind;
+  label: string;
+  url?: string | null;
+  selector?: string | null;
+  role?: string | null;
+  targetName?: string | null;
+  value?: string | null;
+  key?: string | null;
+  sensitive: boolean;
+}
+
+export interface BrowserWorkflow {
+  id: string;
+  minionId: string;
+  name: string;
+  description: string;
+  startUrl: string;
+  steps: BrowserWorkflowStep[];
+  lastRunAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BrowserUiEvent {
+  kind: 'status' | 'show_me_step' | 'show_me_stopped';
+  minionId: string;
+  status: MinionBrowserStatus | null;
+  step: BrowserWorkflowStep | null;
+}
+
+export interface SetBrowserSettingsInput {
+  minionId: string;
+  accessMode: BrowserAccessMode;
+  headless: boolean;
+  startUrl?: string;
+}
+
+export interface SaveWorkflowInput {
+  id?: string | null;
+  minionId: string;
+  name: string;
+  description?: string;
+  startUrl?: string;
+  steps: BrowserWorkflowStep[];
+}
+
+export interface WorkflowReplayResult {
+  workflowId: string;
+  workflowName: string;
+  stepsExecuted: number;
+  skippedSensitiveSteps: number;
+  finalUrl: string;
+  finalTitle: string;
+  summary: string;
+  screenshotDataUrl: string | null;
+}
+
 export const MAX_PINNED_MINIONS = 3;
 export const PIN_LIMIT_MESSAGE = 'You can pin up to 3 minions. Unpin one first.';
 
@@ -672,6 +768,8 @@ interface BrowserDbState {
   connectedApps: ConnectedApp[];
   minionAppPermissions: MinionAppPermission[];
   actionApprovals: ActionApproval[];
+  minionBrowserSettings: Record<string, MinionBrowserSettings>;
+  browserWorkflows: BrowserWorkflow[];
 }
 
 const STORAGE_KEY = 'mbots:browser-db:v2';
@@ -681,6 +779,7 @@ const browserChatListeners = new Set<(event: ChatStreamEvent) => void>();
 const browserDelegationListeners = new Set<(event: TeamDelegationEvent) => void>();
 const browserChannelListeners = new Set<(event: ChannelStreamEvent) => void>();
 const browserApprovalListeners = new Set<(event: ActionApprovalEvent) => void>();
+const browserUiListeners = new Set<(event: BrowserUiEvent) => void>();
 const browserPendingApprovalResolvers = new Map<
   string,
   (approved: boolean, note?: string | null) => void
@@ -769,6 +868,12 @@ function emitBrowserChannelEvent(event: ChannelStreamEvent): void {
 
 function emitBrowserApprovalEvent(event: ActionApprovalEvent): void {
   for (const listener of browserApprovalListeners) {
+    listener(event);
+  }
+}
+
+function emitBrowserUiEvent(event: BrowserUiEvent): void {
+  for (const listener of browserUiListeners) {
     listener(event);
   }
 }
@@ -895,6 +1000,8 @@ function createInitialBrowserState(): BrowserDbState {
     connectedApps: [],
     minionAppPermissions: [],
     actionApprovals: [],
+    minionBrowserSettings: {},
+    browserWorkflows: [],
   };
 }
 
@@ -941,6 +1048,8 @@ function readBrowserDb(): BrowserDbState {
             connectedApps: parsed.connectedApps ?? [],
             minionAppPermissions: parsed.minionAppPermissions ?? [],
             actionApprovals: parsed.actionApprovals ?? [],
+            minionBrowserSettings: parsed.minionBrowserSettings ?? {},
+            browserWorkflows: parsed.browserWorkflows ?? [],
           };
           return memoryFallback;
         }
@@ -975,6 +1084,7 @@ export function resetBrowserApiState(): void {
   browserMockProviders = null;
   browserProposal = null;
   memoryFallback = null;
+  void import('./browserPreview').then((m) => m.resetBrowserPreviewSessions()).catch(() => {});
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.removeItem(STORAGE_KEY);
@@ -1377,6 +1487,7 @@ export async function letGoMinion(id: string): Promise<void> {
   for (const [thread, tasks] of Object.entries(snapshot.delegationsByThreadId)) {
     if (tasks.some((d) => d.toMinionId === id && !d.completedAt)) await stopGeneration(thread);
   }
+  await clearMinionBrowserSession(id);
   const db = readBrowserDb();
   if (!db.minions.some((m) => m.id === id)) {
     throw new Error('Minion was not found.');
@@ -1397,8 +1508,12 @@ export async function letGoMinion(id: string): Promise<void> {
     delete nextMessages[t.id];
     delete nextDelegations[t.id];
   }
+  const minionBrowserSettings = { ...db.minionBrowserSettings };
+  delete minionBrowserSettings[id];
   writeBrowserDb({
     ...db,
+    minionBrowserSettings,
+    browserWorkflows: db.browserWorkflows.filter((w) => w.minionId !== id),
     minions: db.minions
       .filter((m) => m.id !== id)
       .map((m) => (m.managerId === id ? { ...m, managerId: null } : m)),
@@ -1683,7 +1798,7 @@ export async function listMessages(
 const browserRuntime = {
   browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders, slugifyName,
   emitBrowserChatEvent, emitBrowserDelegationEvent, emitBrowserChannelEvent,
-  emitBrowserApprovalEvent, browserPendingApprovalResolvers, makePreviewSnippet,
+  emitBrowserApprovalEvent, emitBrowserUiEvent, browserPendingApprovalResolvers, makePreviewSnippet,
 };
 export type BrowserRuntime = typeof browserRuntime;
 
@@ -2342,5 +2457,152 @@ export async function subscribeActionApprovalEvents(
   browserApprovalListeners.add(handler);
   return () => {
     browserApprovalListeners.delete(handler);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Minion Browser & Show Me Workflows (B6)
+// ---------------------------------------------------------------------------
+
+export async function detectBrowsers(): Promise<DetectedBrowser[]> {
+  if (isTauriEnvironment()) {
+    return invoke<DetectedBrowser[]>('detect_browsers');
+  }
+  return (await import('./browserPreview')).detectBrowsers();
+}
+
+export async function getMinionBrowserSettings(
+  minionId: string,
+): Promise<MinionBrowserSettings> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserSettings>('get_minion_browser_settings', { minionId });
+  }
+  return (await import('./browserPreview')).getMinionBrowserSettings(browserRuntime, minionId);
+}
+
+export async function listAllMinionBrowserSettings(): Promise<MinionBrowserSettings[]> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserSettings[]>('list_all_minion_browser_settings');
+  }
+  return (await import('./browserPreview')).listAllMinionBrowserSettings(browserRuntime);
+}
+
+export async function setMinionBrowserSettings(
+  input: SetBrowserSettingsInput,
+): Promise<MinionBrowserSettings> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserSettings>('set_minion_browser_settings', { input });
+  }
+  return (await import('./browserPreview')).setMinionBrowserSettings(browserRuntime, input);
+}
+
+export async function getMinionBrowserStatus(minionId: string): Promise<MinionBrowserStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserStatus>('get_minion_browser_status', { minionId });
+  }
+  return (await import('./browserPreview')).getMinionBrowserStatus(browserRuntime, minionId);
+}
+
+export async function listBrowserStatuses(): Promise<MinionBrowserStatus[]> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserStatus[]>('list_browser_statuses');
+  }
+  return (await import('./browserPreview')).listBrowserStatuses();
+}
+
+export async function openMinionBrowser(
+  minionId: string,
+  startUrl?: string | null,
+): Promise<MinionBrowserStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserStatus>('open_minion_browser', {
+      minionId,
+      startUrl: startUrl ?? null,
+    });
+  }
+  return (await import('./browserPreview')).openMinionBrowser(browserRuntime, minionId, startUrl);
+}
+
+export async function closeMinionBrowser(minionId: string): Promise<MinionBrowserStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserStatus>('close_minion_browser', { minionId });
+  }
+  return (await import('./browserPreview')).closeMinionBrowser(browserRuntime, minionId);
+}
+
+export async function clearMinionBrowserSession(minionId: string): Promise<MinionBrowserStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserStatus>('clear_minion_browser_session', { minionId });
+  }
+  return (await import('./browserPreview')).clearMinionBrowserSession(browserRuntime, minionId);
+}
+
+export async function startShowMeRecording(
+  minionId: string,
+  startUrl?: string | null,
+): Promise<MinionBrowserStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionBrowserStatus>('start_show_me_recording', {
+      minionId,
+      startUrl: startUrl ?? null,
+    });
+  }
+  return (await import('./browserPreview')).startShowMeRecording(browserRuntime, minionId, startUrl);
+}
+
+export async function stopShowMeRecording(minionId: string): Promise<BrowserWorkflowStep[]> {
+  if (isTauriEnvironment()) {
+    return invoke<BrowserWorkflowStep[]>('stop_show_me_recording', { minionId });
+  }
+  return (await import('./browserPreview')).stopShowMeRecording(browserRuntime, minionId);
+}
+
+export async function listBrowserWorkflows(minionId: string): Promise<BrowserWorkflow[]> {
+  if (isTauriEnvironment()) {
+    return invoke<BrowserWorkflow[]>('list_browser_workflows', { minionId });
+  }
+  return (await import('./browserPreview')).listBrowserWorkflows(browserRuntime, minionId);
+}
+
+export async function listAllBrowserWorkflows(): Promise<BrowserWorkflow[]> {
+  if (isTauriEnvironment()) {
+    return invoke<BrowserWorkflow[]>('list_all_browser_workflows');
+  }
+  return (await import('./browserPreview')).listAllBrowserWorkflows(browserRuntime);
+}
+
+export async function saveBrowserWorkflow(input: SaveWorkflowInput): Promise<BrowserWorkflow> {
+  if (isTauriEnvironment()) {
+    return invoke<BrowserWorkflow>('save_browser_workflow', { input });
+  }
+  return (await import('./browserPreview')).saveBrowserWorkflow(browserRuntime, input);
+}
+
+export async function deleteBrowserWorkflow(id: string): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke<void>('delete_browser_workflow', { id });
+    return;
+  }
+  return (await import('./browserPreview')).deleteBrowserWorkflow(browserRuntime, id);
+}
+
+export async function runBrowserWorkflow(workflowId: string): Promise<WorkflowReplayResult> {
+  if (isTauriEnvironment()) {
+    return invoke<WorkflowReplayResult>('run_browser_workflow', { workflowId });
+  }
+  return (await import('./browserPreview')).runBrowserWorkflow(browserRuntime, workflowId);
+}
+
+export async function subscribeBrowserEvents(
+  handler: (event: BrowserUiEvent) => void,
+): Promise<() => void> {
+  if (isTauriEnvironment()) {
+    return listen<BrowserUiEvent>('browser:event', (ev) => {
+      handler(ev.payload);
+    });
+  }
+  browserUiListeners.add(handler);
+  return () => {
+    browserUiListeners.delete(handler);
   };
 }
