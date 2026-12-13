@@ -1731,6 +1731,61 @@ esac
             service::create_minion_impl(&db, &ws, "Mochi", "cfo", "mochi", "mint", None).unwrap();
         db.set_minion_manager(&cfo.id, Some(&ceo.id)).unwrap();
 
+        // 1. Live manager delegation + synthesis turn
+        let ceo_thread = db.list_threads(&ceo.id).unwrap().remove(0);
+        let (_, assistant_msg) = db
+            .begin_turn(
+                &ceo_thread.id,
+                "Please delegate a 1-sentence Q3 budget readiness check to Mochi, then summarize her reply in 1-2 sentences.",
+                prov.as_str(),
+                None,
+            )
+            .unwrap();
+        let (dir, agents, mem) = service::read_minion_grounding_impl(&db, &ws, &ceo.id).unwrap();
+        let del_res = runtime.reserve(&ceo_thread.id).unwrap();
+        let outcome = run_manager_turn_with_delegation(
+            &db,
+            &ws,
+            &del_res,
+            &ceo_thread.id,
+            &assistant_msg.id,
+            &ceo,
+            prov,
+            None,
+            Some(prov.as_str()),
+            dir,
+            agents,
+            mem,
+            "Please delegate a 1-sentence Q3 budget readiness check to Mochi, then summarize her reply in 1-2 sentences.",
+            None,
+            &|_| {},
+            &|_| {},
+        )
+        .unwrap();
+        drop(del_res);
+
+        assert_eq!(outcome.status, "completed");
+        assert!(!outcome.content.trim().is_empty());
+        assert!(!outcome.content.contains("[[delegate"));
+        let saved_dels = db
+            .list_thread_delegations(&ceo_thread.id, &[assistant_msg.id])
+            .unwrap();
+        assert!(
+            saved_dels
+                .iter()
+                .any(|d| d.to_minion_name == "Mochi" && d.status == "completed" && !d.result.trim().is_empty()),
+            "expected live delegation to Mochi to complete, got: {saved_dels:?}"
+        );
+        let mochi_log = service::get_minion_run_log_impl(&db, &ws, &cfo.id).unwrap();
+        assert!(mochi_log.contains("Delegated by Cobalt"));
+        eprintln!(
+            "[live delegation] provider={} delegations={} synthesis={:?}",
+            prov.as_str(),
+            saved_dels.len(),
+            outcome.content.chars().take(140).collect::<String>()
+        );
+
+        // 2. Live channel @mention handoff turn
         let channel = db
             .create_channel(
                 "Team HQ",
@@ -1741,7 +1796,7 @@ esac
         let user_msg = db
             .insert_channel_user_message(
                 &channel.id,
-                "@Cobalt give a 1-sentence welcome and explicitly hand off to @Mochi to confirm our budget is ready.",
+                "@Cobalt give a 1-sentence welcome, then hand off to Mochi by tagging her handle with an at-sign before her name so she confirms our Q3 budget is ready.",
             )
             .unwrap();
         let res = runtime.reserve(&format!("channel:{}", channel.id)).unwrap();
@@ -1757,9 +1812,31 @@ esac
         );
 
         let page = db.list_channel_messages(&channel.id, 20, None).unwrap();
-        assert!(page.messages.len() >= 2);
+        assert!(
+            page.messages.len() >= 3,
+            "expected Cobalt reply + automatic @Mochi handoff reply, got {} messages: {:?}",
+            page.messages.len(),
+            page.messages
+                .iter()
+                .map(|m| (&m.sender_name, &m.status, &m.handoff_from_name, &m.content))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(page.messages[1].sender_name, "Cobalt");
         assert_eq!(page.messages[1].status, "completed");
         assert!(!page.messages[1].content.trim().is_empty());
+        assert_eq!(page.messages[2].sender_name, "Mochi");
+        assert_eq!(page.messages[2].status, "completed");
+        assert_eq!(
+            page.messages[2].handoff_from_name.as_deref(),
+            Some("Cobalt")
+        );
+        assert!(!page.messages[2].content.trim().is_empty());
+        eprintln!(
+            "[live handoff] messages={} cobalt={:?} mochi={:?}",
+            page.messages.len(),
+            page.messages[1].content.chars().take(100).collect::<String>(),
+            page.messages[2].content.chars().take(100).collect::<String>()
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
