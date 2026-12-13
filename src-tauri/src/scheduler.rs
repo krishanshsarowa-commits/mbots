@@ -1377,7 +1377,7 @@ fn update_startup_file(path: &std::path::Path, contents: Option<&str>) -> Result
 }
 
 #[cfg(target_os = "linux")]
-fn desktop_exec(exe: &std::path::Path) -> Result<String, String> {
+fn desktop_entry(exe: &std::path::Path) -> Result<String, String> {
     let path = exe
         .to_str()
         .filter(|s| exe.is_absolute() && !s.chars().any(char::is_control))
@@ -1393,7 +1393,10 @@ fn desktop_exec(exe: &std::path::Path) -> Result<String, String> {
         quoted.push(c);
     }
     quoted.push('"');
-    Ok(quoted.replace('\\', "\\\\"))
+    let escaped = quoted.replace('\\', "\\\\");
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=M Bots\nComment=Run your AI team schedules\nExec={escaped}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    ))
 }
 
 #[cfg(any(windows, test))]
@@ -1500,10 +1503,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatus, String> {
         if enabled {
             let exe = std::env::current_exe()
                 .map_err(|_| "Could not resolve M Bots executable path.".to_string())?;
-            let escaped = desktop_exec(&exe)?;
-            let desktop = format!(
-                "[Desktop Entry]\nType=Application\nName=M Bots\nComment=Run your AI team schedules\nExec=\"{escaped}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-            );
+            let desktop = desktop_entry(&exe)?;
             update_startup_file(&path, Some(&desktop))?;
         } else {
             update_startup_file(&path, None)?;
@@ -1619,10 +1619,14 @@ mod tests {
     #[test]
     fn desktop_exec_and_startup_file_resist_injection_and_links() {
         use std::os::unix::fs::symlink;
-        assert!(desktop_exec(std::path::Path::new("/app\nExec=other")).is_err());
+        assert!(desktop_entry(std::path::Path::new("/app\nExec=other")).is_err());
         assert_eq!(
-            desktop_exec(std::path::Path::new("/M Bots/%f$\"\\\x60")).unwrap(),
-            "\"/M Bots/%%f\\\\$\\\\\"\\\\\\\\\\\\\x60\""
+            desktop_entry(std::path::Path::new("/M Bots/%f$\"\\\x60"))
+                .unwrap()
+                .lines()
+                .find(|line| line.starts_with("Exec="))
+                .unwrap(),
+            "Exec=\"/M Bots/%%f\\\\$\\\\\"\\\\\\\\\\\\\x60\""
         );
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("test.desktop");
