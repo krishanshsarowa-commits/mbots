@@ -58,12 +58,13 @@ export function ChannelModal({
       setName('');
       setDescription('');
       // Default to pinned minions or first 5 teammates
-      const pinned = minions.filter((m) => m.pinnedAt !== null).map((m) => m.id);
+      const roster = useMinionsStore.getState().minions;
+      const pinned = roster.filter((m) => m.pinnedAt !== null).map((m) => m.id);
       setSelectedIds(
-        pinned.length >= 2 ? pinned : minions.slice(0, Math.min(5, minions.length)).map((m) => m.id),
+        pinned.length >= 2 ? pinned : roster.slice(0, 5).map((m) => m.id),
       );
     }
-  }, [open, channel, minions]);
+  }, [open, channel]);
 
   const toggleMember = (id: string) => {
     setSelectedIds((prev) =>
@@ -73,6 +74,7 @@ export function ChannelModal({
   };
 
   const handleSave = async () => {
+    if (saving || confirmDelete) return;
     const cleanName = name.trim().replace(/^#+/, '').trim();
     if (!cleanName) {
       setError('Enter a name for this channel.');
@@ -133,7 +135,8 @@ export function ChannelModal({
     <Modal
       open={open}
       onClose={() => {
-        if (!saving) onClose();
+        if (confirmDelete) setConfirmDelete(false);
+        else if (!saving) onClose();
       }}
       title={isEdit ? `Edit #${channel!.name}` : 'New team channel'}
       description="Group teammates together in one shared chat with @mention handoffs."
@@ -189,7 +192,7 @@ export function ChannelModal({
               variant="primary"
               size="sm"
               onClick={() => void handleSave()}
-              disabled={saving || minions.length === 0}
+              disabled={saving || confirmDelete || minions.length === 0}
             >
               <Users className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
@@ -286,9 +289,9 @@ export function ChannelModal({
                   <label
                     key={minion.id}
                     className={cn(
-                      'flex items-center gap-2.5 rounded-lg border px-2.5 py-2 cursor-pointer transition-colors duration-fast',
+                      'flex items-center gap-2.5 rounded-lg border px-2.5 py-2 cursor-pointer focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent transition-colors duration-fast',
                       checked
-                        ? 'border-accent/40 bg-accent-subtle/40'
+                        ? 'border-indigo-300 bg-indigo-50 dark:border-indigo-700 dark:bg-indigo-950/40'
                         : 'border-border-subtle bg-surface hover:bg-hover',
                     )}
                   >

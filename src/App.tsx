@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { EmptyState } from './components/EmptyState';
 import { Sidebar } from './components/Sidebar';
@@ -71,6 +71,7 @@ export function App() {
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [profileId, setProfileId] = useState<string | null>(null);
+  const closeProfile = useCallback(() => setProfileId(null), []);
 
   useEffect(() => {
     void hydrateTheme();
@@ -169,8 +170,8 @@ export function App() {
         }}
         onOpenRoles={() => setRolesModalOpen(true)}
         onOpenProviders={() => setProvidersModalOpen(true)}
-        onSelectMinion={() => setProfileId(null)}
-        onSelectChannel={() => setProfileId(null)}
+        onSelectMinion={closeProfile}
+        onSelectChannel={closeProfile}
       />
 
       {selectedChannel ? (

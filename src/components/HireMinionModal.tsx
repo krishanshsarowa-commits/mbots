@@ -1,3 +1,4 @@
+import { useChannelsStore } from '../stores/channelsStore';
 import { applyPlainEdits, plainText } from '../lib/ownerText';
 import { useEffect, useId, useState, type KeyboardEvent } from 'react';
 import { ArrowLeft, ArrowRight, Check, Plus, Sparkles } from 'lucide-react';
@@ -205,6 +206,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
           ? applyPlainEdits(selectedRole.instructions, instructions.trim())
           : selectedRole.instructions,
       });
+      useChannelsStore.getState().selectChannel(null);
       onClose();
       showToast(`${hired.name} joined your team`);
     } catch (err) {

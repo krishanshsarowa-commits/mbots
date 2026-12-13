@@ -55,6 +55,25 @@ async function dismissAllToasts(page) {
   }
 }
 
+async function verifyTeamView(page, locator, name) {
+  const { width, height } = page.viewportSize();
+  await locator.waitFor({ state: 'visible' });
+  const problem = await locator.evaluate((panel) => {
+    const box = panel.getBoundingClientRect();
+    if (box.left < 0 || box.top < 0 || box.right > globalThis.innerWidth || box.bottom > globalThis.innerHeight) return 'outside viewport';
+    if (panel.scrollWidth > panel.clientWidth + 1) return 'horizontal overflow';
+    if (/(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json|\b(?:CLI|JSON|slug|DAG)\b|\[\[\s*\/?delegate|^\s*#+\s/im.test(panel.innerText)) return 'internal wording';
+    return null;
+  });
+  if (problem) throw new Error(name + ' at ' + width + '×' + height + ' ' + problem);
+  if (process.env.MBOTS_SCREENSHOT_CHECK_DIR) {
+    await page.screenshot({
+      path: path.join(process.env.MBOTS_SCREENSHOT_CHECK_DIR, name + '-' + width + '.png'),
+      scale: 'css',
+    });
+  }
+}
+
 async function verifyAllModalsFitAtViewport(page, width, height) {
   await page.setViewportSize({ width, height });
   await sleep(100);
@@ -64,11 +83,28 @@ async function verifyAllModalsFitAtViewport(page, width, height) {
     throw new Error(`Main header overflows at ${width}x${height}`);
   }
 
+  const composer = page.getByRole('textbox', { name: /Message #Team HQ/i });
+  await verifyTeamView(page, page.locator('main'), 'channel');
+  await composer.fill('@');
+  await composer.press('ArrowUp');
+  const list = page.getByRole('listbox', { name: 'Mention a teammate' });
+  await verifyTeamView(page, list, 'mentions');
+  const last = list.getByRole('option').last();
+  if (await last.getAttribute('aria-selected') !== 'true' ||
+      await composer.getAttribute('aria-activedescendant') !== await last.getAttribute('id')) {
+    throw new Error('Keyboard highlight did not follow ArrowUp');
+  }
+  await composer.press('Escape');
+  await list.waitFor({ state: 'hidden' });
+  if (!await composer.evaluate((el) => el === globalThis.document.activeElement)) throw new Error('Lost composer focus');
+  await composer.fill('');
+
   // 1. Org Chart modal
   await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
   await page.getByRole('menuitem', { name: 'Team org chart' }).click();
   const orgDialog = page.getByRole('dialog', { name: 'Team org chart' });
   await orgDialog.waitFor({ state: 'visible' });
+  await verifyTeamView(page, orgDialog, 'org');
   await assertButtonFullyVisible(
     page,
     orgDialog.getByRole('button', { name: 'Done', exact: true }),
@@ -147,7 +183,7 @@ async function main() {
       const orgDialog = page.getByRole('dialog', { name: 'Team org chart' });
       await orgDialog.waitFor({ state: 'visible' });
       // Nest Kip under Mochi for a realistic multi-level org chart demo
-      await orgDialog.getByLabel('Manager for Kip').selectOption({ label: 'Mochi (Product Strategist)' });
+      await orgDialog.getByLabel('Manager for Kip').selectOption({ label: 'Mochi' });
       await dismissAllToasts(page);
       await capture(page, 'org-chart-light.png');
       await orgDialog.getByRole('button', { name: 'Done', exact: true }).click();
@@ -159,10 +195,16 @@ async function main() {
       );
       await page.getByRole('button', { name: 'Send message' }).click();
       await page.getByText(/Team at work · 2\/2 completed/i).waitFor({ state: 'visible', timeout: 5000 });
-      await page.getByText('Ready for your review').waitFor({ state: 'visible', timeout: 5000 });
-      await page.getByLabel('Delegated team tasks').getByRole('button', { name: 'Details' }).first().click();
+      await page.getByText('Ready for your review').first().waitFor({ state: 'visible', timeout: 5000 });
+      await page.getByLabel('Delegated team tasks').getByRole('button', { name: /Details for/ }).first().click();
       await dismissAllToasts(page);
       await capture(page, 'delegation-chat-light.png');
+      for (const [width, height] of [[760, 520], [1100, 720]]) {
+        await page.setViewportSize({ width, height });
+        const tasks = page.getByLabel('Delegated team tasks');
+        await tasks.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+        await verifyTeamView(page, tasks, 'delegation');
+      }
 
       // 3. Open Team HQ Channel & show @mention autocomplete popover (light)
       await page.locator('aside').getByRole('button', { name: /#Team HQ/i }).click();

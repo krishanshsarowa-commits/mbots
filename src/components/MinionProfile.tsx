@@ -220,8 +220,11 @@ export function MinionProfile({
     savingMemory,
   ]);
 
+  const [savingManager, setSavingManager] = useState(false);
   const handleManagerChange = async (value: string) => {
-    const nextManagerId = value ? value : null;
+    if (savingManager) return;
+    setSavingManager(true);
+    const nextManagerId = value || null;
     try {
       await setManager(minion.id, nextManagerId);
       const mgr = nextManagerId ? allMinions.find((m) => m.id === nextManagerId) : null;
@@ -232,6 +235,8 @@ export function MinionProfile({
       );
     } catch (err) {
       showToast(formatApiError(err));
+    } finally {
+      setSavingManager(false);
     }
   };
 
@@ -535,6 +540,7 @@ export function MinionProfile({
               </label>
               <select
                 id={managerSelectId}
+                disabled={savingManager}
                 value={minion.managerId ?? ''}
                 onChange={(e) => void handleManagerChange(e.target.value)}
                 className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"

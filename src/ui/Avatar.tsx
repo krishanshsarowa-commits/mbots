@@ -119,7 +119,7 @@ export const AvatarGroup = memo(function AvatarGroup({
 
   return (
     <span
-      className={cn('relative inline-block h-10 w-10 shrink-0 select-none', className)}
+      className={cn('relative isolate inline-block h-10 w-10 shrink-0 select-none align-middle', className)}
       aria-hidden="true"
     >
       {visible.map((member, index) => {
@@ -130,8 +130,8 @@ export const AvatarGroup = memo(function AvatarGroup({
           <span
             key={`${member.characterId}-${index}`}
             className={cn(
-              'minion-tile absolute inline-flex h-[22px] w-[22px] items-center justify-center rounded-md',
-              'border-[1.5px] border-sidebar shadow-xs',
+              'minion-tile absolute inline-flex h-6 w-6 items-center justify-center rounded-md',
+              'border border-border-subtle ring-1 ring-surface shadow-xs',
               positions[index],
             )}
             style={tileStyle(palette.surface, palette.surfaceDark)}

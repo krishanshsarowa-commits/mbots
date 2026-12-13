@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetBrowserApiState, type Minion } from '../lib/api';
 import { MINION_CHARACTERS, MINION_PALETTE_IDS } from '../minions';
+import { useChannelsStore } from '../stores/channelsStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { Sidebar } from './Sidebar';
@@ -41,6 +42,13 @@ describe('Sidebar with 50 minions', () => {
     useRolesStore.getState().reset();
     useMinionsStore.getState().reset();
     await useRolesStore.getState().loadRoles();
+    useChannelsStore.getState().reset();
+    useChannelsStore.setState({
+      channels: Array.from({ length: 12 }, (_, i) => ({
+        id: String(i), name: 'Group ' + i, description: '', memberIds: ['minion-01', 'minion-42'],
+        lastMessagePreview: null, lastMessageAt: null, createdAt: i, updatedAt: i,
+      })),
+    });
     useMinionsStore.setState({
       minions: makeFiftyMinions(),
       selectedMinionId: 'minion-01',
@@ -62,6 +70,7 @@ describe('Sidebar with 50 minions', () => {
 
     const initialItems = document.querySelectorAll('button[data-minion-item="true"]');
     expect(initialItems).toHaveLength(50);
+    expect(document.querySelectorAll('[data-channel-item]')).toHaveLength(12);
 
     // Pinned section shows 3 pinned minions
     const pinnedSection = screen.getByRole('region', { name: /pinned minions/i });
@@ -74,6 +83,9 @@ describe('Sidebar with 50 minions', () => {
     fireEvent.change(searchInput, { target: { value: 'Zara' } });
     expect(document.querySelectorAll('button[data-minion-item="true"]')).toHaveLength(1);
     expect(screen.getByText('Zara Finance')).toBeInTheDocument();
+    expect(document.querySelectorAll('[data-channel-item]')).toHaveLength(12);
+    fireEvent.change(searchInput, { target: { value: 'Group 11' } });
+    expect(document.querySelectorAll('[data-channel-item]')).toHaveLength(1);
 
     // Filter by role name ("Operations Manager" -> indices 6, 14, 22, 30, 38, 46 = 6 minions)
     fireEvent.change(searchInput, { target: { value: 'Operations Manager' } });

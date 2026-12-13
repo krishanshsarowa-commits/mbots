@@ -47,7 +47,7 @@ import {
   getStarterPromptsForRole,
   PERMISSION_OPTIONS,
 } from '../lib/starterPrompts';
-import { plainText } from '../lib/ownerText';
+import { plainText, wordPreview } from '../lib/ownerText';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
@@ -172,28 +172,36 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
   return (
     <div
       aria-label="Delegated team tasks"
-      className="mb-2 rounded-xl border border-accent/25 bg-accent-subtle/35 p-3 space-y-2"
+      role="group"
+      className="mb-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-2.5 space-y-2 dark:border-indigo-800 dark:bg-indigo-950/30"
     >
       <div className="flex items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-1.5 font-semibold text-fg-primary">
+        <div role="status" className="flex items-center gap-1.5 font-semibold text-fg-primary">
           {runningCount > 0 ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-accent shrink-0" aria-hidden="true" />
           ) : (
             <Users className="h-3.5 w-3.5 text-accent shrink-0" aria-hidden="true" />
           )}
           <span>
-            {runningCount > 0
-              ? `Coordinating ${delegations.length} ${delegations.length === 1 ? 'teammate' : 'teammates'}…`
-              : `Team at work · ${doneCount}/${delegations.length} completed`}
+            Team at work · {doneCount}/{delegations.length} completed
           </span>
         </div>
-        <span className="text-2xs text-fg-muted">Org chart delegation</span>
+        <div aria-hidden="true" className="flex shrink-0 gap-1">
+          {delegations.slice(0, 8).map((d) => (
+            <span key={d.id} className={cn('h-1.5 w-3 rounded-full transition-colors sm:w-4',
+              d.status === 'completed' ? 'bg-emerald-600 dark:bg-emerald-400' :
+              d.status === 'running' ? 'bg-accent motion-safe:animate-pulse' :
+              d.status === 'error' ? 'bg-rose-500' : 'bg-border-strong')} />
+          ))}
+        </div>
       </div>
 
       <div className="space-y-1.5">
         {delegations.map((del) => {
           const isOpen = Boolean(expandedIds[del.id]);
-          const hasBody = Boolean(del.result.trim() || del.errorText);
+          const task = plainText(del.task);
+          const preview = wordPreview(task, 66);
+          const hasBody = Boolean(del.result.trim() || del.errorText || preview !== task);
           const statusLabel =
             del.status === 'running'
               ? 'Working…'
@@ -207,7 +215,7 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
           return (
             <div
               key={del.id}
-              className="rounded-lg border border-border-subtle bg-surface px-3 py-2 text-xs"
+              className="rounded-lg border border-border-subtle bg-surface px-2.5 py-2 text-xs shadow-xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
@@ -226,7 +234,7 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
                         {del.toRoleName}
                       </span>
                     </div>
-                    <p className="text-2xs text-fg-muted truncate">{plainText(del.task)}</p>
+                    <p className="mt-0.5 break-words text-xs text-fg-secondary">{preview}</p>
                   </div>
                 </div>
 
@@ -258,24 +266,34 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
                         setExpandedIds((prev) => ({ ...prev, [del.id]: !prev[del.id] }))
                       }
                       aria-expanded={isOpen}
-                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-2xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary"
+                      aria-controls={'task-' + del.id}
+                      aria-label={(isOpen ? 'Hide details for ' : 'Details for ') + del.toMinionName}
+                      className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary focus-visible:ring-2 focus-visible:ring-accent"
                     >
                       {isOpen ? (
                         <ChevronDown className="h-3 w-3" aria-hidden="true" />
                       ) : (
                         <ChevronRight className="h-3 w-3" aria-hidden="true" />
                       )}
-                      <span>{isOpen ? 'Hide' : 'Details'}</span>
+                      <span className="hidden min-[900px]:inline">{isOpen ? 'Hide' : 'Details'}</span>
                     </button>
                   ) : null}
                 </div>
               </div>
 
-              {isOpen && hasBody ? (
-                <div className="mt-2 border-t border-border-subtle pt-2 text-xs leading-relaxed text-fg-secondary whitespace-pre-wrap break-words">
-                  {del.errorText
-                    ? plainText(del.errorText)
-                    : plainText(del.result)}
+              {hasBody ? (
+                <div
+                  id={'task-' + del.id}
+                  aria-hidden={!isOpen}
+                  className={cn('grid motion-safe:transition-[grid-template-rows] duration-normal',
+                    isOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')}
+                >
+                  <div className="min-h-0 overflow-hidden">
+                    <div className="mt-2 space-y-1.5 border-t border-border-subtle pt-2 text-xs leading-relaxed text-fg-secondary whitespace-pre-wrap break-words">
+                      {task !== preview ? <p>{task}</p> : null}
+                      {isOpen ? <p>{plainText(del.errorText || del.result)}</p> : null}
+                    </div>
+                  </div>
                 </div>
               ) : null}
             </div>
@@ -564,7 +582,17 @@ export function ChatWorkspace({
     } else if (stickToBottomRef.current && messages.length > 0) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeThreadId, loadingOlder, messages]);
+  }, [activeThreadId, loadingOlder, messages, threadDelegations]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !messages.length || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current && !historyAnchor.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [messages.length]);
 
   const handleScroll = () => {
     const el = scrollRef.current;

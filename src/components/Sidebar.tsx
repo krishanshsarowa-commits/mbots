@@ -164,6 +164,7 @@ const ChannelRow = memo(function ChannelRow({
         )
       }
       title={`#${channel.name}`}
+      badge={<span className="shrink-0 rounded-full bg-surface px-1.5 text-2xs text-fg-secondary">{members.length}</span>}
       subtitle={subtitle}
       trailing={formatRelativeTime(channel.lastMessageAt) || undefined}
     />
@@ -219,6 +220,11 @@ export function Sidebar({
     for (const m of minions) map.set(m.id, m);
     return map;
   }, [minions]);
+
+  const channelMembers = useMemo(() => new Map(channels.map((channel) => [
+    channel.id,
+    channel.memberIds.map((id) => minionMap.get(id)).filter((m): m is Minion => Boolean(m)),
+  ])), [channels, minionMap]);
 
   const filteredChannels = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
@@ -417,11 +423,9 @@ export function Sidebar({
             </button>
           </div>
           {filteredChannels.length > 0 ? (
-            <div className="space-y-0.5 max-h-40 overflow-y-auto mbots-scroll">
+            <div className="space-y-0.5 max-h-[min(10rem,23vh)] overflow-y-auto mbots-scroll">
               {filteredChannels.map((ch) => {
-                const members = ch.memberIds
-                  .map((id) => minionMap.get(id))
-                  .filter((m): m is Minion => Boolean(m));
+                const members = channelMembers.get(ch.id) ?? [];
                 return (
                   <ChannelRow
                     key={ch.id}

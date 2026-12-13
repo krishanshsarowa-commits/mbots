@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -165,7 +166,7 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
       />
       <div className="min-w-0 flex-1 max-w-[88%]">
         <div className="mb-1 flex items-center gap-2 flex-wrap">
-          <span className="text-xs font-semibold text-fg-primary">{message.senderName}</span>
+          <span className="text-sm font-semibold text-fg-primary">{message.senderName}</span>
           {message.senderRoleName ? (
             <RoleBadge
               label={message.senderRoleName}
@@ -173,8 +174,8 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
             />
           ) : null}
           {message.handoffFromName ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-accent-subtle px-2 py-0.5 text-2xs font-medium text-accent dark:text-indigo-300">
-              <ArrowRight className="h-2.5 w-2.5" aria-hidden="true" />
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950 dark:text-indigo-200">
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Handed off from {message.handoffFromName}</span>
             </span>
           ) : null}
@@ -195,7 +196,8 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
         />
 
         {message.content ? (
-          <div className="rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-3 shadow-xs">
+          <div className={cn('rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-3 shadow-xs',
+            message.handoffFromName && 'border-l-[3px] border-l-indigo-500 dark:border-l-indigo-400')}>
             <Suspense
               fallback={
                 <p className="text-sm leading-relaxed text-fg-primary whitespace-pre-wrap">
@@ -284,9 +286,12 @@ export function ChannelWorkspace({
   const [mentionQuery, setMentionQuery] = useState<{ start: number; end: number; text: string } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
 
+  const listId = useId();
+  const activeOption = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottomRef = useRef(true);
+  const historyAnchor = useRef<{ top: number; height: number } | null>(null);
 
   const roleMap = useMemo(() => {
     const map = new Map<string, Role>();
@@ -317,7 +322,7 @@ export function ChannelWorkspace({
         id: '__team__',
         insertText: 'team',
         label: '@team',
-        subtitle: `Notify all ${members.length} teammates in this channel`,
+        subtitle: 'Ask everyone in this channel to reply',
       });
     }
     for (const m of members) {
@@ -340,9 +345,10 @@ export function ChannelWorkspace({
     return list;
   }, [mentionQuery, members, roleMap]);
 
-  useEffect(() => {
-    setMentionIndex(0);
-  }, [mentionQuery?.text]);
+  const mentionOpen = Boolean(mentionQuery && mentionCandidates.length);
+  useLayoutEffect(() => {
+    if (mentionOpen) activeOption.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [mentionIndex, mentionOpen, mentionCandidates]);
 
   useEffect(() => {
     void loadChannelMessages(channel.id).catch((err) => showToast(formatApiError(err)));
@@ -368,14 +374,42 @@ export function ChannelWorkspace({
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el && stickToBottomRef.current && messages.length > 0) {
+    if (!el) return;
+    const anchor = historyAnchor.current;
+    if (anchor && !loadingOlder) {
+      el.scrollTop = anchor.top + el.scrollHeight - anchor.height;
+      historyAnchor.current = null;
+    } else if (stickToBottomRef.current && messages.length > 0) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages]);
+  }, [messages, loadingOlder]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !messages.length || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current && !historyAnchor.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [messages.length]);
+
+  const loadEarlier = async () => {
+    const el = scrollRef.current;
+    if (el) historyAnchor.current = { top: el.scrollTop, height: el.scrollHeight };
+    try {
+      await loadOlderChannelMessages(channel.id);
+    } catch (error) {
+      historyAnchor.current = null;
+      showToast(formatApiError(error));
+    }
+  };
 
   const updateMentionFromCursor = (value: string, cursorPos: number) => {
     const before = value.slice(0, cursorPos);
-    const match = before.match(/(?:^|\s)@([^\s@]{0,30})$/);
+    const match = before.match(/(?:^|[\s(,])@([^\s@]{0,40})$/u);
+    setMentionIndex(0);
     if (match) {
       const text = match[1] ?? '';
       const atIdx = before.lastIndexOf('@');
@@ -395,7 +429,7 @@ export function ChannelWorkspace({
     }
     const prefix = draft.slice(0, mentionQuery.start);
     const suffix = draft.slice(mentionQuery.end);
-    const inserted = `@${candidate.insertText} `;
+    const inserted = '@' + candidate.insertText + (/^\s/.test(suffix) ? '' : ' ');
     const next = `${prefix}${inserted}${suffix}`;
     const nextPos = prefix.length + inserted.length;
     setDraft(channel.id, next);
@@ -435,7 +469,8 @@ export function ChannelWorkspace({
   );
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (mentionQuery && mentionCandidates.length > 0) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (mentionOpen) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
         setMentionIndex((idx) => (idx + 1) % mentionCandidates.length);
@@ -446,7 +481,7 @@ export function ChannelWorkspace({
         setMentionIndex((idx) => (idx - 1 + mentionCandidates.length) % mentionCandidates.length);
         return;
       }
-      if (event.key === 'Enter' || event.key === 'Tab') {
+      if (!event.shiftKey && (event.key === 'Enter' || event.key === 'Tab')) {
         event.preventDefault();
         const picked = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
         if (picked) insertMention(picked);
@@ -459,10 +494,7 @@ export function ChannelWorkspace({
       }
     }
     if (
-      event.key === 'Enter' &&
-      !event.shiftKey &&
-      !event.nativeEvent.isComposing &&
-      event.keyCode !== 229
+      event.key === 'Enter' && !event.shiftKey
     ) {
       event.preventDefault();
       void handleSend(draft);
@@ -542,7 +574,7 @@ export function ChannelWorkspace({
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => void loadOlderChannelMessages(channel.id)}
+                onClick={() => void loadEarlier()}
                 disabled={loadingOlder}
               >
                 <History className="h-3.5 w-3.5" />
@@ -620,13 +652,14 @@ export function ChannelWorkspace({
       {/* Composer with @mention popover */}
       <div className="shrink-0 border-t border-border-subtle bg-surface px-4 py-3">
         <div className="relative max-w-3xl mx-auto">
-          {mentionQuery && mentionCandidates.length > 0 ? (
+          {mentionOpen ? (
             <div
+              id={listId}
               role="listbox"
               aria-label="Mention a teammate"
-              className="absolute bottom-full left-0 mb-2 z-30 w-72 max-w-full rounded-xl border border-border-subtle bg-surface p-1.5 shadow-lg"
+              className="absolute bottom-full left-0 mb-3 z-30 w-80 max-w-full max-h-[min(21rem,48vh)] overflow-y-auto overscroll-contain mbots-scroll scroll-pt-9 rounded-xl border border-border-strong bg-surface px-1.5 pb-1.5 shadow-lg"
             >
-              <div className="px-2 py-1 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
+              <div className="sticky top-0 z-10 truncate bg-surface px-2.5 py-2 text-2xs font-semibold uppercase tracking-wider text-fg-secondary">
                 Mention in #{channel.name}
               </div>
               {mentionCandidates.map((cand, idx) => {
@@ -636,14 +669,15 @@ export function ChannelWorkspace({
                     key={cand.id}
                     type="button"
                     role="option"
+                    id={listId + '-' + idx}
+                    ref={active ? activeOption : undefined}
+                    tabIndex={-1}
                     aria-selected={active}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      insertMention(cand);
-                    }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => insertMention(cand)}
                     className={cn(
                       'w-full flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-fast',
-                      active ? 'bg-active text-fg-primary' : 'hover:bg-hover text-fg-secondary',
+                      active ? 'bg-active text-fg-primary ring-1 ring-inset ring-indigo-400 dark:ring-indigo-500' : 'hover:bg-hover text-fg-secondary',
                     )}
                   >
                     {cand.minion ? (
@@ -662,8 +696,9 @@ export function ChannelWorkspace({
                       <div className="text-xs font-semibold text-fg-primary truncate">
                         {cand.label}
                       </div>
-                      <div className="text-2xs text-fg-muted truncate">{cand.subtitle}</div>
+                      <div className="text-2xs text-fg-secondary truncate">{cand.subtitle}</div>
                     </div>
+                    {active ? <span aria-hidden="true" className="rounded border border-border-strong bg-surface px-1.5 py-0.5 text-2xs text-fg-secondary">Enter</span> : null}
                   </button>
                 );
               })}
@@ -678,13 +713,18 @@ export function ChannelWorkspace({
               disabled={members.length === 0 || isActive}
               onClick={() => {
                 const el = composerRef.current;
-                const next = `${draft}${draft && !draft.endsWith(' ') ? ' ' : ''}@`;
+                const start = el?.selectionStart ?? draft.length;
+                const prefix = draft.slice(0, start);
+                const inserted = prefix && !/\s$/.test(prefix) ? ' @' : '@';
+                const next = prefix + inserted + draft.slice(el?.selectionEnd ?? start);
+                const end = start + inserted.length;
+                setMentionIndex(0);
                 setDraft(channel.id, next);
-                setMentionQuery({ start: next.length - 1, end: next.length, text: '' });
+                setMentionQuery({ start: end - 1, end, text: '' });
                 requestAnimationFrame(() => {
                   if (el) {
                     el.focus();
-                    el.setSelectionRange(next.length, next.length);
+                    el.setSelectionRange(end, end);
                   }
                 });
               }}
@@ -695,6 +735,16 @@ export function ChannelWorkspace({
 
             <textarea
               ref={composerRef}
+              aria-autocomplete="list"
+              aria-controls={mentionOpen ? listId : undefined}
+              aria-activedescendant={mentionOpen ? listId + '-' + mentionIndex : undefined}
+              onBlur={() => setMentionQuery(null)}
+              onSelect={(e) => {
+                const el = e.currentTarget;
+                if (mentionQuery && (el.selectionStart !== mentionQuery.end || el.selectionEnd !== el.selectionStart)) {
+                  setMentionQuery(null);
+                }
+              }}
               rows={1}
               value={draft}
               onChange={(e) => {
@@ -706,18 +756,18 @@ export function ChannelWorkspace({
               placeholder={
                 members.length === 0
                   ? 'Add teammates to start chatting in this channel…'
-                  : `Message #${channel.name}… Type @ to mention a teammate`
+                  : `Message #${channel.name}… Type @ to mention`
               }
               aria-label={`Message #${channel.name}`}
               disabled={members.length === 0}
-              className="min-h-[36px] max-h-[160px] flex-1 resize-none bg-transparent py-1.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:outline-none disabled:opacity-50"
+              className="min-h-[36px] min-w-0 max-h-[160px] flex-1 resize-none bg-transparent py-1.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:outline-none disabled:opacity-50"
             />
 
             {isActive ? (
               <Button
                 variant="danger"
                 size="sm"
-                onClick={() => void stopChannelGeneration(channel.id)}
+                onClick={() => void stopChannelGeneration(channel.id).catch((e) => showToast(formatApiError(e)))}
                 aria-label="Stop channel replies"
                 className="mb-0.5 shrink-0"
               >
@@ -740,8 +790,8 @@ export function ChannelWorkspace({
           </div>
 
           <div className="mt-1.5 flex items-center justify-between px-1 text-2xs text-fg-muted">
-            <span>Type @ to mention a teammate or @team · Enter to send</span>
-            <span>Automatic @mention handoffs enabled</span>
+            <span>{mentionOpen ? '↑ ↓ to choose · Enter or Tab to insert · Esc to close' : '@ for a teammate · @team for everyone'}</span>
+            <span className="hidden min-[900px]:inline">{mentionOpen ? 'Keep typing to filter' : 'Enter to send · Shift+Enter for a new line'}</span>
           </div>
         </div>
       </div>

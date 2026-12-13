@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -75,11 +75,12 @@ function OrgTreeNode({
   );
 
   return (
-    <li className="list-none">
+    <li className={cn('relative list-none', depth > 0 && depth <= 4 &&
+      'before:absolute before:top-8 before:-left-4 before:w-4 before:border-t-2 before:border-indigo-200 dark:before:border-indigo-800 after:absolute after:-top-2 after:-left-4 after:bottom-0 last:after:bottom-auto last:after:h-[42px] after:border-l-2 after:border-indigo-200 dark:after:border-indigo-800')}>
       <div
         className={cn(
-          'flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface px-3.5 py-2.5 shadow-2xs transition-colors duration-fast hover:border-border-strong',
-          depth === 0 && reports.length > 0 && 'border-accent/30 bg-accent-subtle/20',
+          'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface px-3 py-2.5 shadow-xs transition-colors duration-fast hover:border-border-strong',
+          depth === 0 && reports.length > 0 && 'border-indigo-200 bg-indigo-50/60 dark:border-indigo-800 dark:bg-indigo-950/30',
         )}
       >
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -98,7 +99,7 @@ function OrgTreeNode({
               )}
             </button>
           ) : (
-            <span className="w-6 shrink-0" aria-hidden="true" />
+            <span className="w-6 shrink-0 max-[850px]:hidden" aria-hidden="true" />
           )}
 
           <Avatar
@@ -125,7 +126,7 @@ function OrgTreeNode({
               ) : null}
             </div>
             {role?.purpose ? (
-              <p className="mt-0.5 text-xs text-fg-muted truncate">
+              <p className="mt-0.5 text-xs text-fg-secondary truncate">
                 {role.purpose}
               </p>
             ) : null}
@@ -133,23 +134,25 @@ function OrgTreeNode({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <label className="flex items-center gap-1.5 text-2xs text-fg-muted">
+          <label className="flex items-center gap-2 text-xs text-fg-secondary">
             <span className="hidden sm:inline">Reports to</span>
             <select
               aria-label={`Manager for ${minion.name}`}
               value={minion.managerId ?? ''}
-              disabled={busyId === minion.id}
+              disabled={busyId !== null}
+              data-manager-for={minion.id}
+              title={allMinions.find((m) => m.id === minion.managerId)?.name ?? 'Reports directly to you'}
               onChange={(e) =>
                 onChangeManager(minion.id, e.target.value ? e.target.value : null)
               }
-              className="h-7 max-w-[155px] rounded-md border border-border-subtle bg-canvas px-2 text-xs text-fg-primary focus:border-accent focus:outline-none disabled:opacity-50"
+              className="h-8 w-36 rounded-md border border-border-strong bg-surface px-2 text-xs font-medium text-fg-primary focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50"
             >
-              <option value="">Top level (you)</option>
+              <option value="">You</option>
               {validManagers.map((candidate) => {
                 const cRole = roleMap.get(candidate.roleId)?.name;
                 return (
-                  <option key={candidate.id} value={candidate.id}>
-                    {candidate.name}{cRole ? ` (${cRole})` : ''}
+                  <option key={candidate.id} value={candidate.id} title={cRole}>
+                    {candidate.name}
                   </option>
                 );
               })}
@@ -163,13 +166,13 @@ function OrgTreeNode({
             aria-label={`Chat with ${minion.name}`}
           >
             <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Chat</span>
+            <span className="hidden min-[850px]:inline">Chat</span>
           </Button>
         </div>
       </div>
 
       {reports.length > 0 && !isCollapsed ? (
-        <ul className="mt-2 ml-5 pl-4 border-l-2 border-border-subtle space-y-2">
+        <ul className={cn('mt-2 space-y-2', depth < 4 && 'ml-6 pl-4 max-[850px]:ml-2')}>
           {reports.map((child) => (
             <OrgTreeNode
               key={child.id}
@@ -202,6 +205,7 @@ export function OrgChartModal({
   const roles = useRolesStore((state) => state.roles);
   const showToast = useToastStore((state) => state.showToast);
 
+  const treeRef = useRef<HTMLUListElement>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [organizing, setOrganizing] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -237,6 +241,7 @@ export function OrgChartModal({
   }, [minions]);
 
   const handleChangeManager = async (minionId: string, nextManagerId: string | null) => {
+    if (busyId || organizing) return;
     setBusyId(minionId);
     try {
       const updated = await setManager(minionId, nextManagerId);
@@ -250,6 +255,10 @@ export function OrgChartModal({
       showToast(formatApiError(err));
     } finally {
       setBusyId(null);
+      requestAnimationFrame(() => {
+        const selects = treeRef.current?.querySelectorAll<HTMLSelectElement>('select');
+        Array.from(selects ?? []).find((el) => el.dataset.managerFor === minionId)?.focus();
+      });
     }
   };
 
@@ -278,7 +287,7 @@ export function OrgChartModal({
       open={open}
       onClose={onClose}
       title="Team org chart"
-      description="Managers automatically delegate multi-part tasks to their direct reports and combine their answers."
+      description="Choose who each teammate reports to. Managers can assign work and bring the answers back to you."
       size="xl"
       footer={
         <>
@@ -292,7 +301,7 @@ export function OrgChartModal({
                 variant="secondary"
                 size="sm"
                 onClick={() => void handleAutoOrganize()}
-                disabled={organizing}
+                disabled={organizing || Boolean(busyId)}
               >
                 <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{organizing ? 'Organizing…' : 'Auto-organize team'}</span>
@@ -314,33 +323,25 @@ export function OrgChartModal({
           </p>
         </div>
       ) : (
-        <div className="space-y-4">
-          <div className="rounded-xl border border-border-subtle bg-subtle/50 px-3.5 py-2.5 text-xs text-fg-secondary flex items-center justify-between gap-3 flex-wrap">
-            <span>
-              Anyone at the top level reports directly to you. Assign teammates under a manager to let them coordinate work in parallel.
-            </span>
-          </div>
-
-          <ul className="space-y-2.5" aria-label="Organization hierarchy">
-            {roots.map((root) => (
-              <OrgTreeNode
-                key={root.id}
-                minion={root}
-                depth={0}
-                allMinions={minions}
-                roleMap={roleMap}
-                childrenMap={childrenMap}
-                busyId={busyId}
-                collapsed={collapsed}
-                onToggleCollapse={(id) =>
-                  setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }))
-                }
-                onChangeManager={(id, mgr) => void handleChangeManager(id, mgr)}
-                onOpenChat={handleOpenChat}
-              />
-            ))}
-          </ul>
-        </div>
+        <ul ref={treeRef} className="space-y-2.5" aria-label="Organization hierarchy">
+          {roots.map((root) => (
+            <OrgTreeNode
+              key={root.id}
+              minion={root}
+              depth={0}
+              allMinions={minions}
+              roleMap={roleMap}
+              childrenMap={childrenMap}
+              busyId={organizing ? 'all' : busyId}
+              collapsed={collapsed}
+              onToggleCollapse={(id) =>
+                setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }))
+              }
+              onChangeManager={(id, mgr) => void handleChangeManager(id, mgr)}
+              onOpenChat={handleOpenChat}
+            />
+          ))}
+        </ul>
       )}
     </Modal>
   );
