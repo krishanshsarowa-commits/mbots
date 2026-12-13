@@ -1,8 +1,14 @@
+mod architect;
 mod cli;
 mod db;
 mod roles;
 mod service;
 mod workspace;
+
+use architect::{
+    ArchitectProposal, ArchitectProposalInput, HireArchitectTeamInput, HireArchitectTeamResult,
+    ARCHITECT_RUN_KEY,
+};
 
 use cli::{
     detect_providers, stream_cli_turn, ChatRuntime, CliProviderId, CliProviderStatus,
@@ -430,6 +436,35 @@ fn stop_generation(
     Ok(runtime.cancel_thread(&thread_id))
 }
 
+#[tauri::command]
+async fn propose_architect_team(
+    input: ArchitectProposalInput,
+    db: tauri::State<'_, Arc<Database>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<ArchitectProposal, String> {
+    let db_arc = Arc::clone(db.inner());
+    let rt_arc = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        architect::propose_architect_team_impl(&db_arc, &rt_arc, &input)
+    })
+    .await
+    .map_err(|e| format!("Failed to generate team proposal: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_architect_proposal(runtime: tauri::State<'_, Arc<ChatRuntime>>) -> Result<bool, String> {
+    Ok(runtime.cancel_thread(ARCHITECT_RUN_KEY))
+}
+
+#[tauri::command]
+fn hire_architect_team(
+    input: HireArchitectTeamInput,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<HireArchitectTeamResult, String> {
+    architect::hire_architect_team_impl(&db, &workspace, &input)
+}
+
 fn resolve_provider_and_model(
     db: &Database,
     minion: &Minion,
@@ -776,7 +811,10 @@ pub fn run(started_at: Instant) {
             delete_thread,
             list_messages,
             send_message,
-            stop_generation
+            stop_generation,
+            propose_architect_team,
+            cancel_architect_proposal,
+            hire_architect_team
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");
