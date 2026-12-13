@@ -3,6 +3,7 @@ mod cli;
 mod db;
 mod roles;
 mod service;
+mod team;
 mod workspace;
 
 use architect::{
@@ -11,10 +12,16 @@ use architect::{
 };
 
 use cli::{
-    detect_providers, stream_cli_turn, ChatRuntime, CliProviderId, CliProviderStatus,
-    CliTurnRequest, ParsedCliEvent,
+    detect_providers, ChatRuntime, CliProviderStatus, ParsedCliEvent,
 };
-use db::{ChatMessage, Database, MessagePage, Minion, Thread, ToolEvent};
+use db::{
+    Channel, ChannelMessage, ChannelMessagePage, ChatMessage, Database, DelegationRecord,
+    MessagePage, Minion, Thread, ToolEvent,
+};
+use team::{
+    pick_initial_channel_responders, resolve_minion_provider_and_model, run_channel_turn,
+    run_manager_turn_with_delegation, CHANNEL_EVENT_NAME, TEAM_DELEGATION_EVENT_NAME,
+};
 use roles::Role;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -119,6 +126,30 @@ struct SendMessageAck {
     assistant_message: ChatMessage,
     provider_id: String,
     model_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateChannelInput {
+    name: String,
+    description: Option<String>,
+    member_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateChannelInput {
+    id: String,
+    name: String,
+    description: Option<String>,
+    member_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SendChannelMessageAck {
+    user_message: ChannelMessage,
+    target_minion_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -329,6 +360,191 @@ fn set_minion_pinned(
     db.set_minion_pinned(&id, pinned)
 }
 
+fn team_error(message: String) -> String {
+    // Only pass known validation feedback through the command boundary.
+    if [
+        "Channel name",
+        "Channel topic",
+        "Keep the channel",
+        "Channel was not found.",
+        "A minion cannot",
+        "That would create",
+        "Check your team",
+        "Add at least",
+        "Keep at least",
+        "Open AI Providers",
+        "Choose a connected",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+    {
+        message
+    } else {
+        "Could not update your team. Check your selections and try again.".into()
+    }
+}
+
+#[tauri::command]
+fn set_minion_manager(
+    minion_id: String,
+    manager_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Minion, String> {
+    db.set_minion_manager(&minion_id, manager_id.as_deref())
+        .map_err(team_error)
+}
+
+#[tauri::command]
+fn auto_organize_team(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<Minion>, String> {
+    db.auto_organize_team().map_err(team_error)
+}
+
+#[tauri::command]
+fn list_thread_delegations(
+    thread_id: String,
+    message_ids: Vec<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<DelegationRecord>, String> {
+    db.list_thread_delegations(&thread_id, &message_ids)
+        .map_err(team_error)
+}
+
+#[tauri::command]
+fn list_channels(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<Channel>, String> {
+    db.list_channels().map_err(team_error)
+}
+
+#[tauri::command]
+fn create_channel(
+    input: CreateChannelInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Channel, String> {
+    db.create_channel(
+        &input.name,
+        input.description.as_deref().unwrap_or(""),
+        &input.member_ids,
+    )
+    .map_err(team_error)
+}
+
+#[tauri::command]
+fn update_channel(
+    input: UpdateChannelInput,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Channel, String> {
+    let before = db.get_channel(&input.id).map_err(team_error)?;
+    let updated = db
+        .update_channel(
+            &input.id,
+            &input.name,
+            input.description.as_deref().unwrap_or(""),
+            &input.member_ids,
+        )
+        .map_err(team_error)?;
+    if before
+        .member_ids
+        .iter()
+        .any(|id| !updated.member_ids.contains(id))
+    {
+        runtime.cancel_thread(&format!("channel:{}", input.id));
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn delete_channel(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<(), String> {
+    runtime.cancel_thread(&format!("channel:{id}"));
+    db.delete_channel(&id).map_err(team_error)
+}
+
+#[tauri::command]
+fn list_channel_messages(
+    channel_id: String,
+    limit: Option<usize>,
+    before_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<ChannelMessagePage, String> {
+    db.list_channel_messages(&channel_id, limit.unwrap_or(50), before_id.as_deref())
+        .map_err(team_error)
+}
+
+#[tauri::command]
+fn stop_channel_generation(
+    channel_id: String,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<bool, String> {
+    Ok(runtime.cancel_thread(&format!("channel:{channel_id}")))
+}
+
+#[tauri::command]
+fn send_channel_message(
+    channel_id: String,
+    content: String,
+    detected_default: Option<String>,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<SendChannelMessageAck, String> {
+    let trimmed = content.trim();
+    if trimmed.len() > 128 * 1024 || trimmed.contains('\0') {
+        return Err("Shorten your message and remove unusual characters.".into());
+    }
+    if trimmed.is_empty() {
+        return Err("Please write a message first.".to_string());
+    }
+    let channel = db.get_channel(&channel_id).map_err(team_error)?;
+    let all_minions = db.list_minions().map_err(team_error)?;
+    let members: Vec<Minion> = channel
+        .member_ids
+        .iter()
+        .filter_map(|mid| all_minions.iter().find(|m| &m.id == mid).cloned())
+        .collect();
+    if members.is_empty() {
+        return Err("Add at least one teammate to this channel first.".to_string());
+    }
+
+    let reservation = runtime
+        .inner()
+        .reserve(&format!("channel:{channel_id}"))
+        .map_err(|_| "Teammates are still replying in this channel.".to_string())?;
+    let initial = pick_initial_channel_responders(trimmed, &members);
+    let target_minion_ids: Vec<String> = initial.iter().map(|m| m.id.clone()).collect();
+    let user_message = db
+        .insert_channel_user_message(&channel_id, trimmed)
+        .map_err(team_error)?;
+
+    let db_arc = Arc::clone(db.inner());
+    let ws_arc = Arc::clone(workspace.inner());
+    let app_handle = app.clone();
+    let user_msg_clone = user_message.clone();
+
+    thread::spawn(move || {
+        run_channel_turn(
+            &db_arc,
+            &ws_arc,
+            &reservation,
+            &channel,
+            &user_msg_clone,
+            &members,
+            detected_default.as_deref(),
+            &|ev| {
+                let _ = app_handle.emit(CHANNEL_EVENT_NAME, ev);
+            },
+        );
+    });
+
+    Ok(SendChannelMessageAck {
+        user_message,
+        target_minion_ids,
+    })
+}
+
 #[tauri::command]
 fn let_go_minion(
     id: String,
@@ -341,7 +557,10 @@ fn let_go_minion(
             runtime.cancel_thread(&thread.id);
         }
     }
+    // Stop current work, then catch any tasks registered while moving the folder.
+    runtime.cancel_teammate(&id);
     service::let_go_minion_impl(&db, &workspace, &id)?;
+    runtime.cancel_teammate(&id);
     Ok(())
 }
 
@@ -472,33 +691,6 @@ async fn hire_architect_team(
         .map_err(|_| "Could not save your team. Check the names and available space, then try again.".into())
 }
 
-fn resolve_provider_and_model(
-    db: &Database,
-    minion: &Minion,
-    detected_default: Option<String>,
-) -> Result<(CliProviderId, Option<String>), String> {
-    // Use the result of the asynchronous startup check. Re-probing all four
-    // providers here would block the desktop's main thread on every send.
-    let id = minion
-        .provider_id
-        .clone()
-        .or(db.get_setting("default_provider")?)
-        .or(detected_default)
-        .ok_or("Open AI Providers to connect an AI tool.")?;
-    let chosen_provider = CliProviderId::from_str_id(&id)?;
-
-    let chosen_model = if minion.model_id.is_some() {
-        minion.model_id.clone()
-    } else {
-        let key = format!("default_model:{}", chosen_provider.as_str());
-        db.get_setting(&key)?
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-
-    Ok((chosen_provider, chosen_model))
-}
-
 #[tauri::command]
 fn send_message(
     thread_id: String,
@@ -510,15 +702,23 @@ fn send_message(
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
 ) -> Result<SendMessageAck, String> {
     let trimmed = content.trim();
+    if trimmed.len() > 128 * 1024 || trimmed.contains('\0') {
+        return Err("Shorten your message and remove unusual characters.".into());
+    }
     if trimmed.is_empty() {
         return Err("Please write a message first.".to_string());
     }
     let reservation = runtime.inner().reserve(&thread_id)?;
-    let thread_record = db.get_thread(&thread_id)?;
-    let minion = db.get_minion(&thread_record.minion_id)?;
-    let (provider, model) = resolve_provider_and_model(&db, &minion, detected_default)?;
+    let thread_record = db.get_thread(&thread_id).map_err(team_error)?;
+    let minion = db
+        .get_minion(&thread_record.minion_id)
+        .map_err(team_error)?;
+    let (provider, model) =
+        resolve_minion_provider_and_model(&db, &minion, detected_default.as_deref())
+            .map_err(team_error)?;
     let (workspace_dir, agents_md, memory_md) =
-        service::read_minion_grounding_impl(&db, &workspace, &minion.id)?;
+        service::read_minion_grounding_impl(&db, &workspace, &minion.id)
+            .map_err(|_| "Could not open this teammate’s work. Please try again.")?;
 
     let resume_session_id = if thread_record.cli_provider.as_deref() == Some(provider.as_str()) {
         thread_record.cli_session_id.clone()
@@ -526,8 +726,9 @@ fn send_message(
         None
     };
 
-    let (user_message, assistant_message) =
-        db.begin_turn(&thread_id, trimmed, provider.as_str(), model.as_deref())?;
+    let (user_message, assistant_message) = db
+        .begin_turn(&thread_id, trimmed, provider.as_str(), model.as_deref())
+        .map_err(|_| "Could not save your message. Check available space and try again.")?;
 
     let db_arc = Arc::clone(db.inner());
     let ws_arc = Arc::clone(workspace.inner());
@@ -539,74 +740,93 @@ fn send_message(
     let prompt_text = trimmed.to_string();
     let model_clone = model.clone();
 
-    let req = CliTurnRequest {
-        provider,
-        model: model.clone(),
-        permission_level: minion.permission_level.clone(),
-        workspace_dir,
-        agents_md,
-        memory_md,
-        user_message: prompt_text.clone(),
-        resume_session_id,
-    };
-
     thread::spawn(move || {
-        let outcome_res = stream_cli_turn(&reservation, &req, |ev| match ev {
-            ParsedCliEvent::SessionId(sid) => {
-                let _ = db_arc.update_thread_session(&thread_id, Some(provider.as_str()), Some(sid));
-            }
-            ParsedCliEvent::TextDelta(delta) | ParsedCliEvent::TextSnapshot(delta) => {
-                let _ = app_handle.emit(
-                    CHAT_EVENT_NAME,
-                    ChatStreamEvent {
-                        kind: if matches!(ev, ParsedCliEvent::TextSnapshot(_)) {
-                            "snapshot"
-                        } else {
-                            "delta"
-                        }
-                        .into(),
-                        thread_id: thread_id.clone(),
-                        minion_id: minion_id.clone(),
-                        message_id: assistant_id.clone(),
-                        delta: Some(delta.clone()),
-                        tool_event: None,
-                        message: None,
-                        error: None,
-                    },
-                );
-            }
-            ParsedCliEvent::ThinkingDelta(delta) => {
-                let _ = app_handle.emit(
-                    CHAT_EVENT_NAME,
-                    ChatStreamEvent {
-                        kind: "thinking".to_string(),
-                        thread_id: thread_id.clone(),
-                        minion_id: minion_id.clone(),
-                        message_id: assistant_id.clone(),
-                        delta: Some(delta.clone()),
-                        tool_event: None,
-                        message: None,
-                        error: None,
-                    },
-                );
-            }
-            ParsedCliEvent::ToolUpdate(te) => {
-                let _ = app_handle.emit(
-                    CHAT_EVENT_NAME,
-                    ChatStreamEvent {
-                        kind: "tool".to_string(),
-                        thread_id: thread_id.clone(),
-                        minion_id: minion_id.clone(),
-                        message_id: assistant_id.clone(),
-                        delta: None,
-                        tool_event: Some(te.clone()),
-                        message: None,
-                        error: None,
-                    },
-                );
-            }
-            ParsedCliEvent::Error(_) => {}
-        });
+        let outcome_res = run_manager_turn_with_delegation(
+            &db_arc,
+            &ws_arc,
+            &reservation,
+            &thread_id,
+            &assistant_id,
+            &minion,
+            provider,
+            model_clone.as_deref(),
+            detected_default.as_deref(),
+            workspace_dir,
+            agents_md,
+            memory_md,
+            &prompt_text,
+            resume_session_id,
+            &|ev| match ev {
+                ParsedCliEvent::SessionId(sid) => {
+                    let _ =
+                        db_arc.update_thread_session(&thread_id, Some(provider.as_str()), Some(&sid));
+                }
+                ParsedCliEvent::TextDelta(delta) => {
+                    let _ = app_handle.emit(
+                        CHAT_EVENT_NAME,
+                        ChatStreamEvent {
+                            kind: "delta".into(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: Some(delta),
+                            tool_event: None,
+                            message: None,
+                            error: None,
+                        },
+                    );
+                }
+                ParsedCliEvent::TextSnapshot(delta) => {
+                    let _ = app_handle.emit(
+                        CHAT_EVENT_NAME,
+                        ChatStreamEvent {
+                            kind: "snapshot".into(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: Some(delta),
+                            tool_event: None,
+                            message: None,
+                            error: None,
+                        },
+                    );
+                }
+                ParsedCliEvent::ThinkingDelta(delta) => {
+                    let _ = app_handle.emit(
+                        CHAT_EVENT_NAME,
+                        ChatStreamEvent {
+                            kind: "thinking".to_string(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: Some(delta),
+                            tool_event: None,
+                            message: None,
+                            error: None,
+                        },
+                    );
+                }
+                ParsedCliEvent::ToolUpdate(te) => {
+                    let _ = app_handle.emit(
+                        CHAT_EVENT_NAME,
+                        ChatStreamEvent {
+                            kind: "tool".to_string(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: None,
+                            tool_event: Some(te),
+                            message: None,
+                            error: None,
+                        },
+                    );
+                }
+                ParsedCliEvent::Error(_) => {}
+            },
+            &|del_ev| {
+                let _ = app_handle.emit(TEAM_DELEGATION_EVENT_NAME, del_ev);
+            },
+        );
 
         match outcome_res {
             Ok(outcome) => {
@@ -667,7 +887,9 @@ fn send_message(
                             },
                         );
                     }
-                    Err(err) => {
+                    Err(_) => {
+                        let err = "Could not save this reply. Check available space and try again."
+                            .to_string();
                         let _ = app_handle.emit(
                             CHAT_EVENT_NAME,
                             ChatStreamEvent {
@@ -684,7 +906,9 @@ fn send_message(
                     }
                 }
             }
-            Err(err) => {
+            Err(_) => {
+                let err =
+                    "Could not finish this reply. Check AI Providers and try again.".to_string();
                 let finalized = db_arc.finalize_message(
                     &assistant_id,
                     "",
@@ -809,6 +1033,8 @@ pub fn run(started_at: Instant) {
             set_minion_memory,
             get_minion_run_log,
             set_minion_pinned,
+            set_minion_manager,
+            auto_organize_team,
             let_go_minion,
             open_minion_folder,
             detect_cli_providers,
@@ -817,8 +1043,16 @@ pub fn run(started_at: Instant) {
             rename_thread,
             delete_thread,
             list_messages,
+            list_thread_delegations,
             send_message,
             stop_generation,
+            list_channels,
+            create_channel,
+            update_channel,
+            delete_channel,
+            list_channel_messages,
+            send_channel_message,
+            stop_channel_generation,
             propose_architect_team,
             cancel_architect_proposal,
             hire_architect_team

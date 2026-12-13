@@ -2,15 +2,17 @@ use crate::db::ToolEvent;
 use command_group::{CommandGroup, GroupChild};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub(crate) const MAX_CONCURRENT_TEAM_RUNS: usize = 4;
 
 #[cfg(all(test, unix))]
 pub(crate) static MOCK_ENV: Mutex<()> = Mutex::new(());
@@ -252,6 +254,28 @@ impl Reservation {
     pub fn is_cancelled(&self) -> bool {
         self.run.cancelled.load(Ordering::Acquire)
     }
+
+    pub fn reserve_child(&self, minion_id: &str, suffix: &str) -> Result<Reservation, String> {
+        let child_id = format!("{}::{minion_id}/{suffix}", self.id);
+        let mut active = self.runtime.active.lock().unwrap();
+        if self.runtime.exiting.load(Ordering::Acquire) || self.is_cancelled() {
+            return Err("Stopped before starting.".into());
+        }
+        if active.contains_key(&child_id) {
+            return Err("That teammate task is already running.".into());
+        }
+        let run = Arc::new(ActiveRun::default());
+        active.insert(child_id.clone(), run.clone());
+        Ok(Reservation {
+            runtime: self.runtime.clone(),
+            id: child_id,
+            run,
+        })
+    }
+
+    pub fn acquire_team_slot(&self) -> Result<TeamSlotPermit, String> {
+        self.runtime.acquire_team_slot(self)
+    }
 }
 
 impl Drop for Reservation {
@@ -260,10 +284,30 @@ impl Drop for Reservation {
     }
 }
 
+pub struct TeamSlotPermit {
+    runtime: Arc<ChatRuntime>,
+}
+
+impl Drop for TeamSlotPermit {
+    fn drop(&mut self) {
+        let mut slots = self.runtime.team_slots.lock().unwrap();
+        slots.in_use -= 1;
+        self.runtime.team_slots_cv.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct TeamSlots {
+    in_use: usize,
+    waiting: VecDeque<String>,
+}
+
 #[derive(Default)]
 pub struct ChatRuntime {
     active: Mutex<HashMap<String, Arc<ActiveRun>>>,
     exiting: AtomicBool,
+    team_slots: Mutex<TeamSlots>,
+    team_slots_cv: Condvar,
 }
 
 impl ChatRuntime {
@@ -271,7 +315,7 @@ impl ChatRuntime {
         Self::default()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn is_thread_active(&self, id: &str) -> bool {
         self.active.lock().unwrap().contains_key(id)
     }
@@ -293,21 +337,70 @@ impl ChatRuntime {
         })
     }
 
-    pub fn cancel_thread(&self, id: &str) -> bool {
-        let run = self.active.lock().unwrap().get(id).cloned();
-        if let Some(run) = run {
-            run.cancel();
-            true
-        } else {
-            false
+    pub fn acquire_team_slot(
+        self: &Arc<Self>,
+        reservation: &Reservation,
+    ) -> Result<TeamSlotPermit, String> {
+        let mut slots = self.team_slots.lock().unwrap();
+        slots.waiting.push_back(reservation.id.clone());
+        loop {
+            if self.exiting.load(Ordering::Acquire) || reservation.is_cancelled() {
+                slots.waiting.retain(|id| id != &reservation.id);
+                self.team_slots_cv.notify_all();
+                return Err("Stopped before starting.".into());
+            }
+            if slots.in_use < MAX_CONCURRENT_TEAM_RUNS
+                && slots.waiting.front() == Some(&reservation.id)
+            {
+                slots.waiting.pop_front();
+                slots.in_use += 1;
+                self.team_slots_cv.notify_all();
+                return Ok(TeamSlotPermit {
+                    runtime: self.clone(),
+                });
+            }
+            slots = self.team_slots_cv.wait(slots).unwrap();
         }
+    }
+
+    fn cancel_matching(&self, matches: impl Fn(&str) -> bool) -> bool {
+        // Mark the whole subtree under the registration lock. Once unlocked,
+        // reserve_child cannot slip a new child past our snapshot.
+        let runs: Vec<_> = {
+            let active = self.active.lock().unwrap();
+            active
+                .iter()
+                .filter(|(key, _)| matches(key))
+                .map(|(_, run)| {
+                    run.cancelled.store(true, Ordering::Release);
+                    run.clone()
+                })
+                .collect()
+        };
+        // Synchronize with the check before wait() to avoid lost wakeups.
+        {
+            let _guard = self.team_slots.lock().unwrap();
+            self.team_slots_cv.notify_all();
+        }
+        for run in &runs {
+            run.cancel();
+        }
+        !runs.is_empty()
+    }
+
+    pub fn cancel_thread(&self, id: &str) -> bool {
+        let prefix = format!("{id}::");
+        self.cancel_matching(|key| key == id || key.starts_with(&prefix))
+    }
+
+    pub fn cancel_teammate(&self, minion_id: &str) {
+        let segment = format!("::{minion_id}/");
+        self.cancel_matching(|key| key.contains(&segment));
     }
 
     pub fn cancel_all(&self) {
         self.exiting.store(true, Ordering::Release);
-        for run in self.active.lock().unwrap().values() {
-            run.cancel();
-        }
+        self.cancel_matching(|_| true);
     }
 }
 
@@ -1677,9 +1770,8 @@ fn friendly_cli_error(provider: CliProviderId, raw: &str) -> String {
         || lower.contains("login")
     {
         return format!(
-            "{} needs you to sign in first. Run {} in your terminal, then click Re-check in AI Providers.",
-            provider.display_name(),
-            provider.login_command()
+            "Sign in to {} and click Re-check in AI Providers.",
+            provider.display_name()
         );
     }
     // Provider diagnostics may include account IDs, request headers or parts
@@ -1761,6 +1853,38 @@ mod tests {
         );
         assert_eq!(events.len(), 2);
         assert_eq!(state.accumulated_text, "Hello");
+    }
+
+    #[test]
+    fn stop_wakes_queued_descendants_and_preserves_other_threads() {
+        let runtime = Arc::new(ChatRuntime::new());
+        let root = runtime.reserve("thread").unwrap();
+        let other = runtime.reserve("thread2").unwrap();
+        let manager = root.reserve_child("manager", "1").unwrap();
+        let report = manager.reserve_child("report", "2").unwrap();
+        let holders: Vec<_> = (0..MAX_CONCURRENT_TEAM_RUNS)
+            .map(|idx| runtime.reserve(&idx.to_string()).unwrap())
+            .collect();
+        let permits: Vec<_> = holders
+            .iter()
+            .map(|r| r.acquire_team_slot().unwrap())
+            .collect();
+        thread::scope(|scope| {
+            let queued = scope.spawn(|| report.acquire_team_slot().is_err());
+            while runtime.team_slots.lock().unwrap().waiting.is_empty() {
+                thread::yield_now();
+            }
+            runtime.cancel_thread("thread");
+            assert!(queued.join().unwrap());
+        });
+        assert!(manager.reserve_child("late", "3").is_err());
+        assert!(!other.is_cancelled());
+        drop(permits);
+        assert!(other.acquire_team_slot().is_ok());
+        let active = other.reserve_child("report", "4").unwrap();
+        runtime.cancel_teammate("report");
+        assert!(active.is_cancelled());
+        assert!(!other.is_cancelled());
     }
 
     #[test]

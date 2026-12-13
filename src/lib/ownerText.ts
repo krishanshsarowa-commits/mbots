@@ -13,7 +13,10 @@ export function ownerText(raw: string): string {
     .replace(/\.(?:md|json)\b/gi, '')
     .replace(/\bjson\b/gi, 'details')
     .replace(/\bcli\b/gi, 'AI tool')
-    .replace(/\bslug\b/gi, 'name');
+    .replace(/\bslug\b/gi, 'name')
+    .replace(/\bdag\b/gi, 'reporting structure')
+    .replace(/\[\[\s*delegate[\s\S]*?(?:\[\[\s*\/\s*delegate\s*\]\]|$)/gi, '')
+    .replace(/\[\[\s*\/\s*delegate[^\]]*(?:\]\]|$)/gi, '');
 }
 
 export function plainText(raw: string): string {
@@ -43,4 +46,15 @@ export function applyPlainEdits(raw: string, draft: string, memory = false): str
     lines.set(visible, lines.has(visible) && lines.get(visible) !== line ? null : line);
   }
   return title + draft.split('\n').map((line) => lines.get(line) ?? line).join('\n');
+}
+
+// Cut on a word boundary without splitting a Unicode character.
+export function wordPreview(raw: string, limit: number): string {
+  const text = plainText(raw).replace(/\s+/g, ' ').trim();
+  if (text.length <= limit) return text;
+  const chars = Array.from(text.slice(0, limit * 2 + 2));
+  if (chars.length <= limit) return text;
+  const head = chars.slice(0, limit - 1).join('');
+  const end = head.lastIndexOf(' ');
+  return (end > 0 && chars[limit - 1] !== ' ' ? head.slice(0, end) : head.trimEnd()) + '…';
 }

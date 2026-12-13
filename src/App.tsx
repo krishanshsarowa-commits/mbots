@@ -1,9 +1,14 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { EmptyState } from './components/EmptyState';
 import { Sidebar } from './components/Sidebar';
-import { formatApiError } from './lib/api';
+import { formatApiError, type Channel } from './lib/api';
 import { reportReady, showMainWindow } from './lib/tauri';
+import {
+  ensureChannelEventSubscription,
+  teardownChannelEventSubscription,
+  useChannelsStore,
+} from './stores/channelsStore';
 import {
   ensureChatEventSubscription,
   teardownChatEventSubscription,
@@ -30,6 +35,15 @@ const RolesModal = lazy(() =>
 const TeamArchitectModal = lazy(() =>
   import('./components/TeamArchitectModal').then((m) => ({ default: m.TeamArchitectModal })),
 );
+const OrgChartModal = lazy(() =>
+  import('./components/OrgChartModal').then((m) => ({ default: m.OrgChartModal })),
+);
+const ChannelModal = lazy(() =>
+  import('./components/ChannelModal').then((m) => ({ default: m.ChannelModal })),
+);
+const ChannelWorkspace = lazy(() =>
+  import('./components/ChannelWorkspace').then((m) => ({ default: m.ChannelWorkspace })),
+);
 
 let startupReported = false;
 
@@ -41,21 +55,31 @@ export function App() {
   const loadMinions = useMinionsStore((state) => state.loadMinions);
   const minions = useMinionsStore((state) => state.minions);
   const selectedMinionId = useMinionsStore((state) => state.selectedMinionId);
+  const selectMinion = useMinionsStore((state) => state.selectMinion);
+  const loadChannels = useChannelsStore((state) => state.loadChannels);
+  const channels = useChannelsStore((state) => state.channels);
+  const selectedChannelId = useChannelsStore((state) => state.selectedChannelId);
+  const selectChannel = useChannelsStore((state) => state.selectChannel);
   const hydrateProviders = useProvidersStore((state) => state.hydrateProviders);
   const showToast = useToastStore((state) => state.showToast);
 
   const [hireModalOpen, setHireModalOpen] = useState(false);
   const [architectModalOpen, setArchitectModalOpen] = useState(false);
+  const [orgChartModalOpen, setOrgChartModalOpen] = useState(false);
+  const [channelModalOpen, setChannelModalOpen] = useState(false);
+  const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [profileId, setProfileId] = useState<string | null>(null);
+  const closeProfile = useCallback(() => setProfileId(null), []);
 
   useEffect(() => {
     void hydrateTheme();
-    void Promise.all([loadRoles(), loadMinions()]).catch((err) => {
+    void Promise.all([loadRoles(), loadMinions(), loadChannels()]).catch((err) => {
       showToast(formatApiError(err));
     });
     void ensureChatEventSubscription().catch((err) => showToast(formatApiError(err)));
+    void ensureChannelEventSubscription().catch((err) => showToast(formatApiError(err)));
 
     let cleanupMedia: (() => void) | undefined;
     if (typeof window.matchMedia === 'function') {
@@ -68,8 +92,9 @@ export function App() {
     return () => {
       cleanupMedia?.();
       teardownChatEventSubscription();
+      teardownChannelEventSubscription();
     };
-  }, [hydrateTheme, loadMinions, loadRoles, showToast, syncSystemTheme]);
+  }, [hydrateTheme, loadChannels, loadMinions, loadRoles, showToast, syncSystemTheme]);
 
   useEffect(() => {
     let cancelled = false;
@@ -115,6 +140,11 @@ export function App() {
     };
   }, [hydrateProviders]);
 
+  const selectedChannel = useMemo(
+    () => channels.find((c) => c.id === selectedChannelId) ?? null,
+    [channels, selectedChannelId],
+  );
+
   const selectedMinion = useMemo(
     () => minions.find((m) => m.id === selectedMinionId) ?? null,
     [minions, selectedMinionId],
@@ -133,12 +163,30 @@ export function App() {
       <Sidebar
         onOpenHire={() => setHireModalOpen(true)}
         onOpenArchitect={() => setArchitectModalOpen(true)}
+        onOpenOrgChart={() => setOrgChartModalOpen(true)}
+        onOpenNewChannel={() => {
+          setEditingChannel(null);
+          setChannelModalOpen(true);
+        }}
         onOpenRoles={() => setRolesModalOpen(true)}
         onOpenProviders={() => setProvidersModalOpen(true)}
-        onSelectMinion={() => setProfileId(null)}
+        onSelectMinion={closeProfile}
+        onSelectChannel={closeProfile}
       />
 
-      {selectedMinion ? (
+      {selectedChannel ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <ChannelWorkspace
+            key={selectedChannel.id}
+            channel={selectedChannel}
+            onEditChannel={(ch) => {
+              setEditingChannel(ch);
+              setChannelModalOpen(true);
+            }}
+            onOpenProviders={() => setProvidersModalOpen(true)}
+          />
+        </Suspense>
+      ) : selectedMinion ? (
         profileId === selectedMinion.id ? (
           <Suspense fallback={<div className="flex-1 bg-canvas" />}>
             <MinionProfile
@@ -156,6 +204,7 @@ export function App() {
             role={selectedRole}
             onOpenProfile={() => setProfileId(selectedMinion.id)}
             onOpenProviders={() => setProvidersModalOpen(true)}
+            onOpenOrgChart={() => setOrgChartModalOpen(true)}
           />
         )
       ) : (
@@ -173,6 +222,33 @@ export function App() {
             onClose={() => setArchitectModalOpen(false)}
             onOpenProviders={() => setProvidersModalOpen(true)}
             onTeamHired={() => setProfileId(null)}
+          />
+        </Suspense>
+      ) : null}
+
+      {orgChartModalOpen ? (
+        <Suspense fallback={null}>
+          <OrgChartModal
+            open={orgChartModalOpen}
+            onClose={() => setOrgChartModalOpen(false)}
+            onSelectMinion={(id) => {
+              selectChannel(null);
+              selectMinion(id);
+              setProfileId(null);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {channelModalOpen ? (
+        <Suspense fallback={null}>
+          <ChannelModal
+            open={channelModalOpen}
+            channel={editingChannel}
+            onClose={() => {
+              setChannelModalOpen(false);
+              setEditingChannel(null);
+            }}
           />
         </Suspense>
       ) : null}

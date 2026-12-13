@@ -1,5 +1,5 @@
 use crate::cli::{stream_cli_turn, CliProviderId, CliTurnRequest, Reservation};
-use crate::db::{validate_minion_fields, Database, Minion, MAX_PINNED_MINIONS};
+use crate::db::{validate_minion_fields, Channel, Database, Minion, MAX_PINNED_MINIONS};
 use crate::roles::{validate_role_fields, Role, VALID_ROLE_TONES};
 use crate::service;
 use crate::workspace::WorkspaceRoot;
@@ -100,6 +100,8 @@ pub struct HireArchitectTeamInput {
     pub business_brief: String,
     #[serde(default = "default_true")]
     pub save_business_brief_to_memory: bool,
+    #[serde(default)]
+    pub create_team_channel: bool,
     pub minions: Vec<HireArchitectMinionItem>,
 }
 
@@ -114,6 +116,7 @@ pub struct HireArchitectTeamResult {
     pub hired_minions: Vec<Minion>,
     pub pinned_count: usize,
     pub lead_minion_id: String,
+    pub created_channel: Option<Channel>,
 }
 
 fn scratch_dir() -> Result<tempfile::TempDir, String> {
@@ -157,11 +160,12 @@ pub fn sanitize_owner_text(raw: &str) -> String {
             ("json", "details"),
             ("cli", "AI tool"),
             ("slug", "name"),
+            ("dag", "reporting structure"),
         ] {
             if !tail.starts_with(needle) {
                 continue;
             }
-            if matches!(needle, "cli" | "slug" | "json")
+            if matches!(needle, "cli" | "slug" | "json" | "dag")
                 && (text[..i].ends_with(char::is_alphanumeric)
                     || tail[needle.len()..].starts_with(char::is_alphanumeric))
             {
@@ -1050,15 +1054,38 @@ pub fn hire_architect_team_impl(
         }
         let lead_minion_id = hired_minions
             .iter()
-            .find(|m| m.pinned_at.is_some())
+            .find(|m| m.role_id == "ceo")
+            .or_else(|| hired_minions.iter().find(|m| m.pinned_at.is_some()))
             .unwrap_or(&hired_minions[0])
             .id
             .clone();
+
+        // Connect the new team in the org chart automatically: lead manages the rest of the batch.
+        if hired_minions.len() >= 2 {
+            for minion in &mut hired_minions {
+                if minion.id != lead_minion_id {
+                    *minion = tx.set_minion_manager(&minion.id, Some(&lead_minion_id))?;
+                }
+            }
+        }
+
+        let created_channel = if input.create_team_channel && hired_minions.len() >= 2 {
+            let member_ids: Vec<String> = hired_minions.iter().map(|m| m.id.clone()).collect();
+            Some(tx.create_channel(
+                "Team HQ",
+                "Shared channel for team updates and @mention handoffs",
+                &member_ids,
+            )?)
+        } else {
+            None
+        };
+
         Ok(HireArchitectTeamResult {
             created_roles,
             hired_minions,
             pinned_count,
             lead_minion_id,
+            created_channel,
         })
     })
 }
@@ -1154,6 +1181,7 @@ mod tests {
             minions,
             business_brief: "### Café\nLook at AGENTS.MD".into(),
             save_business_brief_to_memory: true,
+            create_team_channel: false,
         }
     }
 
@@ -1457,6 +1485,7 @@ Hope this helps!"#;
             let hire_input = HireArchitectTeamInput {
                 business_brief: bp.business_brief,
                 save_business_brief_to_memory: true,
+                create_team_channel: false,
                 minions: bp
                     .minions
                     .into_iter()
@@ -1495,6 +1524,7 @@ Hope this helps!"#;
                 "- We run a 4-person boutique digital agency.\n- Weekly reviews every Monday."
                     .to_string(),
             save_business_brief_to_memory: true,
+            create_team_channel: true,
             minions: vec![
                 HireArchitectMinionItem {
                     name: "Maya".to_string(),
@@ -1529,6 +1559,19 @@ Hope this helps!"#;
         // Only 1 pin slot remained out of 3, so pinning succeeds gracefully without error
         assert_eq!(res.pinned_count, 1);
         assert_eq!(res.lead_minion_id, res.hired_minions[0].id);
+
+        assert_eq!(
+            res.hired_minions[1].manager_id.as_ref(),
+            Some(&res.lead_minion_id)
+        );
+        let channel = res.created_channel.unwrap();
+        assert_eq!(
+            db.get_channel(&channel.id).unwrap().member_ids,
+            res.hired_minions
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        );
 
         // Verify workspace files and seeded MEMORY.md
         for minion in &res.hired_minions {

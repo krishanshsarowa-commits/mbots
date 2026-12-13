@@ -6,6 +6,7 @@ import {
   resetBrowserApiState,
   setBrowserMockProviders,
 } from './lib/api';
+import { useChannelsStore } from './stores/channelsStore';
 import { useChatStore } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
 import { useProvidersStore } from './stores/providersStore';
@@ -17,11 +18,12 @@ function resetAllState() {
   useRolesStore.getState().reset();
   useMinionsStore.getState().reset();
   useChatStore.getState().reset();
+  useChannelsStore.getState().reset();
   useProvidersStore.getState().reset();
   useToastStore.setState({ toasts: [] });
 }
 
-describe('M Bots B1, B2 & B3 user flows', () => {
+describe('M Bots B1–B4 user flows', () => {
   beforeEach(() => {
     resetAllState();
   });
@@ -529,5 +531,101 @@ describe('M Bots B1, B2 & B3 user flows', () => {
     expect(document.querySelectorAll('button[data-minion-item="true"]')).toHaveLength(6);
     const pinnedSection = screen.getByRole('region', { name: /pinned minions/i });
     expect(pinnedSection.querySelectorAll('button')).toHaveLength(3);
+  });
+
+  it('organizes reporting lines in Org Chart and runs manager delegation cards in chat', async () => {
+    await useRolesStore.getState().loadRoles();
+    const { hireMinion, selectMinion } = useMinionsStore.getState();
+    const ceo = await hireMinion({ name: 'Cobalt', roleId: 'ceo', characterId: 'cobalt', paletteId: 'indigo' });
+    await hireMinion({ name: 'Mochi', roleId: 'cfo', characterId: 'mochi', paletteId: 'mint' });
+    await hireMinion({ name: 'Bramble', roleId: 'sales', characterId: 'bramble', paletteId: 'amber' });
+    selectMinion(ceo.id);
+
+    render(<App />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Cobalt' })).toBeInTheDocument();
+
+    // Open Org Chart and auto-organize team under Cobalt
+    fireEvent.click(screen.getByRole('button', { name: /open team org chart/i }));
+    const orgDialog = await screen.findByRole('dialog', { name: /team org chart/i });
+    expect(orgDialog.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|minion\.json/i);
+
+    fireEvent.click(within(orgDialog).getByRole('button', { name: /auto-organize team/i }));
+    expect(await within(orgDialog).findByText('Manages 2')).toBeInTheDocument();
+    fireEvent.click(within(orgDialog).getByRole('button', { name: 'Done' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /team org chart/i })).not.toBeInTheDocument();
+    });
+
+    // Send a request to manager Cobalt -> triggers parallel delegation cards + synthesized reply
+    const composer = screen.getByRole('textbox', { name: /message cobalt/i });
+    fireEvent.change(composer, { target: { value: 'Prepare our Q4 launch plan' } });
+    fireEvent.click(screen.getByRole('button', { name: /send message/i }));
+
+    const delegationGroup = await screen.findByLabelText(/delegated team tasks/i, {}, { timeout: 3000 });
+    await waitFor(
+      () => {
+        expect(within(delegationGroup).getByText(/Team at work · 2\/2 completed/i)).toBeInTheDocument();
+      },
+      { timeout: 3000 },
+    );
+
+    // Expand one teammate's contribution details
+    const detailBtns = within(delegationGroup).getAllByRole('button', { name: /details/i });
+    fireEvent.click(detailBtns[0]!);
+    expect(within(delegationGroup).getByText(/check complete/i)).toBeInTheDocument();
+  });
+
+  it('creates a group channel, uses @mention autocomplete, runs automatic handoffs, and edits/deletes channel', async () => {
+    await useRolesStore.getState().loadRoles();
+    const { hireMinion } = useMinionsStore.getState();
+    await hireMinion({ name: 'Cobalt', roleId: 'ceo', characterId: 'cobalt', paletteId: 'indigo' });
+    await hireMinion({ name: 'Mochi', roleId: 'cfo', characterId: 'mochi', paletteId: 'mint' });
+
+    render(<App />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Mochi' })).toBeInTheDocument();
+
+    // Create a group channel
+    fireEvent.click(screen.getByRole('button', { name: /new channel/i }));
+    const createDialog = await screen.findByRole('dialog', { name: /new team channel/i });
+    fireEvent.change(within(createDialog).getByLabelText(/channel name/i), {
+      target: { value: 'Launch Room' },
+    });
+    fireEvent.change(within(createDialog).getByLabelText(/topic/i), {
+      target: { value: 'Weekly launch alignment' },
+    });
+    fireEvent.click(within(createDialog).getByRole('button', { name: /create channel/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /new team channel/i })).not.toBeInTheDocument();
+    });
+    expect(await screen.findByRole('heading', { level: 1, name: 'Launch Room' })).toBeInTheDocument();
+
+    // Trigger @mention autocomplete popover and pick Cobalt
+    const composer = screen.getByRole('textbox', { name: /message #launch room/i });
+    fireEvent.change(composer, { target: { value: '@Co', selectionStart: 3 } });
+    const listbox = await screen.findByRole('listbox', { name: /mention a teammate/i });
+    expect(within(listbox).getByRole('option', { name: /@Cobalt/i })).toBeInTheDocument();
+    fireEvent.keyDown(composer, { key: 'Enter' });
+    expect(composer).toHaveValue('@Cobalt ');
+
+    // Send message and verify Cobalt replies and hands off automatically to Mochi
+    fireEvent.change(composer, { target: { value: '@Cobalt align on pricing launch' } });
+    fireEvent.click(screen.getByRole('button', { name: /send channel message/i }));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText(/Handed off from Cobalt/i)).toBeInTheDocument();
+        expect(screen.getByText(/Following up on/i)).toBeInTheDocument();
+      },
+      { timeout: 3000 },
+    );
+
+    // Edit and delete the channel
+    fireEvent.click(screen.getByRole('button', { name: /edit channel launch room/i }));
+    const editDialog = await screen.findByRole('dialog', { name: /edit #launch room/i });
+    fireEvent.click(within(editDialog).getByRole('button', { name: /^delete$/i }));
+    fireEvent.click(within(editDialog).getByRole('button', { name: /confirm delete/i }));
+    expect(await screen.findByText('Deleted #Launch Room')).toBeInTheDocument();
   });
 });

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../lib/api';
+import { useChannelsStore } from '../stores/channelsStore';
 import { useProvidersStore } from '../stores/providersStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useRolesStore } from '../stores/rolesStore';
@@ -19,6 +20,7 @@ describe('Team Architect review', () => {
     api.resetBrowserApiState();
     useRolesStore.getState().reset();
     useMinionsStore.getState().reset();
+    useChannelsStore.getState().reset();
     useProvidersStore.getState().reset();
     await useProvidersStore.getState().hydrateProviders();
   });

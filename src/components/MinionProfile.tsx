@@ -7,6 +7,7 @@ import {
   Clock,
   Cpu,
   FolderOpen,
+  GitFork,
   Pencil,
   Pin,
   PinOff,
@@ -28,6 +29,7 @@ import {
 } from '../lib/api';
 import { PERMISSION_OPTIONS } from '../lib/starterPrompts';
 import { isTauriEnvironment } from '../lib/tauri';
+import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { PROVIDER_IDS, PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
@@ -58,6 +60,8 @@ export function MinionProfile({
   );
   const loadInstructions = useMinionsStore((state) => state.loadInstructions);
   const saveInstructions = useMinionsStore((state) => state.saveInstructions);
+  const allMinions = useMinionsStore((state) => state.minions);
+  const setManager = useMinionsStore((state) => state.setManager);
   const setPinned = useMinionsStore((state) => state.setPinned);
   const setPermission = useMinionsStore((state) => state.setPermission);
   const setProvider = useMinionsStore((state) => state.setProvider);
@@ -72,6 +76,7 @@ export function MinionProfile({
   const providerSelectId = useId();
   const modelInputId = useId();
   const permSelectId = useId();
+  const managerSelectId = useId();
 
   const [activeTab, setActiveTab] = useState<ProfileTab>('instructions');
   const [savedContent, setSavedContent] = useState<string>(plainText(cachedInstructions ?? ''));
@@ -215,6 +220,40 @@ export function MinionProfile({
     savingMemory,
   ]);
 
+  const [savingManager, setSavingManager] = useState(false);
+  const handleManagerChange = async (value: string) => {
+    if (savingManager) return;
+    setSavingManager(true);
+    const nextManagerId = value || null;
+    try {
+      await setManager(minion.id, nextManagerId);
+      const mgr = nextManagerId ? allMinions.find((m) => m.id === nextManagerId) : null;
+      showToast(
+        mgr
+          ? `${minion.name} now reports to ${mgr.name}`
+          : `${minion.name} now reports directly to you`,
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingManager(false);
+    }
+  };
+
+  const validManagers = useMemo(() => {
+    const descendants = new Set<string>();
+    const stack = allMinions.filter((m) => m.managerId === minion.id);
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (descendants.has(cur.id)) continue;
+      descendants.add(cur.id);
+      for (const child of allMinions) {
+        if (child.managerId === cur.id) stack.push(child);
+      }
+    }
+    return allMinions.filter((m) => m.id !== minion.id && !descendants.has(m.id));
+  }, [allMinions, minion.id]);
+
   const handleTogglePin = async () => {
     if (pinBusy) return;
     setPinBusy(true);
@@ -281,6 +320,7 @@ export function MinionProfile({
       const removedName = minion.name;
       await letGoMinion(minion.id);
       clearMinionState(minion.id);
+      useChannelsStore.getState().removeMinionFromChannels(minion.id);
       setLetGoOpen(false);
       showToast(`${removedName} moved to Let go`);
     } catch (err) {
@@ -393,8 +433,8 @@ export function MinionProfile({
             </div>
           </div>
 
-          {/* Compact AI Provider & Permissions strip */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-border-subtle/70">
+          {/* Compact AI Provider, Permissions & Reporting strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-border-subtle/70">
             <div>
               <label
                 htmlFor={providerSelectId}
@@ -485,6 +525,30 @@ export function MinionProfile({
                 {PERMISSION_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor={managerSelectId}
+                className="flex items-center gap-1 text-2xs font-medium text-fg-muted mb-1"
+              >
+                <GitFork className="h-3 w-3" />
+                <span>Reports to</span>
+              </label>
+              <select
+                id={managerSelectId}
+                disabled={savingManager}
+                value={minion.managerId ?? ''}
+                onChange={(e) => void handleManagerChange(e.target.value)}
+                className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+              >
+                <option value="">Top level (you)</option>
+                {validManagers.map((candidate) => (
+                  <option key={candidate.id} value={candidate.id}>
+                    {candidate.name}
                   </option>
                 ))}
               </select>

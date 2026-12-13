@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b3');
+const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b4');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -26,14 +26,10 @@ async function assertButtonFullyVisible(page, buttonLocator, label) {
   await buttonLocator.waitFor({ state: 'visible' });
   const viewport = page.viewportSize();
   const box = await buttonLocator.boundingBox();
-  if (!box) {
-    throw new Error(`Button "${label}" has no bounding box`);
-  }
+  if (!box) throw new Error(`Button "${label}" has no bounding box`);
   const dialog = page.getByRole('dialog').last();
   const dialogBox = await dialog.boundingBox();
-  if (!dialogBox) {
-    throw new Error(`Dialog for "${label}" has no bounding box`);
-  }
+  if (!dialogBox) throw new Error(`Dialog for "${label}" has no bounding box`);
   const insideViewport =
     box.x >= 0 &&
     box.y >= 0 &&
@@ -59,29 +55,20 @@ async function dismissAllToasts(page) {
   }
 }
 
-async function checkArchitect(page, dialog, step) {
+async function verifyTeamView(page, locator, name) {
   const { width, height } = page.viewportSize();
-  const problems = await dialog.evaluate((panel) => {
-    const bounds = panel.getBoundingClientRect();
-    const errors = [];
-    if (bounds.left < 0 || bounds.top < 0 || bounds.bottom > globalThis.innerHeight || bounds.right > globalThis.innerWidth) {
-      errors.push('dialog outside window');
-    }
-    for (const node of [panel, ...panel.querySelectorAll('*')]) {
-      if (node.clientWidth && node.scrollWidth > node.clientWidth + 1 && !node.matches('input,svg *')) {
-        errors.push(node.tagName + ' ' + node.className);
-      }
-    }
-    const visible = [panel.textContent, ...Array.from(panel.querySelectorAll('input,textarea'), (el) => el.value)];
-    if (visible.some((text) => /(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json|\b(?:CLI|JSON|slug)\b|^\s*#+\s/im.test(text))) {
-      errors.push('internal wording');
-    }
-    return errors;
+  await locator.waitFor({ state: 'visible' });
+  const problem = await locator.evaluate((panel) => {
+    const box = panel.getBoundingClientRect();
+    if (box.left < 0 || box.top < 0 || box.right > globalThis.innerWidth || box.bottom > globalThis.innerHeight) return 'outside viewport';
+    if (panel.scrollWidth > panel.clientWidth + 1) return 'horizontal overflow';
+    if (/(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json|\b(?:CLI|JSON|slug|DAG)\b|\[\[\s*\/?delegate|^\s*#+\s/im.test(panel.innerText)) return 'internal wording';
+    return null;
   });
-  if (problems.length) throw new Error(`${step} at ${width}x${height}: ${problems.join(', ')}`);
+  if (problem) throw new Error(name + ' at ' + width + '×' + height + ' ' + problem);
   if (process.env.MBOTS_SCREENSHOT_CHECK_DIR) {
     await page.screenshot({
-      path: path.join(process.env.MBOTS_SCREENSHOT_CHECK_DIR, `${step}-${width}.png`),
+      path: path.join(process.env.MBOTS_SCREENSHOT_CHECK_DIR, name + '-' + width + '.png'),
       scale: 'css',
     });
   }
@@ -91,46 +78,54 @@ async function verifyAllModalsFitAtViewport(page, width, height) {
   await page.setViewportSize({ width, height });
   await sleep(100);
 
-  // Chat header must not overflow
   const header = page.locator('main header');
   if (await header.evaluate((el) => el.scrollWidth > el.clientWidth)) {
-    throw new Error(`Chat header overflows at ${width}x${height}`);
+    throw new Error(`Main header overflows at ${width}x${height}`);
   }
 
-  // 1. Team Architect modal (Step 1 + Step 3)
-  await page.locator('aside').getByRole('button', { name: 'Build team with Architect' }).click();
-  const archDialog = page.getByRole('dialog', { name: 'Team Architect' });
-  await archDialog.waitFor({ state: 'visible' });
-  await assertButtonFullyVisible(
-    page,
-    archDialog.getByRole('button', { name: 'Design my team' }),
-    'Architect Step 1: Design my team',
-  );
-  await archDialog.getByRole('button', { name: 'Agency / Consulting' }).click();
-  await checkArchitect(page, archDialog, 'description');
-  if (await archDialog.locator('.mbots-scroll').evaluate((el) => el.scrollHeight > el.clientHeight + 1)) {
-    throw new Error(`Architect description needs scrolling at ${width}x${height}`);
+  const composer = page.getByRole('textbox', { name: /Message #Team HQ/i });
+  await verifyTeamView(page, page.locator('main'), 'channel');
+  await composer.fill('@');
+  await composer.press('ArrowUp');
+  const list = page.getByRole('listbox', { name: 'Mention a teammate' });
+  await verifyTeamView(page, list, 'mentions');
+  const last = list.getByRole('option').last();
+  if (await last.getAttribute('aria-selected') !== 'true' ||
+      await composer.getAttribute('aria-activedescendant') !== await last.getAttribute('id')) {
+    throw new Error('Keyboard highlight did not follow ArrowUp');
   }
-  await archDialog.getByRole('radio', { name: /Full team/ }).click();
-  await archDialog.getByRole('button', { name: 'Starter blueprint' }).click();
-  await archDialog.getByText('Client Success Lead', { exact: true }).waitFor({ state: 'visible' });
+  await composer.press('Escape');
+  await list.waitFor({ state: 'hidden' });
+  if (!await composer.evaluate((el) => el === globalThis.document.activeElement)) throw new Error('Lost composer focus');
+  await composer.fill('');
+
+  // 1. Org Chart modal
+  await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
+  await page.getByRole('menuitem', { name: 'Team org chart' }).click();
+  const orgDialog = page.getByRole('dialog', { name: 'Team org chart' });
+  await orgDialog.waitFor({ state: 'visible' });
+  await verifyTeamView(page, orgDialog, 'org');
   await assertButtonFullyVisible(
     page,
-    archDialog.getByRole('button', { name: /Hire \d+ minion/i }),
-    'Architect Step 3: Hire minions',
+    orgDialog.getByRole('button', { name: 'Done', exact: true }),
+    'Org Chart: Done',
   );
-  await checkArchitect(page, archDialog, 'roster');
-  await archDialog.getByRole('button', { name: /character and color/ }).first().click();
-  await archDialog.getByRole('button', { name: /instructions/i }).first().click();
-  await checkArchitect(page, archDialog, 'customize');
-  const brief = archDialog.getByLabel('Shared business overview');
-  await brief.scrollIntoViewIfNeeded();
-  await checkArchitect(page, archDialog, 'overview');
-  await assertButtonFullyVisible(page, brief, 'Business overview');
-  await archDialog.getByRole('button', { name: 'Close modal' }).click();
-  await archDialog.waitFor({ state: 'hidden' });
+  await orgDialog.getByRole('button', { name: 'Done', exact: true }).click();
+  await orgDialog.waitFor({ state: 'hidden' });
 
-  // 2. AI Providers modal
+  // 2. New Channel modal
+  await page.locator('aside').getByRole('button', { name: 'New channel' }).click();
+  const chDialog = page.getByRole('dialog', { name: 'New team channel' });
+  await chDialog.waitFor({ state: 'visible' });
+  await assertButtonFullyVisible(
+    page,
+    chDialog.getByRole('button', { name: 'Create channel' }),
+    'Channel modal: Create channel',
+  );
+  await chDialog.getByRole('button', { name: 'Close modal' }).click();
+  await chDialog.waitFor({ state: 'hidden' });
+
+  // 3. AI Providers modal
   await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
   await page.getByRole('menuitem', { name: /AI Providers/i }).click();
   const providersDialog = page.getByRole('dialog', { name: 'AI Providers' });
@@ -143,32 +138,7 @@ async function verifyAllModalsFitAtViewport(page, width, height) {
   await providersDialog.getByRole('button', { name: 'Done', exact: true }).click();
   await providersDialog.waitFor({ state: 'hidden' });
 
-  // 3. Roles modal
-  await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
-  await page.getByRole('menuitem', { name: 'Roles' }).click();
-  const rolesDialog = page.getByRole('dialog', { name: 'Role library' });
-  await rolesDialog.waitFor({ state: 'visible' });
-  await assertButtonFullyVisible(
-    page,
-    rolesDialog.getByRole('button', { name: 'Save template' }),
-    'Roles: Save template',
-  );
-  await rolesDialog.getByRole('button', { name: 'Close modal' }).click();
-  await rolesDialog.waitFor({ state: 'hidden' });
-
-  // 4. Hire modal
-  await page.locator('aside').getByRole('button', { name: 'Hire a minion' }).click();
-  const hireDialog = page.getByRole('dialog', { name: 'Hire a minion' });
-  await hireDialog.waitFor({ state: 'visible' });
-  await assertButtonFullyVisible(
-    page,
-    hireDialog.getByRole('button', { name: 'Next' }),
-    'Hire step 1: Next',
-  );
-  await hireDialog.getByRole('button', { name: 'Close modal' }).click();
-  await hireDialog.waitFor({ state: 'hidden' });
-
-  console.log(`Verified modal footers fit cleanly at ${width}x${height}`);
+  console.log(`Verified B4 modal footers fit cleanly at ${width}x${height}`);
 }
 
 async function capture(page, filename) {
@@ -196,80 +166,71 @@ async function main() {
       await page.reload({ waitUntil: 'networkidle' });
       await page.waitForSelector('h1');
 
-      // 1. Empty state with "Hire your AI team" hero & Architect CTA
-      await capture(page, 'empty-architect-light.png');
-
-      // 2. Open Team Architect Step 1 and fill business description
+      // Hire a 5-minion team via Team Architect (automatically builds org chart + Team HQ channel!)
       await page.getByRole('button', { name: 'Build my team with the Architect' }).click();
       const archDialog = page.getByRole('dialog', { name: 'Team Architect' });
       await archDialog.waitFor({ state: 'visible' });
-      await archDialog.getByRole('button', { name: 'Software' }).click();
-      await capture(page, 'architect-step1-light.png');
-
-      // 3. Generate proposed team and inspect Step 3 (Light)
-      // Hold the lazy preview data so both progress layouts are checked without racing the timer.
-      let resume;
-      const ready = new Promise((resolve) => { resume = resolve; });
-      await page.route('**/architectBlueprint-*.js', async (route) => {
-        await ready;
-        await route.continue();
-      }, { times: 1 });
-      await archDialog.getByRole('button', { name: 'Design my team' }).click();
-      try {
-        await archDialog.getByText('Designing your team of 5…').waitFor({ timeout: 5000 });
-        for (const [width, height] of [[760, 520], [1100, 720]]) {
-          await page.setViewportSize({ width, height });
-          await checkArchitect(page, archDialog, 'designing');
-          await assertButtonFullyVisible(page, archDialog.getByText('Cancel'), 'Cancel design');
-        }
-      } finally {
-        resume();
-      }
-      await archDialog.getByText('Product Strategist', { exact: true }).waitFor({ state: 'visible', timeout: 5000 });
-
-      const modalText = await archDialog.textContent();
-      if (/(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json/i.test(modalText ?? '')) {
-        throw new Error('Architect modal exposed internal filenames');
-      }
-      await capture(page, 'architect-step3-light.png');
-
-      // 4. Hire the 5-minion team -> lands in lead minion Chat
+      await archDialog.getByRole('button', { name: 'Software', exact: true }).click();
+      await archDialog.getByRole('button', { name: 'Starter blueprint' }).click();
+      await archDialog.getByText('Product Strategist', { exact: true }).waitFor({ state: 'visible' });
       await archDialog.getByRole('button', { name: 'Hire 5 minions' }).click();
       await archDialog.waitFor({ state: 'hidden' });
       await page.getByRole('textbox', { name: /Message Cobalt/i }).waitFor({ state: 'visible' });
-      await page.getByText('Your 5-minion team is ready!').waitFor();
-      await capture(page, 'architect-hired-chat-light.png');
       await dismissAllToasts(page);
 
-      // Verify seeded memory is clean plain English
-      await page.getByRole('button', { name: /Open Cobalt profile/i }).click();
-      await page.getByRole('tab', { name: 'Memory' }).click();
-      const notes = await page.getByLabel('Minion memory').inputValue();
-      if (!/software business/i.test(notes)) {
-        throw new Error('Expected seeded business overview in lead minion memory');
-      }
-      if (/^#{1,6}\s|(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json/im.test(notes)) {
-        throw new Error('Memory editor exposes internal workspace formatting');
-      }
-      await page.getByRole('button', { name: 'Back to chat' }).click();
+      // 1. Visual Org Chart modal (light)
+      await page.locator('aside').getByRole('button', { name: 'Open team org chart' }).click();
+      const orgDialog = page.getByRole('dialog', { name: 'Team org chart' });
+      await orgDialog.waitFor({ state: 'visible' });
+      // Nest Kip under Mochi for a realistic multi-level org chart demo
+      await orgDialog.getByLabel('Manager for Kip').selectOption({ label: 'Mochi' });
+      await dismissAllToasts(page);
+      await capture(page, 'org-chart-light.png');
+      await orgDialog.getByRole('button', { name: 'Done', exact: true }).click();
+      await orgDialog.waitFor({ state: 'hidden' });
 
-      // Verify all modals fit cleanly at 1100x720 and 760x520
+      // 2. Manager Delegation in Chat (light)
+      await page.getByRole('textbox', { name: /Message Cobalt/i }).fill(
+        'Prepare our Q3 product launch plan with roadmap priorities and sales outreach',
+      );
+      await page.getByRole('button', { name: 'Send message' }).click();
+      await page.getByText(/Team at work · 2\/2 completed/i).waitFor({ state: 'visible', timeout: 5000 });
+      await page.getByText('Ready for your review').first().waitFor({ state: 'visible', timeout: 5000 });
+      await page.getByLabel('Delegated team tasks').getByRole('button', { name: /Details for/ }).first().click();
+      await dismissAllToasts(page);
+      await capture(page, 'delegation-chat-light.png');
+      for (const [width, height] of [[760, 520], [1100, 720]]) {
+        await page.setViewportSize({ width, height });
+        const tasks = page.getByLabel('Delegated team tasks');
+        await tasks.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+        await verifyTeamView(page, tasks, 'delegation');
+      }
+
+      // 3. Open Team HQ Channel & show @mention autocomplete popover (light)
+      await page.locator('aside').getByRole('button', { name: /#Team HQ/i }).click();
+      const chComposer = page.getByRole('textbox', { name: /Message #Team HQ/i });
+      await chComposer.waitFor({ state: 'visible' });
+      await chComposer.fill('@');
+      await page.getByRole('listbox', { name: 'Mention a teammate' }).waitFor({ state: 'visible' });
+      await capture(page, 'channel-mention-popover-light.png');
+
+      // 4. Send channel message & capture automatic @mention handoff (light)
+      await chComposer.fill('@Cobalt align our launch week schedule and loop in the team');
+      await page.getByRole('button', { name: 'Send channel message' }).click();
+      await page.getByText(/Handed off from Cobalt/i).waitFor({ state: 'visible', timeout: 5000 });
+      await page.getByText(/Following up on/i).waitFor({ state: 'visible', timeout: 5000 });
+      await dismissAllToasts(page);
+      await capture(page, 'channel-handoff-light.png');
+
+      // Verify all modals fit at both 1100x720 and 760x520
       await verifyAllModalsFitAtViewport(page, 1100, 720);
       await verifyAllModalsFitAtViewport(page, 760, 520);
 
-      // 5. Dark mode Team Architect Step 3
+      // 5. Dark theme Channel handoff view
       await page.setViewportSize({ width: 1100, height: 720 });
       await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
       await page.getByRole('menuitemradio', { name: 'Dark' }).click();
-
-      await page.locator('aside').getByRole('button', { name: 'Build team with Architect' }).click();
-      const darkDialog = page.getByRole('dialog', { name: 'Team Architect' });
-      await darkDialog.waitFor({ state: 'visible' });
-      await darkDialog.getByRole('button', { name: 'Agency / Consulting' }).click();
-      await darkDialog.getByRole('button', { name: 'Design my team' }).click();
-      await darkDialog.getByText('Client Success Lead', { exact: true }).waitFor({ state: 'visible', timeout: 5000 });
-      await checkArchitect(page, darkDialog, 'dark');
-      await capture(page, 'architect-step3-dark.png');
+      await capture(page, 'channel-handoff-dark.png');
     } finally {
       await browser.close();
     }
