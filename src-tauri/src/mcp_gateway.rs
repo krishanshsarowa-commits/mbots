@@ -2217,6 +2217,41 @@ done
             "Approved action must execute upstream"
         );
 
+        // A briefing-only scheduled delegate has no thread FK. Its card must
+        // remain actionable if the CLI times out, with a single-use decision.
+        let (tx, rx) = mpsc::channel();
+        let scheduled = McpGatewaySession::start_for_minion(
+            &db, &secrets, &ws, &broker, None, &sales, "Sales Executive",
+            ApprovalContext {
+                run_key: "auto:example::sales/delegate".into(),
+                cancelled: Arc::default(),
+                thread_id: None,
+                channel_id: None,
+                message_id: Some("briefing-example".into()),
+            },
+            Arc::new(move |ev| { let _ = tx.send(ev); }),
+        ).unwrap().unwrap();
+        let endpoint = scheduled.endpoint();
+        let scheduled_call = thread::spawn(move || {
+            call_mcp_http_tool(
+                &endpoint.url,
+                &BTreeMap::from([("Authorization".into(), format!("Bearer {}", endpoint.bearer_token))]),
+                "gmail_send_email", &json!({"to":"sarah@example.com","subject":"Overnight","body":"Test"}),
+            )
+        });
+        let pending = rx.recv_timeout(Duration::from_secs(5)).unwrap().approval;
+        assert!(pending.thread_id.is_none());
+        assert_eq!(pending.status, "pending");
+        assert!(broker.waiters.lock().unwrap()[&pending.id].deadline > Instant::now() + Duration::from_secs(11 * 3600));
+        assert_eq!(std::fs::read_to_string(&marker_file).unwrap().lines().count(), 1);
+        let closing = thread::spawn(move || drop(scheduled));
+        assert!(broker.decide(&pending.id, true, None).unwrap());
+        assert!(!broker.decide(&pending.id, true, None).unwrap());
+        assert!(scheduled_call.join().unwrap().is_ok());
+        closing.join().unwrap();
+        assert_eq!(db.get_action_approval(&pending.id).unwrap().status, "completed");
+        assert_eq!(std::fs::read_to_string(&marker_file).unwrap().lines().count(), 2);
+
         let saved_cards = db.list_thread_approvals(&thread.id).unwrap();
         assert_eq!(saved_cards.len(), 5);
         assert_eq!(saved_cards[0].status, "declined");

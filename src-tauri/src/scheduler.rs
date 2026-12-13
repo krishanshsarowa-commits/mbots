@@ -79,7 +79,7 @@ pub const STARTER_AUTOMATION_TEMPLATES: &[StarterAutomationTemplate] = &[
         schedule_time: "07:30",
         schedule_days: &[],
         prompt: "Prepare a crisp morning financial brief covering current cash position, any overdue invoices or bills due this week, and the top 3 financial actions for today.",
-        required_terms: &["cash", "invoice", "priorit"],
+        required_terms: &["cash", "invoice", "priorities"],
         check_instructions: "Include clear totals and concrete next steps.",
     },
     StarterAutomationTemplate {
@@ -254,6 +254,16 @@ pub fn resolve_backup_provider_and_model(
     minion: &Minion,
     primary: (CliProviderId, Option<&str>),
 ) -> Option<(CliProviderId, Option<String>)> {
+    let (backup_provider, backup_model) = configured_backup(db, minion)?;
+    if backup_provider == primary.0
+        && backup_model.as_deref() == primary.1.map(str::trim).filter(|s| !s.is_empty())
+    {
+        return None;
+    }
+    Some((backup_provider, backup_model))
+}
+
+fn configured_backup(db: &Database, minion: &Minion) -> Option<(CliProviderId, Option<String>)> {
     let local = minion
         .backup_provider_id
         .as_deref()
@@ -270,11 +280,6 @@ pub fn resolve_backup_provider_and_model(
             .flatten()
     };
     let backup_model = crate::db::validate_optional_model(model.as_deref()).ok()?;
-    if backup_provider == primary.0
-        && backup_model.as_deref() == primary.1.map(str::trim).filter(|s| !s.is_empty())
-    {
-        return None;
-    }
     Some((backup_provider, backup_model))
 }
 
@@ -781,12 +786,7 @@ impl SchedulerRuntime {
         let (primary_provider, primary_model) = match primary {
             Ok(pair) => pair,
             Err(_) => {
-                // If no primary is configured, try backup provider directly!
-                if let Some((bp, bm)) = resolve_backup_provider_and_model(
-                    &ctx.db,
-                    &minion,
-                    (CliProviderId::Codex, Some("__none__")),
-                ) {
+                if let Some((bp, bm)) = configured_backup(&ctx.db, &minion) {
                     (bp, bm)
                 } else {
                     return fail_run(
@@ -971,7 +971,10 @@ impl SchedulerRuntime {
                     done.retry_count,
                     done.outcome.content,
                     (status == "failed").then(|| {
-                        if done.outcome.status == "completed" {
+                        if requested.load(Ordering::Acquire) {
+                            "Check the action in your app before running this schedule again."
+                                .to_string()
+                        } else if done.outcome.status == "completed" {
                             "The summary did not pass its finish checks.".to_string()
                         } else {
                             "The AI provider could not finish. Check AI Providers and try again."
@@ -1251,6 +1254,10 @@ pub fn run_with_failover_and_finish_checks(
     let mut retry_count = 0u8;
     let mut fc_eval = evaluate_finish_check(finish_check, &outcome.content);
 
+    if outcome.status != "completed" {
+        fc_eval.passed = false;
+        fc_eval.summary = "No finished summary to check.".into();
+    }
     if outcome.status == "completed"
         && !fc_eval.passed
         && !requested.load(Ordering::Acquire)
@@ -1750,6 +1757,12 @@ mod tests {
                 )
             })
             .unwrap();
+        db.set_setting("backup_provider", "codex").unwrap();
+        db.set_setting("backup_model:codex", "__none__").unwrap();
+        assert_eq!(
+            configured_backup(&db, &minion),
+            Some((CliProviderId::Codex, Some("__none__".into())))
+        );
         db.set_setting("backup_provider", "opencode").unwrap();
         let resolved =
             resolve_backup_provider_and_model(&db, &minion, (CliProviderId::Codex, None));
