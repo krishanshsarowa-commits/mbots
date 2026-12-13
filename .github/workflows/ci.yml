@@ -8,6 +8,17 @@ on:
   pull_request:
 
 jobs:
+  check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+      - name: Compile desktop and test targets
+        run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
+
   build-and-check:
     strategy:
       fail-fast: false
