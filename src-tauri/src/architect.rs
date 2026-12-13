@@ -382,10 +382,26 @@ pub fn parse_architect_proposal(
         if minions.len() == max_items {
             break;
         }
-        if !["name", "existingRoleId", "customRole"]
-            .iter()
-            .any(|k| obj.get(*k).is_some_and(|v| v.is_object() || v.is_string()))
-        {
+        // A malformed entry must not consume a character or name.
+        let matched_existing = obj
+            .get("existingRoleId")
+            .and_then(Value::as_str)
+            .and_then(|id| {
+                let key = id.trim().to_lowercase();
+                role_by_id
+                    .get(&key)
+                    .or_else(|| role_by_name.get(&key))
+                    .copied()
+            });
+        let custom_val = obj
+            .get("customRole")
+            .and_then(Value::as_object)
+            .filter(|role| {
+                role.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !label(name).is_empty())
+            });
+        if matched_existing.is_none() && custom_val.is_none() {
             continue;
         }
 
@@ -434,21 +450,6 @@ pub fn parse_architect_proposal(
         let name = allocate_unique_display_name(&raw_name, &mut used_names);
 
         // Resolve existing role vs custom role
-        let requested_role_id = obj
-            .get("existingRoleId")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty() && s != "null" && s != "custom");
-
-        let matched_existing = requested_role_id.as_deref().and_then(|rid| {
-            role_by_id
-                .get(rid)
-                .or_else(|| role_by_name.get(rid))
-                .copied()
-        });
-
-        let custom_val = obj.get("customRole").and_then(Value::as_object);
-
         let (existing_role_id, custom_role, role_name, role_tone, role_purpose, base_instructions) =
             if let Some(role) = matched_existing {
                 (
@@ -520,18 +521,7 @@ pub fn parse_architect_proposal(
                     )
                 }
             } else {
-                // Fallback to first existing role (CEO/Ops) if neither field was valid
-                let fallback = existing_roles
-                    .get(idx % existing_roles.len().max(1))
-                    .ok_or_else(|| "No roles available in the role library.".to_string())?;
-                (
-                    Some(fallback.id.clone()),
-                    None,
-                    fallback.name.clone(),
-                    fallback.tone.clone(),
-                    fallback.purpose.clone(),
-                    fallback.instructions.clone(),
-                )
+                continue;
             };
 
         let instructions = obj
@@ -1247,6 +1237,16 @@ mod tests {
         assert_eq!(result.minions[0].custom_role, result.minions[1].custom_role);
         assert_ne!(result.minions[0].palette_id, result.minions[1].palette_id);
         assert!(extract_json_object(&"🌱".repeat(MAX_RESPONSE_BYTES / 4 + 1)).is_err());
+        assert!(parse_architect_proposal(
+            r#"{"minions":[{"name":"Eve","existingRoleId":"../xx"}]}"#,
+            "shop",
+            3,
+            &[],
+            &[],
+            None,
+            None
+        )
+        .is_err());
         assert!(extract_json_object(r#"{"minions":[}"#).is_err());
         assert_eq!(
             sanitize_owner_text("Clients at the clinic"),
@@ -1287,6 +1287,24 @@ mod tests {
         .unwrap();
         assert!(!ai.minions[0].recommended_pin);
         assert_ne!(ai.minions[0].character_id, "kip");
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn competing_hires_serialize_validation_and_pin_allocation() {
+        let (root, db, ws) = make_test_env("concurrent");
+        let other = Database::open(&root.join("data/mbots.db")).unwrap();
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| hire_architect_team_impl(&db, &ws, &test_team()));
+            let b = scope.spawn(|| hire_architect_team_impl(&other, &ws, &test_team()));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(db.minion_count().unwrap(), 3);
+        assert_eq!(pin_slots(&db.list_minions().unwrap()), 0);
+        assert_eq!(std::fs::read_dir(ws.path()).unwrap().count(), 3);
+        drop(other);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -723,6 +723,9 @@ mod tests {
         assert_eq!(slugify_name("Ada Lovelace"), "ada-lovelace");
         assert_eq!(slugify_name("  CEO & Ops!!  "), "ceo-ops");
         assert_eq!(slugify_name("🚀✨"), "minion");
+        assert_eq!(slugify_name("NUL"), "minion-nul");
+        assert_eq!(slugify_name("Com1"), "minion-com1");
+        assert_eq!(slugify_name("LPT9"), "minion-lpt9");
         let long = slugify_name("A very long minion name that definitely exceeds forty characters");
         assert!(long.len() <= MAX_FOLDER_LEN);
         assert!(!long.ends_with('-'));
