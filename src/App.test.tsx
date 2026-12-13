@@ -630,7 +630,8 @@ describe('M Bots B1–B4 user flows', () => {
     );
 
     fireEvent.change(composer, { target: { value: '@Mochi create the Stripe invoice' } });
-    fireEvent.click(screen.getByRole('button', { name: /send channel message/i }));
+    const sendChannelBtn = await screen.findByRole('button', { name: /send channel message/i });
+    fireEvent.click(sendChannelBtn);
     const request = await screen.findByRole('region', { name: /create invoice in stripe/i });
     expect(screen.getByRole('button', { name: /launch room.*needs approval/i })).toBeInTheDocument();
     fireEvent.click(within(request).getByRole('button', { name: /approve & run/i }));
