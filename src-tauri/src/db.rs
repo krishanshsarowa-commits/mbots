@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 7;
+pub const LATEST_SCHEMA_VERSION: u32 = 8;
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
 pub const DEFAULT_PERMISSION_LEVEL: &str = "full";
@@ -22,6 +22,10 @@ pub const VALID_APP_ACCESS_MODES: &[&str] = &["read_only", "ask_to_act"];
 pub const VALID_BROWSER_ACCESS_MODES: &[&str] = &["off", "read_only", "interactive"];
 pub const VALID_WORKFLOW_STEP_KINDS: &[&str] =
     &["navigate", "click", "fill", "select", "press_key", "wait"];
+pub const VALID_SCHEDULE_KINDS: &[&str] =
+    &["daily", "weekdays", "weekly", "interval_hours", "monthly"];
+pub const VALID_DELIVERY_MODES: &[&str] =
+    &["briefing_and_chat", "briefing_only", "dedicated_thread"];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -38,6 +42,8 @@ pub struct Minion {
     pub manager_id: Option<String>,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
+    pub backup_provider_id: Option<String>,
+    pub backup_model_id: Option<String>,
     pub permission_level: String,
     pub last_message_preview: Option<String>,
     pub last_message_at: Option<i64>,
@@ -301,6 +307,124 @@ pub struct BrowserWorkflow {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishCheckConfig {
+    #[serde(default = "default_true")]
+    pub require_non_empty: bool,
+    #[serde(default)]
+    pub required_terms: Vec<String>,
+    #[serde(default)]
+    pub check_instructions: String,
+    #[serde(default = "default_one")]
+    pub max_retries: u8,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> u8 {
+    1
+}
+
+impl Default for FinishCheckConfig {
+    fn default() -> Self {
+        Self {
+            require_non_empty: true,
+            required_terms: Vec::new(),
+            check_instructions: String::new(),
+            max_retries: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Automation {
+    pub id: String,
+    pub minion_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub workflow_id: Option<String>,
+    pub schedule_kind: String, // "daily" | "weekdays" | "weekly" | "interval_hours" | "monthly"
+    pub schedule_time: String, // "HH:MM" local wall-clock
+    pub schedule_days: Vec<u8>,
+    pub interval_hours: u32,
+    pub enabled: bool,
+    pub catch_up_missed: bool,
+    pub delivery_mode: String, // "briefing_and_chat" | "briefing_only" | "dedicated_thread"
+    pub finish_check: FinishCheckConfig,
+    pub next_run_at: Option<i64>,
+    pub last_run_at: Option<i64>,
+    pub last_status: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAutomationInput {
+    pub id: Option<String>,
+    pub minion_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub workflow_id: Option<String>,
+    pub schedule_kind: String,
+    pub schedule_time: Option<String>,
+    pub schedule_days: Option<Vec<u8>>,
+    pub interval_hours: Option<u32>,
+    pub enabled: Option<bool>,
+    pub catch_up_missed: Option<bool>,
+    pub delivery_mode: Option<String>,
+    pub finish_check: Option<FinishCheckConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRun {
+    pub id: String,
+    pub automation_id: Option<String>,
+    pub minion_id: Option<String>,
+    pub minion_name: String,
+    pub minion_role_name: String,
+    pub minion_character_id: String,
+    pub minion_palette_id: String,
+    pub automation_name: String,
+    pub trigger_kind: String, // "scheduled" | "manual" | "catch_up" | "briefing"
+    pub status: String,       // "running" | "completed" | "needs_approval" | "failed" | "stopped"
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub used_backup_model: bool,
+    pub backup_reason: Option<String>,
+    pub finish_check_passed: Option<bool>,
+    pub finish_check_summary: Option<String>,
+    pub retry_count: u8,
+    pub summary_markdown: String,
+    pub thread_id: Option<String>,
+    pub message_id: Option<String>,
+    pub error_text: Option<String>,
+    pub acknowledged_at: Option<i64>,
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAutomationRun {
+    pub automation_id: Option<String>,
+    pub minion_id: Option<String>,
+    pub minion_name: String,
+    pub minion_role_name: String,
+    pub minion_character_id: String,
+    pub minion_palette_id: String,
+    pub automation_name: String,
+    pub trigger_kind: String,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub message_id: Option<String>,
+}
+
 pub fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -527,8 +651,8 @@ impl HireTransaction<'_> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                        manager_id, provider_id, model_id, permission_level, last_message_preview,
-                        last_message_at, created_at, updated_at
+                        manager_id, provider_id, model_id, backup_provider_id, backup_model_id,
+                        permission_level, last_message_preview, last_message_at, created_at, updated_at
                  FROM minions
                  ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
             )
@@ -639,6 +763,8 @@ impl HireTransaction<'_> {
             manager_id: None,
             provider_id: clean_provider,
             model_id: clean_model,
+            backup_provider_id: None,
+            backup_model_id: None,
             permission_level: clean_permission,
             last_message_preview: None,
             last_message_at: None,
@@ -1050,6 +1176,8 @@ impl Database {
             manager_id: existing.manager_id,
             provider_id: existing.provider_id,
             model_id: existing.model_id,
+            backup_provider_id: existing.backup_provider_id,
+            backup_model_id: existing.backup_model_id,
             permission_level: existing.permission_level,
             last_message_preview: existing.last_message_preview,
             last_message_at: existing.last_message_at,
@@ -1103,6 +1231,36 @@ impl Database {
         })
     }
 
+    pub fn set_minion_backup_provider(
+        &self,
+        id: &str,
+        backup_provider_id: Option<&str>,
+        backup_model_id: Option<&str>,
+    ) -> Result<Minion, String> {
+        let clean_provider = validate_optional_provider(backup_provider_id)?;
+        let clean_model = if clean_provider.is_some() {
+            validate_optional_model(backup_model_id)?
+        } else {
+            None
+        };
+        let conn = self.lock_conn()?;
+        let existing = get_minion_with_conn(&conn, id)?;
+        let now = now_unix_ms();
+
+        conn.execute(
+            "UPDATE minions SET backup_provider_id = ?1, backup_model_id = ?2, updated_at = ?3 WHERE id = ?4",
+            params![clean_provider, clean_model, now, id],
+        )
+        .map_err(|e| format!("Failed to update minion backup provider: {e}"))?;
+
+        Ok(Minion {
+            backup_provider_id: clean_provider,
+            backup_model_id: clean_model,
+            updated_at: now,
+            ..existing
+        })
+    }
+
     pub fn set_minion_pinned(&self, id: &str, pinned: bool) -> Result<Minion, String> {
         self.hire_transaction(|tx| tx.set_minion_pinned(id, pinned))
     }
@@ -1120,8 +1278,8 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                        manager_id, provider_id, model_id, permission_level, last_message_preview,
-                        last_message_at, created_at, updated_at
+                        manager_id, provider_id, model_id, backup_provider_id, backup_model_id,
+                        permission_level, last_message_preview, last_message_at, created_at, updated_at
                  FROM minions
                  WHERE manager_id = ?1
                  ORDER BY created_at DESC, rowid DESC",
@@ -1575,6 +1733,15 @@ impl Database {
             params![now],
         )
         .map_err(|e| format!("Failed to finalize interrupted action approvals: {e}"))?;
+        conn.execute(
+            "UPDATE automation_runs
+             SET status = 'stopped',
+                 completed_at = COALESCE(completed_at, ?1),
+                 error_text = COALESCE(error_text, 'Stopped when M Bots restarted.')
+             WHERE status = 'running'",
+            params![now],
+        )
+        .map_err(|e| format!("Failed to finalize interrupted automation runs: {e}"))?;
         conn.commit()
             .map_err(|_| "Could not recover unfinished replies.".into())
     }
@@ -2810,6 +2977,672 @@ impl Database {
         }
         Ok(())
     }
+
+    // ---- Scheduled Automations & Morning Briefing (B7) ----
+
+    pub fn list_automations(&self) -> Result<Vec<Automation>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, minion_id, name, prompt, workflow_id, schedule_kind, schedule_time,
+                        schedule_days_json, interval_hours, enabled, catch_up_missed, delivery_mode,
+                        finish_check_json, next_run_at, last_run_at, last_status, created_at, updated_at
+                 FROM automations
+                 ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, updated_at DESC",
+            )
+            .map_err(|e| format!("Failed to query automations: {e}"))?;
+        let rows = stmt
+            .query_map([], map_automation_row)
+            .map_err(|e| format!("Failed to read automations: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load automations: {e}"))
+    }
+
+    pub fn get_automation(&self, id: &str) -> Result<Automation, String> {
+        let conn = self.lock_conn()?;
+        get_automation_with_conn(&conn, id)
+    }
+
+    pub fn save_automation(
+        &self,
+        input: &SaveAutomationInput,
+        next_run_at: Option<i64>,
+    ) -> Result<Automation, String> {
+        let validated = validate_automation_input(input)?;
+        let conn = self.lock_conn()?;
+        let _ = get_minion_with_conn(&conn, &validated.minion_id)?;
+        if let Some(ref wf_id) = validated.workflow_id {
+            let wf = get_browser_workflow_with_conn(&conn, wf_id)?;
+            if wf.minion_id != validated.minion_id {
+                return Err("Choose a Show Me workflow that belongs to this teammate.".into());
+            }
+        }
+        let days_json = serde_json::to_string(&validated.schedule_days)
+            .map_err(|_| "Could not encode schedule days.")?;
+        let check_json = serde_json::to_string(&validated.finish_check)
+            .map_err(|_| "Could not encode finish check rules.")?;
+        let now = now_unix_ms();
+        let effective_next = if validated.enabled { next_run_at } else { None };
+
+        if let Some(ref existing_id) = input.id {
+            let changed = conn
+                .execute(
+                    "UPDATE automations
+                     SET minion_id = ?1, name = ?2, prompt = ?3, workflow_id = ?4,
+                         schedule_kind = ?5, schedule_time = ?6, schedule_days_json = ?7,
+                         interval_hours = ?8, enabled = ?9, catch_up_missed = ?10,
+                         delivery_mode = ?11, finish_check_json = ?12, next_run_at = ?13,
+                         updated_at = MAX(updated_at + 1, ?14)
+                     WHERE id = ?15",
+                    params![
+                        validated.minion_id,
+                        validated.name,
+                        validated.prompt,
+                        validated.workflow_id,
+                        validated.schedule_kind,
+                        validated.schedule_time,
+                        days_json,
+                        validated.interval_hours as i64,
+                        if validated.enabled { 1 } else { 0 },
+                        if validated.catch_up_missed { 1 } else { 0 },
+                        validated.delivery_mode,
+                        check_json,
+                        effective_next,
+                        now,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| format!("Failed to update automation: {e}"))?;
+            if changed == 0 {
+                return Err("Automation was not found.".into());
+            }
+            get_automation_with_conn(&conn, existing_id)
+        } else {
+            let id = generate_id();
+            conn.execute(
+                "INSERT INTO automations
+                 (id, minion_id, name, prompt, workflow_id, schedule_kind, schedule_time,
+                  schedule_days_json, interval_hours, enabled, catch_up_missed, delivery_mode,
+                  finish_check_json, next_run_at, last_run_at, last_status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, NULL, ?15, ?15)",
+                params![
+                    id,
+                    validated.minion_id,
+                    validated.name,
+                    validated.prompt,
+                    validated.workflow_id,
+                    validated.schedule_kind,
+                    validated.schedule_time,
+                    days_json,
+                    validated.interval_hours as i64,
+                    if validated.enabled { 1 } else { 0 },
+                    if validated.catch_up_missed { 1 } else { 0 },
+                    validated.delivery_mode,
+                    check_json,
+                    effective_next,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Failed to create automation: {e}"))?;
+            get_automation_with_conn(&conn, &id)
+        }
+    }
+
+    pub fn set_automation_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        next_run_at: Option<i64>,
+    ) -> Result<Automation, String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let effective_next = if enabled { next_run_at } else { None };
+        let changed = conn
+            .execute(
+                "UPDATE automations
+                 SET enabled = ?1, next_run_at = ?2, updated_at = MAX(updated_at + 1, ?3)
+                 WHERE id = ?4",
+                params![if enabled { 1 } else { 0 }, effective_next, now, id],
+            )
+            .map_err(|e| format!("Failed to update automation: {e}"))?;
+        if changed == 0 {
+            return Err("Automation was not found.".into());
+        }
+        get_automation_with_conn(&conn, id)
+    }
+
+    pub fn delete_automation(&self, id: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute("DELETE FROM automations WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed to delete automation: {e}"))?;
+        if changed == 0 {
+            return Err("Automation was not found.".into());
+        }
+        Ok(())
+    }
+
+    /// Atomically claims due enabled automations, advances their `next_run_at`, and
+    /// classifies overdue runs as `"catch_up"` (within `catch_up_window_ms`) or skips stale runs.
+    pub fn claim_due_automations<F>(
+        &self,
+        now_ms: i64,
+        catch_up_window_ms: i64,
+        compute_next: F,
+    ) -> Result<Vec<(Automation, String)>, String>
+    where
+        F: Fn(&Automation, i64) -> Option<i64>,
+    {
+        let mut guard = self.lock_conn()?;
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "Could not check scheduled automations.")?;
+        let due: Vec<Automation> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT a.id, a.minion_id, a.name, a.prompt, a.workflow_id, a.schedule_kind,
+                            a.schedule_time, a.schedule_days_json, a.interval_hours, a.enabled,
+                            a.catch_up_missed, a.delivery_mode, a.finish_check_json, a.next_run_at,
+                            a.last_run_at, a.last_status, a.created_at, a.updated_at
+                     FROM automations a
+                     WHERE a.enabled = 1
+                       AND a.next_run_at IS NOT NULL
+                       AND a.next_run_at <= ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM automation_runs r
+                           WHERE r.automation_id = a.id AND r.status = 'running'
+                       )
+                     ORDER BY a.next_run_at ASC
+                     LIMIT 8",
+                )
+                .map_err(|e| format!("Failed to query due automations: {e}"))?;
+            let rows = stmt
+                .query_map(params![now_ms], map_automation_row)
+                .map_err(|e| format!("Failed to read due automations: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to load due automations: {e}"))?
+        };
+
+        let mut claimed = Vec::new();
+        for mut item in due {
+            let scheduled_for = item.next_run_at.unwrap_or(now_ms);
+            let next_after = compute_next(&item, now_ms);
+            tx.execute(
+                "UPDATE automations SET next_run_at = ?1 WHERE id = ?2",
+                params![next_after, item.id],
+            )
+            .map_err(|e| format!("Failed to advance automation schedule: {e}"))?;
+            item.next_run_at = next_after;
+
+            let lag_ms = now_ms.saturating_sub(scheduled_for);
+            if lag_ms > 5 * 60 * 1000 {
+                if !item.catch_up_missed || lag_ms > catch_up_window_ms {
+                    continue;
+                }
+                claimed.push((item, "catch_up".to_string()));
+            } else {
+                claimed.push((item, "scheduled".to_string()));
+            }
+        }
+        tx.commit()
+            .map_err(|_| "Could not commit claimed automations.")?;
+        Ok(claimed)
+    }
+
+    pub fn has_running_automation(&self, automation_id: &str) -> Result<bool, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id = ?1 AND status = 'running')",
+            params![automation_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Could not check running automation state.".into())
+    }
+
+    pub fn begin_automation_run(&self, input: &NewAutomationRun) -> Result<AutomationRun, String> {
+        let conn = self.lock_conn()?;
+        let id = generate_id();
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO automation_runs
+             (id, automation_id, minion_id, minion_name, minion_role_name,
+              minion_character_id, minion_palette_id, automation_name, trigger_kind,
+              status, provider_id, model_id, used_backup_model, backup_reason,
+              finish_check_passed, finish_check_summary, retry_count, summary_markdown,
+              thread_id, message_id, error_text, acknowledged_at, started_at, completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', ?10, ?11, 0, NULL,
+                     NULL, NULL, 0, '', ?12, ?13, NULL, NULL, ?14, NULL)",
+            params![
+                id,
+                input.automation_id,
+                input.minion_id,
+                input.minion_name,
+                input.minion_role_name,
+                input.minion_character_id,
+                input.minion_palette_id,
+                input.automation_name,
+                input.trigger_kind,
+                input.provider_id,
+                input.model_id,
+                input.thread_id,
+                input.message_id,
+                now
+            ],
+        )
+        .map_err(|e| format!("Failed to start automation run: {e}"))?;
+        if let Some(ref auto_id) = input.automation_id {
+            let _ = conn.execute(
+                "UPDATE automations SET last_run_at = ?1, last_status = 'running' WHERE id = ?2",
+                params![now, auto_id],
+            );
+        }
+        get_automation_run_with_conn(&conn, &id)
+    }
+
+    pub fn mark_automation_run_needs_approval(&self, run_id: &str) -> Result<AutomationRun, String> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE automation_runs SET status = 'needs_approval' WHERE id = ?1 AND status = 'running'",
+            params![run_id],
+        )
+        .map_err(|e| format!("Failed to update run approval state: {e}"))?;
+        let run = get_automation_run_with_conn(&conn, run_id)?;
+        if let Some(ref auto_id) = run.automation_id {
+            let _ = conn.execute(
+                "UPDATE automations SET last_status = 'needs_approval' WHERE id = ?1",
+                params![auto_id],
+            );
+        }
+        Ok(run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_automation_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        used_backup_model: bool,
+        backup_reason: Option<&str>,
+        finish_check_passed: Option<bool>,
+        finish_check_summary: Option<&str>,
+        retry_count: u8,
+        summary_markdown: &str,
+        thread_id: Option<&str>,
+        message_id: Option<&str>,
+        error_text: Option<&str>,
+    ) -> Result<AutomationRun, String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let clean_summary: String = summary_markdown.chars().take(12_000).collect();
+        let clean_error = error_text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(500).collect::<String>());
+        let clean_backup = backup_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(300).collect::<String>());
+        let clean_fc = finish_check_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(400).collect::<String>());
+
+        let changed = conn
+            .execute(
+                "UPDATE automation_runs
+                 SET status = ?1,
+                     provider_id = COALESCE(?2, provider_id),
+                     model_id = COALESCE(?3, model_id),
+                     used_backup_model = ?4,
+                     backup_reason = ?5,
+                     finish_check_passed = ?6,
+                     finish_check_summary = ?7,
+                     retry_count = ?8,
+                     summary_markdown = ?9,
+                     thread_id = COALESCE(?10, thread_id),
+                     message_id = COALESCE(?11, message_id),
+                     error_text = ?12,
+                     completed_at = ?13
+                 WHERE id = ?14",
+                params![
+                    status,
+                    provider_id,
+                    model_id,
+                    if used_backup_model { 1 } else { 0 },
+                    clean_backup,
+                    finish_check_passed.map(|b| if b { 1i64 } else { 0i64 }),
+                    clean_fc,
+                    retry_count as i64,
+                    clean_summary,
+                    thread_id,
+                    message_id,
+                    clean_error,
+                    now,
+                    run_id
+                ],
+            )
+            .map_err(|e| format!("Failed to finalize automation run: {e}"))?;
+        if changed == 0 {
+            return Err("Automation run was not found.".into());
+        }
+        let run = get_automation_run_with_conn(&conn, run_id)?;
+        if let Some(ref auto_id) = run.automation_id {
+            let _ = conn.execute(
+                "UPDATE automations SET last_run_at = ?1, last_status = ?2 WHERE id = ?3",
+                params![now, status, auto_id],
+            );
+        }
+        Ok(run)
+    }
+
+    pub fn list_automation_runs(
+        &self,
+        automation_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AutomationRun>, String> {
+        let conn = self.lock_conn()?;
+        let cap = limit.clamp(1, 100) as i64;
+        if let Some(auto_id) = automation_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, automation_id, minion_id, minion_name, minion_role_name,
+                            minion_character_id, minion_palette_id, automation_name, trigger_kind,
+                            status, provider_id, model_id, used_backup_model, backup_reason,
+                            finish_check_passed, finish_check_summary, retry_count, summary_markdown,
+                            thread_id, message_id, error_text, acknowledged_at, started_at, completed_at
+                     FROM automation_runs
+                     WHERE automation_id = ?1
+                     ORDER BY started_at DESC, rowid DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| format!("Failed to query automation runs: {e}"))?;
+            let rows = stmt
+                .query_map(params![auto_id, cap], map_automation_run_row)
+                .map_err(|e| format!("Failed to read automation runs: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to load automation runs: {e}"))
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, automation_id, minion_id, minion_name, minion_role_name,
+                            minion_character_id, minion_palette_id, automation_name, trigger_kind,
+                            status, provider_id, model_id, used_backup_model, backup_reason,
+                            finish_check_passed, finish_check_summary, retry_count, summary_markdown,
+                            thread_id, message_id, error_text, acknowledged_at, started_at, completed_at
+                     FROM automation_runs
+                     ORDER BY started_at DESC, rowid DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| format!("Failed to query recent automation runs: {e}"))?;
+            let rows = stmt
+                .query_map(params![cap], map_automation_run_row)
+                .map_err(|e| format!("Failed to read recent automation runs: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to load recent automation runs: {e}"))
+        }
+    }
+
+    pub fn list_recent_briefing_runs(
+        &self,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<AutomationRun>, String> {
+        let conn = self.lock_conn()?;
+        let cap = limit.clamp(1, 60) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, automation_id, minion_id, minion_name, minion_role_name,
+                        minion_character_id, minion_palette_id, automation_name, trigger_kind,
+                        status, provider_id, model_id, used_backup_model, backup_reason,
+                        finish_check_passed, finish_check_summary, retry_count, summary_markdown,
+                        thread_id, message_id, error_text, acknowledged_at, started_at, completed_at
+                 FROM automation_runs
+                 WHERE started_at >= ?1 OR acknowledged_at IS NULL
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("Failed to query briefing runs: {e}"))?;
+        let rows = stmt
+            .query_map(params![since_ms, cap], map_automation_run_row)
+            .map_err(|e| format!("Failed to read briefing runs: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load briefing runs: {e}"))
+    }
+
+    pub fn acknowledge_briefing_runs(&self, run_ids: Option<&[String]>) -> Result<usize, String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        match run_ids {
+            Some(ids) if !ids.is_empty() => {
+                let mut total = 0usize;
+                for id in ids {
+                    total += conn
+                        .execute(
+                            "UPDATE automation_runs SET acknowledged_at = COALESCE(acknowledged_at, ?1) WHERE id = ?2",
+                            params![now, id],
+                        )
+                        .map_err(|e| format!("Failed to mark briefing read: {e}"))?;
+                }
+                Ok(total)
+            }
+            _ => conn
+                .execute(
+                    "UPDATE automation_runs SET acknowledged_at = ?1 WHERE acknowledged_at IS NULL AND status != 'running'",
+                    params![now],
+                )
+                .map_err(|e| format!("Failed to mark briefing read: {e}")),
+        }
+    }
+}
+
+struct ValidatedAutomation {
+    minion_id: String,
+    name: String,
+    prompt: String,
+    workflow_id: Option<String>,
+    schedule_kind: String,
+    schedule_time: String,
+    schedule_days: Vec<u8>,
+    interval_hours: u32,
+    enabled: bool,
+    catch_up_missed: bool,
+    delivery_mode: String,
+    finish_check: FinishCheckConfig,
+}
+
+fn validate_schedule_time(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some((h_str, m_str)) = trimmed.split_once(':') else {
+        return Err("Enter a valid time in HH:MM format (for example, 08:00).".into());
+    };
+    let h: u32 = h_str
+        .parse()
+        .map_err(|_| "Enter a valid hour between 00 and 23.".to_string())?;
+    let m: u32 = m_str
+        .parse()
+        .map_err(|_| "Enter a valid minute between 00 and 59.".to_string())?;
+    if h > 23 || m > 59 {
+        return Err("Enter a valid time between 00:00 and 23:59.".into());
+    }
+    Ok(format!("{h:02}:{m:02}"))
+}
+
+fn validate_automation_input(input: &SaveAutomationInput) -> Result<ValidatedAutomation, String> {
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err("Automation name must be between 1 and 80 characters.".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Keep the automation name on one line.".into());
+    }
+    let prompt = input.prompt.trim();
+    if prompt.is_empty() || prompt.chars().count() > 8_000 {
+        return Err("Tell your teammate what to do (up to 8,000 characters).".into());
+    }
+    let schedule_kind = input.schedule_kind.trim().to_string();
+    if !VALID_SCHEDULE_KINDS.contains(&schedule_kind.as_str()) {
+        return Err("Choose a supported schedule frequency.".into());
+    }
+    let schedule_time = validate_schedule_time(input.schedule_time.as_deref().unwrap_or("08:00"))?;
+    let interval_hours = input.interval_hours.unwrap_or(4).clamp(1, 24);
+    let mut schedule_days = input.schedule_days.clone().unwrap_or_default();
+    if schedule_kind == "weekly" {
+        schedule_days.retain(|&d| d <= 6);
+        schedule_days.sort_unstable();
+        schedule_days.dedup();
+        if schedule_days.is_empty() {
+            schedule_days.push(1); // Monday default
+        }
+    } else if schedule_kind == "monthly" {
+        let day = schedule_days.first().copied().unwrap_or(1).clamp(1, 28);
+        schedule_days = vec![day];
+    } else {
+        schedule_days.clear();
+    }
+
+    let delivery_mode = input
+        .delivery_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("briefing_and_chat")
+        .to_string();
+    if !VALID_DELIVERY_MODES.contains(&delivery_mode.as_str()) {
+        return Err("Choose a valid delivery option.".into());
+    }
+
+    let mut fc = input.finish_check.clone().unwrap_or_default();
+    fc.required_terms = fc
+        .required_terms
+        .into_iter()
+        .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(80).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .collect();
+    fc.check_instructions = fc
+        .check_instructions
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(400)
+        .collect();
+    fc.max_retries = fc.max_retries.min(1);
+
+    let workflow_id = input
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok(ValidatedAutomation {
+        minion_id: input.minion_id.trim().to_string(),
+        name: name.to_string(),
+        prompt: prompt.to_string(),
+        workflow_id,
+        schedule_kind,
+        schedule_time,
+        schedule_days,
+        interval_hours,
+        enabled: input.enabled.unwrap_or(true),
+        catch_up_missed: input.catch_up_missed.unwrap_or(true),
+        delivery_mode,
+        finish_check: fc,
+    })
+}
+
+fn map_automation_row(row: &rusqlite::Row<'_>) -> Result<Automation, rusqlite::Error> {
+    let days_json: String = row.get(7)?;
+    let check_json: String = row.get(12)?;
+    let interval_raw: i64 = row.get(8)?;
+    let enabled_int: i64 = row.get(9)?;
+    let catchup_int: i64 = row.get(10)?;
+    Ok(Automation {
+        id: row.get(0)?,
+        minion_id: row.get(1)?,
+        name: row.get(2)?,
+        prompt: row.get(3)?,
+        workflow_id: row.get(4)?,
+        schedule_kind: row.get(5)?,
+        schedule_time: row.get(6)?,
+        schedule_days: serde_json::from_str::<Vec<u8>>(&days_json).unwrap_or_default(),
+        interval_hours: interval_raw.clamp(1, 24) as u32,
+        enabled: enabled_int != 0,
+        catch_up_missed: catchup_int != 0,
+        delivery_mode: row.get(11)?,
+        finish_check: serde_json::from_str::<FinishCheckConfig>(&check_json).unwrap_or_default(),
+        next_run_at: row.get(13)?,
+        last_run_at: row.get(14)?,
+        last_status: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
+    })
+}
+
+fn get_automation_with_conn(conn: &Connection, id: &str) -> Result<Automation, String> {
+    conn.query_row(
+        "SELECT id, minion_id, name, prompt, workflow_id, schedule_kind, schedule_time,
+                schedule_days_json, interval_hours, enabled, catch_up_missed, delivery_mode,
+                finish_check_json, next_run_at, last_run_at, last_status, created_at, updated_at
+         FROM automations
+         WHERE id = ?1",
+        params![id],
+        map_automation_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load automation '{id}': {e}"))?
+    .ok_or_else(|| "Automation was not found.".to_string())
+}
+
+fn map_automation_run_row(row: &rusqlite::Row<'_>) -> Result<AutomationRun, rusqlite::Error> {
+    let used_backup_int: i64 = row.get(12)?;
+    let fc_passed: Option<i64> = row.get(14)?;
+    let retry_raw: i64 = row.get(16)?;
+    Ok(AutomationRun {
+        id: row.get(0)?,
+        automation_id: row.get(1)?,
+        minion_id: row.get(2)?,
+        minion_name: row.get(3)?,
+        minion_role_name: row.get(4)?,
+        minion_character_id: row.get(5)?,
+        minion_palette_id: row.get(6)?,
+        automation_name: row.get(7)?,
+        trigger_kind: row.get(8)?,
+        status: row.get(9)?,
+        provider_id: row.get(10)?,
+        model_id: row.get(11)?,
+        used_backup_model: used_backup_int != 0,
+        backup_reason: row.get(13)?,
+        finish_check_passed: fc_passed.map(|v| v != 0),
+        finish_check_summary: row.get(15)?,
+        retry_count: retry_raw.clamp(0, 10) as u8,
+        summary_markdown: row.get(17)?,
+        thread_id: row.get(18)?,
+        message_id: row.get(19)?,
+        error_text: row.get(20)?,
+        acknowledged_at: row.get(21)?,
+        started_at: row.get(22)?,
+        completed_at: row.get(23)?,
+    })
+}
+
+fn get_automation_run_with_conn(conn: &Connection, id: &str) -> Result<AutomationRun, String> {
+    conn.query_row(
+        "SELECT id, automation_id, minion_id, minion_name, minion_role_name,
+                minion_character_id, minion_palette_id, automation_name, trigger_kind,
+                status, provider_id, model_id, used_backup_model, backup_reason,
+                finish_check_passed, finish_check_summary, retry_count, summary_markdown,
+                thread_id, message_id, error_text, acknowledged_at, started_at, completed_at
+         FROM automation_runs
+         WHERE id = ?1",
+        params![id],
+        map_automation_run_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load automation run '{id}': {e}"))?
+    .ok_or_else(|| "Automation run was not found.".to_string())
 }
 
 pub fn is_sensitive_field_hint(raw: &str) -> bool {
@@ -3202,11 +4035,13 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
         manager_id: row.get(7)?,
         provider_id: row.get(8)?,
         model_id: row.get(9)?,
-        permission_level: row.get(10)?,
-        last_message_preview: row.get(11)?,
-        last_message_at: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        backup_provider_id: row.get(10)?,
+        backup_model_id: row.get(11)?,
+        permission_level: row.get(12)?,
+        last_message_preview: row.get(13)?,
+        last_message_at: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
     })
 }
 
@@ -3316,8 +4151,8 @@ fn get_role_with_conn(conn: &Connection, id: &str) -> Result<Role, String> {
 fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
     conn.query_row(
         "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                manager_id, provider_id, model_id, permission_level, last_message_preview,
-                last_message_at, created_at, updated_at
+                manager_id, provider_id, model_id, backup_provider_id, backup_model_id,
+                permission_level, last_message_preview, last_message_at, created_at, updated_at
          FROM minions
          WHERE id = ?1",
         params![id],
@@ -3828,9 +4663,104 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             }
             tx.execute_batch("PRAGMA user_version = 7;")
                 .map_err(|_| "Could not protect saved browser steps.")?;
+            version = 7;
         }
         tx.commit()
             .map_err(|_| "Could not protect saved browser steps.")?;
+    }
+
+    if version < 8 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 8: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 8: {e}"))?;
+        if version < 8 {
+            let existing_cols: HashSet<String> = {
+                let mut stmt = tx
+                    .prepare("PRAGMA table_info(minions)")
+                    .map_err(|e| format!("failed to inspect minions columns in migration 8: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(|e| format!("failed to map minions columns in migration 8: {e}"))?;
+                let mut cols = HashSet::new();
+                for r in rows {
+                    cols.insert(r.map_err(|e| format!("failed to read column name: {e}"))?);
+                }
+                cols
+            };
+            if !existing_cols.contains("backup_provider_id") {
+                tx.execute_batch("ALTER TABLE minions ADD COLUMN backup_provider_id TEXT;")
+                    .map_err(|e| format!("failed to add backup_provider_id in migration 8: {e}"))?;
+            }
+            if !existing_cols.contains("backup_model_id") {
+                tx.execute_batch("ALTER TABLE minions ADD COLUMN backup_model_id TEXT;")
+                    .map_err(|e| format!("failed to add backup_model_id in migration 8: {e}"))?;
+            }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS automations (
+                     id TEXT PRIMARY KEY,
+                     minion_id TEXT NOT NULL REFERENCES minions(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL,
+                     prompt TEXT NOT NULL,
+                     workflow_id TEXT REFERENCES browser_workflows(id) ON DELETE SET NULL,
+                     schedule_kind TEXT NOT NULL DEFAULT 'daily',
+                     schedule_time TEXT NOT NULL DEFAULT '08:00',
+                     schedule_days_json TEXT NOT NULL DEFAULT '[]',
+                     interval_hours INTEGER NOT NULL DEFAULT 4,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     catch_up_missed INTEGER NOT NULL DEFAULT 1,
+                     delivery_mode TEXT NOT NULL DEFAULT 'briefing_and_chat',
+                     finish_check_json TEXT NOT NULL DEFAULT '{}',
+                     next_run_at INTEGER,
+                     last_run_at INTEGER,
+                     last_status TEXT,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_automations_due
+                     ON automations(enabled, next_run_at);
+                 CREATE INDEX IF NOT EXISTS idx_automations_minion
+                     ON automations(minion_id);
+
+                 CREATE TABLE IF NOT EXISTS automation_runs (
+                     id TEXT PRIMARY KEY,
+                     automation_id TEXT REFERENCES automations(id) ON DELETE CASCADE,
+                     minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     minion_name TEXT NOT NULL,
+                     minion_role_name TEXT NOT NULL DEFAULT 'Teammate',
+                     minion_character_id TEXT NOT NULL DEFAULT 'cobalt',
+                     minion_palette_id TEXT NOT NULL DEFAULT 'indigo',
+                     automation_name TEXT NOT NULL,
+                     trigger_kind TEXT NOT NULL DEFAULT 'scheduled',
+                     status TEXT NOT NULL DEFAULT 'running',
+                     provider_id TEXT,
+                     model_id TEXT,
+                     used_backup_model INTEGER NOT NULL DEFAULT 0,
+                     backup_reason TEXT,
+                     finish_check_passed INTEGER,
+                     finish_check_summary TEXT,
+                     retry_count INTEGER NOT NULL DEFAULT 0,
+                     summary_markdown TEXT NOT NULL DEFAULT '',
+                     thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                     message_id TEXT,
+                     error_text TEXT,
+                     acknowledged_at INTEGER,
+                     started_at INTEGER NOT NULL,
+                     completed_at INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_automation_runs_auto
+                     ON automation_runs(automation_id, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_automation_runs_briefing
+                     ON automation_runs(started_at DESC);
+
+                 PRAGMA user_version = 8;",
+            )
+            .map_err(|e| format!("failed to apply migration 8 schema: {e}"))?;
+            version = 8;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 8: {e}"))?;
     }
 
     if version > LATEST_SCHEMA_VERSION {
@@ -4595,5 +5525,86 @@ mod tests {
         assert_eq!(claimed.status, "running");
         // Single-use: claiming twice fails
         assert!(db.claim_approved_browser_action(&card.id).is_err());
+    }
+
+    #[test]
+    fn migration_8_automations_runs_and_backup_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots-v8.db");
+        let db = Database::open(&path).unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Mochi", "cfo", "mochi", "mint", "mochi", 100, None, None, None)
+            })
+            .unwrap();
+        let updated = db
+            .set_minion_backup_provider(&minion.id, Some("opencode"), Some("opencode/big-pickle"))
+            .unwrap();
+        assert_eq!(updated.backup_provider_id.as_deref(), Some("opencode"));
+        assert_eq!(updated.backup_model_id.as_deref(), Some("opencode/big-pickle"));
+
+        let auto = db
+            .save_automation(
+                &SaveAutomationInput {
+                    id: None,
+                    minion_id: minion.id.clone(),
+                    name: "Morning cash check".into(),
+                    prompt: "Summarize cash balance and overdue invoices.".into(),
+                    workflow_id: None,
+                    schedule_kind: "weekdays".into(),
+                    schedule_time: Some("07:30".into()),
+                    schedule_days: None,
+                    interval_hours: None,
+                    enabled: Some(true),
+                    catch_up_missed: Some(true),
+                    delivery_mode: Some("briefing_and_chat".into()),
+                    finish_check: Some(FinishCheckConfig {
+                        require_non_empty: true,
+                        required_terms: vec!["cash".into(), "invoice".into()],
+                        check_instructions: "Include totals and top 3 actions.".into(),
+                        max_retries: 1,
+                    }),
+                },
+                Some(now_unix_ms() - 10_000),
+            )
+            .unwrap();
+        assert_eq!(auto.schedule_kind, "weekdays");
+        assert_eq!(auto.finish_check.required_terms.len(), 2);
+
+        // Claim due automation atomically -> advances next_run_at so second claim is empty!
+        let now = now_unix_ms();
+        let first_claim = db
+            .claim_due_automations(now, 12 * 3600 * 1000, |_, t| Some(t + 86_400_000))
+            .unwrap();
+        assert_eq!(first_claim.len(), 1);
+        assert_eq!(first_claim[0].1, "scheduled");
+        let second_claim = db
+            .claim_due_automations(now, 12 * 3600 * 1000, |_, t| Some(t + 86_400_000))
+            .unwrap();
+        assert!(second_claim.is_empty());
+
+        // Start & finalize run + test startup interrupted recovery
+        let run = db
+            .begin_automation_run(&NewAutomationRun {
+                automation_id: Some(auto.id.clone()),
+                minion_id: Some(minion.id.clone()),
+                minion_name: "Mochi".into(),
+                minion_role_name: "CFO".into(),
+                minion_character_id: "mochi".into(),
+                minion_palette_id: "mint".into(),
+                automation_name: auto.name.clone(),
+                trigger_kind: "scheduled".into(),
+                provider_id: Some("codex".into()),
+                model_id: None,
+                thread_id: None,
+                message_id: None,
+            })
+            .unwrap();
+        assert_eq!(run.status, "running");
+        db.mark_interrupted_streams_stopped().unwrap();
+        let runs = db.list_automation_runs(Some(&auto.id), 10).unwrap();
+        assert_eq!(runs[0].status, "stopped");
+        let acked = db.acknowledge_briefing_runs(None).unwrap();
+        assert_eq!(acked, 1);
     }
 }

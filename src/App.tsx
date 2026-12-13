@@ -10,6 +10,11 @@ import {
   useAppsStore,
 } from './stores/appsStore';
 import {
+  ensureAutomationEventSubscription,
+  teardownAutomationEventSubscription,
+  useAutomationsStore,
+} from './stores/automationsStore';
+import {
   ensureChannelEventSubscription,
   teardownChannelEventSubscription,
   useChannelsStore,
@@ -53,6 +58,12 @@ const ChannelWorkspace = lazy(() =>
 const ConnectedAppsModal = lazy(() =>
   import('./components/ConnectedAppsModal').then((m) => ({ default: m.ConnectedAppsModal })),
 );
+const MorningBriefingView = lazy(() =>
+  import('./components/MorningBriefingView').then((m) => ({ default: m.MorningBriefingView })),
+);
+const AutomationsView = lazy(() =>
+  import('./components/AutomationsView').then((m) => ({ default: m.AutomationsView })),
+);
 
 let ready: Promise<void> | undefined;
 
@@ -82,12 +93,26 @@ export function App() {
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
+  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | null>(null);
   const [profileId, setProfileId] = useState<string | null>(null);
-  const [profileTab, setProfileTab] = useState<'instructions' | 'apps' | 'browser'>('instructions');
+  const [profileTab, setProfileTab] = useState<'instructions' | 'apps' | 'browser' | 'automations'>('instructions');
   const closeProfile = useCallback(() => {
     setProfileId(null);
     setProfileTab('instructions');
   }, []);
+  const handleSelectConversation = useCallback(() => {
+    setWorkspaceView(null);
+    closeProfile();
+  }, [closeProfile]);
+  const openMinionChat = useCallback(
+    (minionId: string) => {
+      setWorkspaceView(null);
+      selectChannel(null);
+      selectMinion(minionId);
+      closeProfile();
+    },
+    [closeProfile, selectChannel, selectMinion],
+  );
 
   useEffect(() => {
     void hydrateTheme();
@@ -130,6 +155,12 @@ export function App() {
       if (cancelled) return;
       void hydrateProviders();
       void loadApps().catch((err) => showToast(formatApiError(err)));
+      void Promise.all([
+        ensureAutomationEventSubscription(),
+        useAutomationsStore.getState().loadAutomationsData(),
+      ]).catch((err) => {
+        if (!cancelled) showToast(formatApiError(err));
+      });
       void import('./stores/browserStore').then(async (browser) => {
         if (cancelled) return;
         teardownBrowser = browser.teardownBrowserEventSubscription;
@@ -143,6 +174,7 @@ export function App() {
     return () => {
       cancelled = true;
       teardownBrowser?.();
+      teardownAutomationEventSubscription();
     };
   }, [hydrateProviders, loadApps, showToast]);
 
@@ -167,6 +199,15 @@ export function App() {
   return (
     <div className="flex h-full w-full overflow-hidden bg-canvas text-fg-primary">
       <Sidebar
+        activeWorkspace={workspaceView}
+        onOpenBriefing={() => {
+          closeProfile();
+          setWorkspaceView('briefing');
+        }}
+        onOpenAutomations={() => {
+          closeProfile();
+          setWorkspaceView('automations');
+        }}
         onOpenHire={() => setHireModalOpen(true)}
         onOpenArchitect={() => setArchitectModalOpen(true)}
         onOpenOrgChart={() => setOrgChartModalOpen(true)}
@@ -177,11 +218,26 @@ export function App() {
         }}
         onOpenRoles={() => setRolesModalOpen(true)}
         onOpenProviders={() => setProvidersModalOpen(true)}
-        onSelectMinion={closeProfile}
-        onSelectChannel={closeProfile}
+        onSelectMinion={handleSelectConversation}
+        onSelectChannel={handleSelectConversation}
       />
 
-      {selectedChannel ? (
+      {workspaceView === 'briefing' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <MorningBriefingView
+            onOpenAutomations={() => setWorkspaceView('automations')}
+            onOpenMinionChat={openMinionChat}
+          />
+        </Suspense>
+      ) : workspaceView === 'automations' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <AutomationsView
+            onOpenBriefing={() => setWorkspaceView('briefing')}
+            onOpenMinionChat={openMinionChat}
+            onOpenHire={() => setHireModalOpen(true)}
+          />
+        </Suspense>
+      ) : selectedChannel ? (
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
           <ChannelWorkspace
             key={selectedChannel.id}
@@ -204,6 +260,10 @@ export function App() {
               onBackToChat={closeProfile}
               onOpenProviders={() => setProvidersModalOpen(true)}
               onOpenApps={() => setAppsModalOpen(true)}
+              onOpenAutomations={() => {
+                closeProfile();
+                setWorkspaceView('automations');
+              }}
               onAskInChat={(prompt) => {
                 const state = useChatStore.getState();
                 const threadId =
@@ -251,7 +311,10 @@ export function App() {
             open={architectModalOpen}
             onClose={() => setArchitectModalOpen(false)}
             onOpenProviders={() => setProvidersModalOpen(true)}
-            onTeamHired={() => setProfileId(null)}
+            onTeamHired={() => {
+              setWorkspaceView(null);
+              setProfileId(null);
+            }}
           />
         </Suspense>
       ) : null}
@@ -261,11 +324,7 @@ export function App() {
           <OrgChartModal
             open={orgChartModalOpen}
             onClose={() => setOrgChartModalOpen(false)}
-            onSelectMinion={(id) => {
-              selectChannel(null);
-              selectMinion(id);
-              setProfileId(null);
-            }}
+            onSelectMinion={openMinionChat}
           />
         </Suspense>
       ) : null}

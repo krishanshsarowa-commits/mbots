@@ -30,12 +30,16 @@ export interface ProvidersState {
   loading: boolean;
   loaded: boolean;
   defaultProviderId: CliProviderId | null;
+  backupProviderId: CliProviderId | null;
   defaultModels: Partial<Record<CliProviderId, string>>;
+  backupModels: Partial<Record<CliProviderId, string>>;
   bannerDismissed: boolean;
   hydrateProviders: () => Promise<void>;
   recheckProviders: () => Promise<CliProviderStatus[]>;
   setDefaultProvider: (id: CliProviderId) => Promise<void>;
+  setBackupProvider: (id: CliProviderId | null) => Promise<void>;
   setDefaultModel: (providerId: CliProviderId, model: string | null) => Promise<void>;
+  setBackupModel: (providerId: CliProviderId, model: string | null) => Promise<void>;
   dismissBanner: () => void;
   reset: () => void;
 }
@@ -45,21 +49,28 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
   loading: false,
   loaded: false,
   defaultProviderId: null,
+  backupProviderId: null,
   defaultModels: {},
+  backupModels: {},
   bannerDismissed: false,
 
   hydrateProviders: async () => {
     if (get().loading) return;
     set({ loading: true });
     try {
-      const [savedDefault, ...savedModels] = await Promise.all([
+      const [savedDefault, savedBackup, ...allModels] = await Promise.all([
         getSetting('default_provider'),
+        getSetting('backup_provider'),
         ...PROVIDER_IDS.map((pid) => getSetting(`default_model:${pid}`)),
+        ...PROVIDER_IDS.map((pid) => getSetting(`backup_model:${pid}`)),
       ]);
       const defaultModels: Partial<Record<CliProviderId, string>> = {};
+      const backupModels: Partial<Record<CliProviderId, string>> = {};
       PROVIDER_IDS.forEach((pid, idx) => {
-        const val = savedModels[idx]?.trim();
+        const val = allModels[idx]?.trim();
         if (val) defaultModels[pid] = val;
+        const bVal = allModels[PROVIDER_IDS.length + idx]?.trim();
+        if (bVal) backupModels[pid] = bVal;
       });
 
       const providers = await detectCliProviders();
@@ -67,11 +78,16 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
       const defaultProviderId = isValidProviderId(savedDefault)
         ? savedDefault
         : readyFirst;
+      const backupProviderId = isValidProviderId(savedBackup)
+        ? savedBackup
+        : null;
 
       set({
         providers,
         defaultProviderId,
+        backupProviderId,
         defaultModels,
+        backupModels,
         loading: false,
         loaded: true,
       });
@@ -111,6 +127,11 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
     set({ defaultProviderId: id });
   },
 
+  setBackupProvider: async (id) => {
+    await setSetting('backup_provider', id ?? '');
+    set({ backupProviderId: id });
+  },
+
   setDefaultModel: async (providerId, model) => {
     const clean = model?.trim() ?? '';
     await setSetting(`default_model:${providerId}`, clean);
@@ -119,6 +140,17 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
       if (clean) next[providerId] = clean;
       else delete next[providerId];
       return { defaultModels: next };
+    });
+  },
+
+  setBackupModel: async (providerId, model) => {
+    const clean = model?.trim() ?? '';
+    await setSetting(`backup_model:${providerId}`, clean);
+    set((state) => {
+      const next = { ...state.backupModels };
+      if (clean) next[providerId] = clean;
+      else delete next[providerId];
+      return { backupModels: next };
     });
   },
 
@@ -132,7 +164,9 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
       loading: false,
       loaded: false,
       defaultProviderId: null,
+      backupProviderId: null,
       defaultModels: {},
+      backupModels: {},
       bannerDismissed: false,
     });
   },

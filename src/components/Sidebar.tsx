@@ -1,11 +1,12 @@
 import { useShallow } from 'zustand/react/shallow';
 import { plainText } from '../lib/ownerText';
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { GitFork, Hash, Plug, Plus, Search, Sparkles, X } from 'lucide-react';
+import { CalendarClock, GitFork, Hash, Plug, Plus, Search, Sparkles, Sun, X } from 'lucide-react';
 import type { Channel, Minion, Role } from '../lib/api';
 import { formatRelativeTime } from '../lib/starterPrompts';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
 import { useAppsStore } from '../stores/appsStore';
+import { useAutomationsStore } from '../stores/automationsStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
@@ -23,6 +24,9 @@ import {
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
+  activeWorkspace?: 'briefing' | 'automations' | null;
+  onOpenBriefing?: () => void;
+  onOpenAutomations?: () => void;
   onOpenHire: () => void;
   onOpenArchitect: () => void;
   onOpenOrgChart: () => void;
@@ -190,6 +194,9 @@ const ChannelRow = memo(function ChannelRow({
 });
 
 export function Sidebar({
+  activeWorkspace = null,
+  onOpenBriefing,
+  onOpenAutomations,
   onOpenHire,
   onOpenArchitect,
   onOpenOrgChart,
@@ -209,6 +216,16 @@ export function Sidebar({
   const activeChannelIds = useChannelsStore((state) => state.activeChannelIds);
   const roles = useRolesStore((state) => state.roles);
   const pendingApprovals = useAppsStore((state) => state.pendingApprovals);
+  const activeAutomationsCount = useAutomationsStore(
+    (state) => state.automations.filter((a) => a.enabled).length,
+  );
+  const briefingUnreadRuns = useAutomationsStore(
+    (state) =>
+      (state.briefing?.runs ?? []).filter(
+        (r) => r.acknowledgedAt === null && r.status !== 'running',
+      ).length,
+  );
+  const briefingUnreadCount = briefingUnreadRuns + pendingApprovals.length;
   // Delegated requests belong to the manager's conversation.
   const threads = useChatStore((state) => state.threadsByMinionId);
   const waiting = useMemo(() => {
@@ -351,6 +368,8 @@ export function Sidebar({
       <header className="h-14 shrink-0 px-3 flex items-center justify-between gap-2 border-b border-border-subtle">
         <div className="flex items-center gap-2.5">
           <ProfileMenu
+            onOpenBriefing={onOpenBriefing}
+            onOpenAutomations={onOpenAutomations}
             onOpenArchitect={onOpenArchitect}
             onOpenOrgChart={onOpenOrgChart}
             onOpenApps={onOpenApps}
@@ -398,6 +417,59 @@ export function Sidebar({
           </IconButton>
         </div>
       </header>
+
+      {/* Morning Briefing & Automations quick switch */}
+      {onOpenBriefing || onOpenAutomations ? (
+        <div className="px-2.5 py-2 shrink-0 grid grid-cols-2 gap-1.5 border-b border-border-subtle">
+          {onOpenBriefing ? (
+            <button
+              type="button"
+              aria-label="Open Morning Briefing"
+              aria-pressed={activeWorkspace === 'briefing'}
+              onClick={onOpenBriefing}
+              className={cn(
+                'relative flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors duration-fast',
+                activeWorkspace === 'briefing'
+                  ? 'border-accent/40 bg-accent-subtle text-accent dark:text-indigo-300'
+                  : 'border-border-subtle bg-surface/80 text-fg-secondary hover:bg-hover hover:text-fg-primary',
+              )}
+            >
+              <Sun className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden="true" />
+              <span className="truncate">Briefing</span>
+              {briefingUnreadCount > 0 ? (
+                <span
+                  aria-label={`${briefingUnreadCount} unread briefing updates`}
+                  className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-4 text-white"
+                >
+                  {briefingUnreadCount > 9 ? '9+' : briefingUnreadCount}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
+          {onOpenAutomations ? (
+            <button
+              type="button"
+              aria-label="Open Automations"
+              aria-pressed={activeWorkspace === 'automations'}
+              onClick={onOpenAutomations}
+              className={cn(
+                'flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors duration-fast',
+                activeWorkspace === 'automations'
+                  ? 'border-accent/40 bg-accent-subtle text-accent dark:text-indigo-300'
+                  : 'border-border-subtle bg-surface/80 text-fg-secondary hover:bg-hover hover:text-fg-primary',
+              )}
+            >
+              <CalendarClock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Automations</span>
+              {activeAutomationsCount > 0 ? (
+                <span className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-semibold leading-4 text-emerald-700 dark:text-emerald-300">
+                  {activeAutomationsCount}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Expandable search filter */}
       {searchOpen ? (
@@ -448,7 +520,11 @@ export function Sidebar({
                   paletteId={minion.paletteId}
                   pending={waiting.byMinion.has(minion.id)}
                   working={activeMinionIds.has(minion.id)}
-                  selected={selectedChannelId === null && selectedMinionId === minion.id}
+                  selected={
+                    activeWorkspace === null &&
+                    selectedChannelId === null &&
+                    selectedMinionId === minion.id
+                  }
                   onSelect={handleSelectMinion}
                 />
               ))}
@@ -486,7 +562,7 @@ export function Sidebar({
                     members={members}
                     pending={waiting.byChannel.has(ch.id)}
                     working={Boolean(activeChannelIds[ch.id])}
-                    selected={selectedChannelId === ch.id}
+                    selected={activeWorkspace === null && selectedChannelId === ch.id}
                     onSelect={handleSelectChannel}
                   />
                 );
@@ -556,7 +632,11 @@ export function Sidebar({
                   timeLabel={formatRelativeTime(minion.lastMessageAt)}
                   pending={waiting.byMinion.has(minion.id)}
                   working={activeMinionIds.has(minion.id)}
-                  selected={selectedChannelId === null && selectedMinionId === minion.id}
+                  selected={
+                    activeWorkspace === null &&
+                    selectedChannelId === null &&
+                    selectedMinionId === minion.id
+                  }
                   onSelect={handleSelectMinion}
                 />
               );

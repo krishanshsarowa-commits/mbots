@@ -7,6 +7,10 @@ import {
   setBrowserMockProviders,
 } from './lib/api';
 import { useAppsStore } from './stores/appsStore';
+import {
+  teardownAutomationEventSubscription,
+  useAutomationsStore,
+} from './stores/automationsStore';
 import { useBrowserStore } from './stores/browserStore';
 import { useChannelsStore } from './stores/channelsStore';
 import { useChatStore } from './stores/chatStore';
@@ -16,6 +20,7 @@ import { useRolesStore } from './stores/rolesStore';
 import { useToastStore } from './stores/toastStore';
 
 function resetAllState() {
+  teardownAutomationEventSubscription();
   resetBrowserApiState();
   useRolesStore.getState().reset();
   useMinionsStore.getState().reset();
@@ -23,6 +28,7 @@ function resetAllState() {
   useChannelsStore.getState().reset();
   useAppsStore.getState().reset();
   useBrowserStore.getState().reset();
+  useAutomationsStore.getState().reset();
   useProvidersStore.getState().reset();
   useToastStore.setState({ toasts: [] });
 }
@@ -850,5 +856,122 @@ describe('M Bots B1–B4 user flows', () => {
 
     fireEvent.click(within(browserCard).getByRole('button', { name: /approve & run/i }));
     expect(await within(browserCard).findByText(/approved & completed/i)).toBeInTheDocument();
+  });
+
+  it('configures a backup model, schedules an automation with a Show Me workflow & finish checks, and approves an overnight card in Morning Briefing', async () => {
+    await useRolesStore.getState().loadRoles();
+    const mochi = await useMinionsStore.getState().hireMinion({
+      name: 'Mochi',
+      roleId: 'cfo',
+      characterId: 'mochi',
+      paletteId: 'mint',
+    });
+    const bramble = await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'amber',
+    });
+    await useBrowserStore.getState().saveWorkflow({
+      minionId: bramble.id,
+      name: 'Check weekly supplier orders',
+      startUrl: 'https://portal.northstar-supply.example/orders',
+      steps: [
+        {
+          id: 'step-1',
+          kind: 'click',
+          label: 'Click "Export weekly summary"',
+          targetName: 'Export weekly summary',
+          sensitive: false,
+        },
+      ],
+    });
+
+    render(<App />);
+
+    // 1. Configure Mochi's Backup AI Provider in Minion Profile
+    const sidebar = screen.getByRole('complementary', { name: /team sidebar/i });
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Mochi/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /open mochi profile/i }));
+
+    const backupSelect = await screen.findByLabelText(/backup ai provider/i);
+    fireEvent.change(backupSelect, { target: { value: 'opencode' } });
+    expect(await screen.findByText(/backup AI provider set to OpenCode/i)).toBeInTheDocument();
+
+    // 2. Open Automations from sidebar and schedule a starter cash check for Mochi + a workflow routine for Bramble
+    fireEvent.click(within(sidebar).getByRole('button', { name: /open automations/i }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Automations' })).toBeInTheDocument();
+
+    // Use starter template for Mochi
+    fireEvent.click(await screen.findByRole('button', { name: /Morning cash & invoice check/i }));
+    const autoDialog = await screen.findByRole('dialog', { name: /schedule an automation/i });
+    expect(autoDialog.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|cron/i);
+    fireEvent.click(within(autoDialog).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Schedule a second automation for Bramble attaching the saved Show Me workflow + triggering an overnight approval
+    fireEvent.click(screen.getByRole('button', { name: /new automation/i }));
+    const autoDialog2 = await screen.findByRole('dialog', { name: /schedule an automation/i });
+    fireEvent.change(within(autoDialog2).getByLabelText(/^teammate$/i), {
+      target: { value: bramble.id },
+    });
+    fireEvent.change(within(autoDialog2).getByLabelText(/automation name/i), {
+      target: { value: 'Weekly supplier follow-up' },
+    });
+    fireEvent.change(within(autoDialog2).getByLabelText(/what should they do/i), {
+      target: {
+        value: 'Run supplier portal check and prepare restock order confirmation for owner approval.',
+      },
+    });
+    const wfSelect = within(autoDialog2).getByLabelText(/attach show me routine/i);
+    const wfOptions = Array.from((wfSelect as HTMLSelectElement).options);
+    const supplierOpt = wfOptions.find((o) => o.text.includes('Check weekly supplier orders'));
+    expect(supplierOpt).toBeDefined();
+    fireEvent.change(wfSelect, { target: { value: supplierOpt!.value } });
+    fireEvent.click(within(autoDialog2).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Run both automations now
+    const runButtons = await screen.findAllByRole('button', { name: /run now/i });
+    expect(runButtons.length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(runButtons[0]!);
+    fireEvent.click(runButtons[1]!);
+
+    // 3. Open Morning Briefing -> verify backup recovery, finish checks, and approve the waiting overnight Approval Card
+    fireEvent.click(within(sidebar).getByRole('button', { name: /open morning briefing/i }));
+    const briefingMain = await screen.findByRole('main', { name: /morning business briefing/i });
+    expect(
+      await within(briefingMain).findByText(/Backup: OpenCode/i, {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    const overnightCard = await within(briefingMain).findByRole(
+      'region',
+      { name: /approval request:.*in minion browser/i },
+      { timeout: 3000 },
+    );
+    expect(within(overnightCard).getByText(/\$1,240\.00 USD/i)).toBeInTheDocument();
+
+    // Generate executive digest
+    fireEvent.click(within(briefingMain).getByRole('button', { name: /generate executive digest/i }));
+    expect(
+      await within(briefingMain).findByText(/Executive Digest by /i, {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+
+    // Approve the overnight request directly from Morning Briefing
+    fireEvent.click(within(overnightCard).getByRole('button', { name: /approve & run/i }));
+    await waitFor(() => {
+      expect(
+        within(briefingMain).queryByRole('region', {
+          name: /approval request:.*in minion browser/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(briefingMain.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|cron/i);
+
+    // Ensure Mochi's automation exists in Mochi's Profile -> Automations tab too
+    expect(mochi.id).toBeTruthy();
   });
 });

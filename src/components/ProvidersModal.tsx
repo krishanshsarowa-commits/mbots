@@ -1,15 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import {
   AlertCircle,
   Check,
   CheckCircle2,
   Copy,
   RefreshCw,
+  ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import { plainText } from '../lib/ownerText';
 import { formatApiError, type CliProviderId, type CliProviderStatus } from '../lib/api';
-import { useProvidersStore } from '../stores/providersStore';
+import { PROVIDER_IDS, PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
 import { Button, Modal, cn } from '../ui';
 
@@ -22,16 +23,26 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
   const providers = useProvidersStore((state) => state.providers);
   const loading = useProvidersStore((state) => state.loading);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const backupProviderId = useProvidersStore((state) => state.backupProviderId);
   const defaultModels = useProvidersStore((state) => state.defaultModels);
+  const backupModels = useProvidersStore((state) => state.backupModels);
   const recheckProviders = useProvidersStore((state) => state.recheckProviders);
   const setDefaultProvider = useProvidersStore((state) => state.setDefaultProvider);
+  const setBackupProvider = useProvidersStore((state) => state.setBackupProvider);
   const setDefaultModel = useProvidersStore((state) => state.setDefaultModel);
+  const setBackupModel = useProvidersStore((state) => state.setBackupModel);
   const showToast = useToastStore((state) => state.showToast);
 
+  const backupSelectId = useId();
+  const backupModelInputId = useId();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [modelDrafts, setModelDrafts] = useState<Partial<Record<CliProviderId, string>>>({});
+  const [backupModelDrafts, setBackupModelDrafts] = useState<Partial<Record<CliProviderId, string>>>({});
 
   const readyCount = providers.filter((p) => p.ready).length;
+  const selectedBackupStatus = backupProviderId
+    ? providers.find((p) => p.id === backupProviderId)
+    : undefined;
 
   const handleRecheck = async () => {
     try {
@@ -64,6 +75,34 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
         val
           ? `Default model for ${provider.name} saved`
           : `${provider.name} reset to automatic model`,
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleSetBackup = async (raw: string) => {
+    const next = raw ? (raw as CliProviderId) : null;
+    try {
+      await setBackupProvider(next);
+      showToast(
+        next
+          ? `${PROVIDER_LABELS[next]} set as automatic backup provider`
+          : 'Automatic backup provider turned off',
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleSaveBackupModel = async (providerId: CliProviderId, value: string) => {
+    const clean = value.trim();
+    try {
+      await setBackupModel(providerId, clean || null);
+      showToast(
+        clean
+          ? `Backup model for ${PROVIDER_LABELS[providerId]} saved`
+          : `Backup model for ${PROVIDER_LABELS[providerId]} set to automatic`,
       );
     } catch (err) {
       showToast(formatApiError(err));
@@ -279,6 +318,107 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
               </div>
             );
           })}
+        </div>
+
+        {/* Global Backup AI Provider */}
+        <div className="rounded-xl border border-violet-500/25 bg-violet-500/5 p-3.5 space-y-2.5">
+          <div className="flex items-start gap-2">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-violet-600 dark:text-violet-400" aria-hidden="true" />
+            <div className="min-w-0">
+              <h3 className="text-xs font-semibold text-fg-primary">
+                Automatic backup AI provider
+              </h3>
+              <p className="text-2xs text-fg-secondary">
+                If a teammate&apos;s primary AI tool is busy or hits a limit during scheduled runs, M Bots retries automatically with this backup. You can also set a different backup per minion in Profile.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label
+                htmlFor={backupSelectId}
+                className="block text-2xs font-medium text-fg-muted mb-1"
+              >
+                Backup AI tool
+              </label>
+              <select
+                id={backupSelectId}
+                value={backupProviderId ?? ''}
+                onChange={(e) => void handleSetBackup(e.target.value)}
+                className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+              >
+                <option value="">None (off)</option>
+                {PROVIDER_IDS.map((pid) => {
+                  const status = providers.find((p) => p.id === pid);
+                  return (
+                    <option key={pid} value={pid}>
+                      {PROVIDER_LABELS[pid]}
+                      {status && !status.ready ? ' (not signed in)' : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            {backupProviderId ? (
+              <div>
+                <label
+                  htmlFor={backupModelInputId}
+                  className="block text-2xs font-medium text-fg-muted mb-1"
+                >
+                  Backup model
+                </label>
+                {selectedBackupStatus && selectedBackupStatus.models.length > 0 ? (
+                  <select
+                    id={backupModelInputId}
+                    value={backupModels[backupProviderId] ?? ''}
+                    onChange={(e) => void handleSaveBackupModel(backupProviderId, e.target.value)}
+                    className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                  >
+                    <option value="">Automatic (provider default)</option>
+                    {selectedBackupStatus.models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="flex items-center gap-1">
+                    <input
+                      id={backupModelInputId}
+                      type="text"
+                      maxLength={120}
+                      value={backupModelDrafts[backupProviderId] ?? backupModels[backupProviderId] ?? ''}
+                      onChange={(e) =>
+                        setBackupModelDrafts((prev) => ({
+                          ...prev,
+                          [backupProviderId]: e.target.value,
+                        }))
+                      }
+                      placeholder="Automatic"
+                      className="min-w-0 flex-1 h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
+                    />
+                    {(backupModelDrafts[backupProviderId] ?? backupModels[backupProviderId] ?? '').trim() !==
+                    (backupModels[backupProviderId] ?? '').trim() ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          void handleSaveBackupModel(
+                            backupProviderId,
+                            backupModelDrafts[backupProviderId] ?? '',
+                          )
+                        }
+                      >
+                        Save
+                      </Button>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
     </Modal>

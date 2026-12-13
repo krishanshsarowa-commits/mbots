@@ -6,6 +6,7 @@ mod cli;
 mod db;
 mod mcp_gateway;
 mod roles;
+mod scheduler;
 mod secrets;
 mod service;
 mod team;
@@ -32,11 +33,18 @@ use cli::{
     detect_providers, ChatRuntime, CliProviderStatus, ParsedCliEvent,
 };
 use db::{
-    sanitize_app_slug, ActionApproval, BrowserWorkflow, BrowserWorkflowStep, Channel,
-    ChannelMessage, ChannelMessagePage, ChatMessage, ConnectedApp, Database, DelegationRecord,
-    MessagePage, Minion, MinionAppPermission, MinionBrowserSettings, Thread, ToolEvent,
+    sanitize_app_slug, ActionApproval, Automation, AutomationRun, BrowserWorkflow,
+    BrowserWorkflowStep, Channel, ChannelMessage, ChannelMessagePage, ChatMessage, ConnectedApp,
+    Database, DelegationRecord, MessagePage, Minion, MinionAppPermission, MinionBrowserSettings,
+    SaveAutomationInput, Thread, ToolEvent,
 };
 use mcp_gateway::{ActionApprovalEvent, ApprovalBroker, ACTIONS_EVENT_NAME};
+use scheduler::{
+    build_morning_briefing, compute_next_run_at, get_autostart_status as read_autostart_status,
+    set_autostart_enabled as write_autostart_enabled, AutomationUiEvent, AutostartStatus,
+    MorningBriefingSnapshot, SchedulerContext, SchedulerRuntime, StarterAutomationTemplate,
+    AUTOMATIONS_EVENT_NAME, STARTER_AUTOMATION_TEMPLATES,
+};
 use secrets::SecretStore;
 use std::collections::BTreeMap;
 use team::{
@@ -252,8 +260,11 @@ fn set_setting(
     value: String,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<(), String> {
-    if key.starts_with("default_model:") {
+    if key.starts_with("default_model:") || key.starts_with("backup_model:") {
         db::validate_optional_model(Some(&value))?;
+    }
+    if key == "backup_provider" {
+        db::validate_optional_provider(Some(&value))?;
     }
     db.set_setting(&key, &value)
 }
@@ -356,6 +367,20 @@ fn set_minion_provider(
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Minion, String> {
     db.set_minion_provider(&id, provider_id.as_deref(), model_id.as_deref())
+}
+
+#[tauri::command]
+fn set_minion_backup_provider(
+    id: String,
+    backup_provider_id: Option<String>,
+    backup_model_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Minion, String> {
+    db.set_minion_backup_provider(
+        &id,
+        backup_provider_id.as_deref(),
+        backup_model_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -1761,6 +1786,159 @@ async fn run_browser_workflow(
     Ok(result)
 }
 
+// ---- Scheduled Automations, Backup Models & Morning Briefing Commands (B7) ----
+
+fn build_scheduler_ctx(app: &tauri::AppHandle) -> Result<SchedulerContext, String> {
+    let db = Arc::clone(app.state::<Arc<Database>>().inner());
+    let workspace = Arc::clone(app.state::<Arc<WorkspaceRoot>>().inner());
+    let runtime = Arc::clone(app.state::<Arc<ChatRuntime>>().inner());
+    let secrets = Arc::clone(app.state::<Arc<SecretStore>>().inner());
+    let broker = Arc::clone(app.state::<Arc<ApprovalBroker>>().inner());
+    let browser = Arc::clone(app.state::<Arc<BrowserManager>>().inner());
+    let app_for_approval = app.clone();
+    let app_for_auto = app.clone();
+    Ok(SchedulerContext {
+        db,
+        workspace,
+        runtime,
+        secrets,
+        broker,
+        browser,
+        on_approval: Arc::new(move |ev: ActionApprovalEvent| {
+            let _ = app_for_approval.emit(ACTIONS_EVENT_NAME, ev);
+        }),
+        on_automation_event: Arc::new(move |ev: AutomationUiEvent| {
+            let _ = app_for_auto.emit(AUTOMATIONS_EVENT_NAME, ev);
+        }),
+    })
+}
+
+#[tauri::command]
+fn list_starter_automation_templates() -> Vec<StarterAutomationTemplate> {
+    STARTER_AUTOMATION_TEMPLATES.to_vec()
+}
+
+#[tauri::command]
+fn list_automations(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<Automation>, String> {
+    db.list_automations()
+}
+
+#[tauri::command]
+fn save_automation(
+    input: SaveAutomationInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Automation, String> {
+    let enabled = input.enabled.unwrap_or(true);
+    let next_run = if enabled {
+        compute_next_run_at(
+            input.schedule_kind.trim(),
+            input.schedule_time.as_deref().unwrap_or("08:00"),
+            input.schedule_days.as_deref().unwrap_or(&[]),
+            input.interval_hours.unwrap_or(4),
+            db::now_unix_ms(),
+        )
+    } else {
+        None
+    };
+    db.save_automation(&input, next_run)
+}
+
+#[tauri::command]
+fn set_automation_enabled(
+    id: String,
+    enabled: bool,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Automation, String> {
+    let existing = db.get_automation(&id)?;
+    let next_run = if enabled {
+        compute_next_run_at(
+            &existing.schedule_kind,
+            &existing.schedule_time,
+            &existing.schedule_days,
+            existing.interval_hours,
+            db::now_unix_ms(),
+        )
+    } else {
+        None
+    };
+    db.set_automation_enabled(&id, enabled, next_run)
+}
+
+#[tauri::command]
+fn delete_automation(id: String, db: tauri::State<'_, Arc<Database>>) -> Result<(), String> {
+    db.delete_automation(&id)
+}
+
+#[tauri::command]
+fn run_automation_now(
+    id: String,
+    detected_default: Option<String>,
+    app: tauri::AppHandle,
+    scheduler: tauri::State<'_, Arc<SchedulerRuntime>>,
+) -> Result<AutomationRun, String> {
+    let ctx = build_scheduler_ctx(&app)?;
+    scheduler
+        .inner()
+        .trigger_manual_run(&ctx, &id, detected_default)
+}
+
+#[tauri::command]
+fn stop_automation_run(
+    run_id: String,
+    app: tauri::AppHandle,
+    scheduler: tauri::State<'_, Arc<SchedulerRuntime>>,
+) -> Result<bool, String> {
+    let ctx = build_scheduler_ctx(&app)?;
+    Ok(scheduler.stop_run(&ctx, &run_id))
+}
+
+#[tauri::command]
+fn list_automation_runs(
+    automation_id: Option<String>,
+    limit: Option<usize>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<AutomationRun>, String> {
+    db.list_automation_runs(automation_id.as_deref(), limit.unwrap_or(30))
+}
+
+#[tauri::command]
+fn get_morning_briefing(
+    hours_back: Option<i64>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<MorningBriefingSnapshot, String> {
+    build_morning_briefing(&db, hours_back.unwrap_or(24))
+}
+
+#[tauri::command]
+fn acknowledge_briefing_runs(
+    run_ids: Option<Vec<String>>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<usize, String> {
+    db.acknowledge_briefing_runs(run_ids.as_deref())
+}
+
+#[tauri::command]
+fn generate_morning_briefing(
+    detected_default: Option<String>,
+    app: tauri::AppHandle,
+    scheduler: tauri::State<'_, Arc<SchedulerRuntime>>,
+) -> Result<AutomationRun, String> {
+    let ctx = build_scheduler_ctx(&app)?;
+    scheduler
+        .inner()
+        .generate_briefing_digest(&ctx, detected_default.as_deref())
+}
+
+#[tauri::command]
+fn get_autostart_status() -> AutostartStatus {
+    read_autostart_status()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatus, String> {
+    write_autostart_enabled(enabled)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -1811,12 +1989,38 @@ pub fn run(started_at: Instant) {
                 }
             }
 
-            app.manage(Arc::new(database));
-            app.manage(Arc::new(workspace_root));
-            app.manage(Arc::new(ChatRuntime::new()));
-            app.manage(Arc::new(BrowserManager::new(app_data_dir.clone())));
-            app.manage(Arc::new(SecretStore::new(app_data_dir)));
-            app.manage(Arc::new(ApprovalBroker::new()));
+            let db_arc = Arc::new(database);
+            let ws_arc = Arc::new(workspace_root);
+            let runtime_arc = Arc::new(ChatRuntime::new());
+            let browser_arc = Arc::new(BrowserManager::new(app_data_dir.clone()));
+            let secrets_arc = Arc::new(SecretStore::new(app_data_dir));
+            let broker_arc = Arc::new(ApprovalBroker::new());
+            let scheduler_arc = Arc::new(SchedulerRuntime::new());
+
+            let app_handle_approval = app.handle().clone();
+            let app_handle_auto = app.handle().clone();
+            scheduler_arc.start_background_loop(SchedulerContext {
+                db: Arc::clone(&db_arc),
+                workspace: Arc::clone(&ws_arc),
+                runtime: Arc::clone(&runtime_arc),
+                secrets: Arc::clone(&secrets_arc),
+                broker: Arc::clone(&broker_arc),
+                browser: Arc::clone(&browser_arc),
+                on_approval: Arc::new(move |ev: ActionApprovalEvent| {
+                    let _ = app_handle_approval.emit(ACTIONS_EVENT_NAME, ev);
+                }),
+                on_automation_event: Arc::new(move |ev: AutomationUiEvent| {
+                    let _ = app_handle_auto.emit(AUTOMATIONS_EVENT_NAME, ev);
+                }),
+            });
+
+            app.manage(db_arc);
+            app.manage(ws_arc);
+            app.manage(runtime_arc);
+            app.manage(browser_arc);
+            app.manage(secrets_arc);
+            app.manage(broker_arc);
+            app.manage(scheduler_arc);
 
             Ok(())
         })
@@ -1834,6 +2038,7 @@ pub fn run(started_at: Instant) {
             update_minion,
             set_minion_permission,
             set_minion_provider,
+            set_minion_backup_provider,
             get_minion_instructions,
             set_minion_instructions,
             get_minion_memory,
@@ -1893,13 +2098,29 @@ pub fn run(started_at: Instant) {
             list_all_browser_workflows,
             save_browser_workflow,
             delete_browser_workflow,
-            run_browser_workflow
+            run_browser_workflow,
+            list_starter_automation_templates,
+            list_automations,
+            save_automation,
+            set_automation_enabled,
+            delete_automation,
+            run_automation_now,
+            stop_automation_run,
+            list_automation_runs,
+            get_morning_briefing,
+            acknowledge_briefing_runs,
+            generate_morning_briefing,
+            get_autostart_status,
+            set_autostart_enabled
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if let Some(scheduler) = app_handle.try_state::<Arc<SchedulerRuntime>>() {
+                scheduler.shutdown();
+            }
             if let Some(broker) = app_handle.try_state::<Arc<ApprovalBroker>>() {
                 broker.cancel_all();
             }

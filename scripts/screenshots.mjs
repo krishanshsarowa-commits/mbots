@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b6');
+const OUT_DIR = path.join(ROOT_DIR, 'docs', 'buckets', 'b7');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -46,7 +46,7 @@ async function verifyCleanSurface(page, locator, name) {
       return `horizontal overflow (${panel.scrollWidth} > ${panel.clientWidth})`;
     }
     if (
-      /(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json|comp_live_|SuperSecret|\[\[\s*\/?delegate/i.test(
+      /(?:AGENTS|MEMORY|RUN-LOG)\.md|minion\.json|comp_live_|SuperSecret|\[\[\s*\/?delegate|\bcron\b/i.test(
         panel.innerText,
       )
     ) {
@@ -62,17 +62,17 @@ async function verifyCleanSurface(page, locator, name) {
 async function verifySmallWindow(page, locator, name) {
   const size = page.viewportSize();
   await page.setViewportSize({ width: 760, height: 520 });
-  await sleep(140);
+  await sleep(160);
   await locator.scrollIntoViewIfNeeded();
   await verifyCleanSurface(page, locator, name);
   await page.setViewportSize(size);
-  await sleep(120);
+  await sleep(140);
 }
 
 async function capture(page, fileName) {
-  await sleep(200);
+  await sleep(220);
   await page.screenshot({ path: path.join(OUT_DIR, fileName), scale: 'css' });
-  console.log(`Captured ${path.join('docs/buckets/b6', fileName)}`);
+  console.log(`Captured ${path.join('docs/buckets/b7', fileName)}`);
 }
 
 async function main() {
@@ -100,7 +100,7 @@ async function main() {
       });
       await page.reload({ waitUntil: 'networkidle' });
 
-      // Seed a realistic 5-minion team via Team Architect
+      // Seed a realistic 5-minion business team via Team Architect
       await page.getByRole('button', { name: 'Build my team with the Architect' }).click();
       const archDialog = page.getByRole('dialog', { name: 'Team Architect' });
       await archDialog.waitFor({ state: 'visible' });
@@ -114,96 +114,139 @@ async function main() {
       await archDialog.waitFor({ state: 'hidden', timeout: 5000 });
       await dismissAllToasts(page);
 
-      // 1. Open Bramble's Profile -> Browser tab, turn on Can interact & Open browser (light)
+      // Save a Show Me workflow on Bramble (Ops/Sales) so it can be attached to a schedule
       await page.locator('aside').getByRole('button', { name: /Bramble/i }).first().click();
       await page.getByRole('button', { name: /Open Bramble profile/i }).click();
       await page.getByRole('tab', { name: /Browser/i }).click();
-      await page.getByText(/Google Chrome ready/i).waitFor({ state: 'visible' });
-
-      const accessGroup = page.getByRole('group', { name: 'Browser access for Bramble' });
-      await accessGroup.getByRole('button', { name: 'Can interact' }).click();
-      await page.getByLabel(/Default portal or website/i).fill('https://portal.northstar-supply.example/orders');
-      await page.getByRole('button', { name: 'Save', exact: true }).click();
-      await page.getByRole('button', { name: /Open browser to sign in/i }).click();
-      await page.getByText(/Browser open/i).waitFor({ state: 'visible' });
-      await page.locator('#profile-panel').evaluate((el) => {
-        el.scrollTop = 0;
-      });
-      await dismissAllToasts(page);
-      await verifyCleanSurface(page, page.locator('main'), 'browser-profile-light');
-      await capture(page, 'browser-profile-light.png');
-      await verifySmallWindow(page, accessGroup, 'browser-profile-light');
-
-      // 2. Open Show Me modal, start live recording, capture live steps with password redaction (light)
       await page.getByRole('button', { name: 'Record with Show Me' }).click();
       const showMeDialog = page.getByRole('dialog');
       await showMeDialog.waitFor({ state: 'visible' });
       await showMeDialog.getByRole('button', { name: 'Start Show Me' }).click();
-      await showMeDialog.getByText(/Export weekly summary/i).waitFor({
-        state: 'visible',
-        timeout: 5000,
-      });
-      await dismissAllToasts(page);
-      await verifyCleanSurface(page, showMeDialog, 'show-me-recording-light');
-      await capture(page, 'show-me-recording-light.png');
-      await verifySmallWindow(page, showMeDialog, 'show-me-recording-light');
-      await page.keyboard.press('Escape');
-      await showMeDialog.getByRole('button', { name: 'Keep steps' }).click();
-
-      // 3. Stop recording, name & save workflow, run it once -> capture Saved Workflows list (light)
+      await showMeDialog.getByText(/Export weekly summary/i).waitFor({ state: 'visible', timeout: 5000 });
       await showMeDialog.getByRole('button', { name: 'Stop & review steps' }).click();
-      const wfName = showMeDialog.getByLabel(/Workflow name/i);
-      await verifySmallWindow(page, showMeDialog, 'show-me-review');
-      await wfName.fill('Check weekly supplier orders');
-      await showMeDialog.getByLabel(/Short note/i).fill('Filters pending shipments and exports weekly summary');
+      await showMeDialog.getByLabel(/Workflow name/i).fill('Check weekly supplier orders');
       await showMeDialog.getByRole('button', { name: 'Save workflow', exact: true }).click();
       await showMeDialog.waitFor({ state: 'hidden' });
-
-      await page.locator('main').getByText('Check weekly supplier orders', { exact: true }).waitFor({ state: 'visible' });
-      await page.getByRole('button', { name: 'Run now' }).click();
-      await page.locator('main').getByText(/Skipped 1 private field\./i).waitFor({ state: 'visible' });
-      await page.locator('#profile-panel').evaluate((el) => {
-        el.scrollTop = el.scrollHeight;
-      });
       await dismissAllToasts(page);
-      await verifyCleanSurface(page, page.locator('main'), 'show-me-saved-workflows-light');
-      await capture(page, 'show-me-saved-workflows-light.png');
-      await verifySmallWindow(page, page.getByRole('button', { name: 'Run now' }), 'show-me-saved-workflows-light');
-      const edit = page.getByRole('button', { name: 'Edit Check weekly supplier orders' });
-      await edit.click();
-      await showMeDialog.getByLabel('Workflow name').waitFor();
-      await page.keyboard.press('Escape');
-      await showMeDialog.waitFor({ state: 'hidden' });
-      if (!(await edit.evaluate((el) => el === el.ownerDocument.activeElement))) throw new Error('Focus did not return to Edit');
-      const remove = page.getByRole('button', { name: 'Delete Check weekly supplier orders' });
-      await remove.click();
-      await page.keyboard.press('Escape');
-      await remove.waitFor();
 
-      // 4. Back to chat -> verify Browser header pill & trigger Minion Browser Approval Card (light)
-      await page.getByRole('button', { name: 'Back to chat' }).click();
-      await page.getByRole('button', { name: 'Browser', exact: true }).waitFor({ state: 'visible' });
-      const composer = page.getByRole('textbox', { name: /Message Bramble/i });
-      await composer.fill('Open the supplier portal and submit the purchase order for Q4 restock.');
-      await page.getByRole('button', { name: 'Send message' }).click();
-      const browserCard = page.getByRole('region', {
-        name: /Approval request:.*in Minion Browser/i,
-      });
-      await browserCard.waitFor({ state: 'visible', timeout: 5000 });
+      // 1. Configure Mochi Backup AI Provider & schedule Mochi's Morning cash & invoice check
+      await page.locator('aside').getByRole('button', { name: /Mochi/i }).first().click();
+      await page.getByRole('button', { name: /Open Mochi profile/i }).click();
+      await page.getByLabel('Backup AI Provider').selectOption('opencode');
+
+      // Open Automations Hub and create Mochi's Morning cash & invoice check (triggers backup failover preview!)
+      await page.locator('aside').getByRole('button', { name: 'Open Automations' }).click();
+      await page.getByRole('heading', { level: 1, name: 'Automations' }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: /Morning cash & invoice check/i }).click();
+      let editorDialog = page.getByRole('dialog', { name: 'Schedule an automation' });
+      await editorDialog.waitFor({ state: 'visible' });
+      const mochiOptVal = await editorDialog
+        .getByLabel('Teammate')
+        .evaluate((sel) => {
+          const opt = Array.from(sel.options).find((o) => /Mochi/i.test(o.text));
+          return opt?.value ?? '';
+        });
+      if (mochiOptVal) {
+        await editorDialog.getByLabel('Teammate').selectOption(mochiOptVal);
+      }
+      await editorDialog.getByRole('button', { name: 'Save schedule' }).click();
+      await editorDialog.waitFor({ state: 'hidden' });
       await dismissAllToasts(page);
-      await verifyCleanSurface(page, browserCard, 'browser-chat-approval-light');
-      await capture(page, 'browser-chat-approval-light.png');
-      await verifySmallWindow(page, browserCard, 'browser-chat-approval-light');
 
-      // 5. Switch to Dark theme -> open Bramble's Browser tab via header Browser pill (dark)
+      // Capture Minion Profile with Backup AI Provider & active schedule in Automations tab (light)
+      await page.locator('aside').getByRole('button', { name: /Mochi/i }).first().click();
+      await page.getByRole('button', { name: /Open Mochi profile/i }).click();
+      await page.getByRole('tab', { name: /Automations/i }).click();
+      await page.getByText('Morning cash & invoice check').waitFor({ state: 'visible' });
+      await dismissAllToasts(page);
+      await verifyCleanSurface(page, page.locator('main'), 'minion-backup-model-light');
+      await capture(page, 'minion-backup-model-light.png');
+      await verifySmallWindow(page, page.getByLabel('Backup AI Provider'), 'minion-backup-model-light');
+
+      // 2. Open Automations Hub -> open editor for Bramble's supplier workflow schedule -> capture modal (light)
+      await page.locator('aside').getByRole('button', { name: 'Open Automations' }).click();
+      await page.getByRole('heading', { level: 1, name: 'Automations' }).waitFor({ state: 'visible' });
+
+      // Open editor for Bramble's supplier workflow schedule and screenshot the modal
+      await page.getByRole('button', { name: 'New automation' }).click();
+      editorDialog = page.getByRole('dialog', { name: 'Schedule an automation' });
+      await editorDialog.waitFor({ state: 'visible' });
+      const brambleOptVal = await editorDialog
+        .getByLabel('Teammate')
+        .evaluate((sel) => {
+          const opt = Array.from(sel.options).find((o) => /Bramble/i.test(o.text));
+          return opt?.value ?? '';
+        });
+      await editorDialog.getByLabel('Teammate').selectOption(brambleOptVal);
+      await editorDialog.getByLabel('Automation name').fill('Weekly supplier portal check');
+      await editorDialog.getByRole('button', { name: 'Weekly', exact: true }).click();
+      await editorDialog
+        .getByLabel('What should they do?')
+        .fill('Run supplier portal check and prepare restock order confirmation for owner approval.');
+      const wfVal = await editorDialog
+        .getByLabel(/Attach Show Me routine/i)
+        .evaluate((sel) => {
+          const opt = Array.from(sel.options).find((o) => /Check weekly supplier orders/i.test(o.text));
+          return opt?.value ?? '';
+        });
+      if (wfVal) {
+        await editorDialog.getByLabel(/Attach Show Me routine/i).selectOption(wfVal);
+      }
+      await editorDialog.getByLabel(/Must cover these topics/i).fill('status, shipment, action');
+      await editorDialog.getByLabel(/Quality check note/i).fill('Flag delayed orders and list restock totals');
+      await dismissAllToasts(page);
+      await verifyCleanSurface(page, editorDialog, 'automation-editor-light');
+      await capture(page, 'automation-editor-light.png');
+      await verifySmallWindow(page, editorDialog, 'automation-editor-light');
+
+      // Save the second schedule and run both so Hub & Morning Briefing are rich with live data
+      await editorDialog.getByRole('button', { name: 'Save schedule' }).click();
+      await editorDialog.waitFor({ state: 'hidden' });
+
+      const runNowBtns = page.getByRole('button', { name: 'Run now' });
+      const runCount = await runNowBtns.count();
+      for (let i = 0; i < runCount; i += 1) {
+        await runNowBtns.nth(i).click();
+        await sleep(160);
+      }
+      await sleep(300);
+      await dismissAllToasts(page);
+
+      // 3. Capture Automations Hub (light)
+      await verifyCleanSurface(page, page.locator('main'), 'automations-hub-light');
+      await capture(page, 'automations-hub-light.png');
+      await verifySmallWindow(page, page.getByRole('heading', { name: /Your schedules/i }), 'automations-hub-light');
+
+      // 4. Open Morning Briefing -> generate Executive Digest -> capture Morning Briefing (light)
+      await page.locator('aside').getByRole('button', { name: 'Open Morning Briefing' }).click();
+      const briefingMain = page.getByRole('main', { name: 'Morning Business Briefing' });
+      await briefingMain.waitFor({ state: 'visible' });
+      await briefingMain.getByText(/Backup: OpenCode/i).waitFor({ state: 'visible', timeout: 5000 });
+      await briefingMain.getByRole('button', { name: 'Generate executive digest' }).click();
+      await briefingMain.getByText(/Executive Digest by/i).waitFor({ state: 'visible', timeout: 5000 });
+      await dismissAllToasts(page);
+      await verifyCleanSurface(page, briefingMain, 'morning-briefing-light');
+      await capture(page, 'morning-briefing-light.png');
+      await verifySmallWindow(
+        page,
+        briefingMain.getByRole('region', { name: 'Pending overnight approvals' }),
+        'morning-briefing-light',
+      );
+
+      // 5. Switch to Dark theme -> capture Morning Briefing (dark)
       await page.getByRole('button', { name: 'Open profile and theme menu' }).click();
       await page.getByRole('menuitemradio', { name: 'Dark' }).click();
-      await page.getByRole('button', { name: 'Browser', exact: true }).click();
-      await page.locator('main').getByText('Check weekly supplier orders', { exact: true }).waitFor({ state: 'visible' });
+      await briefingMain.locator('.mbots-scroll').evaluate((el) => {
+        el.scrollTop = 0;
+      });
       await dismissAllToasts(page);
-      await verifyCleanSurface(page, page.locator('main'), 'browser-profile-dark');
-      await capture(page, 'browser-profile-dark.png');
-      await verifySmallWindow(page, page.getByRole('group', { name: 'Browser access for Bramble' }), 'browser-profile-dark');
+      await verifyCleanSurface(page, briefingMain, 'morning-briefing-dark');
+      await capture(page, 'morning-briefing-dark.png');
+      await verifySmallWindow(
+        page,
+        briefingMain.getByRole('region', { name: 'Pending overnight approvals' }),
+        'morning-briefing-dark',
+      );
     } finally {
       await browser.close();
     }

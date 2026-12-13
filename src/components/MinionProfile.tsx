@@ -4,15 +4,19 @@ import {
   ArrowLeft,
   BookOpen,
   Brain,
+  CalendarClock,
   Clock,
   Cpu,
   FolderOpen,
   GitFork,
   Globe,
+  Pause,
   Pencil,
   Pin,
   PinOff,
+  Play,
   Plug,
+  Plus,
   RefreshCw,
   Save,
   Shield,
@@ -26,6 +30,7 @@ import {
   openMinionFolder,
   setMinionMemory,
   type AppAccessMode,
+  type Automation,
   type CliProviderId,
   type Minion,
   type PermissionLevel,
@@ -34,6 +39,7 @@ import {
 import { PERMISSION_OPTIONS } from '../lib/starterPrompts';
 import { isTauriEnvironment } from '../lib/tauri';
 import { useAppsStore } from '../stores/appsStore';
+import { useAutomationsStore } from '../stores/automationsStore';
 import { useBrowserStore } from '../stores/browserStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
@@ -49,8 +55,11 @@ const MarkdownContent = lazy(() =>
 const BrowserSettingsPanel = lazy(() =>
   import('./BrowserSettingsPanel').then((m) => ({ default: m.BrowserSettingsPanel })),
 );
+const AutomationEditorModal = lazy(() =>
+  import('./AutomationEditorModal').then((m) => ({ default: m.AutomationEditorModal })),
+);
 
-type ProfileTab = 'instructions' | 'apps' | 'browser' | 'memory' | 'activity';
+type ProfileTab = 'instructions' | 'apps' | 'browser' | 'automations' | 'memory' | 'activity';
 
 export interface MinionProfileProps {
   minion: Minion;
@@ -59,6 +68,7 @@ export interface MinionProfileProps {
   onBackToChat?: () => void;
   onOpenProviders?: () => void;
   onOpenApps?: () => void;
+  onOpenAutomations?: () => void;
   onAskInChat?: (prompt: string) => void;
 }
 
@@ -69,6 +79,7 @@ export function MinionProfile({
   onBackToChat,
   onOpenProviders,
   onOpenApps,
+  onOpenAutomations,
   onAskInChat,
 }: MinionProfileProps) {
   const cachedInstructions = useMinionsStore(
@@ -81,10 +92,12 @@ export function MinionProfile({
   const setPinned = useMinionsStore((state) => state.setPinned);
   const setPermission = useMinionsStore((state) => state.setPermission);
   const setProvider = useMinionsStore((state) => state.setProvider);
+  const setBackupProvider = useMinionsStore((state) => state.setBackupProvider);
   const letGoMinion = useMinionsStore((state) => state.letGoMinion);
   const clearMinionState = useChatStore((state) => state.clearMinionState);
   const providers = useProvidersStore((state) => state.providers);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const globalBackupProviderId = useProvidersStore((state) => state.backupProviderId);
   const connectedApps = useAppsStore((state) => state.apps);
   const minionAppPerms = useAppsStore(
     (state) => state.permissionsByMinionId[minion.id],
@@ -92,17 +105,27 @@ export function MinionProfile({
   const setMinionAppAccess = useAppsStore((state) => state.setMinionAppAccess);
   const browserSettings = useBrowserStore((state) => state.settingsByMinionId[minion.id]);
   const browserWorkflows = useBrowserStore((state) => state.workflowsByMinionId[minion.id]);
+  const allAutomations = useAutomationsStore((state) => state.automations);
+  const automationsLoaded = useAutomationsStore((state) => state.loaded);
+  const loadAutomationsData = useAutomationsStore((state) => state.loadAutomationsData);
+  const toggleAutomation = useAutomationsStore((state) => state.toggleAutomation);
+  const triggerRunNow = useAutomationsStore((state) => state.triggerRunNow);
   const showToast = useToastStore((state) => state.showToast);
 
   const editorId = useId();
   const memoryId = useId();
   const providerSelectId = useId();
   const modelInputId = useId();
+  const backupProviderSelectId = useId();
+  const backupModelInputId = useId();
   const permSelectId = useId();
   const managerSelectId = useId();
 
   const [activeTab, setActiveTab] = useState<ProfileTab>(initialTab);
   const [busyAppId, setBusyAppId] = useState<string | null>(null);
+  const [autoEditorOpen, setAutoEditorOpen] = useState(false);
+  const [editingAuto, setEditingAuto] = useState<Automation | null>(null);
+  const [busyAutoId, setBusyAutoId] = useState<string | null>(null);
   const [savedContent, setSavedContent] = useState<string>(plainText(cachedInstructions ?? ''));
   const [draft, setDraft] = useState<string>(plainText(cachedInstructions ?? ''));
   const [instructionsReady, setInstructionsReady] = useState(false);
@@ -118,6 +141,7 @@ export function MinionProfile({
   const [loadingLog, setLoadingLog] = useState(false);
 
   const [modelDraft, setModelDraft] = useState<string>(minion.modelId ?? '');
+  const [backupModelDraft, setBackupModelDraft] = useState<string>(minion.backupModelId ?? '');
 
   const [pinBusy, setPinBusy] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -129,11 +153,32 @@ export function MinionProfile({
   const isDirty = draft !== savedContent;
   const isMemoryDirty = memoryDraft !== savedMemory;
   const isModelDirty = modelDraft.trim() !== (minion.modelId ?? '').trim();
+  const isBackupModelDirty = backupModelDraft.trim() !== (minion.backupModelId ?? '').trim();
 
   const selectedProviderStatus = useMemo(() => {
     const pid = minion.providerId ?? defaultProviderId;
     return pid ? providers.find((p) => p.id === pid) : undefined;
   }, [minion.providerId, defaultProviderId, providers]);
+
+  const selectedBackupStatus = useMemo(() => {
+    const pid = minion.backupProviderId;
+    return pid ? providers.find((p) => p.id === pid) : undefined;
+  }, [minion.backupProviderId, providers]);
+
+  const minionAutomations = useMemo(
+    () => allAutomations.filter((a) => a.minionId === minion.id),
+    [allAutomations, minion.id],
+  );
+  const enabledAutomationsCount = useMemo(
+    () => minionAutomations.filter((a) => a.enabled).length,
+    [minionAutomations],
+  );
+
+  useEffect(() => {
+    if (activeTab === 'automations' && !automationsLoaded) {
+      void loadAutomationsData().catch(() => {});
+    }
+  }, [activeTab, automationsLoaded, loadAutomationsData]);
 
   // The profile is keyed by minion. Changing models must not reset either editor.
   useEffect(() => {
@@ -328,6 +373,32 @@ export function MinionProfile({
     }
   };
 
+  const handleBackupProviderChange = async (value: string) => {
+    const nextBackup = value ? (value as CliProviderId) : null;
+    try {
+      await setBackupProvider(minion.id, nextBackup, null);
+      setBackupModelDraft('');
+      showToast(
+        nextBackup
+          ? `${minion.name}'s backup AI provider set to ${PROVIDER_LABELS[nextBackup]}`
+          : `${minion.name} now uses the app backup setting`,
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleBackupModelSave = async (nextModel: string) => {
+    const clean = nextModel.trim() || null;
+    try {
+      await setBackupProvider(minion.id, minion.backupProviderId, clean);
+      setBackupModelDraft(clean ?? '');
+      showToast(clean ? `Backup model set to ${clean}` : 'Backup model reset to automatic');
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
   const handlePermissionChange = async (level: PermissionLevel) => {
     try {
       await setPermission(minion.id, level);
@@ -377,6 +448,9 @@ export function MinionProfile({
       clearMinionState(minion.id);
       useBrowserStore.getState().clearMinionBrowserState(minion.id);
       useChannelsStore.getState().removeMinionFromChannels(minion.id);
+      if (useAutomationsStore.getState().loaded) {
+        void useAutomationsStore.getState().loadAutomationsData().catch(() => {});
+      }
       setLetGoOpen(false);
       showToast(`${removedName} moved to Let go`);
     } catch (err) {
@@ -611,6 +685,101 @@ export function MinionProfile({
             </div>
           </div>
 
+          {/* Automatic Backup AI Provider & Model */}
+          <div className="rounded-lg border border-violet-500/20 bg-violet-500/5 px-3 py-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 items-end">
+              <div>
+                <label
+                  htmlFor={backupProviderSelectId}
+                  className="flex items-center gap-1 text-2xs font-medium text-violet-700 dark:text-violet-300 mb-1"
+                >
+                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                  <span>Backup AI Provider</span>
+                </label>
+                <select
+                  id={backupProviderSelectId}
+                  value={minion.backupProviderId ?? ''}
+                  onChange={(e) => void handleBackupProviderChange(e.target.value)}
+                  className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                >
+                  <option value="">
+                    {globalBackupProviderId
+                      ? `App backup (${PROVIDER_LABELS[globalBackupProviderId]})`
+                      : 'None (no automatic backup)'}
+                  </option>
+                  {PROVIDER_IDS.map((pid) => (
+                    <option key={pid} value={pid}>
+                      {PROVIDER_LABELS[pid]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor={backupModelInputId}
+                  className="block text-2xs font-medium text-fg-muted mb-1"
+                >
+                  Backup Model
+                </label>
+                {minion.backupProviderId ? (
+                  selectedBackupStatus && selectedBackupStatus.models.length > 0 ? (
+                    <select
+                      id={backupModelInputId}
+                      value={backupModelDraft}
+                      onChange={(e) => {
+                        setBackupModelDraft(e.target.value);
+                        void handleBackupModelSave(e.target.value);
+                      }}
+                      className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                    >
+                      <option value="">Automatic</option>
+                      {selectedBackupStatus.models.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      <input
+                        id={backupModelInputId}
+                        type="text"
+                        value={backupModelDraft}
+                        onChange={(e) => setBackupModelDraft(e.target.value)}
+                        maxLength={120}
+                        placeholder="Automatic"
+                        className="min-w-0 flex-1 h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
+                      />
+                      {isBackupModelDirty ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => void handleBackupModelSave(backupModelDraft)}
+                        >
+                          Save
+                        </Button>
+                      ) : null}
+                    </div>
+                  )
+                ) : (
+                  <div
+                    id={backupModelInputId}
+                    className="flex h-8 items-center rounded-md border border-border-subtle/70 bg-canvas/60 px-2.5 text-2xs text-fg-muted"
+                  >
+                    {globalBackupProviderId
+                      ? 'Uses app backup model'
+                      : 'Choose a backup provider to set'}
+                  </div>
+                )}
+              </div>
+
+              <p className="text-2xs leading-snug text-fg-secondary sm:col-span-2 lg:col-span-1">
+                If the primary AI tool is busy or hits a limit overnight, {minion.name} switches automatically so your morning briefing stays on time.
+              </p>
+            </div>
+          </div>
+
           {/* Section tabs */}
           <div role="tablist" aria-label="Profile sections" className="flex flex-wrap items-center gap-1 -mb-4 pt-1">
             {(
@@ -632,6 +801,12 @@ export function MinionProfile({
                       : browserSettings && browserSettings.accessMode !== 'off'
                         ? 'On'
                         : null,
+                },
+                {
+                  id: 'automations',
+                  label: 'Automations',
+                  Icon: CalendarClock,
+                  badge: enabledAutomationsCount > 0 ? enabledAutomationsCount : null,
                 },
                 { id: 'memory', label: 'Memory', Icon: Brain, badge: null },
                 { id: 'activity', label: 'Activity log', Icon: Clock, badge: null },
@@ -856,6 +1031,146 @@ export function MinionProfile({
             >
               <BrowserSettingsPanel key={minion.id} minion={minion} onAskInChat={onAskInChat} />
             </Suspense>
+          ) : activeTab === 'automations' ? (
+            <>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <h2 className="text-sm font-semibold text-fg-primary">
+                    Scheduled automations for {minion.name}
+                  </h2>
+                  <p className="text-xs text-fg-muted">
+                    Runs on schedule in your local time with finish checks, backup failover, and Morning Briefing delivery.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {onOpenAutomations ? (
+                    <Button variant="secondary" size="sm" onClick={onOpenAutomations}>
+                      <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>All automations</span>
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => {
+                      setEditingAuto(null);
+                      setAutoEditorOpen(true);
+                    }}
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>New schedule</span>
+                  </Button>
+                </div>
+              </div>
+
+              {minionAutomations.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border-strong bg-surface p-8 text-center space-y-2.5">
+                  <CalendarClock className="mx-auto h-6 w-6 text-fg-muted" aria-hidden="true" />
+                  <p className="text-sm font-medium text-fg-primary">
+                    No schedules for {minion.name} yet
+                  </p>
+                  <p className="text-xs text-fg-secondary max-w-md mx-auto">
+                    Give {minion.name} a daily or weekly routine so updates are waiting in your Morning Briefing.
+                  </p>
+                  <div className="pt-1">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        setEditingAuto(null);
+                        setAutoEditorOpen(true);
+                      }}
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Schedule {minion.name}</span>
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {minionAutomations.map((auto) => (
+                    <div
+                      key={auto.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-semibold text-fg-primary">
+                            {auto.name}
+                          </span>
+                          <span
+                            className={cn(
+                              'rounded-full px-2 py-0.5 text-2xs font-medium',
+                              auto.enabled
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-subtle text-fg-muted',
+                            )}
+                          >
+                            {auto.enabled ? 'Active' : 'Paused'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-fg-secondary line-clamp-2">{auto.prompt}</p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={busyAutoId === auto.id}
+                          onClick={async () => {
+                            setBusyAutoId(auto.id);
+                            try {
+                              await triggerRunNow(auto.id, defaultProviderId);
+                              showToast(`Started "${auto.name}" now.`);
+                            } catch (err) {
+                              showToast(formatApiError(err));
+                            } finally {
+                              setBusyAutoId(null);
+                            }
+                          }}
+                        >
+                          <Play className="h-3 w-3" aria-hidden="true" />
+                          <span>Run now</span>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyAutoId === auto.id}
+                          onClick={async () => {
+                            setBusyAutoId(auto.id);
+                            try {
+                              await toggleAutomation(auto.id, !auto.enabled);
+                              showToast(auto.enabled ? `Paused "${auto.name}".` : `Resumed "${auto.name}".`);
+                            } catch (err) {
+                              showToast(formatApiError(err));
+                            } finally {
+                              setBusyAutoId(null);
+                            }
+                          }}
+                        >
+                          {auto.enabled ? (
+                            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>{auto.enabled ? 'Pause' : 'Resume'}</span>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Edit ${auto.name}`}
+                          onClick={() => {
+                            setEditingAuto(auto);
+                            setAutoEditorOpen(true);
+                          }}
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
           ) : activeTab === 'memory' ? (
             <>
               <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -941,6 +1256,21 @@ export function MinionProfile({
         open={editOpen}
         onClose={() => setEditOpen(false)}
       />
+
+      {autoEditorOpen ? (
+        <Suspense fallback={null}>
+          <AutomationEditorModal
+            open={autoEditorOpen}
+            minions={allMinions}
+            editing={editingAuto}
+            defaultMinionId={minion.id}
+            onClose={() => {
+              setAutoEditorOpen(false);
+              setEditingAuto(null);
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       <Modal
         open={letGoOpen}

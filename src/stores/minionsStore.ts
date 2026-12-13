@@ -10,6 +10,7 @@ import {
   setMinionPermission as apiSetMinionPermission,
   setMinionPinned as apiSetMinionPinned,
   setMinionProvider as apiSetMinionProvider,
+  setMinionBackupProvider as apiSetMinionBackupProvider,
   updateMinion as apiUpdateMinion,
   type CliProviderId,
   type CreateMinionInput,
@@ -33,6 +34,11 @@ export interface MinionsState {
     id: string,
     providerId: CliProviderId | null,
     modelId: string | null,
+  ) => Promise<Minion>;
+  setBackupProvider: (
+    id: string,
+    backupProviderId: CliProviderId | null,
+    backupModelId: string | null,
   ) => Promise<Minion>;
   updateMinionPreview: (id: string, preview: string, timestamp: number) => void;
   setPinned: (id: string, pinned: boolean) => Promise<Minion>;
@@ -100,6 +106,14 @@ export const useMinionsStore = create<MinionsState>((set) => ({
 
   setProvider: async (id, providerId, modelId) => {
     const updated = await apiSetMinionProvider(id, providerId, modelId);
+    set((state) => ({
+      minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
+    }));
+    return updated;
+  },
+
+  setBackupProvider: async (id, backupProviderId, backupModelId) => {
+    const updated = await apiSetMinionBackupProvider(id, backupProviderId, backupModelId);
     set((state) => ({
       minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
     }));

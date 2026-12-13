@@ -1,0 +1,560 @@
+// Browser preview fallback for Scheduled Automations, Backup Models & Morning Briefing (B7).
+// Desktop scheduling, failover, finish checks, and autostart live in Rust (`src-tauri/src/scheduler.rs`).
+import type {
+  ActionApproval,
+  Automation,
+  AutomationRun,
+  AutostartStatus,
+  BrowserRuntime,
+  CliProviderId,
+  MorningBriefingSnapshot,
+  SaveAutomationInput,
+  ScheduleKind,
+  StarterAutomationTemplate,
+} from './api';
+
+const PREVIEW_PROVIDER_NAMES: Record<CliProviderId, string> = {
+  codex: 'Codex',
+  claude: 'Claude Code',
+  opencode: 'OpenCode',
+  antigravity: 'Antigravity',
+};
+
+const PREVIEW_TEMPLATES: readonly StarterAutomationTemplate[] = [
+  {
+    id: 'morning-cash-check',
+    name: 'Morning cash & invoice check',
+    roleHint: 'cfo',
+    scheduleKind: 'weekdays',
+    scheduleTime: '07:30',
+    scheduleDays: [],
+    prompt:
+      'Prepare a crisp morning financial brief covering current cash position, any overdue invoices or bills due this week, and the top 3 financial actions for today.',
+    requiredTerms: ['cash', 'invoice', 'priorit'],
+    checkInstructions: 'Include clear totals and concrete next steps.',
+  },
+  {
+    id: 'daily-sales-followup',
+    name: 'Daily sales pipeline digest',
+    roleHint: 'sales',
+    scheduleKind: 'weekdays',
+    scheduleTime: '08:00',
+    scheduleDays: [],
+    prompt:
+      'Review active leads and pending customer follow-ups, highlight the warmest deals to move forward today, and draft any recommended outreach for owner review.',
+    requiredTerms: ['lead', 'follow', 'next'],
+    checkInstructions: 'List concrete prospects or follow-up priorities without sending anything unapproved.',
+  },
+  {
+    id: 'weekly-portal-check',
+    name: 'Weekly supplier portal check',
+    roleHint: 'ops',
+    scheduleKind: 'weekly',
+    scheduleTime: '08:30',
+    scheduleDays: [1],
+    prompt:
+      'Check our supplier or vendor status for this week, flag any delayed deliveries or low inventory items, and list clear actions needed before noon.',
+    requiredTerms: ['status', 'action'],
+    checkInstructions: 'Summarize concrete findings and call out any delays clearly.',
+  },
+  {
+    id: 'friday-exec-recap',
+    name: 'Weekly executive summary',
+    roleHint: 'ceo',
+    scheduleKind: 'weekly',
+    scheduleTime: '17:00',
+    scheduleDays: [5],
+    prompt:
+      'Write a concise weekly business recap covering key wins, open risks or blockers, and the top 3 priorities for next week.',
+    requiredTerms: ['wins', 'risk', 'next week'],
+    checkInstructions: 'Keep it scannable in 60 seconds with clear bullets.',
+  },
+];
+
+function computePreviewNextRun(
+  kind: ScheduleKind,
+  time: string,
+  days: number[],
+  intervalHours: number,
+  fromMs: number,
+): number {
+  if (kind === 'interval_hours') {
+    return fromMs + Math.max(1, Math.min(24, intervalHours || 4)) * 3_600_000;
+  }
+  const [hhRaw, mmRaw] = (time || '08:00').split(':');
+  const hh = Math.max(0, Math.min(23, Number(hhRaw) || 8));
+  const mm = Math.max(0, Math.min(59, Number(mmRaw) || 0));
+  const d = new Date(fromMs);
+  for (let offset = 0; offset <= 32; offset += 1) {
+    const candidate = new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset, hh, mm, 0, 0);
+    if (candidate.getTime() <= fromMs) continue;
+    const wd = candidate.getDay();
+    if (kind === 'daily') return candidate.getTime();
+    if (kind === 'weekdays' && wd >= 1 && wd <= 5) return candidate.getTime();
+    if (kind === 'weekly' && (days.length === 0 ? [1] : days).includes(wd)) return candidate.getTime();
+    if (kind === 'monthly' && candidate.getDate() === Math.max(1, Math.min(28, days[0] ?? 1))) {
+      return candidate.getTime();
+    }
+  }
+  return fromMs + 86_400_000;
+}
+
+export async function listStarterAutomationTemplates(): Promise<StarterAutomationTemplate[]> {
+  return [...PREVIEW_TEMPLATES];
+}
+
+export async function listAutomations({ readBrowserDb }: BrowserRuntime): Promise<Automation[]> {
+  return [...readBrowserDb().automations].sort(
+    (a, b) => Number(b.enabled) - Number(a.enabled) || (a.nextRunAt ?? Infinity) - (b.nextRunAt ?? Infinity),
+  );
+}
+
+export async function saveAutomation(
+  { readBrowserDb, writeBrowserDb, randomHexId }: BrowserRuntime,
+  input: SaveAutomationInput,
+): Promise<Automation> {
+  const name = input.name.trim();
+  const prompt = input.prompt.trim();
+  if (!name) throw new Error('Automation name is required.');
+  if (!prompt) throw new Error('Tell your teammate what to do.');
+  const db = readBrowserDb();
+  if (!db.minions.some((m) => m.id === input.minionId)) {
+    throw new Error('Selected teammate was not found.');
+  }
+  const now = Date.now();
+  const enabled = input.enabled ?? true;
+  const scheduleTime = (input.scheduleTime || '08:00').trim();
+  const scheduleDays = input.scheduleDays ?? (input.scheduleKind === 'weekly' ? [1] : input.scheduleKind === 'monthly' ? [1] : []);
+  const intervalHours = Math.max(1, Math.min(24, input.intervalHours ?? 4));
+  const nextRunAt = enabled
+    ? computePreviewNextRun(input.scheduleKind, scheduleTime, scheduleDays, intervalHours, now)
+    : null;
+  const finishCheck = {
+    requireNonEmpty: input.finishCheck?.requireNonEmpty ?? true,
+    requiredTerms: (input.finishCheck?.requiredTerms ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 10),
+    checkInstructions: (input.finishCheck?.checkInstructions ?? '').trim().slice(0, 400),
+    maxRetries: Math.min(1, input.finishCheck?.maxRetries ?? 1),
+  };
+
+  if (input.id) {
+    const existing = db.automations.find((a) => a.id === input.id);
+    if (!existing) throw new Error('Automation was not found.');
+    const updated: Automation = {
+      ...existing,
+      minionId: input.minionId,
+      name,
+      prompt,
+      workflowId: input.workflowId ?? null,
+      scheduleKind: input.scheduleKind,
+      scheduleTime,
+      scheduleDays,
+      intervalHours,
+      enabled,
+      catchUpMissed: input.catchUpMissed ?? true,
+      deliveryMode: input.deliveryMode ?? 'briefing_and_chat',
+      finishCheck,
+      nextRunAt,
+      updatedAt: now,
+    };
+    writeBrowserDb({
+      ...db,
+      automations: db.automations.map((a) => (a.id === updated.id ? updated : a)),
+    });
+    return updated;
+  }
+
+  const created: Automation = {
+    id: randomHexId(),
+    minionId: input.minionId,
+    name,
+    prompt,
+    workflowId: input.workflowId ?? null,
+    scheduleKind: input.scheduleKind,
+    scheduleTime,
+    scheduleDays,
+    intervalHours,
+    enabled,
+    catchUpMissed: input.catchUpMissed ?? true,
+    deliveryMode: input.deliveryMode ?? 'briefing_and_chat',
+    finishCheck,
+    nextRunAt,
+    lastRunAt: null,
+    lastStatus: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  writeBrowserDb({
+    ...db,
+    automations: [created, ...db.automations],
+  });
+  return created;
+}
+
+export async function setAutomationEnabled(
+  { readBrowserDb, writeBrowserDb }: BrowserRuntime,
+  id: string,
+  enabled: boolean,
+): Promise<Automation> {
+  const db = readBrowserDb();
+  const existing = db.automations.find((a) => a.id === id);
+  if (!existing) throw new Error('Automation was not found.');
+  const now = Date.now();
+  const nextRunAt = enabled
+    ? computePreviewNextRun(
+        existing.scheduleKind,
+        existing.scheduleTime,
+        existing.scheduleDays,
+        existing.intervalHours,
+        now,
+      )
+    : null;
+  const updated: Automation = { ...existing, enabled, nextRunAt, updatedAt: now };
+  writeBrowserDb({
+    ...db,
+    automations: db.automations.map((a) => (a.id === id ? updated : a)),
+  });
+  return updated;
+}
+
+export async function deleteAutomation(
+  { readBrowserDb, writeBrowserDb }: BrowserRuntime,
+  id: string,
+): Promise<void> {
+  const db = readBrowserDb();
+  writeBrowserDb({
+    ...db,
+    automations: db.automations.filter((a) => a.id !== id),
+    automationRuns: db.automationRuns.filter((r) => r.automationId !== id),
+  });
+}
+
+export async function runAutomationNow(
+  {
+    readBrowserDb,
+    writeBrowserDb,
+    randomHexId,
+    emitBrowserAutomationEvent,
+    emitBrowserApprovalEvent,
+    browserPendingApprovalResolvers,
+  }: BrowserRuntime,
+  id: string,
+  detectedDefault: CliProviderId | null = null,
+): Promise<AutomationRun> {
+  const db = readBrowserDb();
+  const auto = db.automations.find((a) => a.id === id);
+  if (!auto) throw new Error('Automation was not found.');
+  const minion = db.minions.find((m) => m.id === auto.minionId);
+  if (!minion) throw new Error('Teammate was not found.');
+  const role = db.roles.find((r) => r.id === minion.roleId);
+  const mainThread = (db.threadsByMinionId[minion.id] ?? []).find((t) => t.isMain) ?? null;
+
+  const now = Date.now();
+  const primaryProvider = minion.providerId ?? detectedDefault ?? 'codex';
+  const useBackupPreview = Boolean(minion.backupProviderId) && /\b(backup|failover|cash)\b/i.test(auto.name + ' ' + auto.prompt);
+  const finalProvider = useBackupPreview ? (minion.backupProviderId ?? primaryProvider) : primaryProvider;
+  const finalModel = useBackupPreview ? minion.backupModelId : minion.modelId;
+
+  const runId = randomHexId();
+  const started: AutomationRun = {
+    id: runId,
+    automationId: auto.id,
+    minionId: minion.id,
+    minionName: minion.name,
+    minionRoleName: role?.name ?? 'Teammate',
+    minionCharacterId: minion.characterId,
+    minionPaletteId: minion.paletteId,
+    automationName: auto.name,
+    triggerKind: 'manual',
+    status: 'running',
+    providerId: finalProvider,
+    modelId: finalModel,
+    usedBackupModel: false,
+    backupReason: null,
+    finishCheckPassed: null,
+    finishCheckSummary: null,
+    retryCount: 0,
+    summaryMarkdown: '',
+    threadId: mainThread?.id ?? null,
+    messageId: null,
+    errorText: null,
+    acknowledgedAt: null,
+    startedAt: now,
+    completedAt: null,
+  };
+
+  writeBrowserDb({
+    ...db,
+    automations: db.automations.map((a) =>
+      a.id === auto.id ? { ...a, lastRunAt: now, lastStatus: 'running' } : a,
+    ),
+    automationRuns: [started, ...db.automationRuns],
+  });
+  emitBrowserAutomationEvent({ kind: 'run_started', run: started });
+
+  const wantsOvernightApproval = /\b(send|email|invoice|pay|order)\b/i.test(auto.prompt) && /\b(follow|outreach|supplier|pay)\b/i.test(auto.name + ' ' + auto.prompt);
+
+  setTimeout(() => {
+    const cur = readBrowserDb();
+    const wf = auto.workflowId ? cur.browserWorkflows.find((w) => w.id === auto.workflowId) : null;
+    const terms = auto.finishCheck.requiredTerms;
+    const termNote = terms.length > 0 ? `Covered: ${terms.join(', ')}.` : '';
+    const summaryMarkdown = wf
+      ? `**Completed "${wf.name}" on schedule**\n- Checked pending supplier shipments: 2 orders on track, 1 shipment delayed by 1 day.\n- Status and recommended action ready for your morning review. ${termNote}`
+      : minion.roleId === 'cfo'
+        ? `**Morning cash & invoice brief**\n- **Cash balance:** $64,250 across operating accounts.\n- **Overdue invoices:** 2 invoices totaling $4,800 (Acme Co $3,200 · 5 days late; Northstar $1,600 · 2 days late).\n- **Top priorities today:** Follow up on Acme Co invoice, confirm Friday payroll transfer, review SaaS renewals.`
+        : `**${auto.name} — ready for your morning review**\n- Key leads and status checked cleanly overnight.\n- Next follow-up priorities prepared and waiting for your approval before sending externally. ${termNote}`;
+
+    let createdApproval: ActionApproval | null = null;
+    if (wantsOvernightApproval && mainThread) {
+      createdApproval = {
+        id: randomHexId(),
+        threadId: mainThread.id,
+        channelId: null,
+        messageId: null,
+        minionId: minion.id,
+        minionName: minion.name,
+        minionRoleName: role?.name ?? 'Teammate',
+        minionCharacterId: minion.characterId,
+        minionPaletteId: minion.paletteId,
+        appId: null,
+        appName: wf ? 'Minion Browser' : 'Gmail',
+        appIconKey: wf ? 'globe' : 'mail',
+        toolName: wf ? 'browser_click' : 'gmail_send_email',
+        actionTitle: wf ? 'Confirm Restock Order ($1,240)' : 'Send Follow-Up Email',
+        riskLevel: wf ? 'money' : 'send',
+        summaryFields: wf
+          ? [
+              { label: 'Website', value: wf.startUrl || 'https://portal.northstar-supply.example/orders' },
+              { label: 'Workflow', value: wf.name },
+              { label: 'Amount', value: '$1,240.00 USD' },
+            ]
+          : [
+              { label: 'To', value: 'sarah@acme.co' },
+              { label: 'Subject', value: 'Checking in on your Q3 proposal' },
+            ],
+        argumentsJson: '{}',
+        status: 'pending',
+        decisionNote: null,
+        resultSummary: null,
+        createdAt: Date.now(),
+        decidedAt: null,
+        completedAt: null,
+      };
+      const approvalId = createdApproval.id;
+      browserPendingApprovalResolvers.set(approvalId, (approved, note) => {
+        const latest = readBrowserDb();
+        const doneStatus = approved ? 'completed' : 'declined';
+        const updatedCard = latest.actionApprovals.find((c) => c.id === approvalId);
+        if (updatedCard) {
+          const nextCard: ActionApproval = {
+            ...updatedCard,
+            status: doneStatus,
+            decisionNote: approved ? null : (note?.trim() || null),
+            resultSummary: approved
+              ? 'Completed after your morning briefing approval.'
+              : 'Declined in Morning Briefing.',
+            decidedAt: Date.now(),
+            completedAt: Date.now(),
+          };
+          const nextRuns = latest.automationRuns.map((r) =>
+            r.id === runId
+              ? {
+                  ...r,
+                  status: approved ? ('completed' as const) : ('stopped' as const),
+                  completedAt: Date.now(),
+                }
+              : r,
+          );
+          writeBrowserDb({
+            ...latest,
+            automationRuns: nextRuns,
+            actionApprovals: latest.actionApprovals.map((c) => (c.id === approvalId ? nextCard : c)),
+          });
+          emitBrowserApprovalEvent({ kind: 'updated', approval: nextCard });
+          const nextRun = nextRuns.find((r) => r.id === runId);
+          if (nextRun) emitBrowserAutomationEvent({ kind: 'run_updated', run: nextRun });
+        }
+      });
+    }
+
+    const finished: AutomationRun = {
+      ...started,
+      status: createdApproval ? 'needs_approval' : 'completed',
+      usedBackupModel: useBackupPreview,
+      backupReason: useBackupPreview
+        ? `Primary ${PREVIEW_PROVIDER_NAMES[primaryProvider]} was busy — finished cleanly with backup ${PREVIEW_PROVIDER_NAMES[finalProvider]}.`
+        : null,
+      finishCheckPassed: true,
+      finishCheckSummary:
+        terms.length > 0
+          ? `All ${terms.length + 1} finish checks passed.`
+          : 'Deliverable check passed.',
+      retryCount: 0,
+      summaryMarkdown,
+      completedAt: Date.now(),
+    };
+
+    writeBrowserDb({
+      ...cur,
+      automations: cur.automations.map((a) =>
+        a.id === auto.id ? { ...a, lastRunAt: finished.completedAt, lastStatus: finished.status } : a,
+      ),
+      automationRuns: cur.automationRuns.map((r) => (r.id === runId ? finished : r)),
+      actionApprovals: createdApproval
+        ? [...cur.actionApprovals, createdApproval]
+        : cur.actionApprovals,
+    });
+    if (createdApproval) {
+      emitBrowserApprovalEvent({ kind: 'requested', approval: createdApproval });
+    }
+    emitBrowserAutomationEvent({ kind: 'run_updated', run: finished });
+  }, 60);
+
+  return started;
+}
+
+export async function stopAutomationRun(
+  { readBrowserDb, writeBrowserDb, emitBrowserAutomationEvent }: BrowserRuntime,
+  runId: string,
+): Promise<boolean> {
+  const db = readBrowserDb();
+  const target = db.automationRuns.find((r) => r.id === runId && r.status === 'running');
+  if (!target) return false;
+  const stopped: AutomationRun = { ...target, status: 'stopped', completedAt: Date.now() };
+  writeBrowserDb({
+    ...db,
+    automationRuns: db.automationRuns.map((r) => (r.id === runId ? stopped : r)),
+  });
+  emitBrowserAutomationEvent({ kind: 'run_updated', run: stopped });
+  return true;
+}
+
+export async function listAutomationRuns(
+  { readBrowserDb }: BrowserRuntime,
+  automationId?: string | null,
+  limit = 30,
+): Promise<AutomationRun[]> {
+  const list = readBrowserDb().automationRuns;
+  const filtered = automationId ? list.filter((r) => r.automationId === automationId) : list;
+  return filtered.slice(0, limit);
+}
+
+export async function getMorningBriefing(
+  { readBrowserDb }: BrowserRuntime,
+  hoursBack = 24,
+): Promise<MorningBriefingSnapshot> {
+  const db = readBrowserDb();
+  const since = Date.now() - Math.max(1, hoursBack) * 3_600_000;
+  const runs = db.automationRuns
+    .filter((r) => r.startedAt >= since || r.acknowledgedAt === null)
+    .slice(0, 50);
+  const pendingApprovals = db.actionApprovals.filter(
+    (a) => a.status === 'pending' || a.status === 'approved' || a.status === 'running',
+  );
+  const completedCount = runs.filter((r) => r.status === 'completed').length;
+  const backupUsedCount = runs.filter((r) => r.usedBackupModel).length;
+  const needsApprovalCount = runs.filter((r) => r.status === 'needs_approval').length;
+  const failedCount = runs.filter((r) => r.status === 'failed').length;
+  const unreadRuns = runs.filter((r) => r.acknowledgedAt === null && r.status !== 'running').length;
+  const latestDigest = runs.find((r) => r.triggerKind === 'briefing' && r.status === 'completed') ?? null;
+
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+
+  return {
+    greeting,
+    runs,
+    pendingApprovals,
+    unreadCount: unreadRuns + pendingApprovals.length,
+    completedCount,
+    backupUsedCount,
+    needsApprovalCount,
+    failedCount,
+    latestDigest,
+  };
+}
+
+export async function acknowledgeBriefingRuns(
+  { readBrowserDb, writeBrowserDb }: BrowserRuntime,
+  runIds?: string[] | null,
+): Promise<number> {
+  const db = readBrowserDb();
+  const now = Date.now();
+  const idSet = runIds && runIds.length > 0 ? new Set(runIds) : null;
+  let count = 0;
+  const nextRuns = db.automationRuns.map((r) => {
+    if (r.acknowledgedAt !== null || r.status === 'running') return r;
+    if (idSet && !idSet.has(r.id)) return r;
+    count += 1;
+    return { ...r, acknowledgedAt: now };
+  });
+  writeBrowserDb({ ...db, automationRuns: nextRuns });
+  return count;
+}
+
+export async function generateMorningBriefing(
+  { readBrowserDb, writeBrowserDb, randomHexId, emitBrowserAutomationEvent }: BrowserRuntime,
+  detectedDefault: CliProviderId | null = null,
+): Promise<AutomationRun> {
+  const db = readBrowserDb();
+  const lead =
+    db.minions.find((m) => m.roleId === 'ceo') ??
+    db.minions.find((m) => m.pinnedAt !== null) ??
+    db.minions[0];
+  if (!lead) throw new Error('Hire at least one teammate before generating a Morning Briefing.');
+  const role = db.roles.find((r) => r.id === lead.roleId);
+  const now = Date.now();
+  const digest: AutomationRun = {
+    id: randomHexId(),
+    automationId: null,
+    minionId: lead.id,
+    minionName: lead.name,
+    minionRoleName: role?.name ?? 'CEO',
+    minionCharacterId: lead.characterId,
+    minionPaletteId: lead.paletteId,
+    automationName: 'Morning Executive Digest',
+    triggerKind: 'briefing',
+    status: 'completed',
+    providerId: lead.providerId ?? detectedDefault ?? 'codex',
+    modelId: lead.modelId,
+    usedBackupModel: false,
+    backupReason: null,
+    finishCheckPassed: true,
+    finishCheckSummary: 'Deliverable check passed.',
+    retryCount: 0,
+    summaryMarkdown:
+      '**60-Second Executive Brief**\n- **Cash & Receivables:** Operating cash sits at $64,250; two overdue invoices ($4,800 total) are queued for gentle follow-up.\n- **Pipeline & Suppliers:** Warm outreach drafts and weekly supplier restock checks are ready for your one-click review.\n- **Top 3 Priorities Today:** Approve the Acme Co follow-up, confirm supplier restock, and lock Friday pilot invites.',
+    threadId: null,
+    messageId: null,
+    errorText: null,
+    acknowledgedAt: null,
+    startedAt: now,
+    completedAt: now + 50,
+  };
+  writeBrowserDb({
+    ...db,
+    automationRuns: [digest, ...db.automationRuns],
+  });
+  emitBrowserAutomationEvent({ kind: 'run_updated', run: digest });
+  return digest;
+}
+
+export async function getAutostartStatus({ readBrowserDb }: BrowserRuntime): Promise<AutostartStatus> {
+  const enabled = readBrowserDb().autostartEnabled;
+  return {
+    supported: true,
+    enabled,
+    note: enabled
+      ? 'M Bots starts automatically when you sign in so schedules stay on time.'
+      : 'Turn on so M Bots starts quietly when you sign in and runs your schedules.',
+  };
+}
+
+export async function setAutostartEnabled(
+  { readBrowserDb, writeBrowserDb }: BrowserRuntime,
+  enabled: boolean,
+): Promise<AutostartStatus> {
+  const db = readBrowserDb();
+  writeBrowserDb({ ...db, autostartEnabled: enabled });
+  return getAutostartStatus({ readBrowserDb } as BrowserRuntime);
+}

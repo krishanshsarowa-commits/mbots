@@ -1,7 +1,19 @@
 import type { ProfileMenuProps } from './ProfileMenu';
 import { useEffect, useRef } from 'react';
-import { Briefcase, Check, Cpu, GitFork, Monitor, Moon, Plug, Sparkles, Sun } from 'lucide-react';
+import {
+  Briefcase,
+  CalendarClock,
+  Check,
+  Cpu,
+  GitFork,
+  Monitor,
+  Moon,
+  Plug,
+  Sparkles,
+  Sun,
+} from 'lucide-react';
 import { useAppsStore } from '../stores/appsStore';
+import { useAutomationsStore } from '../stores/automationsStore';
 import { useProvidersStore } from '../stores/providersStore';
 import { useThemeStore, type ThemePreference } from '../stores/themeStore';
 import { cn } from '../ui';
@@ -18,6 +30,8 @@ const THEME_OPTIONS: ReadonlyArray<{
 
 export function ProfileMenuItems({
   close,
+  onOpenBriefing,
+  onOpenAutomations,
   onOpenArchitect,
   onOpenOrgChart,
   onOpenApps,
@@ -32,6 +46,10 @@ export function ProfileMenuItems({
   const connectedAppCount = useAppsStore(
     (state) => state.apps.filter((a) => a.status === 'connected').length,
   );
+  const activeAutomationsCount = useAutomationsStore(
+    (state) => state.automations.filter((a) => a.enabled).length,
+  );
+  const briefingUnread = useAutomationsStore((state) => state.briefing?.unreadCount ?? 0);
 
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -59,6 +77,48 @@ export function ProfileMenuItems({
       <div className="px-2 py-1.5 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
         Team
       </div>
+      {onOpenBriefing ? (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            close();
+            onOpenBriefing();
+          }}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        >
+          <span className="flex items-center gap-2">
+            <Sun className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+            <span>Morning Briefing</span>
+          </span>
+          {briefingUnread > 0 ? (
+            <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-2xs font-semibold text-amber-700 dark:text-amber-300">
+              {briefingUnread}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
+      {onOpenAutomations ? (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            close();
+            onOpenAutomations();
+          }}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        >
+          <span className="flex items-center gap-2">
+            <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Automations</span>
+          </span>
+          {activeAutomationsCount > 0 ? (
+            <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-2xs font-semibold text-emerald-700 dark:text-emerald-300">
+              {activeAutomationsCount}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
       <button
         type="button"
         role="menuitem"

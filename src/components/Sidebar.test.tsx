@@ -27,6 +27,8 @@ function makeFiftyMinions(): Minion[] {
       managerId: null,
       providerId: null,
       modelId: null,
+      backupProviderId: null,
+      backupModelId: null,
       permissionLevel: 'full',
       lastMessagePreview: null,
       lastMessageAt: null,

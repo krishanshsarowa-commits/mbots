@@ -33,6 +33,8 @@ export interface Minion {
   managerId: string | null;
   providerId: CliProviderId | null;
   modelId: string | null;
+  backupProviderId: CliProviderId | null;
+  backupModelId: string | null;
   permissionLevel: PermissionLevel;
   lastMessagePreview: string | null;
   lastMessageAt: number | null;
@@ -528,6 +530,117 @@ export interface WorkflowReplayResult {
   screenshotDataUrl: string | null;
 }
 
+// ---- Scheduled Automations, Backup Models & Morning Briefing (B7) ----
+
+export type ScheduleKind = 'daily' | 'weekdays' | 'weekly' | 'interval_hours' | 'monthly';
+export type DeliveryMode = 'briefing_and_chat' | 'briefing_only' | 'dedicated_thread';
+
+export interface FinishCheckConfig {
+  requireNonEmpty: boolean;
+  requiredTerms: string[];
+  checkInstructions: string;
+  maxRetries: number;
+}
+
+export interface Automation {
+  id: string;
+  minionId: string;
+  name: string;
+  prompt: string;
+  workflowId: string | null;
+  scheduleKind: ScheduleKind;
+  scheduleTime: string;
+  scheduleDays: number[];
+  intervalHours: number;
+  enabled: boolean;
+  catchUpMissed: boolean;
+  deliveryMode: DeliveryMode;
+  finishCheck: FinishCheckConfig;
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+  lastStatus: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SaveAutomationInput {
+  id?: string | null;
+  minionId: string;
+  name: string;
+  prompt: string;
+  workflowId?: string | null;
+  scheduleKind: ScheduleKind;
+  scheduleTime?: string;
+  scheduleDays?: number[];
+  intervalHours?: number;
+  enabled?: boolean;
+  catchUpMissed?: boolean;
+  deliveryMode?: DeliveryMode;
+  finishCheck?: FinishCheckConfig;
+}
+
+export interface AutomationRun {
+  id: string;
+  automationId: string | null;
+  minionId: string | null;
+  minionName: string;
+  minionRoleName: string;
+  minionCharacterId: MinionCharacterId;
+  minionPaletteId: MinionPaletteId;
+  automationName: string;
+  triggerKind: 'scheduled' | 'manual' | 'catch_up' | 'briefing';
+  status: 'running' | 'completed' | 'needs_approval' | 'failed' | 'stopped';
+  providerId: CliProviderId | null;
+  modelId: string | null;
+  usedBackupModel: boolean;
+  backupReason: string | null;
+  finishCheckPassed: boolean | null;
+  finishCheckSummary: string | null;
+  retryCount: number;
+  summaryMarkdown: string;
+  threadId: string | null;
+  messageId: string | null;
+  errorText: string | null;
+  acknowledgedAt: number | null;
+  startedAt: number;
+  completedAt: number | null;
+}
+
+export interface AutomationUiEvent {
+  kind: 'run_started' | 'run_updated' | 'briefing_updated';
+  run: AutomationRun | null;
+}
+
+export interface MorningBriefingSnapshot {
+  greeting: string;
+  runs: AutomationRun[];
+  pendingApprovals: ActionApproval[];
+  unreadCount: number;
+  completedCount: number;
+  backupUsedCount: number;
+  needsApprovalCount: number;
+  failedCount: number;
+  latestDigest: AutomationRun | null;
+}
+
+export interface AutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+  note: string;
+}
+
+export interface StarterAutomationTemplate {
+  id: string;
+  name: string;
+  roleHint: string;
+  scheduleKind: ScheduleKind;
+  scheduleTime: string;
+  scheduleDays: number[];
+  prompt: string;
+  requiredTerms: string[];
+  checkInstructions: string;
+}
+
 export const MAX_PINNED_MINIONS = 3;
 export const PIN_LIMIT_MESSAGE = 'You can pin up to 3 minions. Unpin one first.';
 
@@ -770,6 +883,9 @@ interface BrowserDbState {
   actionApprovals: ActionApproval[];
   minionBrowserSettings: Record<string, MinionBrowserSettings>;
   browserWorkflows: BrowserWorkflow[];
+  automations: Automation[];
+  automationRuns: AutomationRun[];
+  autostartEnabled: boolean;
 }
 
 const STORAGE_KEY = 'mbots:browser-db:v2';
@@ -780,6 +896,7 @@ const browserDelegationListeners = new Set<(event: TeamDelegationEvent) => void>
 const browserChannelListeners = new Set<(event: ChannelStreamEvent) => void>();
 const browserApprovalListeners = new Set<(event: ActionApprovalEvent) => void>();
 const browserUiListeners = new Set<(event: BrowserUiEvent) => void>();
+const browserAutomationListeners = new Set<(event: AutomationUiEvent) => void>();
 const browserPendingApprovalResolvers = new Map<
   string,
   (approved: boolean, note?: string | null) => void
@@ -874,6 +991,12 @@ function emitBrowserApprovalEvent(event: ActionApprovalEvent): void {
 
 function emitBrowserUiEvent(event: BrowserUiEvent): void {
   for (const listener of browserUiListeners) {
+    listener(event);
+  }
+}
+
+function emitBrowserAutomationEvent(event: AutomationUiEvent): void {
+  for (const listener of browserAutomationListeners) {
     listener(event);
   }
 }
@@ -1002,6 +1125,9 @@ function createInitialBrowserState(): BrowserDbState {
     actionApprovals: [],
     minionBrowserSettings: {},
     browserWorkflows: [],
+    automations: [],
+    automationRuns: [],
+    autostartEnabled: false,
   };
 }
 
@@ -1032,6 +1158,8 @@ function readBrowserDb(): BrowserDbState {
               managerId: m.managerId ?? null,
               providerId: m.providerId ?? null,
               modelId: m.modelId ?? null,
+              backupProviderId: m.backupProviderId ?? null,
+              backupModelId: m.backupModelId ?? null,
               permissionLevel: m.permissionLevel ?? 'full',
               lastMessagePreview: m.lastMessagePreview ?? null,
               lastMessageAt: m.lastMessageAt ?? null,
@@ -1050,6 +1178,9 @@ function readBrowserDb(): BrowserDbState {
             actionApprovals: parsed.actionApprovals ?? [],
             minionBrowserSettings: parsed.minionBrowserSettings ?? {},
             browserWorkflows: parsed.browserWorkflows ?? [],
+            automations: parsed.automations ?? [],
+            automationRuns: parsed.automationRuns ?? [],
+            autostartEnabled: parsed.autostartEnabled ?? false,
           };
           return memoryFallback;
         }
@@ -1284,6 +1415,8 @@ function createMinionInDraft(db: BrowserDbState, input: CreateMinionInput): Mini
     managerId: null,
     providerId: null,
     modelId: null,
+    backupProviderId: null,
+    backupModelId: null,
     permissionLevel: 'full',
     lastMessagePreview: null,
     lastMessageAt: null,
@@ -1514,6 +1647,7 @@ export async function letGoMinion(id: string): Promise<void> {
     ...db,
     minionBrowserSettings,
     browserWorkflows: db.browserWorkflows.filter((w) => w.minionId !== id),
+    automations: db.automations.filter((a) => a.minionId !== id),
     minions: db.minions
       .filter((m) => m.id !== id)
       .map((m) => (m.managerId === id ? { ...m, managerId: null } : m)),
@@ -1574,6 +1708,34 @@ export async function setMinionProvider(
     ...existing,
     providerId,
     modelId: modelId?.trim() ? modelId.trim() : null,
+    updatedAt: Date.now(),
+  };
+  writeBrowserDb({
+    ...db,
+    minions: db.minions.map((m) => (m.id === id ? updated : m)),
+  });
+  return updated;
+}
+
+export async function setMinionBackupProvider(
+  id: string,
+  backupProviderId: CliProviderId | null,
+  backupModelId: string | null,
+): Promise<Minion> {
+  if (isTauriEnvironment()) {
+    return invoke<Minion>('set_minion_backup_provider', {
+      id,
+      backupProviderId,
+      backupModelId,
+    });
+  }
+  const db = readBrowserDb();
+  const existing = db.minions.find((m) => m.id === id);
+  if (!existing) throw new Error('Minion was not found.');
+  const updated: Minion = {
+    ...existing,
+    backupProviderId,
+    backupModelId: backupProviderId && backupModelId?.trim() ? backupModelId.trim() : null,
     updatedAt: Date.now(),
   };
   writeBrowserDb({
@@ -1798,7 +1960,8 @@ export async function listMessages(
 const browserRuntime = {
   browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders, slugifyName,
   emitBrowserChatEvent, emitBrowserDelegationEvent, emitBrowserChannelEvent,
-  emitBrowserApprovalEvent, emitBrowserUiEvent, browserPendingApprovalResolvers, makePreviewSnippet,
+  emitBrowserApprovalEvent, emitBrowserUiEvent, emitBrowserAutomationEvent,
+  browserPendingApprovalResolvers, makePreviewSnippet,
 };
 export type BrowserRuntime = typeof browserRuntime;
 
@@ -2604,5 +2767,137 @@ export async function subscribeBrowserEvents(
   browserUiListeners.add(handler);
   return () => {
     browserUiListeners.delete(handler);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled Automations & Morning Briefing (B7)
+// ---------------------------------------------------------------------------
+
+export async function listStarterAutomationTemplates(): Promise<StarterAutomationTemplate[]> {
+  if (isTauriEnvironment()) {
+    return invoke<StarterAutomationTemplate[]>('list_starter_automation_templates');
+  }
+  return (await import('./browserAutomations')).listStarterAutomationTemplates();
+}
+
+export async function listAutomations(): Promise<Automation[]> {
+  if (isTauriEnvironment()) {
+    return invoke<Automation[]>('list_automations');
+  }
+  return (await import('./browserAutomations')).listAutomations(browserRuntime);
+}
+
+export async function saveAutomation(input: SaveAutomationInput): Promise<Automation> {
+  if (isTauriEnvironment()) {
+    return invoke<Automation>('save_automation', { input });
+  }
+  return (await import('./browserAutomations')).saveAutomation(browserRuntime, input);
+}
+
+export async function setAutomationEnabled(id: string, enabled: boolean): Promise<Automation> {
+  if (isTauriEnvironment()) {
+    return invoke<Automation>('set_automation_enabled', { id, enabled });
+  }
+  return (await import('./browserAutomations')).setAutomationEnabled(browserRuntime, id, enabled);
+}
+
+export async function deleteAutomation(id: string): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke<void>('delete_automation', { id });
+    return;
+  }
+  return (await import('./browserAutomations')).deleteAutomation(browserRuntime, id);
+}
+
+export async function runAutomationNow(
+  id: string,
+  detectedDefault: CliProviderId | null = null,
+): Promise<AutomationRun> {
+  if (isTauriEnvironment()) {
+    return invoke<AutomationRun>('run_automation_now', { id, detectedDefault });
+  }
+  return (await import('./browserAutomations')).runAutomationNow(
+    browserRuntime,
+    id,
+    detectedDefault,
+  );
+}
+
+export async function stopAutomationRun(runId: string): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    return invoke<boolean>('stop_automation_run', { runId });
+  }
+  return (await import('./browserAutomations')).stopAutomationRun(browserRuntime, runId);
+}
+
+export async function listAutomationRuns(
+  automationId?: string | null,
+  limit = 30,
+): Promise<AutomationRun[]> {
+  if (isTauriEnvironment()) {
+    return invoke<AutomationRun[]>('list_automation_runs', {
+      automationId: automationId ?? null,
+      limit,
+    });
+  }
+  return (await import('./browserAutomations')).listAutomationRuns(
+    browserRuntime,
+    automationId,
+    limit,
+  );
+}
+
+export async function getMorningBriefing(hoursBack = 24): Promise<MorningBriefingSnapshot> {
+  if (isTauriEnvironment()) {
+    return invoke<MorningBriefingSnapshot>('get_morning_briefing', { hoursBack });
+  }
+  return (await import('./browserAutomations')).getMorningBriefing(browserRuntime, hoursBack);
+}
+
+export async function acknowledgeBriefingRuns(runIds?: string[] | null): Promise<number> {
+  if (isTauriEnvironment()) {
+    return invoke<number>('acknowledge_briefing_runs', { runIds: runIds ?? null });
+  }
+  return (await import('./browserAutomations')).acknowledgeBriefingRuns(browserRuntime, runIds);
+}
+
+export async function generateMorningBriefing(
+  detectedDefault: CliProviderId | null = null,
+): Promise<AutomationRun> {
+  if (isTauriEnvironment()) {
+    return invoke<AutomationRun>('generate_morning_briefing', { detectedDefault });
+  }
+  return (await import('./browserAutomations')).generateMorningBriefing(
+    browserRuntime,
+    detectedDefault,
+  );
+}
+
+export async function getAutostartStatus(): Promise<AutostartStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<AutostartStatus>('get_autostart_status');
+  }
+  return (await import('./browserAutomations')).getAutostartStatus(browserRuntime);
+}
+
+export async function setAutostartEnabled(enabled: boolean): Promise<AutostartStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<AutostartStatus>('set_autostart_enabled', { enabled });
+  }
+  return (await import('./browserAutomations')).setAutostartEnabled(browserRuntime, enabled);
+}
+
+export async function subscribeAutomationEvents(
+  handler: (event: AutomationUiEvent) => void,
+): Promise<() => void> {
+  if (isTauriEnvironment()) {
+    return listen<AutomationUiEvent>('automations:event', (ev) => {
+      handler(ev.payload);
+    });
+  }
+  browserAutomationListeners.add(handler);
+  return () => {
+    browserAutomationListeners.delete(handler);
   };
 }
