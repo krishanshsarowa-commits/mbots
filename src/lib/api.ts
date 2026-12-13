@@ -1,5 +1,5 @@
 import { ROLE_TONE_OPTIONS } from '../ui/roleTones';
-import { plainText } from './ownerText';
+import { plainText, wordPreview } from './ownerText';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { MINION_CHARACTERS, MINION_PALETTE_IDS, type MinionCharacterId, type MinionPaletteId } from '../minions';
@@ -204,6 +204,7 @@ export interface SendChannelMessageAck {
 }
 
 export interface ChannelStreamEvent {
+  turnId: string;
   kind: 'start' | 'delta' | 'snapshot' | 'thinking' | 'tool' | 'done' | 'error' | 'wave_done';
   channelId: string;
   messageId: string | null;
@@ -645,8 +646,7 @@ function makePreviewSnippet(text: string): string {
     .replace(/__/g, '')
     .replace(/`/g, '')
     .replace(/^#{1,6}\s+/gm, '');
-  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
-  return collapsed.length <= 120 ? collapsed : `${collapsed.slice(0, 119)}…`;
+  return wordPreview(cleaned, 120);
 }
 
 function randomHexId(): string {
@@ -1222,6 +1222,15 @@ export async function letGoMinion(id: string): Promise<void> {
     await invoke<void>('let_go_minion', { id });
     return;
   }
+  const snapshot = readBrowserDb();
+  for (const channel of snapshot.channels) {
+    if (channel.memberIds.includes(id) && browserActiveTimers.has('channel:' + channel.id)) {
+      await stopChannelGeneration(channel.id);
+    }
+  }
+  for (const [thread, tasks] of Object.entries(snapshot.delegationsByThreadId)) {
+    if (tasks.some((d) => d.toMinionId === id && !d.completedAt)) await stopGeneration(thread);
+  }
   const db = readBrowserDb();
   if (!db.minions.some((m) => m.id === id)) {
     throw new Error('Minion was not found.');
@@ -1468,6 +1477,8 @@ export async function deleteThread(threadId: string): Promise<Minion> {
       if (found.isMain) throw new Error('The Main chat cannot be deleted.');
       const nextMsgs = { ...db.messagesByThreadId };
       delete nextMsgs[threadId];
+      const delegations = { ...db.delegationsByThreadId };
+      delete delegations[threadId];
       clearChatTimers(threadId);
       const latest = list.flatMap((t) => nextMsgs[t.id] ?? [])
         .filter((message) => message.content.trim())
@@ -1486,6 +1497,7 @@ export async function deleteThread(threadId: string): Promise<Minion> {
           [minionId]: list.filter((t) => t.id !== threadId),
         },
         messagesByThreadId: nextMsgs,
+        delegationsByThreadId: delegations,
       });
       return updated;
     }
@@ -1522,6 +1534,12 @@ export async function listMessages(
   };
 }
 
+const browserRuntime = {
+  browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders,
+  emitBrowserChatEvent, emitBrowserDelegationEvent, emitBrowserChannelEvent, makePreviewSnippet,
+};
+export type BrowserRuntime = typeof browserRuntime;
+
 export async function sendMessage(
   threadId: string,
   content: string,
@@ -1530,291 +1548,8 @@ export async function sendMessage(
   if (isTauriEnvironment()) {
     return invoke<SendMessageAck>('send_message', { threadId, content, detectedDefault });
   }
-  const trimmed = content.trim();
-  if (!trimmed) throw new Error('Please write a message first.');
-
-  const db = readBrowserDb();
-  let ownerMinion: Minion | undefined;
-  let ownerThread: Thread | undefined;
-  for (const [minionId, threads] of Object.entries(db.threadsByMinionId)) {
-    const t = threads.find((x) => x.id === threadId);
-    if (t) {
-      ownerThread = t;
-      ownerMinion = db.minions.find((m) => m.id === minionId);
-      break;
-    }
-  }
-  if (!ownerMinion || !ownerThread) throw new Error('Thread was not found.');
-
-  const providers = await detectCliProviders();
-  const readyProvider =
-    ((ownerMinion.providerId ?? detectedDefault)
-      ? providers.find((p) => p.id === (ownerMinion.providerId ?? detectedDefault))
-      : undefined) ?? providers.find((p) => p.ready);
-  if (!readyProvider || !readyProvider.ready) {
-    throw new Error(
-      'No AI CLI is signed in yet. Open AI Providers from the top-left menu to finish setup.',
-    );
-  }
-
-  const now = Date.now();
-  const userMessage: ChatMessage = {
-    id: randomHexId(),
-    threadId,
-    role: 'user',
-    content: trimmed,
-    thinking: null,
-    toolEvents: [],
-    status: 'completed',
-    providerId: null,
-    modelId: null,
-    errorText: null,
-    createdAt: now,
-    completedAt: now,
-  };
-  const assistantMessage: ChatMessage = {
-    id: randomHexId(),
-    threadId,
-    role: 'assistant',
-    content: '',
-    thinking: null,
-    toolEvents: [],
-    status: 'streaming',
-    providerId: readyProvider.id,
-    modelId: ownerMinion.modelId,
-    errorText: null,
-    createdAt: now + 1,
-    completedAt: null,
-  };
-
-  const existingMsgs = db.messagesByThreadId[threadId] ?? [];
-  const nextMinions = db.minions.map((m) =>
-    m.id === ownerMinion.id
-      ? {
-          ...m,
-          lastMessagePreview: makePreviewSnippet(trimmed),
-          lastMessageAt: now,
-          updatedAt: now,
-        }
-      : m,
-  );
-  writeBrowserDb({
-    ...db,
-    minions: nextMinions,
-    messagesByThreadId: {
-      ...db.messagesByThreadId,
-      [threadId]: [...existingMsgs, userMessage, assistantMessage],
-    },
-  });
-
-  // Simulate crisp streaming response in browser preview / test mode.
-  const role = db.roles.find((r) => r.id === ownerMinion.roleId);
-  const roleName = role?.name ?? 'Team member';
-  const directReports = db.minions.filter((m) => m.managerId === ownerMinion.id).slice(0, 2);
-  const hasDelegations = directReports.length > 0;
-
-  const timers: ReturnType<typeof setTimeout>[] = [];
-  const minionId = ownerMinion.id;
-  const minionName = ownerMinion.name;
-  const threadTitle = ownerThread.title;
-
-  let streamOffsetMs = 60;
-  const replyChunks = hasDelegations
-    ? [
-        `I coordinated with ${directReports.map((r) => `**${r.name}**`).join(' and ')} on **"${trimmed.slice(0, 60)}"**:\n\n`,
-        ...directReports.map((rep, idx) => {
-          const repRole = db.roles.find((r) => r.id === rep.roleId)?.name ?? 'Specialist';
-          return `${idx + 1}. **${rep.name} (${repRole}):** Prepared concrete next steps and confirmed key risks.\n`;
-        }),
-        `\n| Action | Owner | Next step |\n| --- | --- | --- |\n| Draft plan | ${ownerMinion.name} | Ready for your review |\n| Final approval | Owner | Confirm before sending externally |`,
-      ]
-    : [
-        `Here is my ${roleName} take on **"${trimmed.slice(0, 60)}"**:\n\n`,
-        `1. **Immediate priority:** Clarify the concrete goal and timeline for this week.\n`,
-        `2. **Key trade-off:** Focus on the highest-leverage action first before expanding scope.\n\n`,
-        `| Action | Owner | Next step |\n| --- | --- | --- |\n| Draft plan | ${ownerMinion.name} | Ready for your review |\n| Final approval | Owner | Confirm before sending externally |`,
-      ];
-
-  if (hasDelegations) {
-    const delegationRecords: DelegationRecord[] = directReports.map((rep) => {
-      const repRole = db.roles.find((r) => r.id === rep.roleId);
-      const repRoleName = repRole?.name ?? 'Teammate';
-      return {
-        id: randomHexId(),
-        parentThreadId: threadId,
-        parentMessageId: assistantMessage.id,
-        fromMinionId: ownerMinion.id,
-        toMinionId: rep.id,
-        toMinionName: rep.name,
-        toRoleName: repRoleName,
-        toCharacterId: rep.characterId,
-        toPaletteId: rep.paletteId,
-        task: `Review "${trimmed.slice(0, 80)}" from a ${repRoleName} perspective and outline top actions.`,
-        result: '',
-        thinking: null,
-        status: 'queued',
-        providerId: readyProvider.id,
-        modelId: rep.modelId,
-        errorText: null,
-        depth: 1,
-        createdAt: Date.now(),
-        completedAt: null,
-      };
-    });
-
-    const curDb = readBrowserDb();
-    writeBrowserDb({
-      ...curDb,
-      delegationsByThreadId: {
-        ...curDb.delegationsByThreadId,
-        [threadId]: [...(curDb.delegationsByThreadId[threadId] ?? []), ...delegationRecords],
-      },
-    });
-
-    delegationRecords.forEach((rec, idx) => {
-      timers.push(
-        setTimeout(() => {
-          const running: DelegationRecord = { ...rec, status: 'running' };
-          const d = readBrowserDb();
-          writeBrowserDb({
-            ...d,
-            delegationsByThreadId: {
-              ...d.delegationsByThreadId,
-              [threadId]: (d.delegationsByThreadId[threadId] ?? []).map((x) =>
-                x.id === rec.id ? running : x,
-              ),
-            },
-          });
-          emitBrowserDelegationEvent({
-            kind: 'upsert',
-            threadId,
-            parentMessageId: assistantMessage.id,
-            delegation: running,
-          });
-        }, 20 + idx * 15),
-      );
-      timers.push(
-        setTimeout(() => {
-          const completed: DelegationRecord = {
-            ...rec,
-            status: 'completed',
-            result: `${rec.toRoleName} check complete: prioritized top deliverables, flagged owner sign-off items, and prepared a clean checklist for ${minionName}.`,
-            completedAt: Date.now(),
-          };
-          const d = readBrowserDb();
-          writeBrowserDb({
-            ...d,
-            delegationsByThreadId: {
-              ...d.delegationsByThreadId,
-              [threadId]: (d.delegationsByThreadId[threadId] ?? []).map((x) =>
-                x.id === rec.id ? completed : x,
-              ),
-            },
-          });
-          emitBrowserDelegationEvent({
-            kind: 'upsert',
-            threadId,
-            parentMessageId: assistantMessage.id,
-            delegation: completed,
-          });
-        }, 80 + idx * 25),
-      );
-    });
-    streamOffsetMs = 135;
-  }
-
-  timers.push(
-    setTimeout(() => {
-      emitBrowserChatEvent({
-        kind: 'thinking',
-        threadId,
-        minionId,
-        messageId: assistantMessage.id,
-        delta: hasDelegations
-          ? `Coordinating direct reports (${directReports.map((r) => r.name).join(', ')}) and combining their recommendations.`
-          : `Reviewing ${roleName} priorities and recent notes to give a concise recommendation.`,
-        toolEvent: null,
-        message: null,
-        error: null,
-      });
-    }, 30),
-  );
-
-  let accumulated = '';
-  replyChunks.forEach((chunk, index) => {
-    timers.push(
-      setTimeout(() => {
-        accumulated += chunk;
-        emitBrowserChatEvent({
-          kind: 'delta',
-          threadId,
-          minionId,
-          messageId: assistantMessage.id,
-          delta: chunk,
-          toolEvent: null,
-          message: null,
-          error: null,
-        });
-      }, streamOffsetMs + index * 30),
-    );
-  });
-
-  timers.push(
-    setTimeout(() => {
-      browserActiveTimers.delete(threadId);
-      const latestDb = readBrowserDb();
-      const finishedAt = Date.now();
-      const finalMsg: ChatMessage = {
-        ...assistantMessage,
-        content: accumulated,
-        thinking: hasDelegations
-          ? `Coordinating direct reports (${directReports.map((r) => r.name).join(', ')}) and combining their recommendations.`
-          : `Reviewing ${roleName} priorities and recent notes to give a concise recommendation.`,
-        status: 'completed',
-        completedAt: finishedAt,
-      };
-      const msgs = (latestDb.messagesByThreadId[threadId] ?? []).map((m) =>
-        m.id === assistantMessage.id ? finalMsg : m,
-      );
-      const updatedMinions = latestDb.minions.map((m) =>
-        m.id === minionId
-          ? {
-              ...m,
-              lastMessagePreview: makePreviewSnippet(accumulated),
-              lastMessageAt: finishedAt,
-              updatedAt: finishedAt,
-            }
-          : m,
-      );
-      const prevLog = latestDb.runLogByMinionId[minionId] ?? `# Activity Log — ${minionName}\n\n`;
-      const nextLog = `${prevLog}## ${new Date(finishedAt).toLocaleString()} — ${threadTitle} (${readyProvider.name} · completed)\n- **Request:** ${trimmed}\n- **Result:** ${makePreviewSnippet(accumulated)}\n\n`;
-      writeBrowserDb({
-        ...latestDb,
-        minions: updatedMinions,
-        messagesByThreadId: { ...latestDb.messagesByThreadId, [threadId]: msgs },
-        runLogByMinionId: { ...latestDb.runLogByMinionId, [minionId]: nextLog },
-      });
-      emitBrowserChatEvent({
-        kind: 'done',
-        threadId,
-        minionId,
-        messageId: assistantMessage.id,
-        delta: null,
-        toolEvent: null,
-        message: finalMsg,
-        error: null,
-      });
-    }, streamOffsetMs + replyChunks.length * 30 + 35),
-  );
-
-  browserActiveTimers.set(threadId, timers);
-
-  return {
-    userMessage,
-    assistantMessage,
-    providerId: readyProvider.id,
-    modelId: ownerMinion.modelId,
-  };
+  const { browserSendMessage } = await import('./browserReplies');
+  return browserSendMessage(browserRuntime, threadId, content, detectedDefault);
 }
 
 export async function stopGeneration(threadId: string): Promise<boolean> {
@@ -1835,8 +1570,15 @@ export async function stopGeneration(threadId: string): Promise<boolean> {
       status: 'stopped',
       completedAt: Date.now(),
     };
+    const records = (db.delegationsByThreadId[threadId] ?? []).map((d) => {
+      if (d.parentMessageId !== streaming.id || d.completedAt !== null) return d;
+      const delegation = { ...d, status: 'stopped' as const, completedAt: stopped.completedAt };
+      emitBrowserDelegationEvent({ kind: 'upsert', threadId, parentMessageId: streaming.id, delegation });
+      return delegation;
+    });
     writeBrowserDb({
       ...db,
+      delegationsByThreadId: { ...db.delegationsByThreadId, [threadId]: records },
       messagesByThreadId: {
         ...db.messagesByThreadId,
         [threadId]: msgs.map((m) => (m.id === stopped.id ? stopped : m)),
@@ -2049,20 +1791,22 @@ function setMinionManagerInDraft(
   return updated;
 }
 
-function createChannelInDraft(db: BrowserDbState, input: CreateChannelInput): Channel {
-  const cleanName = input.name.trim().replace(/^#+/, '').trim();
+function channelFields(db: BrowserDbState, input: CreateChannelInput) {
+  const cleanName = plainText(input.name.trim().replace(/^#+/, '')).trim();
   if (!cleanName) throw new Error('Channel name is required.');
+  if (/\p{Cc}/u.test(cleanName)) throw new Error('Keep the channel name on one line.');
   if (Array.from(cleanName).length > 60) throw new Error('Channel name must be 60 characters or fewer.');
-  const cleanDesc = (input.description ?? '').replace(/\s+/g, ' ').trim();
+  const cleanDesc = plainText(input.description ?? '').replace(/\s+/g, ' ').trim();
   if (Array.from(cleanDesc).length > 240) throw new Error('Channel topic must be 240 characters or fewer.');
-
-  const memberIds = Array.from(new Set(input.memberIds)).filter((id) =>
-    db.minions.some((m) => m.id === id),
-  );
-  if (memberIds.length === 0) {
-    throw new Error('Add at least one minion to the channel.');
+  const memberIds = [...new Set(input.memberIds.map((id) => id.trim()).filter(Boolean))];
+  if (!memberIds.length || memberIds.some((id) => !db.minions.some((m) => m.id === id))) {
+    throw new Error('Check your teammates and select at least one.');
   }
+  return { cleanName, cleanDesc, memberIds };
+}
 
+function createChannelInDraft(db: BrowserDbState, input: CreateChannelInput): Channel {
+  const { cleanName, cleanDesc, memberIds } = channelFields(db, input);
   const now = Date.now();
   const channel: Channel = {
     id: randomHexId(),
@@ -2104,16 +1848,10 @@ export async function autoOrganizeTeam(): Promise<Minion[]> {
   }
   const draft = { ...readBrowserDb() };
   if (draft.minions.length < 2) return draft.minions;
-  const lead =
-    draft.minions.find((m) => m.roleId === 'ceo' && m.managerId === null) ??
-    draft.minions.find((m) => m.roleId === 'ceo') ??
-    draft.minions
-      .filter((m) => m.pinnedAt !== null)
-      .sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0))[0] ??
-    draft.minions[0]!;
-  if (lead.managerId !== null) {
-    setMinionManagerInDraft(draft, lead.id, null);
-  }
+  const roots = draft.minions.filter((m) => m.managerId === null);
+  const lead = roots.find((m) => m.roleId === 'ceo') ??
+    roots.sort((a, b) => (a.pinnedAt ?? Infinity) - (b.pinnedAt ?? Infinity))[0];
+  if (!lead) throw new Error('Check your team’s reporting lines.');
   for (const m of draft.minions) {
     if (m.id !== lead.id && m.managerId === null) {
       setMinionManagerInDraft(draft, m.id, lead.id);
@@ -2123,11 +1861,11 @@ export async function autoOrganizeTeam(): Promise<Minion[]> {
   return listMinions();
 }
 
-export async function listThreadDelegations(threadId: string): Promise<DelegationRecord[]> {
+export async function listThreadDelegations(threadId: string, messageIds: string[]): Promise<DelegationRecord[]> {
   if (isTauriEnvironment()) {
-    return invoke<DelegationRecord[]>('list_thread_delegations', { threadId });
+    return invoke<DelegationRecord[]>('list_thread_delegations', { threadId, messageIds });
   }
-  return readBrowserDb().delegationsByThreadId[threadId] ?? [];
+  return (readBrowserDb().delegationsByThreadId[threadId] ?? []).filter((d) => messageIds.includes(d.parentMessageId));
 }
 
 export async function subscribeTeamDelegationEvents(
@@ -2168,16 +1906,13 @@ export async function updateChannel(input: UpdateChannelInput): Promise<Channel>
   if (isTauriEnvironment()) {
     return invoke<Channel>('update_channel', { input });
   }
-  const cleanName = input.name.trim().replace(/^#+/, '').trim();
-  if (!cleanName) throw new Error('Channel name is required.');
-  const cleanDesc = (input.description ?? '').replace(/\s+/g, ' ').trim();
   const db = readBrowserDb();
   const existing = db.channels.find((c) => c.id === input.id);
   if (!existing) throw new Error('Channel was not found.');
-  const memberIds = Array.from(new Set(input.memberIds)).filter((id) =>
-    db.minions.some((m) => m.id === id),
-  );
-  if (memberIds.length === 0) throw new Error('Keep at least one minion in the channel.');
+  const { cleanName, cleanDesc, memberIds } = channelFields(db, input);
+  if (existing.memberIds.some((id) => !memberIds.includes(id))) {
+    await stopChannelGeneration(input.id);
+  }
   const updated: Channel = {
     ...existing,
     name: cleanName,
@@ -2186,8 +1921,8 @@ export async function updateChannel(input: UpdateChannelInput): Promise<Channel>
     updatedAt: Date.now(),
   };
   writeBrowserDb({
-    ...db,
-    channels: db.channels.map((c) => (c.id === updated.id ? updated : c)),
+    ...readBrowserDb(),
+    channels: readBrowserDb().channels.map((c) => (c.id === updated.id ? updated : c)),
   });
   return updated;
 }
@@ -2221,13 +1956,10 @@ export async function listChannelMessages(
     });
   }
   const db = readBrowserDb();
+  if (!db.channels.some((c) => c.id === channelId)) throw new Error('Channel was not found.');
   const all = db.messagesByChannelId[channelId] ?? [];
-  let endIndex = all.length;
-  if (beforeId) {
-    const idx = all.findIndex((m) => m.id === beforeId);
-    if (idx !== -1) endIndex = idx;
-  }
-  const startIndex = Math.max(0, endIndex - limit);
+  const endIndex = beforeId ? Math.max(0, all.findIndex((m) => m.id === beforeId)) : all.length;
+  const startIndex = Math.max(0, endIndex - Math.min(200, Math.max(1, limit)));
   const slice = all.slice(startIndex, endIndex);
   const hasMore = startIndex > 0;
   return {
@@ -2235,35 +1967,6 @@ export async function listChannelMessages(
     hasMore,
     nextBeforeId: hasMore ? (slice[0]?.id ?? null) : null,
   };
-}
-
-function resolveBrowserChannelResponders(text: string, members: Minion[]): Minion[] {
-  const lower = text.toLowerCase();
-  if (/(?:^|\W)@(?:team|everyone|all)\b/i.test(lower)) {
-    return members;
-  }
-  const sorted = [...members].sort((a, b) => b.name.length - a.name.length);
-  const mentioned: Minion[] = [];
-  for (const m of sorted) {
-    const escaped = m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`(?:^|\\W)@${escaped}(?=$|\\W)`, 'i').test(text)) {
-      mentioned.push(m);
-    }
-  }
-  if (mentioned.length > 0) return mentioned;
-  const memberSet = new Set(members.map((m) => m.id));
-  const counts = new Map<string, number>();
-  for (const m of members) {
-    if (m.managerId && memberSet.has(m.managerId)) {
-      counts.set(m.managerId, (counts.get(m.managerId) ?? 0) + 1);
-    }
-  }
-  const lead = [...members].sort((a, b) => {
-    const diff = (counts.get(b.id) ?? 0) - (counts.get(a.id) ?? 0);
-    if (diff !== 0) return diff;
-    return Number(b.roleId === 'ceo') - Number(a.roleId === 'ceo');
-  })[0];
-  return lead ? [lead] : [];
 }
 
 export async function sendChannelMessage(
@@ -2278,215 +1981,8 @@ export async function sendChannelMessage(
       detectedDefault,
     });
   }
-  const trimmed = content.trim();
-  if (!trimmed) throw new Error('Please write a message first.');
-  const db = readBrowserDb();
-  const channel = db.channels.find((c) => c.id === channelId);
-  if (!channel) throw new Error('Channel was not found.');
-  const members = channel.memberIds
-    .map((id) => db.minions.find((m) => m.id === id))
-    .filter((m): m is Minion => Boolean(m));
-  if (members.length === 0) throw new Error('Add at least one teammate to this channel first.');
-
-  const providers = await detectCliProviders();
-  const readyProvider =
-    (detectedDefault ? providers.find((p) => p.id === detectedDefault) : undefined) ??
-    providers.find((p) => p.ready);
-  if (!readyProvider || !readyProvider.ready) {
-    throw new Error('Open AI Providers to connect an AI tool.');
-  }
-
-  const now = Date.now();
-  const userMessage: ChannelMessage = {
-    id: randomHexId(),
-    channelId,
-    senderType: 'user',
-    senderMinionId: null,
-    senderName: 'You',
-    senderRoleName: null,
-    senderCharacterId: null,
-    senderPaletteId: null,
-    handoffFromMinionId: null,
-    handoffFromName: null,
-    content: trimmed,
-    thinking: null,
-    toolEvents: [],
-    status: 'completed',
-    providerId: null,
-    modelId: null,
-    errorText: null,
-    createdAt: now,
-    completedAt: now,
-  };
-
-  const initial = resolveBrowserChannelResponders(trimmed, members);
-  writeBrowserDb({
-    ...db,
-    channels: db.channels.map((c) =>
-      c.id === channelId
-        ? { ...c, lastMessagePreview: makePreviewSnippet(trimmed), lastMessageAt: now, updatedAt: now }
-        : c,
-    ),
-    messagesByChannelId: {
-      ...db.messagesByChannelId,
-      [channelId]: [...(db.messagesByChannelId[channelId] ?? []), userMessage],
-    },
-  });
-
-  const timerKey = `channel:${channelId}`;
-  const timers: ReturnType<typeof setTimeout>[] = [];
-  const activated = new Set(initial.map((m) => m.id));
-  const handoffTarget = members.find((m) => !activated.has(m.id)) ?? null;
-
-  const scheduleMinionReply = (
-    minion: Minion,
-    startDelay: number,
-    replyText: string,
-    handoffFrom: { id: string; name: string } | null,
-  ) => {
-    const roleName = db.roles.find((r) => r.id === minion.roleId)?.name ?? 'Teammate';
-    const msgId = randomHexId();
-    timers.push(
-      setTimeout(() => {
-        const started: ChannelMessage = {
-          id: msgId,
-          channelId,
-          senderType: 'minion',
-          senderMinionId: minion.id,
-          senderName: minion.name,
-          senderRoleName: roleName,
-          senderCharacterId: minion.characterId,
-          senderPaletteId: minion.paletteId,
-          handoffFromMinionId: handoffFrom?.id ?? null,
-          handoffFromName: handoffFrom?.name ?? null,
-          content: '',
-          thinking: null,
-          toolEvents: [],
-          status: 'streaming',
-          providerId: readyProvider.id,
-          modelId: minion.modelId,
-          errorText: null,
-          createdAt: Date.now(),
-          completedAt: null,
-        };
-        const latest = readBrowserDb();
-        writeBrowserDb({
-          ...latest,
-          messagesByChannelId: {
-            ...latest.messagesByChannelId,
-            [channelId]: [...(latest.messagesByChannelId[channelId] ?? []), started],
-          },
-        });
-        emitBrowserChannelEvent({
-          kind: 'start',
-          channelId,
-          messageId: msgId,
-          minionId: minion.id,
-          delta: null,
-          toolEvent: null,
-          message: started,
-          error: null,
-        });
-      }, startDelay),
-    );
-
-    timers.push(
-      setTimeout(() => {
-        emitBrowserChannelEvent({
-          kind: 'delta',
-          channelId,
-          messageId: msgId,
-          minionId: minion.id,
-          delta: replyText,
-          toolEvent: null,
-          message: null,
-          error: null,
-        });
-      }, startDelay + 35),
-    );
-
-    timers.push(
-      setTimeout(() => {
-        const latest = readBrowserDb();
-        const finishedAt = Date.now();
-        const existing = (latest.messagesByChannelId[channelId] ?? []).find((m) => m.id === msgId);
-        if (!existing) return;
-        const doneMsg: ChannelMessage = {
-          ...existing,
-          content: replyText,
-          status: 'completed',
-          completedAt: finishedAt,
-        };
-        const preview = makePreviewSnippet(`${minion.name}: ${replyText}`);
-        writeBrowserDb({
-          ...latest,
-          channels: latest.channels.map((c) =>
-            c.id === channelId
-              ? { ...c, lastMessagePreview: preview, lastMessageAt: finishedAt, updatedAt: finishedAt }
-              : c,
-          ),
-          messagesByChannelId: {
-            ...latest.messagesByChannelId,
-            [channelId]: (latest.messagesByChannelId[channelId] ?? []).map((m) =>
-              m.id === msgId ? doneMsg : m,
-            ),
-          },
-        });
-        emitBrowserChannelEvent({
-          kind: 'done',
-          channelId,
-          messageId: msgId,
-          minionId: minion.id,
-          delta: null,
-          toolEvent: null,
-          message: doneMsg,
-          error: null,
-        });
-      }, startDelay + 70),
-    );
-  };
-
-  initial.forEach((minion, idx) => {
-    const roleName = db.roles.find((r) => r.id === minion.roleId)?.name ?? 'Teammate';
-    const shouldHandOff = idx === 0 && handoffTarget !== null;
-    const textBody = shouldHandOff
-      ? `Here is the ${roleName} view on **${trimmed.slice(0, 50)}**: we should lock the launch milestones today and keep scope tight.\n\n@${handoffTarget.name} can you confirm the concrete numbers and next step from your side?`
-      : `Checking in from **${roleName}**: ready to execute on **${trimmed.slice(0, 50)}** as soon as you give the green light.`;
-    scheduleMinionReply(minion, 25 + idx * 20, textBody, null);
-  });
-
-  if (handoffTarget && initial[0]) {
-    const handoffRole = db.roles.find((r) => r.id === handoffTarget.roleId)?.name ?? 'Teammate';
-    scheduleMinionReply(
-      handoffTarget,
-      125,
-      `Following up on **${initial[0].name}**'s handoff (${handoffRole}): numbers and timeline are confirmed — I have drafted a ready-to-review checklist for this week.`,
-      { id: initial[0].id, name: initial[0].name },
-    );
-  }
-
-  timers.push(
-    setTimeout(() => {
-      browserActiveTimers.delete(timerKey);
-      emitBrowserChannelEvent({
-        kind: 'wave_done',
-        channelId,
-        messageId: null,
-        minionId: null,
-        delta: null,
-        toolEvent: null,
-        message: null,
-        error: null,
-      });
-    }, handoffTarget ? 220 : 120),
-  );
-
-  browserActiveTimers.set(timerKey, timers);
-
-  return {
-    userMessage,
-    targetMinionIds: initial.map((m) => m.id),
-  };
+  const { browserSendChannelMessage } = await import('./browserReplies');
+  return browserSendChannelMessage(browserRuntime, channelId, content, detectedDefault);
 }
 
 export async function stopChannelGeneration(channelId: string): Promise<boolean> {
@@ -2498,11 +1994,18 @@ export async function stopChannelGeneration(channelId: string): Promise<boolean>
   clearChatTimers(key);
   const db = readBrowserDb();
   const msgs = db.messagesByChannelId[channelId] ?? [];
+  const turnId = [...msgs].reverse().find((m) => m.senderType === 'user')?.id;
+  if (!turnId) return false;
   let changed = false;
   const updated = msgs.map((m) => {
     if (m.status !== 'streaming') return m;
     changed = true;
-    return { ...m, status: 'stopped' as const, completedAt: Date.now() };
+    const message = { ...m, status: 'stopped' as const, completedAt: Date.now() };
+    emitBrowserChannelEvent({
+      turnId, kind: 'done', channelId, messageId: m.id, minionId: m.senderMinionId,
+      delta: null, toolEvent: null, message, error: null,
+    });
+    return message;
   });
   if (changed) {
     writeBrowserDb({
@@ -2511,6 +2014,7 @@ export async function stopChannelGeneration(channelId: string): Promise<boolean>
     });
   }
   emitBrowserChannelEvent({
+    turnId,
     kind: 'wave_done',
     channelId,
     messageId: null,

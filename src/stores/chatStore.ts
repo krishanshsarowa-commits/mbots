@@ -1,3 +1,4 @@
+import { wordPreview } from '../lib/ownerText';
 import { create } from 'zustand';
 import {
   createThread as apiCreateThread,
@@ -64,8 +65,7 @@ function makeSnippet(text: string): string {
     .replace(/__/g, '')
     .replace(/`/g, '')
     .replace(/^#{1,6}\s+/gm, '');
-  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
-  return collapsed.length <= 120 ? collapsed : `${collapsed.slice(0, 119)}…`;
+  return wordPreview(cleaned, 120);
 }
 
 function pruneInactiveThreads(
@@ -125,7 +125,7 @@ function pruneInactiveThreads(
   };
 }
 
-const pendingSends = new Map<string, ChatStreamEvent[]>();
+const pendingSends = new Map<string, (ChatStreamEvent | TeamDelegationEvent)[]>();
 const pendingPages = new Map<string, symbol>();
 const pendingLists = new Map<string, symbol>();
 
@@ -161,7 +161,7 @@ export function ensureChatEventSubscription(): Promise<void> {
   if (unsubscribeHandle && unsubscribeDelegationHandle) return Promise.resolve();
   if (subscribePromise) return subscribePromise;
   const generation = subscriptionGeneration;
-  subscribePromise = Promise.all([
+  subscribePromise = Promise.allSettled([
     subscribeChatEvents((event) => {
       if (generation === subscriptionGeneration) useChatStore.getState().handleStreamEvent(event);
     }),
@@ -169,7 +169,14 @@ export function ensureChatEventSubscription(): Promise<void> {
       if (generation === subscriptionGeneration) useChatStore.getState().handleDelegationEvent(event);
     }),
   ])
-    .then(([unsubChat, unsubDel]) => {
+    .then(([chat, del]) => {
+      if (chat.status === 'rejected' || del.status === 'rejected') {
+        if (chat.status === 'fulfilled') chat.value();
+        if (del.status === 'fulfilled') del.value();
+        throw new Error('Could not connect to your chats. Try again.');
+      }
+      const unsubChat = chat.value;
+      const unsubDel = del.value;
       if (generation === subscriptionGeneration) {
         unsubscribeHandle = unsubChat;
         unsubscribeDelegationHandle = unsubDel;
@@ -276,10 +283,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const request = Symbol();
     pendingPages.set(threadId, request);
     try {
-      const [page, delegations] = await Promise.all([
-        apiListMessages(threadId, PAGE_SIZE),
-        apiListThreadDelegations(threadId),
-      ]);
+      const page = await apiListMessages(threadId, PAGE_SIZE);
+      if (pendingPages.get(threadId) !== request) return;
+      const delegations = await apiListThreadDelegations(threadId, page.messages.map((m) => m.id));
       if (pendingPages.get(threadId) !== request) return;
       set((state) =>
         pruneInactiveThreads(
@@ -301,11 +307,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((state) => ({ loadingOlder: { ...state.loadingOlder, [threadId]: true } }));
     try {
       const page = await apiListMessages(threadId, PAGE_SIZE, cursor);
+      const delegations = await apiListThreadDelegations(threadId, page.messages.map((m) => m.id));
       set((state) => {
         const existing = state.messagesByThreadId[threadId];
         if (!existing || state.nextBeforeByThreadId[threadId] !== cursor) return state;
         return {
           messagesByThreadId: { ...state.messagesByThreadId, [threadId]: [...page.messages, ...existing] },
+          delegationsByThreadId: {
+            ...state.delegationsByThreadId,
+            [threadId]: [...delegations, ...(state.delegationsByThreadId[threadId] ?? [])],
+          },
           hasMoreByThreadId: { ...state.hasMoreByThreadId, [threadId]: page.hasMore },
           nextBeforeByThreadId: { ...state.nextBeforeByThreadId, [threadId]: page.nextBeforeId },
         };
@@ -397,7 +408,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     // Native events may beat the invoke response. Queue only for this send,
     // then replay against its actual message ID after installing the rows.
-    const early: ChatStreamEvent[] = [];
+    const early: (ChatStreamEvent | TeamDelegationEvent)[] = [];
     pendingSends.set(threadId, early);
     let ack;
     try {
@@ -453,7 +464,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         makeSnippet(ack.userMessage.content),
         ack.userMessage.createdAt,
       );
-    for (const event of early) get().handleStreamEvent(event);
+    for (const event of early) {
+      if (event.kind === 'upsert') get().handleDelegationEvent(event);
+      else get().handleStreamEvent(event);
+    }
   },
 
   stopGeneration: async (threadId) => {
@@ -461,10 +475,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   handleDelegationEvent: (event) => {
-    const { threadId, delegation } = event;
+    const { threadId, parentMessageId, delegation } = event;
+    if (delegation.parentThreadId !== threadId || delegation.parentMessageId !== parentMessageId) return;
+    const pending = pendingSends.get(threadId);
+    if (pending) {
+      pending.push(event);
+      return;
+    }
+    if (get().streamingByThreadId[threadId]?.messageId !== parentMessageId) return;
     set((state) => {
       const prev = state.delegationsByThreadId[threadId] ?? [];
-      const exists = prev.some((d) => d.id === delegation.id);
+      const exists = prev.find((d) => d.id === delegation.id);
+      if (exists && (exists.completedAt !== null || (exists.status === 'running' && delegation.status === 'queued'))) return state;
       const next = exists
         ? prev.map((d) => (d.id === delegation.id ? delegation : d))
         : [...prev, delegation];

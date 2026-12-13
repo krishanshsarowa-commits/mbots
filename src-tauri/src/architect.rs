@@ -160,11 +160,12 @@ pub fn sanitize_owner_text(raw: &str) -> String {
             ("json", "details"),
             ("cli", "AI tool"),
             ("slug", "name"),
+            ("dag", "reporting structure"),
         ] {
             if !tail.starts_with(needle) {
                 continue;
             }
-            if matches!(needle, "cli" | "slug" | "json")
+            if matches!(needle, "cli" | "slug" | "json" | "dag")
                 && (text[..i].ends_with(char::is_alphanumeric)
                     || tail[needle.len()..].starts_with(char::is_alphanumeric))
             {
@@ -1558,6 +1559,19 @@ Hope this helps!"#;
         // Only 1 pin slot remained out of 3, so pinning succeeds gracefully without error
         assert_eq!(res.pinned_count, 1);
         assert_eq!(res.lead_minion_id, res.hired_minions[0].id);
+
+        assert_eq!(
+            res.hired_minions[1].manager_id.as_ref(),
+            Some(&res.lead_minion_id)
+        );
+        let channel = res.created_channel.unwrap();
+        assert_eq!(
+            db.get_channel(&channel.id).unwrap().member_ids,
+            res.hired_minions
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        );
 
         // Verify workspace files and seeded MEMORY.md
         for minion in &res.hired_minions {

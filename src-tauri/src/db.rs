@@ -186,6 +186,9 @@ pub fn validate_minion_fields(
     if name.is_empty() {
         return Err("Minion name is required.".to_string());
     }
+    if name.chars().any(char::is_control) {
+        return Err("Keep the minion name on one line.".into());
+    }
     if name.chars().count() > 40 {
         return Err("Minion name must be 40 characters or fewer.".to_string());
     }
@@ -257,7 +260,8 @@ pub fn validate_thread_title(title: &str) -> Result<String, String> {
 }
 
 pub fn validate_channel_name(name: &str) -> Result<String, String> {
-    let trimmed = name.trim().trim_start_matches('#').trim();
+    let clean = crate::team::strip_delegation_blocks(name);
+    let trimmed = clean.trim_start_matches('#').trim();
     if trimmed.is_empty() {
         return Err("Channel name is required.".to_string());
     }
@@ -271,7 +275,7 @@ pub fn validate_channel_name(name: &str) -> Result<String, String> {
 }
 
 pub fn validate_channel_description(desc: &str) -> Result<String, String> {
-    let cleaned = desc
+    let cleaned = crate::team::strip_delegation_blocks(desc)
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -296,7 +300,10 @@ pub fn preview_snippet(text: &str) -> String {
         collapsed
     } else {
         let head: String = collapsed.chars().take(119).collect();
-        format!("{head}…")
+        let preview = head
+            .rsplit_once(' ')
+            .map_or(head.as_str(), |(prefix, _)| prefix);
+        format!("{preview}…")
     }
 }
 
@@ -994,19 +1001,10 @@ impl Database {
             }
             let lead = minions
                 .iter()
-                .find(|m| m.role_id == "ceo" && m.manager_id.is_none())
-                .or_else(|| minions.iter().find(|m| m.role_id == "ceo"))
-                .or_else(|| {
-                    minions
-                        .iter()
-                        .filter(|m| m.pinned_at.is_some())
-                        .min_by_key(|m| m.pinned_at.unwrap_or(i64::MAX))
-                })
-                .unwrap_or(&minions[0]);
+                .filter(|m| m.manager_id.is_none())
+                .min_by_key(|m| (m.role_id != "ceo", m.pinned_at.unwrap_or(i64::MAX)))
+                .ok_or("Check your team’s reporting lines.")?;
             let lead_id = lead.id.clone();
-            if lead.manager_id.is_some() {
-                let _ = tx.set_minion_manager(&lead_id, None)?;
-            }
             for minion in &minions {
                 if minion.id != lead_id && minion.manager_id.is_none() {
                     let _ = tx.set_minion_manager(&minion.id, Some(&lead_id))?;
@@ -1397,7 +1395,10 @@ impl Database {
     }
 
     pub fn mark_interrupted_streams_stopped(&self) -> Result<(), String> {
-        let conn = self.lock_conn()?;
+        let mut guard = self.lock_conn()?;
+        let conn = guard
+            .transaction()
+            .map_err(|_| "Could not recover unfinished replies.")?;
         let now = now_unix_ms();
         conn.execute(
             "UPDATE messages
@@ -1420,12 +1421,25 @@ impl Database {
             params![now],
         )
         .map_err(|e| format!("Failed to finalize interrupted channel streams: {e}"))?;
-        Ok(())
+        conn.commit()
+            .map_err(|_| "Could not recover unfinished replies.".into())
     }
 
     // ---- Delegations ----
 
-    pub fn list_thread_delegations(&self, thread_id: &str) -> Result<Vec<DelegationRecord>, String> {
+    pub fn list_thread_delegations(
+        &self,
+        thread_id: &str,
+        message_ids: &[String],
+    ) -> Result<Vec<DelegationRecord>, String> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if message_ids.len() > 200 {
+            return Err("Open fewer messages at once.".into());
+        }
+        let ids =
+            serde_json::to_string(message_ids).map_err(|_| "Could not open the team’s work.")?;
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -1434,12 +1448,12 @@ impl Database {
                         task, result, thinking, status, provider_id, model_id, error_text,
                         depth, created_at, completed_at
                  FROM delegations
-                 WHERE parent_thread_id = ?1
+                 WHERE parent_thread_id = ?1 AND parent_message_id IN (SELECT value FROM json_each(?2))
                  ORDER BY rowid ASC",
             )
             .map_err(|e| format!("Failed to prepare delegations query: {e}"))?;
         let rows = stmt
-            .query_map(params![thread_id], map_delegation_row)
+            .query_map(params![thread_id, ids], map_delegation_row)
             .map_err(|e| format!("Failed to load delegations: {e}"))?;
         let mut list = Vec::new();
         for row in rows {
@@ -1834,7 +1848,7 @@ impl Database {
         minion: &Minion,
         role_name: &str,
         handoff_from: Option<(&str, &str)>,
-        provider: &str,
+        provider: Option<&str>,
         model: Option<&str>,
     ) -> Result<ChannelMessage, String> {
         let conn = self.lock_conn()?;
@@ -1886,7 +1900,7 @@ impl Database {
             thinking: None,
             tool_events: Vec::new(),
             status: "streaming".to_string(),
-            provider_id: Some(provider.to_string()),
+            provider_id: provider.map(str::to_string),
             model_id: model.map(str::to_string),
             error_text: None,
             created_at: now,
@@ -2376,9 +2390,13 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 
     if version < 4 {
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("failed to begin migration 4: {e}"))?;
-        tx.execute_batch(
+        // A second window may have finished the upgrade while we waited.
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 4: {e}"))?;
+        if version < 4 {
+            tx.execute_batch(
             "ALTER TABLE minions ADD COLUMN manager_id TEXT REFERENCES minions(id) ON DELETE SET NULL;
              CREATE INDEX IF NOT EXISTS idx_minions_manager_id ON minions(manager_id);
 
@@ -2449,10 +2467,11 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 
              PRAGMA user_version = 4;",
         )
-        .map_err(|e| format!("failed to apply migration 4 schema: {e}"))?;
+            .map_err(|e| format!("failed to apply migration 4 schema: {e}"))?;
+            version = 4;
+        }
         tx.commit()
             .map_err(|e| format!("failed to commit migration 4: {e}"))?;
-        version = 4;
     }
 
     if version > LATEST_SCHEMA_VERSION {
@@ -2734,7 +2753,63 @@ mod tests {
     }
 
     #[test]
-    fn migration_3_to_4_org_chart_cycles_delegations_and_channels() {
+    fn populated_v3_upgrade_preserves_history_and_serializes_competing_managers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade.db");
+        let db = Database::open(&path).unwrap();
+        let a = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Ada", "ceo", "cobalt", "indigo", "ada", 1, None, None, None)
+            })
+            .unwrap();
+        let b = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Bo", "cfo", "mochi", "mint", "bo", 2, None, None, None)
+            })
+            .unwrap();
+        let thread = db.list_threads(&a.id).unwrap().remove(0);
+        db.begin_turn(&thread.id, "Preserve me", "codex", None)
+            .unwrap();
+        let before = db.get_minion(&a.id).unwrap();
+        db.lock_conn()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE delegations; DROP TABLE channel_members; DROP TABLE channel_messages;
+             DROP TABLE channels; DROP INDEX idx_minions_manager_id;
+             ALTER TABLE minions DROP COLUMN manager_id; PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        drop(db);
+        let (one, two) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| Database::open(&path).unwrap());
+            (Database::open(&path).unwrap(), other.join().unwrap())
+        });
+        assert_eq!(one.schema_version().unwrap(), 4);
+        assert_eq!(one.get_minion(&a.id).unwrap(), before);
+        assert_eq!(
+            one.list_messages(&thread.id, 10, None).unwrap().messages[0].content,
+            "Preserve me"
+        );
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let left = scope.spawn(|| {
+                barrier.wait();
+                one.set_minion_manager(&a.id, Some(&b.id))
+            });
+            barrier.wait();
+            let right = two.set_minion_manager(&b.id, Some(&a.id));
+            let left = left.join().unwrap();
+            assert_ne!(left.is_ok(), right.is_ok());
+            assert!(left.err().or(right.err()).unwrap().contains("circular"));
+        });
+        one.set_minion_manager(&b.id, None).unwrap();
+        one.set_minion_manager(&a.id, Some(&b.id)).unwrap();
+        one.auto_organize_team().unwrap();
+        assert_eq!(one.get_minion(&a.id).unwrap().manager_id, Some(b.id));
+    }
+
+    #[test]
+    fn org_chart_cycles_delegations_and_channels() {
         let db = Database::open_in_memory().expect("open db");
         assert_eq!(db.schema_version().expect("version"), 4);
 
@@ -2801,7 +2876,9 @@ mod tests {
             .expect("complete delegation");
         assert_eq!(done_del.status, "completed");
         assert_eq!(
-            db.list_thread_delegations(&ceo_thread.id).expect("list dels").len(),
+            db.list_thread_delegations(&ceo_thread.id, std::slice::from_ref(&parent_msg.id))
+                .expect("list dels")
+                .len(),
             1
         );
 
@@ -2812,7 +2889,7 @@ mod tests {
         assert_eq!(ch.member_ids.len(), 2);
         let _u1 = db.insert_channel_user_message(&ch.id, "@Cobalt check in").expect("user msg");
         let m1 = db
-            .begin_channel_minion_message(&ch.id, &ceo, "CEO", None, "codex", None)
+            .begin_channel_minion_message(&ch.id, &ceo, "CEO", None, Some("codex"), None)
             .expect("minion msg");
         let m1 = db
             .finalize_channel_message(&m1.id, "Looks good, @Bramble over to you.", None, &[], "completed", Some("codex"), None, None)
@@ -2823,7 +2900,7 @@ mod tests {
                 &sales_after,
                 "Sales Executive",
                 Some((&ceo.id, &ceo.name)),
-                "codex",
+                Some("codex"),
                 None,
             )
             .expect("handoff msg");
@@ -2840,5 +2917,41 @@ mod tests {
         assert_eq!(page2.messages.len(), 1);
         assert!(!page2.has_more);
         assert_eq!(m1.sender_name, "Cobalt");
+        db.begin_channel_minion_message(&ch.id, &ceo, "CEO", None, None, None)
+            .unwrap();
+        db.create_delegation(
+            &ceo_thread.id,
+            &parent_msg.id,
+            &ceo.id,
+            &sales_after,
+            "Sales",
+            "Review",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        db.mark_interrupted_streams_stopped().unwrap();
+        let records = db
+            .list_thread_delegations(&ceo_thread.id, &[parent_msg.id])
+            .unwrap();
+        assert_eq!(records[0].status, "completed");
+        assert_eq!(records[1].status, "stopped");
+        db.delete_minion(&ceo.id).unwrap();
+        let history = db.list_channel_messages(&ch.id, 10, None).unwrap().messages;
+        assert_eq!(history[3].status, "stopped");
+        assert_eq!(history[2].handoff_from_name.as_deref(), Some("Cobalt"));
+        assert_eq!(history[1].sender_minion_id, None);
+        assert_eq!(db.get_channel(&ch.id).unwrap().member_ids, vec![sales.id]);
+        db.delete_channel(&ch.id).unwrap();
+        assert!(db.list_channels().unwrap().is_empty());
+        assert_eq!(
+            db.lock_conn()
+                .unwrap()
+                .query_row("SELECT count(*) FROM channel_messages", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 }

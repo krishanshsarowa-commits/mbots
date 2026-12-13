@@ -1,3 +1,4 @@
+import { wordPreview } from '../lib/ownerText';
 import { create } from 'zustand';
 import {
   createChannel as apiCreateChannel,
@@ -15,6 +16,7 @@ import {
   type ToolEvent,
   type UpdateChannelInput,
 } from '../lib/api';
+import { useToastStore } from './toastStore';
 import { useProvidersStore } from './providersStore';
 
 const PAGE_SIZE = 50;
@@ -52,8 +54,7 @@ function makeSnippet(text: string): string {
     .replace(/__/g, '')
     .replace(/`/g, '')
     .replace(/^#{1,6}\s+/gm, '');
-  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
-  return collapsed.length <= 120 ? collapsed : `${collapsed.slice(0, 119)}…`;
+  return wordPreview(cleaned, 120);
 }
 
 function withoutKeys<T>(map: Record<string, T>, ids: string[]): Record<string, T> {
@@ -88,7 +89,7 @@ function pruneInactiveChannels(
   const selected = useChannelsStore.getState().selectedChannelId;
   for (const candidate of nextOrder) {
     if (Object.keys(nextMsgs).length <= MAX_CACHED_INACTIVE_CHANNELS) break;
-    if (candidate === keepChannelId || candidate === selected || activeChannelIds[candidate]) continue;
+    if (candidate === keepChannelId || candidate === selected || activeChannelIds[candidate] || pendingChannelSends.has(candidate)) continue;
     delete nextMsgs[candidate];
     delete nextHasMore[candidate];
     delete nextBefore[candidate];
@@ -104,6 +105,8 @@ function pruneInactiveChannels(
 let channelSubGeneration = 0;
 let channelUnsub: (() => void) | null = null;
 let channelSubPromise: Promise<void> | null = null;
+const activeTurns = new Map<string, string>();
+let listGeneration = 0;
 const pendingChannelPages = new Map<string, symbol>();
 const pendingChannelSends = new Map<string, ChannelStreamEvent[]>();
 
@@ -155,7 +158,9 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
     })),
 
   loadChannels: async () => {
+    const generation = ++listGeneration;
     const channels = await apiListChannels();
+    if (generation !== listGeneration) return get().channels;
     set((state) => ({
       channels,
       selectedChannelId:
@@ -173,12 +178,16 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
 
   createChannel: async (input) => {
     const created = await apiCreateChannel(input);
+    listGeneration++;
     set((state) => ({
       channels: [created, ...state.channels],
       selectedChannelId: created.id,
-      messagesByChannelId: { ...state.messagesByChannelId, [created.id]: [] },
-      hasMoreByChannelId: { ...state.hasMoreByChannelId, [created.id]: false },
-      nextBeforeByChannelId: { ...state.nextBeforeByChannelId, [created.id]: null },
+      ...pruneInactiveChannels(
+        { ...state.messagesByChannelId, [created.id]: [] },
+        { ...state.hasMoreByChannelId, [created.id]: false },
+        { ...state.nextBeforeByChannelId, [created.id]: null },
+        state.activeChannelIds, state.channelAccessOrder, created.id,
+      ),
       loaded: true,
     }));
     return created;
@@ -186,6 +195,7 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
 
   updateChannel: async (input) => {
     const updated = await apiUpdateChannel(input);
+    listGeneration++;
     set((state) => ({
       channels: state.channels.map((c) => (c.id === updated.id ? updated : c)),
     }));
@@ -194,6 +204,8 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
 
   deleteChannel: async (id) => {
     await apiDeleteChannel(id);
+    listGeneration++;
+    activeTurns.delete(id);
     pendingChannelPages.delete(id);
     pendingChannelSends.delete(id);
     set((state) => ({
@@ -283,6 +295,7 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
       if (pendingChannelSends.get(channelId) === early) pendingChannelSends.delete(channelId);
     }
     pendingChannelPages.delete(channelId);
+    activeTurns.set(channelId, ack.userMessage.id);
 
     set((state) => {
       const prev = (state.messagesByChannelId[channelId] ?? []).filter(
@@ -331,7 +344,15 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
       return;
     }
 
+    if (activeTurns.get(channelId) !== event.turnId || !activeTurns.has(channelId)) return;
+    if (event.message && (event.message.channelId !== channelId || event.message.id !== messageId ||
+      event.message.senderMinionId !== event.minionId || event.message.senderType !== 'minion')) return;
+    if (event.kind === 'error' && !messageId) {
+      useToastStore.getState().showToast(event.error ?? 'Could not finish this reply.');
+      return;
+    }
     if (event.kind === 'wave_done') {
+      activeTurns.delete(channelId);
       set((state) => ({
         activeChannelIds: withoutKeys(state.activeChannelIds, [channelId]),
       }));
@@ -342,19 +363,20 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
       const prevMsgs = state.messagesByChannelId[channelId] ?? [];
 
       if (event.kind === 'start' && event.message) {
-        const exists = prevMsgs.some((m) => m.id === event.message!.id);
+        if (prevMsgs.some((m) => m.id === messageId)) return state;
         return {
           activeChannelIds: { ...state.activeChannelIds, [channelId]: true },
           messagesByChannelId: {
             ...state.messagesByChannelId,
-            [channelId]: exists
-              ? prevMsgs.map((m) => (m.id === event.message!.id ? event.message! : m))
-              : [...prevMsgs, event.message],
+            [channelId]: [...prevMsgs, event.message],
           },
         };
       }
 
       if (!messageId) return state;
+      const current = prevMsgs.find((m) => m.id === messageId);
+      if (current && (current.status !== 'streaming' || current.senderMinionId !== event.minionId)) return state;
+      if (!current && !event.message) return state;
 
       if ((event.kind === 'delta' || event.kind === 'snapshot') && event.delta !== null) {
         return {
@@ -415,6 +437,7 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
           };
         });
 
+        if (!current && finalMsg) nextMsgs.push(finalMsg);
         let nextChannels = state.channels;
         if (finalMsg && finalMsg.content.trim()) {
           const preview = makeSnippet(`${finalMsg.senderName}: ${finalMsg.content}`);
@@ -451,6 +474,8 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
   },
 
   reset: () => {
+    listGeneration++;
+    activeTurns.clear();
     pendingChannelPages.clear();
     pendingChannelSends.clear();
     set({

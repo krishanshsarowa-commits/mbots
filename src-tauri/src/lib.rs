@@ -360,6 +360,30 @@ fn set_minion_pinned(
     db.set_minion_pinned(&id, pinned)
 }
 
+fn team_error(message: String) -> String {
+    // Only pass known validation feedback through the command boundary.
+    if [
+        "Channel name",
+        "Channel topic",
+        "Keep the channel",
+        "Channel was not found.",
+        "A minion cannot",
+        "That would create",
+        "Check your team",
+        "Add at least",
+        "Keep at least",
+        "Open AI Providers",
+        "Choose a connected",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+    {
+        message
+    } else {
+        "Could not update your team. Check your selections and try again.".into()
+    }
+}
+
 #[tauri::command]
 fn set_minion_manager(
     minion_id: String,
@@ -367,24 +391,27 @@ fn set_minion_manager(
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Minion, String> {
     db.set_minion_manager(&minion_id, manager_id.as_deref())
+        .map_err(team_error)
 }
 
 #[tauri::command]
 fn auto_organize_team(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<Minion>, String> {
-    db.auto_organize_team()
+    db.auto_organize_team().map_err(team_error)
 }
 
 #[tauri::command]
 fn list_thread_delegations(
     thread_id: String,
+    message_ids: Vec<String>,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Vec<DelegationRecord>, String> {
-    db.list_thread_delegations(&thread_id)
+    db.list_thread_delegations(&thread_id, &message_ids)
+        .map_err(team_error)
 }
 
 #[tauri::command]
 fn list_channels(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<Channel>, String> {
-    db.list_channels()
+    db.list_channels().map_err(team_error)
 }
 
 #[tauri::command]
@@ -397,19 +424,32 @@ fn create_channel(
         input.description.as_deref().unwrap_or(""),
         &input.member_ids,
     )
+    .map_err(team_error)
 }
 
 #[tauri::command]
 fn update_channel(
     input: UpdateChannelInput,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Channel, String> {
-    db.update_channel(
-        &input.id,
-        &input.name,
-        input.description.as_deref().unwrap_or(""),
-        &input.member_ids,
-    )
+    let before = db.get_channel(&input.id).map_err(team_error)?;
+    let updated = db
+        .update_channel(
+            &input.id,
+            &input.name,
+            input.description.as_deref().unwrap_or(""),
+            &input.member_ids,
+        )
+        .map_err(team_error)?;
+    if before
+        .member_ids
+        .iter()
+        .any(|id| !updated.member_ids.contains(id))
+    {
+        runtime.cancel_thread(&format!("channel:{}", input.id));
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -419,7 +459,7 @@ fn delete_channel(
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
 ) -> Result<(), String> {
     runtime.cancel_thread(&format!("channel:{id}"));
-    db.delete_channel(&id)
+    db.delete_channel(&id).map_err(team_error)
 }
 
 #[tauri::command]
@@ -430,6 +470,7 @@ fn list_channel_messages(
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<ChannelMessagePage, String> {
     db.list_channel_messages(&channel_id, limit.unwrap_or(50), before_id.as_deref())
+        .map_err(team_error)
 }
 
 #[tauri::command]
@@ -451,11 +492,14 @@ fn send_channel_message(
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
 ) -> Result<SendChannelMessageAck, String> {
     let trimmed = content.trim();
+    if trimmed.len() > 128 * 1024 || trimmed.contains('\0') {
+        return Err("Shorten your message and remove unusual characters.".into());
+    }
     if trimmed.is_empty() {
         return Err("Please write a message first.".to_string());
     }
-    let channel = db.get_channel(&channel_id)?;
-    let all_minions = db.list_minions()?;
+    let channel = db.get_channel(&channel_id).map_err(team_error)?;
+    let all_minions = db.list_minions().map_err(team_error)?;
     let members: Vec<Minion> = channel
         .member_ids
         .iter()
@@ -471,7 +515,9 @@ fn send_channel_message(
         .map_err(|_| "Teammates are still replying in this channel.".to_string())?;
     let initial = pick_initial_channel_responders(trimmed, &members);
     let target_minion_ids: Vec<String> = initial.iter().map(|m| m.id.clone()).collect();
-    let user_message = db.insert_channel_user_message(&channel_id, trimmed)?;
+    let user_message = db
+        .insert_channel_user_message(&channel_id, trimmed)
+        .map_err(team_error)?;
 
     let db_arc = Arc::clone(db.inner());
     let ws_arc = Arc::clone(workspace.inner());
@@ -511,7 +557,10 @@ fn let_go_minion(
             runtime.cancel_thread(&thread.id);
         }
     }
+    // Stop current work, then catch any tasks registered while moving the folder.
+    runtime.cancel_teammate(&id);
     service::let_go_minion_impl(&db, &workspace, &id)?;
+    runtime.cancel_teammate(&id);
     Ok(())
 }
 
@@ -653,16 +702,23 @@ fn send_message(
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
 ) -> Result<SendMessageAck, String> {
     let trimmed = content.trim();
+    if trimmed.len() > 128 * 1024 || trimmed.contains('\0') {
+        return Err("Shorten your message and remove unusual characters.".into());
+    }
     if trimmed.is_empty() {
         return Err("Please write a message first.".to_string());
     }
     let reservation = runtime.inner().reserve(&thread_id)?;
-    let thread_record = db.get_thread(&thread_id)?;
-    let minion = db.get_minion(&thread_record.minion_id)?;
+    let thread_record = db.get_thread(&thread_id).map_err(team_error)?;
+    let minion = db
+        .get_minion(&thread_record.minion_id)
+        .map_err(team_error)?;
     let (provider, model) =
-        resolve_minion_provider_and_model(&db, &minion, detected_default.as_deref())?;
+        resolve_minion_provider_and_model(&db, &minion, detected_default.as_deref())
+            .map_err(team_error)?;
     let (workspace_dir, agents_md, memory_md) =
-        service::read_minion_grounding_impl(&db, &workspace, &minion.id)?;
+        service::read_minion_grounding_impl(&db, &workspace, &minion.id)
+            .map_err(|_| "Could not open this teammate’s work. Please try again.")?;
 
     let resume_session_id = if thread_record.cli_provider.as_deref() == Some(provider.as_str()) {
         thread_record.cli_session_id.clone()
@@ -670,8 +726,9 @@ fn send_message(
         None
     };
 
-    let (user_message, assistant_message) =
-        db.begin_turn(&thread_id, trimmed, provider.as_str(), model.as_deref())?;
+    let (user_message, assistant_message) = db
+        .begin_turn(&thread_id, trimmed, provider.as_str(), model.as_deref())
+        .map_err(|_| "Could not save your message. Check available space and try again.")?;
 
     let db_arc = Arc::clone(db.inner());
     let ws_arc = Arc::clone(workspace.inner());
@@ -830,7 +887,9 @@ fn send_message(
                             },
                         );
                     }
-                    Err(err) => {
+                    Err(_) => {
+                        let err = "Could not save this reply. Check available space and try again."
+                            .to_string();
                         let _ = app_handle.emit(
                             CHAT_EVENT_NAME,
                             ChatStreamEvent {
@@ -847,7 +906,9 @@ fn send_message(
                     }
                 }
             }
-            Err(err) => {
+            Err(_) => {
+                let err =
+                    "Could not finish this reply. Check AI Providers and try again.".to_string();
                 let finalized = db_arc.finalize_message(
                     &assistant_id,
                     "",
