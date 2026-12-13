@@ -1203,8 +1203,86 @@ fn fallback_failed_run(run_id: &str, automation: &Automation, msg: &str) -> Auto
 
 // ---- Opt-in Launch at Sign-in helper (pure Rust, zero crates) ----
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn startup_file_exists(path: &std::path::Path) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    let unsafe_path = "Choose a regular, private startup file for M Bots.";
+    if !path.is_absolute() {
+        return Err(unsafe_path.into());
+    }
+    for dir in path.ancestors().skip(1) {
+        match dir.symlink_metadata() {
+            Ok(m) if !m.is_dir() => return Err(unsafe_path.into()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(unsafe_path.into()),
+            _ => {}
+        }
+    }
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(unsafe_path.into()),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn update_startup_file(path: &std::path::Path, contents: Option<&str>) -> Result<(), String> {
+    use std::io::Write;
+    let exists = startup_file_exists(path)?;
+    let error = "Could not update launch at sign-in.";
+    if let Some(text) = contents {
+        let parent = path.parent().ok_or(error)?;
+        std::fs::create_dir_all(parent).map_err(|_| error)?;
+        startup_file_exists(path)?;
+        // Never open the destination for writing. A same-directory rename replaces
+        // the directory entry, even if a link is swapped in after validation.
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| error)?;
+        tmp.write_all(text.as_bytes()).map_err(|_| error)?;
+        tmp.persist(path).map_err(|_| error)?;
+    } else if exists {
+        std::fs::remove_file(path).map_err(|_| error)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_exec(exe: &std::path::Path) -> Result<String, String> {
+    let path = exe.to_str().filter(|s| exe.is_absolute() && !s.chars().any(char::is_control))
+        .ok_or("Move M Bots to a folder with a valid name.")?;
+    // Desktop entry readers decode string escapes before parsing quoted Exec.
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '"' | '$' | '\x60' | '\\' => quoted.push('\\'),
+            '%' => quoted.push('%'),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    Ok(quoted.replace('\\', "\\\\"))
+}
+
+#[cfg(any(windows, test))]
+fn windows_run_value(exe: &str) -> Result<String, String> {
+    if exe.contains(['"', '%']) || exe.chars().any(char::is_control) || !exe.to_ascii_lowercase().ends_with(".exe")
+        || exe.encode_utf16().count() + 2 > 260 {
+        return Err("Move M Bots to a shorter folder path without special characters.".into());
+    }
+    Ok(format!("\"{exe}\""))
+}
+
+#[cfg(target_os = "windows")]
+fn registry_command() -> Option<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    let system = PathBuf::from(std::env::var_os("SystemRoot")?);
+    if !system.is_absolute() { return None; }
+    let mut cmd = std::process::Command::new(system.join("System32").join("reg.exe"));
+    cmd.creation_flags(0x0800_0000);
+    Some(cmd)
+}
+
 pub fn get_autostart_status() -> AutostartStatus {
-    if std::env::var("MBOTS_DATA_DIR").is_ok() {
+    if cfg!(test) || std::env::var_os("MBOTS_DATA_DIR").is_some() {
         return AutostartStatus {
             supported: true,
             enabled: false,
@@ -1215,14 +1293,14 @@ pub fn get_autostart_status() -> AutostartStatus {
     #[cfg(target_os = "linux")]
     {
         let path = linux_autostart_path();
-        let enabled = path.as_ref().is_some_and(|p| p.is_file());
+        let enabled = path.as_ref().is_some_and(|p| startup_file_exists(p).unwrap_or(false));
         AutostartStatus {
             supported: path.is_some(),
             enabled,
             note: if enabled {
                 "M Bots starts automatically when you sign in so schedules stay on time.".into()
             } else {
-                "Turn on so M Bots starts quietly when you sign in and runs your schedules.".into()
+                "Turn on so M Bots starts when you sign in and runs your schedules.".into()
             },
         }
     }
@@ -1244,7 +1322,7 @@ pub fn get_autostart_status() -> AutostartStatus {
     #[cfg(target_os = "macos")]
     {
         let path = macos_launch_agent_path();
-        let enabled = path.as_ref().is_some_and(|p| p.is_file());
+        let enabled = path.as_ref().is_some_and(|p| startup_file_exists(p).unwrap_or(false));
         AutostartStatus {
             supported: path.is_some(),
             enabled,
@@ -1267,7 +1345,7 @@ pub fn get_autostart_status() -> AutostartStatus {
 }
 
 pub fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatus, String> {
-    if std::env::var("MBOTS_DATA_DIR").is_ok() {
+    if cfg!(test) || std::env::var_os("MBOTS_DATA_DIR").is_some() {
         return Ok(get_autostart_status());
     }
 
@@ -1278,60 +1356,29 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatus, String> {
         if enabled {
             let exe = std::env::current_exe()
                 .map_err(|_| "Could not resolve M Bots executable path.".to_string())?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|_| "Could not create autostart folder.".to_string())?;
-            }
-            let escaped = exe.display().to_string().replace('"', "\\\"");
+            let escaped = desktop_exec(&exe)?;
             let desktop = format!(
                 "[Desktop Entry]\nType=Application\nName=M Bots\nComment=Run your AI team schedules\nExec=\"{escaped}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
             );
-            std::fs::write(&path, desktop)
-                .map_err(|_| "Could not enable launch at sign-in.".to_string())?;
-        } else if path.exists() {
-            let _ = std::fs::remove_file(&path);
+            update_startup_file(&path, Some(&desktop))?;
+        } else {
+            update_startup_file(&path, None)?;
         }
         Ok(get_autostart_status())
     }
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let status = if enabled {
-            let exe = std::env::current_exe()
-                .map_err(|_| "Could not resolve M Bots executable path.".to_string())?;
-            let val = format!("\"{}\"", exe.display());
-            std::process::Command::new("reg.exe")
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "M Bots",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &val,
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|_| "Could not update Windows sign-in startup entry.".to_string())?
-        } else {
-            std::process::Command::new("reg.exe")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "M Bots",
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|_| "Could not remove Windows sign-in startup entry.".to_string())?
-        };
-        if enabled && !status.success() {
-            return Err("Could not enable launch at sign-in on Windows.".into());
+        let mut cmd = registry_command().ok_or("Could not find Windows system tools.")?;
+        cmd.args([if enabled { "add" } else { "delete" },
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "M Bots", "/f"]);
+        if enabled {
+            let exe = std::env::current_exe().map_err(|_| "Could not find M Bots.")?;
+            let value = windows_run_value(exe.to_str().ok_or("Invalid M Bots folder name.")?)?;
+            cmd.args(["/t", "REG_SZ", "/d", &value]);
+        }
+        if !cmd.output().is_ok_and(|o| o.status.success()) {
+            return Err("Could not update launch at sign-in on Windows.".into());
         }
         Ok(get_autostart_status())
     }
@@ -1343,18 +1390,16 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatus, String> {
         if enabled {
             let exe = std::env::current_exe()
                 .map_err(|_| "Could not resolve M Bots executable path.".to_string())?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|_| "Could not create LaunchAgents folder.".to_string())?;
-            }
+            let escaped = exe.to_str().filter(|s| !s.chars().any(char::is_control))
+                .ok_or("Move M Bots to a folder with a valid name.")?
+                .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
             let plist = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.mbots.desktop</string><key>ProgramArguments</key><array><string>{}</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
-                exe.display()
+                escaped
             );
-            std::fs::write(&path, plist)
-                .map_err(|_| "Could not enable launch at sign-in.".to_string())?;
-        } else if path.exists() {
-            let _ = std::fs::remove_file(&path);
+            update_startup_file(&path, Some(&plist))?;
+        } else {
+            update_startup_file(&path, None)?;
         }
         Ok(get_autostart_status())
     }
@@ -1370,22 +1415,21 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatus, String> {
 fn linux_autostart_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("autostart").join("mbots.desktop"))
 }
 
 #[cfg(target_os = "windows")]
 fn windows_autostart_exists() -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("reg.exe")
+    let Some(mut cmd) = registry_command() else { return false };
+    cmd
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "/v",
             "M Bots",
         ])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|o| o.status.success())
 }
@@ -1401,6 +1445,41 @@ mod tests {
     use super::*;
     use crate::cli::detect_providers;
     use crate::db::SaveAutomationInput;
+
+    #[test]
+    fn windows_startup_is_one_literal_executable() {
+        assert_eq!(windows_run_value(r"C:\M Bots & Co\mbots.exe").unwrap(), r#""C:\M Bots & Co\mbots.exe""#);
+        for bad in [r"C:\%TEMP%\mbots.exe", "app\"\nother.exe", "app.cmd"] {
+            assert!(windows_run_value(bad).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_exec_and_startup_file_resist_injection_and_links() {
+        use std::os::unix::fs::symlink;
+        assert!(desktop_exec(std::path::Path::new("/app\nExec=other")).is_err());
+        assert_eq!(desktop_exec(std::path::Path::new("/M Bots/%f$\"\\\x60")).unwrap(),
+            "\"/M Bots/%%f\\\\$\\\\\"\\\\\\\\\\\\\x60\"");
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("test.desktop");
+        let target = temp.path().join("private");
+        std::fs::write(&target, "original").unwrap();
+        symlink(&target, &file).unwrap();
+        assert!(update_startup_file(&file, Some("new")).is_err());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::hard_link(&target, &file).unwrap();
+        assert!(update_startup_file(&file, Some("new")).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        std::fs::remove_file(&file).unwrap();
+        symlink(temp.path(), temp.path().join("link")).unwrap();
+        assert!(update_startup_file(&temp.path().join("link/test.desktop"), Some("new")).is_err());
+        update_startup_file(&file, Some("first")).unwrap();
+        update_startup_file(&file, Some("second")).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        update_startup_file(&file, None).unwrap();
+        assert!(!file.exists());
+    }
 
     #[test]
     fn schedule_calculator_handles_daily_weekdays_weekly_interval_and_monthly() {
