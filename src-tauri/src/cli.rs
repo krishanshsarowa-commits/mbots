@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, unix))]
+pub(crate) static MOCK_ENV: Mutex<()> = Mutex::new(());
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_STDERR_BYTES: usize = 32 * 1024;
 const MAX_THINKING_BYTES: usize = 64 * 1024;
@@ -243,6 +246,12 @@ pub struct Reservation {
     runtime: Arc<ChatRuntime>,
     id: String,
     run: Arc<ActiveRun>,
+}
+
+impl Reservation {
+    pub fn is_cancelled(&self) -> bool {
+        self.run.cancelled.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Reservation {
@@ -1496,7 +1505,9 @@ where
         thread::spawn(move || stdin_pipe.unwrap().write_all(stdin_prompt.as_bytes()));
     let stderr_handle = thread::spawn(move || drain_prefix(stderr_pipe, MAX_STDERR_BYTES));
     let waiter = run.clone();
-    let exit_handle = thread::spawn(move || waiter.wait(None));
+    let timeout = (reservation.id == crate::architect::ARCHITECT_RUN_KEY)
+        .then_some(Duration::from_secs(180));
+    let exit_handle = thread::spawn(move || waiter.wait(timeout));
 
     let mut parser_state = StreamParserState::default();
     let mut thinking = String::new();
@@ -1972,6 +1983,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mock_cli_streams_and_supports_cancel() {
+        let _lock = MOCK_ENV.lock().unwrap();
         use std::os::unix::fs::PermissionsExt;
 
         let unique = SystemTime::now()

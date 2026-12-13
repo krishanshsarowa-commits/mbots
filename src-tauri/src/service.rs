@@ -1,4 +1,4 @@
-use crate::db::{validate_minion_fields, Database, Minion};
+use crate::db::{validate_minion_fields, Database, HireTransaction, Minion};
 use crate::workspace::{MinionInstructions, MinionMetadata, RunLogEntry, WorkspaceRoot};
 use std::path::{Path, PathBuf};
 
@@ -57,6 +57,39 @@ pub fn create_minion_impl(
     palette_id: &str,
     instructions: Option<&str>,
 ) -> Result<Minion, String> {
+    with_hire(db, |tx, dirs| {
+        create_in_transaction(tx, dirs, workspace, name, role_id, character_id, palette_id, instructions)
+    })
+}
+
+pub(crate) fn with_hire<T>(
+    db: &Database,
+    work: impl FnOnce(&HireTransaction<'_>, &mut Vec<PathBuf>) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut dirs = Vec::new();
+    let result = db.hire_transaction(|tx| work(tx, &mut dirs));
+    if result.is_err() {
+        // Only paths successfully created by this operation, including partial workspaces.
+        for path in dirs.into_iter().rev() {
+            if let Err(error) = std::fs::remove_dir_all(path) {
+                eprintln!("Could not remove an incomplete workspace: {error}");
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_in_transaction(
+    db: &HireTransaction<'_>,
+    created_dirs: &mut Vec<PathBuf>,
+    workspace: &WorkspaceRoot,
+    name: &str,
+    role_id: &str,
+    character_id: &str,
+    palette_id: &str,
+    instructions: Option<&str>,
+) -> Result<Minion, String> {
     let (clean_name, clean_char, clean_palette) =
         validate_minion_fields(name, character_id, palette_id)?;
     let role = db.get_role(role_id)?;
@@ -78,10 +111,11 @@ pub fn create_minion_impl(
         created_at,
     };
 
-    let created_dir =
-        workspace.create_minion_workspace(&folder, &metadata, &role.purpose, instructions_body)?;
+    workspace.create_minion_workspace(
+        &folder, &metadata, &role.purpose, instructions_body, created_dirs,
+    )?;
 
-    match db.insert_minion(
+    db.insert_minion(
         &clean_name,
         &role.id,
         &clean_char,
@@ -91,13 +125,7 @@ pub fn create_minion_impl(
         None,
         None,
         None,
-    ) {
-        Ok(minion) => Ok(minion),
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&created_dir);
-            Err(err)
-        }
-    }
+    )
 }
 
 pub fn update_minion_impl(

@@ -183,10 +183,12 @@ impl WorkspaceRoot {
         metadata: &MinionMetadata,
         role_purpose: &str,
         instructions_body: &str,
-    ) -> Result<PathBuf, String> {
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
         let dir = self.resolve_minion_dir(folder)?;
         fs::create_dir(&dir).map_err(|e| format!("Failed to create workspace folder: {e}"))?;
 
+        created_dirs.push(dir.clone());
         let agents_path = self.resolve_file_in_dir(&dir, AGENTS_FILENAME)?;
         let memory_path = self.resolve_file_in_dir(&dir, MEMORY_FILENAME)?;
         let meta_path = self.resolve_file_in_dir(&dir, METADATA_FILENAME)?;
@@ -206,7 +208,7 @@ impl WorkspaceRoot {
         atomic_write_file(&memory_path, memory_content.as_bytes())?;
         atomic_write_file(&meta_path, meta_json.as_bytes())?;
 
-        Ok(dir)
+        Ok(())
     }
 
     pub fn update_minion_metadata(
@@ -465,6 +467,12 @@ pub fn slugify_name(name: &str) -> String {
     let truncated: String = trimmed.chars().take(MAX_FOLDER_LEN).collect();
     let final_slug = truncated.trim_end_matches('-');
 
+    // Windows device names are reserved even when followed by an extension.
+    if matches!(final_slug, "con" | "prn" | "aux" | "nul")
+        || matches!(final_slug.as_bytes(), [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9'])
+    {
+        return format!("minion-{final_slug}");
+    }
     if final_slug.is_empty() {
         "minion".to_string()
     } else {

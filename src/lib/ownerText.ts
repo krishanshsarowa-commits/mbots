@@ -1,17 +1,24 @@
 // Keep workspace implementation details out of owner-facing text.
 export function ownerText(raw: string): string {
   return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
     .replace(/<!--\s*mbots:header:start\s*-->[\s\S]*?<!--\s*mbots:header:end\s*-->/gi, '')
     .replace(/<!--\s*mbots:header:(?:start|end)\s*-->/gi, '')
     .replace(/\bagents\.md\b/gi, 'instructions')
     .replace(/\bmemory\.md\b/gi, 'memory')
     .replace(/\brun-log\.md\b/gi, 'activity log')
-    .replace(/\bminion\.json\b/gi, 'minion details');
+    .replace(/\bminion\.json\b/gi, 'minion details')
+    .replace(/\.\.[/\\]/g, '')
+    .replace(/\.(?:md|json)\b/gi, '')
+    .replace(/\bjson\b/gi, 'details')
+    .replace(/\bcli\b/gi, 'AI tool')
+    .replace(/\bslug\b/gi, 'name');
 }
 
 export function plainText(raw: string): string {
   return ownerText(raw)
-    .replace(/^[ \t]{0,3}#{1,6}(?:[ \t]+|$)/gm, '')
+    .replace(/^[ \t]*#+[ \t]*/gm, '')
     .replace(/\*\*(Role|Purpose):\*\*/gi, '$1:');
 }
 

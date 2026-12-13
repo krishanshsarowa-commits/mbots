@@ -443,12 +443,14 @@ async fn propose_architect_team(
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
 ) -> Result<ArchitectProposal, String> {
     let db_arc = Arc::clone(db.inner());
-    let rt_arc = Arc::clone(runtime.inner());
+    // Register before scheduling any blocking work so Cancel also covers a queued task.
+    let reservation = runtime.inner().reserve(ARCHITECT_RUN_KEY)
+        .map_err(|_| "The Architect is still finishing up. Please try again.")?;
     tauri::async_runtime::spawn_blocking(move || {
-        architect::propose_architect_team_impl(&db_arc, &rt_arc, &input)
+        architect::propose_architect_team_impl(&db_arc, &reservation, &input)
     })
     .await
-    .map_err(|e| format!("Failed to generate team proposal: {e}"))?
+    .map_err(|_| "Could not prepare your team. Please try again.")?
 }
 
 #[tauri::command]
@@ -457,12 +459,17 @@ fn cancel_architect_proposal(runtime: tauri::State<'_, Arc<ChatRuntime>>) -> Res
 }
 
 #[tauri::command]
-fn hire_architect_team(
+async fn hire_architect_team(
     input: HireArchitectTeamInput,
     db: tauri::State<'_, Arc<Database>>,
     workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
 ) -> Result<HireArchitectTeamResult, String> {
-    architect::hire_architect_team_impl(&db, &workspace, &input)
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        architect::hire_architect_team_impl(&db, &workspace, &input)
+    }).await.map_err(|_| "Could not hire your team. Please try again.")?
+        .map_err(|_| "Could not save your team. Check the names and available space, then try again.".into())
 }
 
 fn resolve_provider_and_model(
