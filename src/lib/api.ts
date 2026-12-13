@@ -310,6 +310,128 @@ export interface UpdateMinionInput {
   paletteId: MinionPaletteId;
 }
 
+export type AppKind = 'composio' | 'mcp_http' | 'mcp_stdio';
+export type AppStatus = 'connected' | 'needs_auth' | 'error' | 'disabled';
+export type AppAccessMode = 'off' | 'read_only' | 'ask_to_act';
+export type ToolRiskLevel = 'read' | 'write' | 'send' | 'money';
+export type ApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'running'
+  | 'completed'
+  | 'declined'
+  | 'cancelled'
+  | 'error';
+
+export interface StarterAppCatalogItem {
+  slug: string;
+  toolkit: string;
+  name: string;
+  category: string;
+  iconKey: string;
+  description: string;
+  sampleReadAction: string;
+  sampleGatedAction: string;
+}
+
+export interface ComposioConfigStatus {
+  configured: boolean;
+  maskedKey: string | null;
+}
+
+export interface AppToolSummary {
+  name: string;
+  title: string;
+  description: string;
+  riskLevel: ToolRiskLevel;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface ConnectedApp {
+  id: string;
+  kind: AppKind;
+  slug: string;
+  name: string;
+  category: string;
+  iconKey: string;
+  status: AppStatus;
+  configJson: string;
+  tools: AppToolSummary[];
+  lastTestedAt: number | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MinionAppPermission {
+  minionId: string;
+  appId: string;
+  accessMode: 'read_only' | 'ask_to_act';
+  updatedAt: number;
+}
+
+export interface ApprovalSummaryField {
+  label: string;
+  value: string;
+}
+
+export interface ActionApproval {
+  id: string;
+  threadId: string | null;
+  channelId: string | null;
+  messageId: string | null;
+  minionId: string | null;
+  minionName: string;
+  minionRoleName: string;
+  minionCharacterId: MinionCharacterId;
+  minionPaletteId: MinionPaletteId;
+  appId: string | null;
+  appName: string;
+  appIconKey: string;
+  toolName: string;
+  actionTitle: string;
+  riskLevel: 'send' | 'money' | 'write';
+  summaryFields: ApprovalSummaryField[];
+  argumentsJson: string;
+  status: ApprovalStatus;
+  decisionNote: string | null;
+  resultSummary: string | null;
+  createdAt: number;
+  decidedAt: number | null;
+  completedAt: number | null;
+}
+
+export interface ActionApprovalEvent {
+  kind: 'requested' | 'updated';
+  approval: ActionApproval;
+}
+
+export interface ConnectComposioAppInput {
+  toolkit: string;
+  name: string;
+  category?: string;
+  iconKey?: string;
+}
+
+export interface ConnectComposioAppResult {
+  app: ConnectedApp;
+  signInOpened: boolean;
+}
+
+export interface DirectMcpAppInput {
+  id?: string | null;
+  kind: 'mcp_http' | 'mcp_stdio';
+  name: string;
+  category?: string;
+  iconKey?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  replaceSecrets?: boolean;
+}
+
 export const MAX_PINNED_MINIONS = 3;
 export const PIN_LIMIT_MESSAGE = 'You can pin up to 3 minions. Unpin one first.';
 
@@ -546,6 +668,10 @@ interface BrowserDbState {
   delegationsByThreadId: Record<string, DelegationRecord[]>;
   channels: Channel[];
   messagesByChannelId: Record<string, ChannelMessage[]>;
+  composioMaskedKey: string | null;
+  connectedApps: ConnectedApp[];
+  minionAppPermissions: MinionAppPermission[];
+  actionApprovals: ActionApproval[];
 }
 
 const STORAGE_KEY = 'mbots:browser-db:v2';
@@ -554,6 +680,11 @@ let fallbackIdCounter = 1;
 const browserChatListeners = new Set<(event: ChatStreamEvent) => void>();
 const browserDelegationListeners = new Set<(event: TeamDelegationEvent) => void>();
 const browserChannelListeners = new Set<(event: ChannelStreamEvent) => void>();
+const browserApprovalListeners = new Set<(event: ActionApprovalEvent) => void>();
+const browserPendingApprovalResolvers = new Map<
+  string,
+  (approved: boolean, note?: string | null) => void
+>();
 const browserActiveTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
 let browserMockProviders: CliProviderStatus[] | null = null;
 
@@ -632,6 +763,12 @@ function emitBrowserDelegationEvent(event: TeamDelegationEvent): void {
 
 function emitBrowserChannelEvent(event: ChannelStreamEvent): void {
   for (const listener of browserChannelListeners) {
+    listener(event);
+  }
+}
+
+function emitBrowserApprovalEvent(event: ActionApprovalEvent): void {
+  for (const listener of browserApprovalListeners) {
     listener(event);
   }
 }
@@ -754,6 +891,10 @@ function createInitialBrowserState(): BrowserDbState {
     delegationsByThreadId: {},
     channels: [],
     messagesByChannelId: {},
+    composioMaskedKey: null,
+    connectedApps: [],
+    minionAppPermissions: [],
+    actionApprovals: [],
   };
 }
 
@@ -796,6 +937,10 @@ function readBrowserDb(): BrowserDbState {
             delegationsByThreadId: parsed.delegationsByThreadId ?? {},
             channels: parsed.channels ?? [],
             messagesByChannelId: parsed.messagesByChannelId ?? {},
+            composioMaskedKey: parsed.composioMaskedKey ?? null,
+            connectedApps: parsed.connectedApps ?? [],
+            minionAppPermissions: parsed.minionAppPermissions ?? [],
+            actionApprovals: parsed.actionApprovals ?? [],
           };
           return memoryFallback;
         }
@@ -826,6 +971,7 @@ export function resetBrowserApiState(): void {
     for (const t of timers) clearTimeout(t);
   }
   browserActiveTimers.clear();
+  browserPendingApprovalResolvers.clear();
   browserMockProviders = null;
   browserProposal = null;
   memoryFallback = null;
@@ -1535,8 +1681,9 @@ export async function listMessages(
 }
 
 const browserRuntime = {
-  browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders,
-  emitBrowserChatEvent, emitBrowserDelegationEvent, emitBrowserChannelEvent, makePreviewSnippet,
+  browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders, slugifyName,
+  emitBrowserChatEvent, emitBrowserDelegationEvent, emitBrowserChannelEvent,
+  emitBrowserApprovalEvent, browserPendingApprovalResolvers, makePreviewSnippet,
 };
 export type BrowserRuntime = typeof browserRuntime;
 
@@ -1576,8 +1723,22 @@ export async function stopGeneration(threadId: string): Promise<boolean> {
       emitBrowserDelegationEvent({ kind: 'upsert', threadId, parentMessageId: streaming.id, delegation });
       return delegation;
     });
+    const nextApprovals = db.actionApprovals.map((card) => {
+      if (card.threadId !== threadId || card.status !== 'pending') return card;
+      browserPendingApprovalResolvers.delete(card.id);
+      const cancelled: ActionApproval = {
+        ...card,
+        status: 'cancelled',
+        resultSummary: 'Cancelled before approval.',
+        decidedAt: stopped.completedAt,
+        completedAt: stopped.completedAt,
+      };
+      emitBrowserApprovalEvent({ kind: 'updated', approval: cancelled });
+      return cancelled;
+    });
     writeBrowserDb({
       ...db,
+      actionApprovals: nextApprovals,
       delegationsByThreadId: { ...db.delegationsByThreadId, [threadId]: records },
       messagesByThreadId: {
         ...db.messagesByThreadId,
@@ -1932,13 +2093,14 @@ export async function deleteChannel(id: string): Promise<void> {
     await invoke<void>('delete_channel', { id });
     return;
   }
-  clearChatTimers(`channel:${id}`);
+  await stopChannelGeneration(id);
   const db = readBrowserDb();
   const nextMsgs = { ...db.messagesByChannelId };
   delete nextMsgs[id];
   writeBrowserDb({
     ...db,
     channels: db.channels.filter((c) => c.id !== id),
+    actionApprovals: db.actionApprovals.filter((a) => a.channelId !== id),
     messagesByChannelId: nextMsgs,
   });
 }
@@ -2010,6 +2172,13 @@ export async function stopChannelGeneration(channelId: string): Promise<boolean>
   if (changed) {
     writeBrowserDb({
       ...db,
+      actionApprovals: db.actionApprovals.map((card) => {
+        if (card.channelId !== channelId || card.status !== 'pending') return card;
+        browserPendingApprovalResolvers.delete(card.id);
+        const cancelled: ActionApproval = { ...card, status: 'cancelled', completedAt: Date.now() };
+        emitBrowserApprovalEvent({ kind: 'updated', approval: cancelled });
+        return cancelled;
+      }),
       messagesByChannelId: { ...db.messagesByChannelId, [channelId]: updated },
     });
   }
@@ -2038,5 +2207,140 @@ export async function subscribeChannelEvents(
   browserChannelListeners.add(handler);
   return () => {
     browserChannelListeners.delete(handler);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Connected Apps & Approval Cards (B5)
+// ---------------------------------------------------------------------------
+
+export async function listStarterApps(): Promise<StarterAppCatalogItem[]> {
+  if (isTauriEnvironment()) {
+    return invoke<StarterAppCatalogItem[]>('list_starter_apps');
+  }
+  return (await import('./browserApps')).listStarterApps();
+}
+
+export async function getComposioStatus(): Promise<ComposioConfigStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<ComposioConfigStatus>('get_composio_status');
+  }
+  return (await import('./browserApps')).getComposioStatus(browserRuntime);
+}
+
+export async function setComposioApiKey(apiKey: string): Promise<ComposioConfigStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<ComposioConfigStatus>('set_composio_api_key', { apiKey });
+  }
+  return (await import('./browserApps')).setComposioApiKey(browserRuntime, apiKey);
+}
+
+export async function listConnectedApps(): Promise<ConnectedApp[]> {
+  if (isTauriEnvironment()) {
+    return invoke<ConnectedApp[]>('list_connected_apps');
+  }
+  return (await import('./browserApps')).listConnectedApps(browserRuntime);
+}
+
+export async function connectComposioApp(
+  input: ConnectComposioAppInput,
+): Promise<ConnectComposioAppResult> {
+  if (isTauriEnvironment()) {
+    return invoke<ConnectComposioAppResult>('connect_composio_app', { input });
+  }
+  return (await import('./browserApps')).connectComposioApp(browserRuntime, input);
+}
+
+export async function saveDirectMcpApp(input: DirectMcpAppInput): Promise<ConnectedApp> {
+  if (isTauriEnvironment()) {
+    return invoke<ConnectedApp>('save_direct_mcp_app', { input });
+  }
+  return (await import('./browserApps')).saveDirectMcpApp(browserRuntime, input);
+}
+
+export async function testConnectedApp(appId: string): Promise<ConnectedApp> {
+  if (isTauriEnvironment()) {
+    return invoke<ConnectedApp>('test_connected_app', { appId });
+  }
+  return (await import('./browserApps')).testConnectedApp(browserRuntime, appId);
+}
+
+export async function deleteConnectedApp(appId: string): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke<void>('delete_connected_app', { appId });
+    return;
+  }
+  return (await import('./browserApps')).deleteConnectedApp(browserRuntime, appId);
+}
+
+export async function listAllMinionAppPermissions(): Promise<MinionAppPermission[]> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionAppPermission[]>('list_all_minion_app_permissions');
+  }
+  return (await import('./browserApps')).listAllMinionAppPermissions(browserRuntime);
+}
+
+export async function setMinionAppPermission(
+  minionId: string,
+  appId: string,
+  accessMode: AppAccessMode,
+): Promise<MinionAppPermission | null> {
+  if (isTauriEnvironment()) {
+    return invoke<MinionAppPermission | null>('set_minion_app_permission', {
+      minionId,
+      appId,
+      accessMode,
+    });
+  }
+  return (await import('./browserApps')).setMinionAppPermission(browserRuntime, minionId, appId, accessMode);
+}
+
+export async function listThreadApprovals(threadId: string): Promise<ActionApproval[]> {
+  if (isTauriEnvironment()) {
+    return invoke<ActionApproval[]>('list_thread_approvals', { threadId });
+  }
+  return (await import('./browserApps')).listThreadApprovals(browserRuntime, threadId);
+}
+
+export async function listChannelApprovals(channelId: string): Promise<ActionApproval[]> {
+  if (isTauriEnvironment()) {
+    return invoke<ActionApproval[]>('list_channel_approvals', { channelId });
+  }
+  return (await import('./browserApps')).listChannelApprovals(browserRuntime, channelId);
+}
+
+export async function listPendingApprovals(): Promise<ActionApproval[]> {
+  if (isTauriEnvironment()) {
+    return invoke<ActionApproval[]>('list_pending_approvals');
+  }
+  return (await import('./browserApps')).listPendingApprovals(browserRuntime);
+}
+
+export async function decideActionApproval(
+  approvalId: string,
+  approved: boolean,
+  note?: string | null,
+): Promise<ActionApproval> {
+  if (isTauriEnvironment()) {
+    return invoke<ActionApproval>('decide_action_approval', {
+      approvalId,
+      approved,
+      note: note ?? null,
+    });
+  }
+  return (await import('./browserApps')).decideActionApproval(browserRuntime, approvalId, approved, note);
+}
+
+export async function subscribeActionApprovalEvents(
+  handler: (event: ActionApprovalEvent) => void,
+): Promise<() => void> {
+  if (isTauriEnvironment()) {
+    return listen<ActionApprovalEvent>('actions:approval', (ev) => {
+      handler(ev.payload);
+    });
+  }
+  browserApprovalListeners.add(handler);
+  return () => {
+    browserApprovalListeners.delete(handler);
   };
 }

@@ -144,6 +144,7 @@ pub struct CliTurnRequest {
     pub memory_md: String,
     pub user_message: String,
     pub resume_session_id: Option<String>,
+    pub mcp_gateway: Option<crate::mcp_gateway::McpGatewayEndpoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,7 +181,7 @@ pub struct CliTurnOutcome {
 
 #[derive(Default)]
 struct ActiveRun {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     child: Mutex<Option<GroupChild>>,
 }
 
@@ -251,6 +252,14 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    pub fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.run.cancelled)
+    }
+
+    pub fn run_key(&self) -> &str {
+        &self.id
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.run.cancelled.load(Ordering::Acquire)
     }
@@ -844,6 +853,14 @@ pub fn build_cli_invocation(bin_path: &Path, req: &CliTurnRequest) -> (Vec<Strin
                     format!("sandbox_mode=\"{mode}\""),
                     "-c".into(),
                     "approval_policy=\"never\"".into(),
+                ]);
+            }
+            if let Some(ref gw) = req.mcp_gateway {
+                args.extend([
+                    "-c".into(),
+                    format!("mcp_servers.mbots_apps.url=\"{}\"", gw.url),
+                    "-c".into(),
+                    "mcp_servers.mbots_apps.bearer_token_env_var=\"MBOTS_MCP_TOKEN\"".into(),
                 ]);
             }
             if let Some(sid) = session_id {
@@ -1520,22 +1537,85 @@ fn truncate_summary(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn restricted_opencode_config(allow_edits: bool) -> String {
-    // OpenCode v2 appends agent rules last. Deny unknown tools, shell,
-    // delegation and external directories even if global settings allow them.
-    let mut rules = vec![serde_json::json!({"action":"*", "resource":"*", "effect":"deny"})];
-    for action in ["read", "glob", "grep", "edit"] {
-        if action != "edit" || allow_edits {
-            rules.push(serde_json::json!({"action":action, "resource":"*", "effect":"allow"}));
+fn build_opencode_config(
+    restricted: bool,
+    allow_edits: bool,
+    mcp_gateway: Option<&crate::mcp_gateway::McpGatewayEndpoint>,
+) -> String {
+    let mut root = serde_json::Map::new();
+    if restricted {
+        // OpenCode v2 appends agent rules last. Deny unknown tools, shell,
+        // delegation and external directories even if global settings allow them.
+        let mut rules = vec![serde_json::json!({"action":"*", "resource":"*", "effect":"deny"})];
+        for action in ["read", "glob", "grep", "edit"] {
+            if action != "edit" || allow_edits {
+                rules.push(serde_json::json!({"action":action, "resource":"*", "effect":"allow"}));
+            }
         }
+        if mcp_gateway.is_some() {
+            rules.push(serde_json::json!({"action":"mbots_apps*", "resource":"*", "effect":"allow"}));
+        }
+        for pattern in ["*.env", "*.env.*"] {
+            rules.push(serde_json::json!({"action":"read", "resource":pattern, "effect":"deny"}));
+        }
+        root.insert(
+            "agents".into(),
+            serde_json::json!({"mbots-restricted":{
+                "mode":"primary", "description":"M Bots workspace assistant", "permissions":rules
+            }}),
+        );
     }
-    for pattern in ["*.env", "*.env.*"] {
-        rules.push(serde_json::json!({"action":"read", "resource":pattern, "effect":"deny"}));
+    if let Some(gw) = mcp_gateway {
+        root.insert(
+            "mcp".into(),
+            serde_json::json!({
+                "mbots_apps": {
+                    "type": "remote",
+                    "url": gw.url,
+                    "headers": {
+                        "Authorization": format!("Bearer {}", gw.bearer_token)
+                    }
+                }
+            }),
+        );
     }
-    serde_json::json!({"agents":{"mbots-restricted":{
-        "mode":"primary", "description":"M Bots workspace assistant", "permissions":rules
-    }}})
-    .to_string()
+    serde_json::Value::Object(root).to_string()
+}
+
+fn write_ephemeral_mcp_json(
+    gw: &crate::mcp_gateway::McpGatewayEndpoint,
+) -> Result<tempfile::NamedTempFile, String> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix("mbots-mcp-")
+        .suffix(".json")
+        .tempfile()
+        .map_err(|_| "Could not prepare temporary Connected Apps config.".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "Could not protect the temporary app settings.")?;
+    }
+    let payload = serde_json::json!({
+        "mcpServers": {
+            "mbots_apps": {
+                "type": "http",
+                "url": gw.url,
+                "headers": {
+                    "Authorization": format!("Bearer {}", gw.bearer_token)
+                }
+            }
+        }
+    });
+    tmp.write_all(payload.to_string().as_bytes())
+        .and_then(|_| tmp.flush())
+        .map_err(|_| "Could not write temporary Connected Apps config.".to_string())?;
+    Ok(tmp)
+}
+
+#[cfg(test)]
+fn restricted_opencode_config(allow_edits: bool) -> String {
+    build_opencode_config(true, allow_edits, None)
 }
 
 pub fn stream_cli_turn<F>(
@@ -1554,7 +1634,7 @@ where
         )
     })?;
 
-    let (args, stdin_prompt) = build_cli_invocation(&bin_path, req);
+    let (mut args, stdin_prompt) = build_cli_invocation(&bin_path, req);
 
     crate::db::validate_optional_model(req.model.as_deref())?;
     if let Some(id) = &req.resume_session_id {
@@ -1568,14 +1648,47 @@ where
             return Err("Invalid conversation reference. Start a new thread.".into());
         }
     }
+
+    // Ephemeral RAII config file for providers that take a per-session MCP JSON file.
+    let mut _ephemeral_mcp_file: Option<tempfile::NamedTempFile> = None;
+    if let Some(ref gw) = req.mcp_gateway {
+        match req.provider {
+            CliProviderId::Claude => {
+                let file = write_ephemeral_mcp_json(gw)?;
+                args.push("--mcp-config".into());
+                args.push(file.path().to_string_lossy().into_owned());
+                args.push("--strict-mcp-config".into());
+                _ephemeral_mcp_file = Some(file);
+            }
+            CliProviderId::Antigravity => {
+                let file = write_ephemeral_mcp_json(gw)?;
+                args.push("--settings".into());
+                args.push(file.path().to_string_lossy().into_owned());
+                _ephemeral_mcp_file = Some(file);
+            }
+            CliProviderId::Codex | CliProviderId::Opencode => {}
+        }
+    }
+
     let mut cmd = Command::new(&bin_path);
     cmd.args(&args)
         .current_dir(&req.workspace_dir)
         .stdin(Stdio::piped());
-    if req.provider == CliProviderId::Opencode && req.permission_level != "full" {
+    if req.provider == CliProviderId::Codex {
+        if let Some(ref gw) = req.mcp_gateway {
+            cmd.env("MBOTS_MCP_TOKEN", &gw.bearer_token);
+        }
+    }
+    if req.provider == CliProviderId::Opencode
+        && (req.permission_level != "full" || req.mcp_gateway.is_some())
+    {
         cmd.env(
             "OPENCODE_CONFIG_CONTENT",
-            restricted_opencode_config(req.permission_level == "auto_edits"),
+            build_opencode_config(
+                req.permission_level != "full",
+                req.permission_level == "auto_edits",
+                req.mcp_gateway.as_ref(),
+            ),
         );
     }
 
@@ -2043,6 +2156,7 @@ mod tests {
             memory_md: "# Memory".to_string(),
             user_message: "Hi".to_string(),
             resume_session_id: None,
+            mcp_gateway: None,
         };
 
         // Codex full vs ask + resume
@@ -2057,6 +2171,25 @@ mod tests {
         assert_eq!(args[0], "exec");
         assert_eq!(args[1], "resume");
         assert!(args.contains(&"sandbox_mode=\"read-only\"".to_string()));
+
+        let endpoint = crate::mcp_gateway::McpGatewayEndpoint {
+            url: "http://127.0.0.1:1234/mcp".into(),
+            bearer_token: "private-token".into(),
+        };
+        codex_resume.mcp_gateway = Some(endpoint.clone());
+        let (args, _) = build_cli_invocation(Path::new("codex"), &codex_resume);
+        assert_eq!(&args[args.len()-2..], ["sess-1", "-"]);
+        assert!(args.iter().any(|a| a.contains("MBOTS_MCP_TOKEN")));
+        assert!(!args.join(" ").contains(&endpoint.bearer_token));
+        let file = write_ephemeral_mcp_json(&endpoint).unwrap();
+        let path = file.path().to_owned();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.as_file().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(file);
+        assert!(!path.exists());
 
         // Claude full vs ask
         let mut claude_req = base_req.clone();
@@ -2138,6 +2271,7 @@ printf '{"type":"text_delta","text":"reply"}\n'
             memory_md: "# Memory".to_string(),
             user_message: "Test".to_string(),
             resume_session_id: None,
+            mcp_gateway: None,
         };
         let mut deltas = Vec::new();
         let outcome = stream_cli_turn(&runtime.reserve("t-mock").unwrap(), &req, |ev| {
@@ -2280,6 +2414,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 memory_md: "# Memory — Cobalt".to_string(),
                 user_message: "Remember the code word BANANA. Reply only with: STORED".to_string(),
                 resume_session_id: None,
+                mcp_gateway: None,
             };
             let out1 = stream_cli_turn(&runtime.reserve("live-codex").unwrap(), &req1, |_| {})
                 .expect("codex turn 1");
@@ -2320,6 +2455,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 memory_md: "# Memory — Mochi".to_string(),
                 user_message: "Reply with only the word: READY".to_string(),
                 resume_session_id: None,
+                mcp_gateway: None,
             };
             let out = stream_cli_turn(&runtime.reserve("live-opencode").unwrap(), &req, |_| {})
                 .expect("opencode turn");

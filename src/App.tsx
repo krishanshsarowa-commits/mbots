@@ -5,6 +5,11 @@ import { Sidebar } from './components/Sidebar';
 import { formatApiError, type Channel } from './lib/api';
 import { reportReady, showMainWindow } from './lib/tauri';
 import {
+  ensureActionApprovalSubscription,
+  teardownActionApprovalSubscription,
+  useAppsStore,
+} from './stores/appsStore';
+import {
   ensureChannelEventSubscription,
   teardownChannelEventSubscription,
   useChannelsStore,
@@ -44,8 +49,11 @@ const ChannelModal = lazy(() =>
 const ChannelWorkspace = lazy(() =>
   import('./components/ChannelWorkspace').then((m) => ({ default: m.ChannelWorkspace })),
 );
+const ConnectedAppsModal = lazy(() =>
+  import('./components/ConnectedAppsModal').then((m) => ({ default: m.ConnectedAppsModal })),
+);
 
-let startupReported = false;
+let ready: Promise<void> | undefined;
 
 export function App() {
   const hydrateTheme = useThemeStore((state) => state.hydrateTheme);
@@ -60,18 +68,24 @@ export function App() {
   const channels = useChannelsStore((state) => state.channels);
   const selectedChannelId = useChannelsStore((state) => state.selectedChannelId);
   const selectChannel = useChannelsStore((state) => state.selectChannel);
+  const loadApps = useAppsStore((state) => state.loadApps);
   const hydrateProviders = useProvidersStore((state) => state.hydrateProviders);
   const showToast = useToastStore((state) => state.showToast);
 
   const [hireModalOpen, setHireModalOpen] = useState(false);
   const [architectModalOpen, setArchitectModalOpen] = useState(false);
   const [orgChartModalOpen, setOrgChartModalOpen] = useState(false);
+  const [appsModalOpen, setAppsModalOpen] = useState(false);
   const [channelModalOpen, setChannelModalOpen] = useState(false);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [profileId, setProfileId] = useState<string | null>(null);
-  const closeProfile = useCallback(() => setProfileId(null), []);
+  const [profileTab, setProfileTab] = useState<'instructions' | 'apps'>('instructions');
+  const closeProfile = useCallback(() => {
+    setProfileId(null);
+    setProfileTab('instructions');
+  }, []);
 
   useEffect(() => {
     void hydrateTheme();
@@ -80,6 +94,7 @@ export function App() {
     });
     void ensureChatEventSubscription().catch((err) => showToast(formatApiError(err)));
     void ensureChannelEventSubscription().catch((err) => showToast(formatApiError(err)));
+    void ensureActionApprovalSubscription().catch((err) => showToast(formatApiError(err)));
 
     let cleanupMedia: (() => void) | undefined;
     if (typeof window.matchMedia === 'function') {
@@ -93,52 +108,30 @@ export function App() {
       cleanupMedia?.();
       teardownChatEventSubscription();
       teardownChannelEventSubscription();
+      teardownActionApprovalSubscription();
     };
   }, [hydrateTheme, loadChannels, loadMinions, loadRoles, showToast, syncSystemTheme]);
 
   useEffect(() => {
     let cancelled = false;
-    const kickOffProviders = () => {
-      if (!cancelled) {
-        void hydrateProviders();
-      }
-    };
-
-    if (startupReported) {
-      // Subsequent mounts (e.g., Vitest / HMR) still hydrate providers promptly.
-      kickOffProviders();
-      return () => {
-        cancelled = true;
-      };
-    }
-    startupReported = true;
-
-    void (async () => {
-      try {
-        // Show the window first so requestAnimationFrame runs reliably in WebKitGTK/WebView2.
-        await showMainWindow();
-      } catch (err) {
-        console.error('Failed to show main window:', err);
-      }
-
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          void reportReady()
-            .catch((err) => {
-              console.error('Failed to report ready:', err);
-            })
-            .finally(() => {
-              // Run CLI availability probes strictly after first interactive paint so cold start stays fast.
-              kickOffProviders();
-            });
-        });
+    // Share the first paint across Strict Mode remounts. Keep live events
+    // subscribed above so a fast reply cannot slip through during hydration.
+    ready ??= (async () => {
+      await showMainWindow().catch((err) => console.error('Failed to show main window', err));
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
       });
+      await reportReady().catch((err) => console.error('Failed to report ready', err));
     })();
-
+    void ready.then(() => {
+      if (cancelled) return;
+      void hydrateProviders();
+      void loadApps().catch((err) => showToast(formatApiError(err)));
+    });
     return () => {
       cancelled = true;
     };
-  }, [hydrateProviders]);
+  }, [hydrateProviders, loadApps, showToast]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) ?? null,
@@ -164,6 +157,7 @@ export function App() {
         onOpenHire={() => setHireModalOpen(true)}
         onOpenArchitect={() => setArchitectModalOpen(true)}
         onOpenOrgChart={() => setOrgChartModalOpen(true)}
+        onOpenApps={() => setAppsModalOpen(true)}
         onOpenNewChannel={() => {
           setEditingChannel(null);
           setChannelModalOpen(true);
@@ -190,11 +184,13 @@ export function App() {
         profileId === selectedMinion.id ? (
           <Suspense fallback={<div className="flex-1 bg-canvas" />}>
             <MinionProfile
-              key={selectedMinion.id}
+              key={`${selectedMinion.id}:${profileTab}`}
               minion={selectedMinion}
               role={selectedRole}
-              onBackToChat={() => setProfileId(null)}
+              initialTab={profileTab}
+              onBackToChat={closeProfile}
               onOpenProviders={() => setProvidersModalOpen(true)}
+              onOpenApps={() => setAppsModalOpen(true)}
             />
           </Suspense>
         ) : (
@@ -202,7 +198,14 @@ export function App() {
             key={selectedMinion.id}
             minion={selectedMinion}
             role={selectedRole}
-            onOpenProfile={() => setProfileId(selectedMinion.id)}
+            onOpenProfile={() => {
+              setProfileTab('instructions');
+              setProfileId(selectedMinion.id);
+            }}
+            onOpenMinionApps={() => {
+              setProfileTab('apps');
+              setProfileId(selectedMinion.id);
+            }}
             onOpenProviders={() => setProvidersModalOpen(true)}
             onOpenOrgChart={() => setOrgChartModalOpen(true)}
           />
@@ -267,6 +270,15 @@ export function App() {
           <RolesModal
             open={rolesModalOpen}
             onClose={() => setRolesModalOpen(false)}
+          />
+        </Suspense>
+      ) : null}
+
+      {appsModalOpen ? (
+        <Suspense fallback={null}>
+          <ConnectedAppsModal
+            open={appsModalOpen}
+            onClose={() => setAppsModalOpen(false)}
           />
         </Suspense>
       ) : null}

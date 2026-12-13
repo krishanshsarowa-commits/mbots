@@ -11,9 +11,11 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plug,
   RefreshCw,
   Save,
   Shield,
+  ShieldCheck,
   UserMinus,
 } from 'lucide-react';
 import {
@@ -22,6 +24,7 @@ import {
   getMinionRunLog,
   openMinionFolder,
   setMinionMemory,
+  type AppAccessMode,
   type CliProviderId,
   type Minion,
   type PermissionLevel,
@@ -29,31 +32,37 @@ import {
 } from '../lib/api';
 import { PERMISSION_OPTIONS } from '../lib/starterPrompts';
 import { isTauriEnvironment } from '../lib/tauri';
+import { useAppsStore } from '../stores/appsStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { PROVIDER_IDS, PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, Modal, RoleBadge, cn } from '../ui';
+import { AppIcon } from './AppIcon';
 import { EditMinionModal } from './EditMinionModal';
 const MarkdownContent = lazy(() =>
   import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
 );
 
-type ProfileTab = 'instructions' | 'memory' | 'activity';
+type ProfileTab = 'instructions' | 'apps' | 'memory' | 'activity';
 
 export interface MinionProfileProps {
   minion: Minion;
   role: Role | undefined;
+  initialTab?: ProfileTab;
   onBackToChat?: () => void;
   onOpenProviders?: () => void;
+  onOpenApps?: () => void;
 }
 
 export function MinionProfile({
   minion,
   role,
+  initialTab = 'instructions',
   onBackToChat,
   onOpenProviders,
+  onOpenApps,
 }: MinionProfileProps) {
   const cachedInstructions = useMinionsStore(
     (state) => state.instructionsCache[minion.id],
@@ -69,6 +78,11 @@ export function MinionProfile({
   const clearMinionState = useChatStore((state) => state.clearMinionState);
   const providers = useProvidersStore((state) => state.providers);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const connectedApps = useAppsStore((state) => state.apps);
+  const minionAppPerms = useAppsStore(
+    (state) => state.permissionsByMinionId[minion.id],
+  );
+  const setMinionAppAccess = useAppsStore((state) => state.setMinionAppAccess);
   const showToast = useToastStore((state) => state.showToast);
 
   const editorId = useId();
@@ -78,7 +92,8 @@ export function MinionProfile({
   const permSelectId = useId();
   const managerSelectId = useId();
 
-  const [activeTab, setActiveTab] = useState<ProfileTab>('instructions');
+  const [activeTab, setActiveTab] = useState<ProfileTab>(initialTab);
+  const [busyAppId, setBusyAppId] = useState<string | null>(null);
   const [savedContent, setSavedContent] = useState<string>(plainText(cachedInstructions ?? ''));
   const [draft, setDraft] = useState<string>(plainText(cachedInstructions ?? ''));
   const [instructionsReady, setInstructionsReady] = useState(false);
@@ -312,6 +327,37 @@ export function MinionProfile({
       showToast(formatApiError(err));
     }
   };
+
+  const handleAppAccessChange = async (
+    appId: string,
+    appName: string,
+    mode: AppAccessMode,
+  ) => {
+    if (busyAppId) return;
+    setBusyAppId(appId);
+    try {
+      await setMinionAppAccess(minion.id, appId, mode);
+      showToast(
+        mode === 'off'
+          ? `Turned off ${appName} for ${minion.name}`
+          : mode === 'read_only'
+            ? `${minion.name} can read from ${appName}`
+            : `${minion.name} can act in ${appName} (approval card required)`,
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setBusyAppId(null);
+    }
+  };
+
+  const enabledAppsCount = useMemo(
+    () =>
+      connectedApps.filter(
+        (a) => a.status === 'connected' && Boolean(minionAppPerms?.[a.id]),
+      ).length,
+    [connectedApps, minionAppPerms],
+  );
 
   const handleConfirmLetGo = async () => {
     if (lettingGo) return;
@@ -556,14 +602,20 @@ export function MinionProfile({
           </div>
 
           {/* Section tabs */}
-          <div role="tablist" aria-label="Profile sections" className="flex items-center gap-1 -mb-4 pt-1">
+          <div role="tablist" aria-label="Profile sections" className="flex flex-wrap items-center gap-1 -mb-4 pt-1">
             {(
               [
-                { id: 'instructions', label: 'Instructions', Icon: BookOpen },
-                { id: 'memory', label: 'Memory', Icon: Brain },
-                { id: 'activity', label: 'Activity log', Icon: Clock },
+                { id: 'instructions', label: 'Instructions', Icon: BookOpen, badge: null },
+                {
+                  id: 'apps',
+                  label: 'Connected Apps',
+                  Icon: Plug,
+                  badge: enabledAppsCount > 0 ? enabledAppsCount : null,
+                },
+                { id: 'memory', label: 'Memory', Icon: Brain, badge: null },
+                { id: 'activity', label: 'Activity log', Icon: Clock, badge: null },
               ] as const
-            ).map(({ id, label, Icon }) => {
+            ).map(({ id, label, Icon, badge }) => {
               const active = activeTab === id;
               return (
                 <button
@@ -594,6 +646,11 @@ export function MinionProfile({
                 >
                   <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>{label}</span>
+                  {badge !== null ? (
+                    <span className="rounded-full bg-accent-subtle px-1.5 py-0.5 text-2xs font-semibold text-accent dark:text-indigo-300">
+                      {badge}
+                    </span>
+                  ) : null}
                 </button>
               );
             })}
@@ -650,6 +707,123 @@ export function MinionProfile({
                 placeholder="Write instructions for how this minion should work…"
                 className="flex-1 min-h-[240px] w-full resize-none rounded-xl border border-border-subtle bg-surface p-4 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted shadow-xs focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
               />
+            </>
+          ) : activeTab === 'apps' ? (
+            <>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <h2 className="text-sm font-semibold text-fg-primary">
+                    App access for {minion.name}
+                  </h2>
+                  <p className="text-xs text-fg-muted">
+                    Start with <strong>Read only</strong>. With <strong>Can act</strong>, {minion.name} asks before sending messages, moving money or making changes.
+                  </p>
+                </div>
+                {onOpenApps ? (
+                  <Button variant="secondary" size="sm" onClick={onOpenApps}>
+                    <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Manage Connected Apps</span>
+                  </Button>
+                ) : null}
+              </div>
+
+              {connectedApps.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border-strong bg-surface p-8 text-center space-y-2.5">
+                  <Plug className="mx-auto h-6 w-6 text-fg-muted" aria-hidden="true" />
+                  <p className="text-sm font-medium text-fg-primary">
+                    No business apps connected yet
+                  </p>
+                  <p className="text-xs text-fg-secondary max-w-md mx-auto">
+                    Connect Gmail, Stripe, Slack, QuickBooks, HubSpot, or any direct MCP server to give {minion.name} safe access.
+                  </p>
+                  {onOpenApps ? (
+                    <div className="pt-1">
+                      <Button variant="primary" size="sm" onClick={onOpenApps}>
+                        <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Connect an app</span>
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {connectedApps.map((app) => {
+                    const currentMode: AppAccessMode = minionAppPerms?.[app.id] ?? 'off';
+                    const readCount = app.tools.filter((t) => t.riskLevel === 'read').length;
+                    const gatedCount = app.tools.length - readCount;
+                    const isReady = app.status === 'connected';
+                    return (
+                      <div
+                        key={app.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-subtle text-fg-secondary">
+                            <AppIcon iconKey={app.iconKey} className="h-4 w-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-semibold text-fg-primary truncate">
+                                {app.name}
+                              </span>
+                              {!isReady ? (
+                                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-2xs font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-200">
+                                  Finish setup
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="text-2xs text-fg-muted">
+                              {readCount} read only · {gatedCount} {gatedCount === 1 ? 'needs' : 'need'} approval
+                            </p>
+                          </div>
+                        </div>
+
+                        <div
+                          role="group"
+                          aria-label={`${app.name} access for ${minion.name}`}
+                          className="inline-flex rounded-lg border border-border-subtle bg-subtle p-0.5 text-xs"
+                        >
+                          {(
+                            [
+                              { value: 'off', label: 'Off' },
+                              { value: 'read_only', label: 'Read only' },
+                              { value: 'ask_to_act', label: 'Can act' },
+                            ] as const
+                          ).map((opt) => {
+                            const selected = currentMode === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                aria-pressed={selected}
+                                disabled={busyAppId === app.id || (!isReady && opt.value !== 'off')}
+                                onClick={() =>
+                                  void handleAppAccessChange(app.id, app.name, opt.value)
+                                }
+                                className={cn(
+                                  'inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-medium transition-colors duration-fast focus-visible:ring-2 focus-visible:ring-accent',
+                                  selected
+                                    ? opt.value === 'ask_to_act'
+                                      ? 'bg-accent text-white shadow-xs'
+                                      : opt.value === 'read_only'
+                                        ? 'bg-emerald-700 text-white shadow-xs'
+                                        : 'bg-surface text-fg-primary shadow-xs'
+                                    : 'text-fg-secondary hover:text-fg-primary',
+                                )}
+                              >
+                                {opt.value === 'ask_to_act' ? (
+                                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                                ) : null}
+                                <span>{opt.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </>
           ) : activeTab === 'memory' ? (
             <>

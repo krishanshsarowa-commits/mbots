@@ -62,6 +62,7 @@ describe('Sidebar with 50 minions', () => {
         onOpenHire={vi.fn()}
         onOpenArchitect={vi.fn()}
         onOpenOrgChart={vi.fn()}
+        onOpenApps={vi.fn()}
         onOpenNewChannel={vi.fn()}
         onOpenRoles={vi.fn()}
         onOpenProviders={vi.fn()}

@@ -459,6 +459,13 @@ fn finish_reply(mut outcome: CliTurnOutcome) -> CliTurnOutcome {
     outcome
 }
 
+#[derive(Clone)]
+pub struct ActionRuntimeHooks {
+    pub secrets: Arc<crate::secrets::SecretStore>,
+    pub broker: Arc<crate::mcp_gateway::ApprovalBroker>,
+    pub on_approval: Arc<dyn Fn(crate::mcp_gateway::ActionApprovalEvent) + Send + Sync>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_manager_turn_with_delegation(
     db: &Arc<Database>,
@@ -475,6 +482,7 @@ pub fn run_manager_turn_with_delegation(
     memory_md: String,
     user_message: &str,
     resume_session_id: Option<String>,
+    actions: Option<&ActionRuntimeHooks>,
     on_chat_event: &(dyn Fn(ParsedCliEvent) + Send + Sync),
     on_delegation_event: &(dyn Fn(TeamDelegationEvent) + Send + Sync),
 ) -> Result<CliTurnOutcome, String> {
@@ -500,6 +508,7 @@ pub fn run_manager_turn_with_delegation(
         0,
         &visited,
         true,
+        actions,
         on_chat_event,
         on_delegation_event,
     )
@@ -546,6 +555,7 @@ fn execute_delegating_minion(
     depth: usize,
     visited_ancestors: &HashSet<String>,
     emit_chat_stream: bool,
+    actions: Option<&ActionRuntimeHooks>,
     on_chat_event: &(dyn Fn(ParsedCliEvent) + Send + Sync),
     on_delegation_event: &(dyn Fn(TeamDelegationEvent) + Send + Sync),
 ) -> Result<CliTurnOutcome, String> {
@@ -564,8 +574,31 @@ fn execute_delegating_minion(
         .into_iter()
         .map(|r| (r.id.clone(), r))
         .collect();
+    let self_role_name = roles_by_id
+        .get(&minion.role_id)
+        .map_or("Teammate", |r| r.name.as_str());
 
-    let enriched_agents = if eligible_reports.is_empty() {
+    let mcp_session = match actions {
+        Some(hooks) => crate::mcp_gateway::McpGatewaySession::start_for_minion(
+            db,
+            &hooks.secrets,
+            workspace,
+            &hooks.broker,
+            minion,
+            self_role_name,
+            crate::mcp_gateway::ApprovalContext {
+                run_key: reservation.run_key().to_string(),
+                cancelled: reservation.cancellation_flag(),
+                thread_id: Some(thread_id.to_string()),
+                channel_id: None,
+                message_id: Some(parent_message_id.to_string()),
+            },
+            Arc::clone(&hooks.on_approval),
+        )?,
+        None => None,
+    };
+
+    let mut enriched_agents = if eligible_reports.is_empty() {
         agents_md
     } else {
         let pairs: Vec<(Minion, Option<Role>)> = eligible_reports
@@ -574,6 +607,9 @@ fn execute_delegating_minion(
             .collect();
         format!("{agents_md}{}", build_delegation_guidance(&pairs))
     };
+    if let Some(ref gw) = mcp_session {
+        enriched_agents.push_str(gw.grounding_note());
+    }
 
     let req1 = CliTurnRequest {
         provider,
@@ -584,6 +620,7 @@ fn execute_delegating_minion(
         memory_md: memory_md.clone(),
         user_message: user_message.to_string(),
         resume_session_id,
+        mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
     };
 
     // A permit covers only a provider call. Holding it while joining
@@ -813,6 +850,7 @@ fn execute_delegating_minion(
                     depth + 1,
                     &child_visited,
                     false,
+                    actions,
                     &|_| {},
                     on_delegation_event,
                 );
@@ -936,6 +974,7 @@ fn execute_delegating_minion(
         memory_md,
         user_message: synthesis_prompt,
         resume_session_id: outcome1.session_id.clone(),
+        mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
     };
 
     let _synthesis_slot = reservation.acquire_team_slot()?;
@@ -1018,6 +1057,7 @@ pub fn run_channel_turn<FEvent>(
     user_message: &ChannelMessage,
     members: &[Minion],
     detected_default: Option<&str>,
+    actions: Option<&ActionRuntimeHooks>,
     on_event: &FEvent,
 ) where
     FEvent: Fn(ChannelStreamEvent) + Send + Sync,
@@ -1108,9 +1148,32 @@ pub fn run_channel_turn<FEvent>(
                     .as_ref()
                     .map_err(|_| "Open AI Providers to connect an AI tool.")?;
                 let current = db.get_minion(&minion.id).map_err(|_| "Stopped")?;
-                let (workspace_dir, agents_md, memory_md) =
+                let (workspace_dir, mut agents_md, memory_md) =
                     service::read_minion_grounding_impl(db, workspace, &minion.id)
                         .map_err(|_| "Could not open this teammate’s work. Try again.")?;
+                let mcp_session = match actions {
+                    Some(hooks) => crate::mcp_gateway::McpGatewaySession::start_for_minion(
+                        db,
+                        &hooks.secrets,
+                        workspace,
+                        &hooks.broker,
+                        &current,
+                        role,
+                        crate::mcp_gateway::ApprovalContext {
+                            run_key: child.run_key().to_string(),
+                            cancelled: child.cancellation_flag(),
+                            thread_id: None,
+                            channel_id: Some(channel.id.clone()),
+                            message_id: Some(msg.id.clone()),
+                        },
+                        Arc::clone(&hooks.on_approval),
+                    )
+                    .map_err(|_| "Could not prepare Connected Apps for this teammate.")?,
+                    None => None,
+                };
+                if let Some(ref gw) = mcp_session {
+                    agents_md.push_str(gw.grounding_note());
+                }
                 let req = CliTurnRequest {
                     provider: *provider,
                     model: model.clone(),
@@ -1127,6 +1190,7 @@ pub fn run_channel_turn<FEvent>(
                         handoff_from.as_ref().map(|(_, name)| name.as_str()),
                     ),
                     resume_session_id: None,
+                    mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
                 };
                 stream_team_reply(&child, &req, |ev| {
                     let (kind, delta, tool_event) = match ev {
@@ -1460,6 +1524,7 @@ esac
                     mem,
                     "Plan",
                     None,
+                    None,
                     &|_| {},
                     &|_| {},
                 );
@@ -1551,6 +1616,7 @@ esac
             mem,
             "Prepare launch plan",
             None,
+            None,
             &|_| {},
             &|ev| del_events.lock().unwrap().push(ev),
         )
@@ -1623,6 +1689,7 @@ wait
             &message,
             &members,
             Some("antigravity"),
+            None,
             &|ev| {
                 assert_eq!(ev.turn_id, message.id);
                 if ev.kind == "delta" {
@@ -1693,6 +1760,7 @@ esac
             &user_msg,
             &[ceo.clone(), cfo.clone()],
             Some("antigravity"),
+            None,
             &|ev| events.lock().unwrap().push(ev.kind),
         );
         std::env::remove_var("MBOTS_CLI_ANTIGRAVITY");
@@ -1758,6 +1826,7 @@ esac
             mem,
             "Please delegate a 1-sentence Q3 budget readiness check to Mochi, then summarize her reply in 1-2 sentences.",
             None,
+            None,
             &|_| {},
             &|_| {},
         )
@@ -1808,6 +1877,7 @@ esac
             &user_msg,
             &[ceo.clone(), cfo.clone()],
             Some(prov.as_str()),
+            None,
             &|_| {},
         );
 

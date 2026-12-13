@@ -6,6 +6,7 @@ import {
   resetBrowserApiState,
   setBrowserMockProviders,
 } from './lib/api';
+import { useAppsStore } from './stores/appsStore';
 import { useChannelsStore } from './stores/channelsStore';
 import { useChatStore } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
@@ -19,6 +20,7 @@ function resetAllState() {
   useMinionsStore.getState().reset();
   useChatStore.getState().reset();
   useChannelsStore.getState().reset();
+  useAppsStore.getState().reset();
   useProvidersStore.getState().reset();
   useToastStore.setState({ toasts: [] });
 }
@@ -206,7 +208,7 @@ describe('M Bots B1–B4 user flows', () => {
     await screen.findByRole('heading', { name: /hire your ai team/i });
 
     fireEvent.click(screen.getByRole('button', { name: /open profile and theme menu/i }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /^roles$/i }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^roles$/i }));
 
     const dialog = await screen.findByRole('dialog', { name: /role library/i });
     const roleButtons = within(within(dialog).getByLabelText(/roles list/i)).getAllByRole('button');
@@ -517,7 +519,7 @@ describe('M Bots B1–B4 user flows', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Gamma' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /open profile and theme menu/i }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /team architect/i }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /team architect/i }));
 
     const dialog = await screen.findByRole('dialog', { name: /team architect/i });
     fireEvent.click(within(dialog).getByRole('button', { name: /agency \/ consulting/i }));
@@ -580,7 +582,13 @@ describe('M Bots B1–B4 user flows', () => {
     await useRolesStore.getState().loadRoles();
     const { hireMinion } = useMinionsStore.getState();
     await hireMinion({ name: 'Cobalt', roleId: 'ceo', characterId: 'cobalt', paletteId: 'indigo' });
-    await hireMinion({ name: 'Mochi', roleId: 'cfo', characterId: 'mochi', paletteId: 'mint' });
+    const mochi = await hireMinion({ name: 'Mochi', roleId: 'cfo', characterId: 'mochi', paletteId: 'mint' });
+
+    await useAppsStore.getState().saveComposioKey('comp_live_demo_9911');
+    const { app } = await useAppsStore.getState().connectComposio({
+      toolkit: 'stripe', name: 'Stripe', category: 'payments',
+    });
+    await useAppsStore.getState().setMinionAppAccess(mochi.id, app.id, 'ask_to_act');
 
     render(<App />);
     expect(await screen.findByRole('heading', { level: 1, name: 'Mochi' })).toBeInTheDocument();
@@ -621,11 +629,144 @@ describe('M Bots B1–B4 user flows', () => {
       { timeout: 3000 },
     );
 
+    fireEvent.change(composer, { target: { value: '@Mochi create the Stripe invoice' } });
+    const sendChannelBtn = await screen.findByRole('button', { name: /send channel message/i });
+    fireEvent.click(sendChannelBtn);
+    const request = await screen.findByRole('region', { name: /create invoice in stripe/i });
+    expect(screen.getByRole('button', { name: /launch room.*needs approval/i })).toBeInTheDocument();
+    fireEvent.click(within(request).getByRole('button', { name: /approve & run/i }));
+    expect(await within(request).findByText(/approved & completed/i)).toBeInTheDocument();
+    expect(screen.queryByText('Needs approval')).toBeNull();
+
     // Edit and delete the channel
     fireEvent.click(screen.getByRole('button', { name: /edit channel launch room/i }));
     const editDialog = await screen.findByRole('dialog', { name: /edit #launch room/i });
     fireEvent.click(within(editDialog).getByRole('button', { name: /^delete$/i }));
     fireEvent.click(within(editDialog).getByRole('button', { name: /confirm delete/i }));
     expect(await screen.findByText('Deleted #Launch Room')).toBeInTheDocument();
+  });
+
+  it('connects Gmail & Direct MCP, configures per-minion access, and approves a live Approval Card in chat', async () => {
+    await useRolesStore.getState().loadRoles();
+    await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'mint',
+    });
+
+    render(<App />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Bramble' })).toBeInTheDocument();
+
+    // Open Connected Apps modal from sidebar
+    fireEvent.click(screen.getByRole('button', { name: /open connected apps/i }));
+    const appsDialog = await screen.findByRole('dialog', { name: /connected apps/i });
+    expect(within(appsDialog).getByText(/you decide what changes/i)).toBeInTheDocument();
+
+    // Save Composio key & connect Gmail
+    const keyInput = within(appsDialog).getByLabelText(/composio api key/i);
+    fireEvent.change(keyInput, { target: { value: 'comp_live_demo_9911' } });
+    fireEvent.click(within(appsDialog).getByRole('button', { name: /save & verify/i }));
+    expect(await within(appsDialog).findByText('comp••••9911')).toBeInTheDocument();
+    expect(appsDialog.textContent).not.toContain('comp_live_demo_9911');
+
+    fireEvent.click(within(appsDialog).getByRole('button', { name: /connect gmail/i }));
+    expect(await screen.findByText('Gmail is connected')).toBeInTheDocument();
+
+    // Add a Direct MCP server as well
+    fireEvent.click(within(appsDialog).getByRole('tab', { name: /direct mcp servers/i }));
+    fireEvent.click(within(appsDialog).getByRole('button', { name: /add direct mcp server/i }));
+    fireEvent.change(within(appsDialog).getByLabelText(/app name/i), {
+      target: { value: 'Company CRM' },
+    });
+    fireEvent.change(within(appsDialog).getByLabelText(/server url/i), {
+      target: { value: 'https://mcp.example.com/crm' },
+    });
+    fireEvent.click(within(appsDialog).getByRole('button', { name: /connect & discover tools/i }));
+    expect(await within(appsDialog).findByText('Company CRM')).toBeInTheDocument();
+    fireEvent.click(within(appsDialog).getByRole('button', { name: 'Edit Company CRM' }));
+    expect(within(appsDialog).getByLabelText(/server url/i)).toHaveValue('https://mcp.example.com/crm');
+    fireEvent.change(within(appsDialog).getByLabelText(/app name/i), { target: { value: 'Sales CRM' } });
+    fireEvent.click(within(appsDialog).getByRole('button', { name: /save & test/i }));
+    expect(await within(appsDialog).findByText('Sales CRM')).toBeInTheDocument();
+    expect(within(appsDialog).queryByText('Company CRM')).toBeNull();
+
+    fireEvent.click(within(appsDialog).getByRole('button', { name: /close modal/i }));
+
+    // Turn on Gmail for Bramble in Profile -> Connected Apps tab
+    fireEvent.click(screen.getByRole('button', { name: /open bramble profile/i }));
+    fireEvent.click(await screen.findByRole('tab', { name: /connected apps/i }));
+    const gmailGroup = await screen.findByRole('group', { name: /gmail access for bramble/i });
+    fireEvent.click(within(gmailGroup).getByRole('button', { name: /read only/i }));
+    expect(await screen.findByText('Bramble can read from Gmail')).toBeInTheDocument();
+    fireEvent.click(within(gmailGroup).getByRole('button', { name: /can act/i }));
+    expect(await screen.findByText(/Bramble can act in Gmail/i)).toBeInTheDocument();
+
+    // Back to chat -> ask Bramble to send email -> live Approval Card pauses -> Approve & run!
+    fireEvent.click(screen.getByRole('button', { name: /back to chat/i }));
+    expect(await screen.findByRole('button', { name: /1 app/i })).toBeInTheDocument();
+
+    const composer = await screen.findByRole('textbox', { name: /message bramble/i });
+    fireEvent.change(composer, { target: { value: 'Send the Q3 launch proposal email to Sarah.' } });
+    fireEvent.click(screen.getByRole('button', { name: /send message/i }));
+
+    const approvalRegion = await screen.findByRole(
+      'region',
+      { name: /approval request: send email in gmail/i },
+      { timeout: 3000 },
+    );
+    expect(screen.getByText('Needs approval')).toBeInTheDocument();
+    expect(within(approvalRegion).getByText(/sends external message/i)).toBeInTheDocument();
+    expect(within(approvalRegion).getByText('sarah@acme.co')).toBeInTheDocument();
+
+    fireEvent.click(within(approvalRegion).getByRole('button', { name: /approve & run/i }));
+    expect(await within(approvalRegion).findByText(/approved & completed/i)).toBeInTheDocument();
+    expect(
+      await within(screen.getByRole('main')).findByText(/after your approval/i),
+    ).toBeInTheDocument();
+  });
+
+  it('declines a Moves money Approval Card with a note and keeps the action blocked', async () => {
+    await useRolesStore.getState().loadRoles();
+    const mochi = await useMinionsStore.getState().hireMinion({
+      name: 'Mochi',
+      roleId: 'cfo',
+      characterId: 'mochi',
+      paletteId: 'mint',
+    });
+    await useAppsStore.getState().saveComposioKey('comp_live_stripe_7722');
+    const { app } = await useAppsStore.getState().connectComposio({
+      toolkit: 'stripe',
+      name: 'Stripe',
+      category: 'payments',
+      iconKey: 'credit-card',
+    });
+    await useAppsStore.getState().setMinionAppAccess(mochi.id, app.id, 'ask_to_act');
+
+    render(<App />);
+    const composer = await screen.findByRole('textbox', { name: /message mochi/i });
+    fireEvent.change(composer, { target: { value: 'Create the $450 Stripe invoice for Acme.' } });
+    fireEvent.click(screen.getByRole('button', { name: /send message/i }));
+
+    const card = await screen.findByRole(
+      'region',
+      { name: /approval request: create invoice in stripe/i },
+      { timeout: 3000 },
+    );
+    expect(within(card).getByText(/moves money/i)).toBeInTheDocument();
+    expect(within(card).getByText('$450.00 USD')).toBeInTheDocument();
+
+    fireEvent.click(within(card).getByRole('button', { name: /^decline$/i }));
+    const note = within(card).getByRole('textbox', { name: /optional note/i });
+    expect(note).toHaveFocus();
+    fireEvent.keyDown(note, { key: 'Escape' });
+    expect(note).not.toBeInTheDocument();
+    fireEvent.click(within(card).getByRole('button', { name: /^decline$/i }));
+    const noteInput = within(card).getByPlaceholderText(/optional note for mochi/i);
+    fireEvent.change(noteInput, { target: { value: 'Hold until Monday' } });
+    fireEvent.click(within(card).getByRole('button', { name: /confirm decline/i }));
+
+    expect(await within(card).findByText(/Hold until Monday/i)).toBeInTheDocument();
+    expect(await screen.findByText(/did not run/i)).toBeInTheDocument();
   });
 });
