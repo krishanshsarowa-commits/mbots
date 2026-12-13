@@ -60,8 +60,14 @@ import {
 } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, IconButton, RoleBadge, cn } from '../ui';
-import { ActionApprovalCard } from './ActionApprovalCard';
-import { ThreadsDrawer } from './ThreadsDrawer';
+
+const ThreadsDrawer = lazy(() =>
+  import('./ThreadsDrawer').then((m) => ({ default: m.ThreadsDrawer })),
+);
+
+const ActionApprovalCard = lazy(() =>
+  import('./ActionApprovalCard').then((m) => ({ default: m.ActionApprovalCard })),
+);
 
 const MarkdownContent = lazy(() =>
   import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
@@ -468,17 +474,13 @@ export function ChatWorkspace({
     }
     return map;
   }, [threadApprovals]);
-  const unlinkedApprovals = useMemo(() => {
-    const msgIds = new Set(
-      (activeThreadId ? (useChatStore.getState().messagesByThreadId[activeThreadId] ?? []) : []).map(
-        (m) => m.id,
-      ),
-    );
-    return threadApprovals.filter((card) => !card.messageId || !msgIds.has(card.messageId));
-  }, [activeThreadId, threadApprovals]);
   const messages = useChatStore((state) =>
     activeThreadId ? (state.messagesByThreadId[activeThreadId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
+  const unlinkedApprovals = useMemo(() => {
+    const ids = new Set(messages.map((m) => m.id));
+    return threadApprovals.filter((card) => !card.messageId || !ids.has(card.messageId));
+  }, [messages, threadApprovals]);
   const threadDelegations = useChatStore((state) =>
     activeThreadId
       ? (state.delegationsByThreadId[activeThreadId] ?? EMPTY_DELEGATIONS)
@@ -1016,9 +1018,11 @@ export function ChatWorkspace({
                         onOpenProviders={onOpenProviders}
                       />
                       {msgApprovals.length > 0 ? (
-                        <div className="pl-11 space-y-2">
+                        <div className="lg:pl-11 space-y-2">
                           {msgApprovals.map((card) => (
-                            <ActionApprovalCard key={card.id} approval={card} />
+                            <Suspense key={card.id} fallback={<span role="status">Loading approval…</span>}>
+                              <ActionApprovalCard approval={card} />
+                            </Suspense>
                           ))}
                         </div>
                       ) : null}
@@ -1028,7 +1032,9 @@ export function ChatWorkspace({
                 {unlinkedApprovals.length > 0 ? (
                   <div className="space-y-2">
                     {unlinkedApprovals.map((card) => (
-                      <ActionApprovalCard key={card.id} approval={card} />
+                      <Suspense key={card.id} fallback={<span role="status">Loading approval…</span>}>
+                        <ActionApprovalCard approval={card} />
+                      </Suspense>
                     ))}
                   </div>
                 ) : null}
@@ -1097,12 +1103,16 @@ export function ChatWorkspace({
         </footer>
       </main>
 
-      {threadsOpen && <ThreadsDrawer
-        minionId={minion.id}
-        minionName={minion.name}
-        open={threadsOpen}
-        onClose={closeThreads}
-      />}
+      {threadsOpen && (
+        <Suspense fallback={null}>
+          <ThreadsDrawer
+            minionId={minion.id}
+            minionName={minion.name}
+            open={threadsOpen}
+            onClose={closeThreads}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

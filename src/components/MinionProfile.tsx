@@ -602,7 +602,7 @@ export function MinionProfile({
           </div>
 
           {/* Section tabs */}
-          <div role="tablist" aria-label="Profile sections" className="flex items-center gap-1 -mb-4 pt-1">
+          <div role="tablist" aria-label="Profile sections" className="flex flex-wrap items-center gap-1 -mb-4 pt-1">
             {(
               [
                 { id: 'instructions', label: 'Instructions', Icon: BookOpen, badge: null },
@@ -716,7 +716,7 @@ export function MinionProfile({
                     App access for {minion.name}
                   </h2>
                   <p className="text-xs text-fg-muted">
-                    Choose which business tools {minion.name} can use. Every external send or payment always pauses for your Approval Card.
+                    Start with <strong>Read only</strong>. With <strong>Can act</strong>, {minion.name} asks before sending messages, moving money or making changes.
                   </p>
                 </div>
                 {onOpenApps ? (
@@ -773,7 +773,7 @@ export function MinionProfile({
                               ) : null}
                             </div>
                             <p className="text-2xs text-fg-muted">
-                              {readCount} read {readCount === 1 ? 'action' : 'actions'} · {gatedCount} approval-gated
+                              {readCount} read only · {gatedCount} {gatedCount === 1 ? 'needs' : 'need'} approval
                             </p>
                           </div>
                         </div>
@@ -801,12 +801,12 @@ export function MinionProfile({
                                   void handleAppAccessChange(app.id, app.name, opt.value)
                                 }
                                 className={cn(
-                                  'inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-medium transition-colors duration-fast',
+                                  'inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-medium transition-colors duration-fast focus-visible:ring-2 focus-visible:ring-accent',
                                   selected
                                     ? opt.value === 'ask_to_act'
                                       ? 'bg-accent text-white shadow-xs'
                                       : opt.value === 'read_only'
-                                        ? 'bg-emerald-600 text-white shadow-xs'
+                                        ? 'bg-emerald-700 text-white shadow-xs'
                                         : 'bg-surface text-fg-primary shadow-xs'
                                     : 'text-fg-secondary hover:text-fg-primary',
                                 )}

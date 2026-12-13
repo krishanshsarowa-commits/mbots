@@ -208,7 +208,7 @@ describe('M Bots B1–B4 user flows', () => {
     await screen.findByRole('heading', { name: /hire your ai team/i });
 
     fireEvent.click(screen.getByRole('button', { name: /open profile and theme menu/i }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /^roles$/i }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^roles$/i }));
 
     const dialog = await screen.findByRole('dialog', { name: /role library/i });
     const roleButtons = within(within(dialog).getByLabelText(/roles list/i)).getAllByRole('button');
@@ -519,7 +519,7 @@ describe('M Bots B1–B4 user flows', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Gamma' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /open profile and theme menu/i }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /team architect/i }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /team architect/i }));
 
     const dialog = await screen.findByRole('dialog', { name: /team architect/i });
     fireEvent.click(within(dialog).getByRole('button', { name: /agency \/ consulting/i }));
@@ -582,7 +582,13 @@ describe('M Bots B1–B4 user flows', () => {
     await useRolesStore.getState().loadRoles();
     const { hireMinion } = useMinionsStore.getState();
     await hireMinion({ name: 'Cobalt', roleId: 'ceo', characterId: 'cobalt', paletteId: 'indigo' });
-    await hireMinion({ name: 'Mochi', roleId: 'cfo', characterId: 'mochi', paletteId: 'mint' });
+    const mochi = await hireMinion({ name: 'Mochi', roleId: 'cfo', characterId: 'mochi', paletteId: 'mint' });
+
+    await useAppsStore.getState().saveComposioKey('comp_live_demo_9911');
+    const { app } = await useAppsStore.getState().connectComposio({
+      toolkit: 'stripe', name: 'Stripe', category: 'payments',
+    });
+    await useAppsStore.getState().setMinionAppAccess(mochi.id, app.id, 'ask_to_act');
 
     render(<App />);
     expect(await screen.findByRole('heading', { level: 1, name: 'Mochi' })).toBeInTheDocument();
@@ -623,6 +629,14 @@ describe('M Bots B1–B4 user flows', () => {
       { timeout: 3000 },
     );
 
+    fireEvent.change(composer, { target: { value: '@Mochi create the Stripe invoice' } });
+    fireEvent.click(screen.getByRole('button', { name: /send channel message/i }));
+    const request = await screen.findByRole('region', { name: /create invoice in stripe/i });
+    expect(screen.getByRole('button', { name: /launch room.*needs approval/i })).toBeInTheDocument();
+    fireEvent.click(within(request).getByRole('button', { name: /approve & run/i }));
+    expect(await within(request).findByText(/approved & completed/i)).toBeInTheDocument();
+    expect(screen.queryByText('Needs approval')).toBeNull();
+
     // Edit and delete the channel
     fireEvent.click(screen.getByRole('button', { name: /edit channel launch room/i }));
     const editDialog = await screen.findByRole('dialog', { name: /edit #launch room/i });
@@ -646,7 +660,7 @@ describe('M Bots B1–B4 user flows', () => {
     // Open Connected Apps modal from sidebar
     fireEvent.click(screen.getByRole('button', { name: /open connected apps/i }));
     const appsDialog = await screen.findByRole('dialog', { name: /connected apps/i });
-    expect(within(appsDialog).getByText(/built-in safety gate/i)).toBeInTheDocument();
+    expect(within(appsDialog).getByText(/you decide what changes/i)).toBeInTheDocument();
 
     // Save Composio key & connect Gmail
     const keyInput = within(appsDialog).getByLabelText(/composio api key/i);
@@ -669,6 +683,12 @@ describe('M Bots B1–B4 user flows', () => {
     });
     fireEvent.click(within(appsDialog).getByRole('button', { name: /connect & discover tools/i }));
     expect(await within(appsDialog).findByText('Company CRM')).toBeInTheDocument();
+    fireEvent.click(within(appsDialog).getByRole('button', { name: 'Edit Company CRM' }));
+    expect(within(appsDialog).getByLabelText(/server url/i)).toHaveValue('https://mcp.example.com/crm');
+    fireEvent.change(within(appsDialog).getByLabelText(/app name/i), { target: { value: 'Sales CRM' } });
+    fireEvent.click(within(appsDialog).getByRole('button', { name: /save & test/i }));
+    expect(await within(appsDialog).findByText('Sales CRM')).toBeInTheDocument();
+    expect(within(appsDialog).queryByText('Company CRM')).toBeNull();
 
     fireEvent.click(within(appsDialog).getByRole('button', { name: /close modal/i }));
 
@@ -694,6 +714,7 @@ describe('M Bots B1–B4 user flows', () => {
       { name: /approval request: send email in gmail/i },
       { timeout: 3000 },
     );
+    expect(screen.getByText('Needs approval')).toBeInTheDocument();
     expect(within(approvalRegion).getByText(/sends external message/i)).toBeInTheDocument();
     expect(within(approvalRegion).getByText('sarah@acme.co')).toBeInTheDocument();
 
@@ -734,6 +755,11 @@ describe('M Bots B1–B4 user flows', () => {
     expect(within(card).getByText(/moves money/i)).toBeInTheDocument();
     expect(within(card).getByText('$450.00 USD')).toBeInTheDocument();
 
+    fireEvent.click(within(card).getByRole('button', { name: /^decline$/i }));
+    const note = within(card).getByRole('textbox', { name: /optional note/i });
+    expect(note).toHaveFocus();
+    fireEvent.keyDown(note, { key: 'Escape' });
+    expect(note).not.toBeInTheDocument();
     fireEvent.click(within(card).getByRole('button', { name: /^decline$/i }));
     const noteInput = within(card).getByPlaceholderText(/optional note for mochi/i);
     fireEvent.change(noteInput, { target: { value: 'Hold until Monday' } });

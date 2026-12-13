@@ -76,8 +76,29 @@ function upsertApproval(list: ActionApproval[], card: ActionApproval): ActionApp
   return list.map((item, i) => (i === idx ? card : item));
 }
 
+function mergeHistory(history: ActionApproval[], live: ActionApproval[]): ActionApproval[] {
+  const cards = new Map(history.map((card) => [card.id, card]));
+  for (const card of live) {
+    const existing = cards.get(card.id);
+    if (!existing || progress(existing) < progress(card)) cards.set(card.id, card);
+  }
+  return [...cards.values()];
+}
+
+// Decisions, events, and history reads can arrive in any order.
+function progress(card: ActionApproval): number {
+  return card.status === 'pending' ? 0 : card.status === 'approved' ? 1 : card.status === 'running' ? 2 : 3;
+}
+
 function isApprovalPending(status: ActionApproval['status']): boolean {
-  return status === 'pending' || status === 'approved' || status === 'running';
+  return status === 'pending';
+}
+
+function currentCard(state: AppsState, card: ActionApproval) {
+  const list = card.threadId
+    ? state.approvalsByThreadId[card.threadId]
+    : state.approvalsByChannelId[card.channelId ?? ''];
+  return list?.find((a) => a.id === card.id);
 }
 
 const initialState = {
@@ -102,19 +123,23 @@ export const useAppsStore = create<AppsState>((set) => ({
       listAllMinionAppPermissions(),
       listPendingApprovals(),
     ]);
-    set({
+    set((state) => ({
       starterApps,
       composioStatus,
       apps,
       permissionsByMinionId: indexPermissions(perms),
-      pendingApprovals,
+      pendingApprovals: mergeHistory(pendingApprovals, state.pendingApprovals)
+        .filter((card) => {
+          const known = currentCard(state, card) ?? card;
+          return isApprovalPending(known.status);
+        }),
       loaded: true,
-    });
+    }));
   },
 
   saveComposioKey: async (apiKey) => {
     const status = await setComposioApiKey(apiKey);
-    set({ composioStatus: status });
+    set({ composioStatus: status, apps: await listConnectedApps() });
     return status;
   },
 
@@ -195,7 +220,7 @@ export const useAppsStore = create<AppsState>((set) => ({
     set((state) => ({
       approvalsByThreadId: {
         ...state.approvalsByThreadId,
-        [threadId]: cards,
+        [threadId]: mergeHistory(cards, state.approvalsByThreadId[threadId] ?? []),
       },
     }));
     return cards;
@@ -206,7 +231,7 @@ export const useAppsStore = create<AppsState>((set) => ({
     set((state) => ({
       approvalsByChannelId: {
         ...state.approvalsByChannelId,
-        [channelId]: cards,
+        [channelId]: mergeHistory(cards, state.approvalsByChannelId[channelId] ?? []),
       },
     }));
     return cards;
@@ -221,6 +246,8 @@ export const useAppsStore = create<AppsState>((set) => ({
   applyApprovalEvent: (event) => {
     const card = event.approval;
     set((state) => {
+      const current = currentCard(state, card);
+      if (current && progress(current) > progress(card)) return state;
       const nextByThread = card.threadId
         ? {
             ...state.approvalsByThreadId,

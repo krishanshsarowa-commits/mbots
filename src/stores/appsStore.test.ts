@@ -84,6 +84,11 @@ describe('appsStore', () => {
       kind: 'updated',
       approval: { ...sample, status: 'completed', resultSummary: 'Invoice sent' },
     });
+    // A late command response must not undo a newer execution event.
+    useAppsStore.getState().applyApprovalEvent({
+      kind: 'updated', approval: { ...sample, status: 'approved' },
+    });
+    useAppsStore.getState().applyApprovalEvent({ kind: 'requested', approval: sample });
     expect(useAppsStore.getState().pendingApprovals).toHaveLength(0);
     expect(useAppsStore.getState().approvalsByThreadId['t-1']?.[0]?.status).toBe('completed');
   });

@@ -34,6 +34,15 @@ export interface SidebarProps {
   onSelectChannel?: (id: string) => void;
 }
 
+function ApprovalIndicator() {
+  return (
+    <span className="inline-flex items-center gap-1 font-semibold text-amber-800 dark:text-amber-300">
+      <span aria-hidden="true" className="h-2 w-2 rounded-full bg-amber-500" />
+      Needs approval
+    </span>
+  );
+}
+
 interface MinionRowProps {
   id: string;
   name: string;
@@ -44,6 +53,7 @@ interface MinionRowProps {
   subtitle: string;
   timeLabel: string;
   working: boolean;
+  pending: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
 }
@@ -58,6 +68,7 @@ const MinionRow = memo(function MinionRow({
   subtitle,
   timeLabel,
   working,
+  pending,
   selected,
   onSelect,
 }: MinionRowProps) {
@@ -72,13 +83,13 @@ const MinionRow = memo(function MinionRow({
           paletteId={paletteId}
           size="md"
           name={name}
-          status={working ? 'busy' : undefined}
+          status={pending || working ? 'busy' : undefined}
         />
       }
       title={name}
-      badge={<RoleBadge label={roleName} tone={roleTone} />}
-      subtitle={working ? 'Replying…' : subtitle}
-      trailing={timeLabel || undefined}
+      badge={pending ? undefined : <RoleBadge label={roleName} tone={roleTone} />}
+      subtitle={pending ? roleName : working ? 'Replying…' : subtitle}
+      trailing={pending ? <ApprovalIndicator /> : timeLabel || undefined}
     />
   );
 });
@@ -89,6 +100,7 @@ interface PinnedTileProps {
   characterId: MinionCharacterId;
   paletteId: MinionPaletteId;
   working: boolean;
+  pending: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
 }
@@ -99,6 +111,7 @@ const PinnedTile = memo(function PinnedTile({
   characterId,
   paletteId,
   working,
+  pending,
   selected,
   onSelect,
 }: PinnedTileProps) {
@@ -106,6 +119,7 @@ const PinnedTile = memo(function PinnedTile({
     <button
       type="button"
       aria-pressed={selected}
+      aria-label={pending ? name + ', needs approval' : name}
       onClick={() => onSelect(id)}
       className={cn(
         'flex flex-col items-center gap-1.5 py-2 px-1 rounded-lg',
@@ -118,7 +132,7 @@ const PinnedTile = memo(function PinnedTile({
         paletteId={paletteId}
         size="lg"
         name={name}
-        status={working ? 'busy' : undefined}
+        status={pending || working ? 'busy' : undefined}
       />
       <span className="max-w-full truncate text-xs font-medium text-fg-primary">
         {name}
@@ -131,6 +145,7 @@ interface ChannelRowProps {
   channel: Channel;
   members: Minion[];
   working: boolean;
+  pending: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
 }
@@ -139,6 +154,7 @@ const ChannelRow = memo(function ChannelRow({
   channel,
   members,
   working,
+  pending,
   selected,
   onSelect,
 }: ChannelRowProps) {
@@ -167,8 +183,8 @@ const ChannelRow = memo(function ChannelRow({
       }
       title={`#${channel.name}`}
       badge={<span className="shrink-0 rounded-full bg-surface px-1.5 text-2xs text-fg-secondary">{members.length}</span>}
-      subtitle={subtitle}
-      trailing={formatRelativeTime(channel.lastMessageAt) || undefined}
+      subtitle={pending ? 'Waiting for you' : subtitle}
+      trailing={pending ? <ApprovalIndicator /> : formatRelativeTime(channel.lastMessageAt) || undefined}
     />
   );
 });
@@ -193,6 +209,20 @@ export function Sidebar({
   const activeChannelIds = useChannelsStore((state) => state.activeChannelIds);
   const roles = useRolesStore((state) => state.roles);
   const pendingApprovals = useAppsStore((state) => state.pendingApprovals);
+  // Delegated requests belong to the manager's conversation.
+  const threads = useChatStore((state) => state.threadsByMinionId);
+  const waiting = useMemo(() => {
+    const byMinion = new Map<string, string>();
+    const byChannel = new Set<string>();
+    for (const card of pendingApprovals) {
+      if (card.channelId) byChannel.add(card.channelId);
+      else if (card.threadId) {
+        const owner = Object.values(threads).flat().find((t) => t.id === card.threadId)?.minionId ?? card.minionId;
+        if (owner && !byMinion.has(owner)) byMinion.set(owner, card.threadId);
+      }
+    }
+    return { byMinion, byChannel };
+  }, [pendingApprovals, threads]);
   const activeMinionIds = useChatStore(useShallow((state) =>
     new Set(Object.values(state.streamingByThreadId).map((buffer) => buffer.minionId)),
   ));
@@ -262,16 +292,18 @@ export function Sidebar({
     (id: string) => {
       const chat = useChatStore.getState();
       const main = chat.threadsByMinionId[id]?.find((thread) => thread.isMain);
-      if (main && id !== useMinionsStore.getState().selectedMinionId) {
+      const target = waiting.byMinion.get(id) ??
+        (id !== useMinionsStore.getState().selectedMinionId ? main?.id : undefined);
+      if (target) {
         useChatStore.setState({
-          activeThreadIdByMinionId: { ...chat.activeThreadIdByMinionId, [id]: main.id },
+          activeThreadIdByMinionId: { ...chat.activeThreadIdByMinionId, [id]: target },
         });
       }
       selectChannel(null);
       selectMinion(id);
       onSelectMinion?.(id);
     },
-    [onSelectMinion, selectChannel, selectMinion],
+    [onSelectMinion, selectChannel, selectMinion, waiting],
   );
 
   const handleSelectChannel = useCallback(
@@ -414,6 +446,7 @@ export function Sidebar({
                   name={minion.name}
                   characterId={minion.characterId}
                   paletteId={minion.paletteId}
+                  pending={waiting.byMinion.has(minion.id)}
                   working={activeMinionIds.has(minion.id)}
                   selected={selectedChannelId === null && selectedMinionId === minion.id}
                   onSelect={handleSelectMinion}
@@ -451,6 +484,7 @@ export function Sidebar({
                     key={ch.id}
                     channel={ch}
                     members={members}
+                    pending={waiting.byChannel.has(ch.id)}
                     working={Boolean(activeChannelIds[ch.id])}
                     selected={selectedChannelId === ch.id}
                     onSelect={handleSelectChannel}
@@ -520,6 +554,7 @@ export function Sidebar({
                   roleTone={role?.tone ?? 'neutral'}
                   subtitle={plainText(minion.lastMessagePreview ?? role?.purpose ?? '')}
                   timeLabel={formatRelativeTime(minion.lastMessageAt)}
+                  pending={waiting.byMinion.has(minion.id)}
                   working={activeMinionIds.has(minion.id)}
                   selected={selectedChannelId === null && selectedMinionId === minion.id}
                   onSelect={handleSelectMinion}

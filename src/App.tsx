@@ -53,7 +53,7 @@ const ConnectedAppsModal = lazy(() =>
   import('./components/ConnectedAppsModal').then((m) => ({ default: m.ConnectedAppsModal })),
 );
 
-let startupReported = false;
+let ready: Promise<void> | undefined;
 
 export function App() {
   const hydrateTheme = useThemeStore((state) => state.hydrateTheme);
@@ -89,7 +89,7 @@ export function App() {
 
   useEffect(() => {
     void hydrateTheme();
-    void Promise.all([loadRoles(), loadMinions(), loadChannels(), loadApps()]).catch((err) => {
+    void Promise.all([loadRoles(), loadMinions(), loadChannels()]).catch((err) => {
       showToast(formatApiError(err));
     });
     void ensureChatEventSubscription().catch((err) => showToast(formatApiError(err)));
@@ -110,51 +110,28 @@ export function App() {
       teardownChannelEventSubscription();
       teardownActionApprovalSubscription();
     };
-  }, [hydrateTheme, loadApps, loadChannels, loadMinions, loadRoles, showToast, syncSystemTheme]);
+  }, [hydrateTheme, loadChannels, loadMinions, loadRoles, showToast, syncSystemTheme]);
 
   useEffect(() => {
     let cancelled = false;
-    const kickOffProviders = () => {
-      if (!cancelled) {
-        void hydrateProviders();
-      }
-    };
-
-    if (startupReported) {
-      // Subsequent mounts (e.g., Vitest / HMR) still hydrate providers promptly.
-      kickOffProviders();
-      return () => {
-        cancelled = true;
-      };
-    }
-    startupReported = true;
-
-    void (async () => {
-      try {
-        // Show the window first so requestAnimationFrame runs reliably in WebKitGTK/WebView2.
-        await showMainWindow();
-      } catch (err) {
-        console.error('Failed to show main window:', err);
-      }
-
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          void reportReady()
-            .catch((err) => {
-              console.error('Failed to report ready:', err);
-            })
-            .finally(() => {
-              // Run CLI availability probes strictly after first interactive paint so cold start stays fast.
-              kickOffProviders();
-            });
-        });
+    // Share the first paint across Strict Mode remounts. Keep live events
+    // subscribed above so a fast reply cannot slip through during hydration.
+    ready ??= (async () => {
+      await showMainWindow().catch((err) => console.error('Failed to show main window', err));
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
       });
+      await reportReady().catch((err) => console.error('Failed to report ready', err));
     })();
-
+    void ready.then(() => {
+      if (cancelled) return;
+      void hydrateProviders();
+      void loadApps().catch((err) => showToast(formatApiError(err)));
+    });
     return () => {
       cancelled = true;
     };
-  }, [hydrateProviders]);
+  }, [hydrateProviders, loadApps, showToast]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) ?? null,

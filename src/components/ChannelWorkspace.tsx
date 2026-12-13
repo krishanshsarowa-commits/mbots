@@ -656,7 +656,7 @@ export function ChannelWorkspace({
                       onOpenProviders={onOpenProviders}
                     />
                     {msgApprovals.length > 0 ? (
-                      <div className="pl-11 space-y-2">
+                      <div className="lg:pl-11 space-y-2">
                         {msgApprovals.map((card) => (
                           <ActionApprovalCard key={card.id} approval={card} />
                         ))}

@@ -74,10 +74,27 @@ async function verifyResponsiveLayouts(page, width, height) {
   const appsDialog = page.getByRole('dialog', { name: 'Connected Apps' });
   await appsDialog.waitFor({ state: 'visible' });
   await verifyCleanSurface(page, appsDialog, 'connected-apps-modal');
-  await appsDialog.getByRole('button', { name: 'Close modal' }).click();
+  await appsDialog.getByRole('tab', { name: /Direct MCP Servers/ }).click();
+  await appsDialog.getByRole('button', { name: 'Add Direct MCP Server' }).click();
+  await appsDialog.getByRole('button', { name: 'Local Command' }).click();
+  await verifyCleanSurface(page, appsDialog, 'direct-server-form');
+  await appsDialog.getByLabel('Command', { exact: true }).focus();
+  await page.keyboard.press('Escape');
+  await appsDialog.getByRole('button', { name: 'Add Direct MCP Server' }).waitFor();
+  await page.keyboard.press('Escape');
   await appsDialog.waitFor({ state: 'hidden' });
 
   console.log(`Verified B5 layouts fit cleanly at ${width}x${height}`);
+}
+
+async function verifySmallWindow(page, locator, name) {
+  await page.setViewportSize({ width: 760, height: 520 });
+  await sleep(150);
+  await locator.scrollIntoViewIfNeeded();
+  await verifyCleanSurface(page, locator, name);
+  await verifyCleanSurface(page, page.locator('main'), name + '-workspace');
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await sleep(120);
 }
 
 async function capture(page, filename) {
@@ -163,6 +180,7 @@ async function main() {
       await dismissAllToasts(page);
       await verifyCleanSurface(page, page.locator('main'), 'minion-apps-profile-light');
       await capture(page, 'minion-apps-profile-light.png');
+      await verifySmallWindow(page, gmailGroup, 'minion-apps-profile-light');
 
       // 3. Back to chat with Bramble -> trigger live Approval Card for Gmail Send Email (light)
       await page.getByRole('button', { name: 'Back to chat' }).click();
@@ -177,6 +195,7 @@ async function main() {
       await dismissAllToasts(page);
       await verifyCleanSurface(page, pendingCard, 'approval-card-pending-light');
       await capture(page, 'approval-card-pending-light.png');
+      await verifySmallWindow(page, pendingCard, 'approval-card-pending-light');
 
       // 4. Approve & run -> capture completed Approval Card + Bramble's confirmation (light)
       await pendingCard.getByRole('button', { name: 'Approve & run' }).click();
@@ -185,6 +204,7 @@ async function main() {
       await dismissAllToasts(page);
       await verifyCleanSurface(page, page.locator('main'), 'approval-card-approved-light');
       await capture(page, 'approval-card-approved-light.png');
+      await verifySmallWindow(page, pendingCard, 'approval-card-approved-light');
 
       // Verify responsive fit at both 1100x720 and 760x520
       await verifyResponsiveLayouts(page, 1100, 720);
@@ -212,6 +232,7 @@ async function main() {
       await dismissAllToasts(page);
       await verifyCleanSurface(page, moneyCard, 'approval-card-dark');
       await capture(page, 'approval-card-dark.png');
+      await verifySmallWindow(page, moneyCard, 'approval-card-dark');
     } finally {
       await browser.close();
     }

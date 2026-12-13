@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -40,6 +40,14 @@ function summarizeTools(app: ConnectedApp): { readCount: number; gatedCount: num
   return { readCount, gatedCount };
 }
 
+interface ServerConfig {
+  url?: string;
+  command?: string;
+  args?: string[];
+  headerNames?: string[];
+  envNames?: string[];
+}
+
 function parseDirectSummary(app: ConnectedApp): string {
   try {
     const parsed = JSON.parse(app.configJson) as {
@@ -49,7 +57,7 @@ function parseDirectSummary(app: ConnectedApp): string {
     };
     if (app.kind === 'mcp_http' && parsed.url) return parsed.url;
     if (app.kind === 'mcp_stdio' && parsed.command) {
-      return [parsed.command, ...(parsed.args ?? [])].join(' ');
+      return parsed.command;
     }
   } catch {
     // ignore malformed config
@@ -89,6 +97,9 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
   const [directArgs, setDirectArgs] = useState('');
   const [directEnvKey, setDirectEnvKey] = useState('');
   const [directEnvValue, setDirectEnvValue] = useState('');
+  const [editing, setEditing] = useState<{ id: string; config: ServerConfig } | null>(null);
+  const [clearSecret, setClearSecret] = useState(false);
+  const returnFocus = useRef<HTMLButtonElement | null>(null);
   const [savingDirect, setSavingDirect] = useState(false);
 
   const apiKeyInputId = useId();
@@ -160,7 +171,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
       });
       if (res.app.status === 'connected') {
         showToast(`${item.name} is connected`);
-      } else if (res.authUrl) {
+      } else if (res.signInOpened) {
         showToast(`Opened ${item.name} sign-in in your browser. Click Refresh once finished.`);
       }
     } catch (err) {
@@ -202,7 +213,29 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
     }
   };
 
+  const openServerForm = (button: HTMLButtonElement, app?: ConnectedApp) => {
+    const config: ServerConfig = app ? JSON.parse(app.configJson) : {};
+    returnFocus.current = button;
+    setEditing(app ? { id: app.id, config } : null);
+    setDirectKind(app?.kind === 'mcp_stdio' ? 'mcp_stdio' : 'mcp_http');
+    setDirectName(app?.name ?? '');
+    setDirectUrl(config.url ?? '');
+    setDirectHeaderName(config.headerNames?.[0] ?? 'Authorization');
+    setDirectCommand(config.command ?? '');
+    setDirectArgs(config.args?.join('\n') ?? '');
+    setDirectEnvKey(config.envNames?.[0] ?? '');
+    setShowAddDirect(true);
+    requestAnimationFrame(() => document.getElementById(directNameId)?.focus());
+  };
+
   const resetDirectForm = () => {
+    setEditing(null);
+    setClearSecret(false);
+    requestAnimationFrame(() => {
+      const prior = returnFocus.current;
+      if (prior?.isConnected) prior.focus();
+      else document.getElementById(editing?.id ?? directNameId + '-add')?.focus();
+    });
     setDirectName('');
     setDirectUrl('');
     setDirectHeaderName('Authorization');
@@ -214,11 +247,27 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
     setShowAddDirect(false);
   };
 
+  const parsedArgs = directArgs.split('\n').map((arg) => arg.trim()).filter(Boolean);
+  const savedSecret = Boolean(editing?.config.headerNames?.length || editing?.config.envNames?.length);
+  const targetChanged = editing && (directKind === 'mcp_http'
+    ? directUrl.trim() !== editing.config.url
+    : directCommand.trim() !== editing.config.command ||
+      JSON.stringify(parsedArgs) !== JSON.stringify(editing.config.args ?? []));
+  const hasNewSecret = Boolean((directKind === 'mcp_http' ? directHeaderValue : directEnvValue).trim());
+
   const handleSaveDirect = async () => {
     if (savingDirect) return;
     const name = directName.trim();
     if (!name) {
       showToast('Give this app a short name.');
+      return;
+    }
+    if (hasNewSecret && !(directKind === 'mcp_http' ? directHeaderName : directEnvKey).trim()) {
+      showToast('Enter a name for the credential.');
+      return;
+    }
+    if (targetChanged && savedSecret && !hasNewSecret && !clearSecret) {
+      showToast('Enter the credential for this server or remove the saved one.');
       return;
     }
     setSavingDirect(true);
@@ -231,13 +280,8 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
         directKind === 'mcp_stdio' && directEnvKey.trim() && directEnvValue.trim()
           ? { [directEnvKey.trim()]: directEnvValue.trim() }
           : undefined;
-      const parsedArgs = directArgs
-        .trim()
-        .split(/\s+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-
       const saved = await saveDirectMcp({
+        id: editing?.id,
         kind: directKind,
         name,
         category: 'custom',
@@ -247,7 +291,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
         command: directKind === 'mcp_stdio' ? directCommand.trim() : undefined,
         args: directKind === 'mcp_stdio' ? parsedArgs : undefined,
         env,
-        replaceSecrets: true,
+        replaceSecrets: !editing || hasNewSecret || clearSecret || Boolean(targetChanged),
       });
       if (saved.status === 'connected') {
         showToast(`${saved.name} connected (${saved.tools.length} actions discovered)`);
@@ -270,7 +314,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
       open={open}
       onClose={onClose}
       title="Connected Apps"
-      description="Give minions safe access to your business tools. Turn apps on per minion inside each minion’s profile."
+      description="Connect a tool here, then choose who can use it in each minion’s profile."
       size="lg"
     >
       <div className="space-y-4">
@@ -278,18 +322,26 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
         <div className="flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/30 dark:text-emerald-100">
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
           <p className="leading-relaxed">
-            <strong>Built-in safety gate:</strong> Newly enabled apps start as{' '}
-            <strong>Read only</strong> for each minion. Sending external messages, moving money, or changing external data{' '}
-            <strong>always pauses for your Approval Card</strong> — even when a minion has Full access.
+            <strong>You decide what changes.</strong> Start with <strong>Read only</strong>. Even with Full access, minions need your approval to send messages, move money or make changes through these apps.
           </p>
         </div>
 
         {/* Section tabs */}
-        <div role="tablist" aria-label="Connected app sources" className="flex items-center gap-1 border-b border-border-subtle">
+        <div role="tablist" aria-label="Connected app sources"
+          onKeyDown={(e) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+            e.preventDefault();
+            const tabs = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+            const next = e.key === 'Home' ? 0 : e.key === 'End' ? 1 : Number(tab === 'starter');
+            tabs[next]?.focus();
+            tabs[next]?.click();
+          }}
+          className="flex items-center gap-1 border-b border-border-subtle">
           <button
             type="button"
             role="tab"
             aria-selected={tab === 'starter'}
+            tabIndex={tab === 'starter' ? 0 : -1}
             onClick={() => setTab('starter')}
             className={cn(
               'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors duration-fast',
@@ -305,6 +357,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
             type="button"
             role="tab"
             aria-selected={tab === 'direct'}
+            tabIndex={tab === 'direct' ? 0 : -1}
             onClick={() => setTab('direct')}
             className={cn(
               'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors duration-fast',
@@ -315,7 +368,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
           >
             <Globe className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Direct MCP Servers</span>
-            {directApps.length > 0 ? (
+            {!showAddDirect && directApps.length > 0 ? (
               <span className="rounded-full bg-subtle px-1.5 py-0.5 text-2xs text-fg-secondary">
                 {directApps.length}
               </span>
@@ -358,7 +411,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                   <div className="flex items-center justify-between gap-2">
                     <label htmlFor={apiKeyInputId} className="flex items-center gap-1.5 text-xs font-medium text-fg-primary">
                       <KeyRound className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                      <span>Composio API key (1-click OAuth for business apps)</span>
+                      <span>Composio API key</span>
                     </label>
                     {editingKey ? (
                       <button
@@ -393,7 +446,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                     </Button>
                   </div>
                   <p className="text-2xs text-fg-muted">
-                    Get a free API key at composio.dev. Keys are stored privately on your PC and never shared with AI models.
+                    Find your key at composio.dev. M Bots stores it privately on this computer.
                   </p>
                 </div>
               )}
@@ -437,7 +490,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                             </div>
                             <div className="text-2xs text-fg-muted">
                               {isConnected && counts
-                                ? `${counts.readCount} read · ${counts.gatedCount} approval-gated`
+                                ? `${counts.readCount} read · ${counts.gatedCount} to approve`
                                 : needsAuth
                                   ? 'Waiting for browser sign-in'
                                   : item.sampleReadAction}
@@ -514,7 +567,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
         ) : (
           <div className="space-y-3.5">
             {/* Existing direct MCP servers */}
-            {directApps.length > 0 ? (
+            {!showAddDirect && directApps.length > 0 ? (
               <div className="space-y-2">
                 {directApps.map((app) => {
                   const counts = summarizeTools(app);
@@ -566,6 +619,16 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                             <span>Test</span>
                           </Button>
                           <Button
+                            variant="secondary"
+                            size="sm"
+                            id={app.id}
+                            aria-label={'Edit ' + app.name}
+                            disabled={testingId === app.id || removingId === app.id}
+                            onClick={(e) => openServerForm(e.currentTarget, app)}
+                          >
+                            Edit
+                          </Button>
+                          <Button
                             variant="dangerGhost"
                             size="sm"
                             disabled={removingId === app.id}
@@ -599,7 +662,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                               <ChevronRight className="h-3 w-3" />
                             )}
                             <span>
-                              {app.tools.length} discovered actions ({counts.readCount} read · {counts.gatedCount} approval-gated)
+                              {app.tools.length} discovered actions ({counts.readCount} read · {counts.gatedCount} to approve)
                             </span>
                           </button>
                           {expanded ? (
@@ -647,21 +710,32 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                   Connect any custom tool via MCP
                 </p>
                 <p className="text-xs text-fg-secondary max-w-md mx-auto">
-                  Attach a remote HTTPS tool server or a local command-line tool. M Bots discovers its actions automatically and guards writes behind Approval Cards.
+                  Only add servers you trust. A local command runs on this computer with your account’s permissions.
                 </p>
               </div>
             ) : null}
 
             {/* Add Direct MCP Server form */}
             {showAddDirect ? (
-              <div className="rounded-xl border border-border-subtle bg-subtle/50 p-3.5 space-y-3">
+              <form
+                className="rounded-xl border border-border-subtle bg-subtle/50 p-3.5 space-y-3"
+                onSubmit={(e) => { e.preventDefault(); void handleSaveDirect(); }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && !e.nativeEvent.isComposing && !savingDirect) {
+                    e.preventDefault();
+                    resetDirectForm();
+                  }
+                }}
+              >
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-fg-primary">
-                    Add Direct MCP Server
+                    {editing ? "Edit Direct MCP Server" : "Add Direct MCP Server"}
                   </span>
                   <div className="inline-flex rounded-md border border-border-subtle bg-surface p-0.5 text-2xs">
                     <button
                       type="button"
+                      aria-pressed={directKind === 'mcp_http'}
+                      disabled={Boolean(editing)}
                       onClick={() => setDirectKind('mcp_http')}
                       className={cn(
                         'rounded px-2 py-1 font-medium transition-colors',
@@ -674,6 +748,8 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                     </button>
                     <button
                       type="button"
+                      aria-pressed={directKind === 'mcp_stdio'}
+                      disabled={Boolean(editing)}
                       onClick={() => setDirectKind('mcp_stdio')}
                       className={cn(
                         'rounded px-2 py-1 font-medium transition-colors',
@@ -700,6 +776,18 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                     />
                   </div>
 
+                  {savedSecret && (
+                    <div className="space-y-1 text-xs text-fg-secondary">
+                      <p>{targetChanged
+                        ? 'The server changed. Enter a new credential or remove the saved one.'
+                        : 'Leave the secret blank to keep the saved credential.'}</p>
+                      <label className="flex items-center gap-2">
+                        <input type="checkbox" checked={clearSecret} disabled={hasNewSecret}
+                          onChange={(e) => setClearSecret(e.target.checked)} />
+                        Remove saved credential
+                      </label>
+                    </div>
+                  )}
                   {directKind === 'mcp_http' ? (
                     <>
                       <div>
@@ -716,9 +804,11 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <div>
                           <label className="block text-2xs font-medium text-fg-secondary mb-1">
-                            Auth header name (optional)
+                            Header name (optional)
                           </label>
                           <Input
+                            aria-label="Header name"
+                            autoComplete="off"
                             value={directHeaderName}
                             onChange={(e) => setDirectHeaderName(e.target.value)}
                             placeholder="Authorization"
@@ -730,6 +820,9 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                           </label>
                           <Input
                             type="password"
+                            aria-label="Secret value"
+                            autoComplete="off"
+                            disabled={clearSecret}
                             value={directHeaderValue}
                             onChange={(e) => setDirectHeaderValue(e.target.value)}
                             placeholder="Bearer ..."
@@ -753,21 +846,26 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                         </div>
                         <div>
                           <label className="block text-2xs font-medium text-fg-secondary mb-1">
-                            Arguments (space-separated)
+                            Arguments (one per line)
                           </label>
-                          <Input
+                          <textarea
+                            aria-label="Arguments (one per line)"
+                            rows={2}
+                            className="w-full rounded-md border border-border-subtle bg-surface px-2 py-1 text-xs text-fg-primary"
                             value={directArgs}
                             onChange={(e) => setDirectArgs(e.target.value)}
-                            placeholder="-y @modelcontextprotocol/server-github"
+                            placeholder={'-y\n@modelcontextprotocol/server-github'}
                           />
                         </div>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <div>
                           <label className="block text-2xs font-medium text-fg-secondary mb-1">
-                            Secret env var name (optional)
+                            Variable name (optional)
                           </label>
                           <Input
+                            aria-label="Variable name"
+                            autoComplete="off"
                             value={directEnvKey}
                             onChange={(e) => setDirectEnvKey(e.target.value)}
                             placeholder="GITHUB_TOKEN"
@@ -779,6 +877,9 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                           </label>
                           <Input
                             type="password"
+                            aria-label="Secret value"
+                            autoComplete="off"
+                            disabled={clearSecret}
                             value={directEnvValue}
                             onChange={(e) => setDirectEnvValue(e.target.value)}
                             placeholder="Stored privately on this PC"
@@ -789,26 +890,32 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                   )}
                 </div>
 
+                <p className="text-xs text-fg-secondary">
+                  {directKind === 'mcp_stdio'
+                    ? 'Only run commands you trust. Put passwords and keys in the secret field, never in arguments.'
+                    : 'Use HTTPS for remote servers. Keep keys out of the address and put them in the secret field.'}
+                </p>
                 <div className="flex items-center justify-end gap-2 pt-1">
-                  <Button variant="ghost" size="sm" onClick={resetDirectForm}>
+                  <Button variant="ghost" size="sm" disabled={savingDirect} onClick={resetDirectForm}>
                     Cancel
                   </Button>
                   <Button
                     variant="primary"
                     size="sm"
                     disabled={savingDirect}
-                    onClick={() => void handleSaveDirect()}
+                    type="submit"
                   >
                     {savingDirect ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                    <span>Connect & discover tools</span>
+                    <span>{editing ? "Save & test" : "Connect & discover tools"}</span>
                   </Button>
                 </div>
-              </div>
+              </form>
             ) : (
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => setShowAddDirect(true)}
+                id={directNameId + '-add'}
+                onClick={(e) => openServerForm(e.currentTarget)}
               >
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Add Direct MCP Server</span>

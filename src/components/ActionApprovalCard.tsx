@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -63,11 +63,30 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
   const [noteDraft, setNoteDraft] = useState('');
   const [detailsOpen, setDetailsOpen] = useState(false);
 
+  const declineButton = useRef<HTMLButtonElement>(null);
+  const closeNote = () => {
+    setDeclineNoteOpen(false);
+    setNoteDraft('');
+    requestAnimationFrame(() => declineButton.current?.focus());
+  };
   const risk = riskBadgeMeta(approval.riskLevel);
   const isPending = approval.status === 'pending';
   const isRunning = approval.status === 'approved' || approval.status === 'running';
   const isDone = approval.status === 'completed';
   const isDeclined = approval.status === 'declined';
+
+  // Some connectors send nested data or a long recipient list. Make
+  // omissions visible before the owner can approve a shortened preview.
+  const incomplete = isPending && (
+    approval.summaryFields.some((field) => field.value.endsWith('…')) ||
+    (() => {
+      try {
+        const values = Object.values(JSON.parse(approval.argumentsJson));
+        return values.length > approval.summaryFields.length ||
+          values.some((value) => value !== null && typeof value === 'object');
+      } catch { return true; }
+    })()
+  );
 
   const cardSurface = isPending
     ? risk.borderClass
@@ -79,18 +98,15 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
     if (busy) return;
     setBusy(approved ? 'approve' : 'decline');
     try {
-      await decideApproval(
+      const result = await decideApproval(
         approval.id,
         approved,
         approved ? null : noteDraft.trim() || null,
       );
       setDeclineNoteOpen(false);
       setNoteDraft('');
-      showToast(
-        approved
-          ? `Approved ${approval.actionTitle} in ${approval.appName}`
-          : `Declined ${approval.actionTitle}`,
-      );
+      if (result.status === 'cancelled') showToast('This request was cancelled.');
+      else if (result.status === 'error') showToast('Check the app before trying again.');
     } catch (err) {
       showToast(formatApiError(err));
     } finally {
@@ -105,7 +121,7 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
       data-approval-card={approval.id}
       data-approval-status={approval.status}
       className={cn(
-        'my-2 rounded-xl border p-3.5 shadow-xs space-y-2.5 transition-colors duration-fast',
+        'my-2 min-w-0 [overflow-wrap:anywhere] rounded-xl border p-3 lg:p-3.5 shadow-xs space-y-2.5 transition-colors duration-fast',
         cardSurface,
       )}
     >
@@ -120,13 +136,8 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
           />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="font-semibold text-fg-primary">
-                {approval.minionName}
-              </span>
-              <span className="text-fg-secondary">wants to run</span>
-              <span className="font-semibold text-fg-primary">
-                {approval.actionTitle}
-              </span>
+              <span className="text-sm font-semibold text-fg-primary">{approval.actionTitle}</span>
+              <span className="text-fg-secondary">· {approval.minionName}</span>
               <span className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface px-1.5 py-0.5 text-2xs font-medium text-fg-primary">
                 <AppIcon iconKey={approval.appIconKey} className="h-3 w-3 text-accent" />
                 {approval.appName}
@@ -152,16 +163,16 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
 
       {/* Plain-English parameter summary */}
       {approval.summaryFields.length > 0 ? (
-        <dl className="rounded-lg border border-border-subtle/80 bg-surface/90 px-3 py-2 space-y-1.5 text-xs">
+        <dl className="rounded-lg border border-border-subtle/80 bg-surface px-3 py-2.5 space-y-2 text-xs leading-relaxed">
           {approval.summaryFields.map((field, index) => (
             <div
               key={`${field.label}-${index}`}
-              className="grid grid-cols-[88px_minmax(0,1fr)] gap-2 items-baseline"
+              className="grid grid-cols-[72px_minmax(0,1fr)] lg:grid-cols-[88px_minmax(0,1fr)] gap-2 items-baseline"
             >
-              <dt className="text-2xs font-medium text-fg-muted truncate">
+              <dt className="text-xs font-medium text-fg-secondary">
                 {field.label}
               </dt>
-              <dd className="text-fg-primary break-words whitespace-pre-wrap">
+              <dd dir="auto" className={cn('text-fg-primary break-words whitespace-pre-wrap', field.label === 'Amount' && 'font-bold text-sm tabular-nums')}>
                 {field.value}
               </dd>
             </div>
@@ -176,17 +187,17 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
             type="button"
             onClick={() => setDetailsOpen((prev) => !prev)}
             aria-expanded={detailsOpen}
-            className="inline-flex items-center gap-1 text-2xs text-fg-muted hover:text-fg-primary"
+            className="inline-flex items-center gap-1 text-xs text-fg-secondary hover:text-fg-primary focus-visible:ring-2 focus-visible:ring-accent"
           >
             {detailsOpen ? (
               <ChevronDown className="h-3 w-3" />
             ) : (
               <ChevronRight className="h-3 w-3" />
             )}
-            <span>{detailsOpen ? 'Hide details' : 'View full details'}</span>
+            <span>{detailsOpen ? 'Hide details' : incomplete ? 'Review all details before approving' : 'View full details'}</span>
           </button>
           {detailsOpen ? (
-            <pre className="mt-1.5 max-h-36 overflow-auto rounded-md border border-border-subtle bg-surface p-2 text-2xs text-fg-secondary">
+            <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-md border border-border-subtle bg-surface p-2 text-2xs text-fg-secondary">
               {approval.argumentsJson}
             </pre>
           ) : null}
@@ -197,8 +208,15 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
       {isPending ? (
         <div className="space-y-2 pt-0.5">
           {declineNoteOpen ? (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2" onKeyDown={(e) => {
+              if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                closeNote();
+              }
+            }}>
               <input
+                autoFocus
+                aria-label={'Optional note for ' + approval.minionName}
                 type="text"
                 value={noteDraft}
                 onChange={(e) => setNoteDraft(e.target.value)}
@@ -219,10 +237,7 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
                 variant="ghost"
                 size="sm"
                 disabled={busy !== null}
-                onClick={() => {
-                  setDeclineNoteOpen(false);
-                  setNoteDraft('');
-                }}
+                onClick={closeNote}
               >
                 Cancel
               </Button>
@@ -230,22 +245,23 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-2xs text-fg-secondary">
-                Paused until you approve or decline.
+                Waiting for your approval.
               </span>
               <div className="flex items-center gap-2">
                 <Button
                   variant="secondary"
                   size="sm"
                   disabled={busy !== null}
+                  ref={declineButton}
                   onClick={() => setDeclineNoteOpen(true)}
                 >
-                  <XCircle className="h-3.5 w-3.5 text-rose-500" aria-hidden="true" />
+                  <XCircle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-300" aria-hidden="true" />
                   <span>Decline</span>
                 </Button>
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={busy !== null}
+                  disabled={busy !== null || (incomplete && !detailsOpen)}
                   onClick={() => void handleDecision(true)}
                 >
                   {busy === 'approve' ? (
@@ -276,7 +292,7 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
         </div>
       ) : isDeclined ? (
         <div className="flex items-start gap-2 text-xs text-fg-secondary">
-          <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" aria-hidden="true" />
+          <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-300" aria-hidden="true" />
           <div className="min-w-0">
             <span className="font-semibold text-fg-primary">Declined</span>
             {approval.decisionNote ? (
