@@ -1,8 +1,14 @@
+mod architect;
 mod cli;
 mod db;
 mod roles;
 mod service;
 mod workspace;
+
+use architect::{
+    ArchitectProposal, ArchitectProposalInput, HireArchitectTeamInput, HireArchitectTeamResult,
+    ARCHITECT_RUN_KEY,
+};
 
 use cli::{
     detect_providers, stream_cli_turn, ChatRuntime, CliProviderId, CliProviderStatus,
@@ -430,6 +436,42 @@ fn stop_generation(
     Ok(runtime.cancel_thread(&thread_id))
 }
 
+#[tauri::command]
+async fn propose_architect_team(
+    input: ArchitectProposalInput,
+    db: tauri::State<'_, Arc<Database>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<ArchitectProposal, String> {
+    let db_arc = Arc::clone(db.inner());
+    // Register before scheduling any blocking work so Cancel also covers a queued task.
+    let reservation = runtime.inner().reserve(ARCHITECT_RUN_KEY)
+        .map_err(|_| "The Architect is still finishing up. Please try again.")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        architect::propose_architect_team_impl(&db_arc, &reservation, &input)
+    })
+    .await
+    .map_err(|_| "Could not prepare your team. Please try again.")?
+}
+
+#[tauri::command]
+fn cancel_architect_proposal(runtime: tauri::State<'_, Arc<ChatRuntime>>) -> Result<bool, String> {
+    Ok(runtime.cancel_thread(ARCHITECT_RUN_KEY))
+}
+
+#[tauri::command]
+async fn hire_architect_team(
+    input: HireArchitectTeamInput,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<HireArchitectTeamResult, String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        architect::hire_architect_team_impl(&db, &workspace, &input)
+    }).await.map_err(|_| "Could not hire your team. Please try again.")?
+        .map_err(|_| "Could not save your team. Check the names and available space, then try again.".into())
+}
+
 fn resolve_provider_and_model(
     db: &Database,
     minion: &Minion,
@@ -776,7 +818,10 @@ pub fn run(started_at: Instant) {
             delete_thread,
             list_messages,
             send_message,
-            stop_generation
+            stop_generation,
+            propose_architect_team,
+            cancel_architect_proposal,
+            hire_architect_team
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

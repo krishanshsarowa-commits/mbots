@@ -1,7 +1,8 @@
+import { ROLE_TONE_OPTIONS } from '../ui/roleTones';
 import { plainText } from './ownerText';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import type { MinionCharacterId, MinionPaletteId } from '../minions';
+import { MINION_CHARACTERS, MINION_PALETTE_IDS, type MinionCharacterId, type MinionPaletteId } from '../minions';
 import type { RoleTone } from '../ui';
 import { isTauriEnvironment } from './tauri';
 
@@ -113,6 +114,68 @@ export interface ChatStreamEvent {
   toolEvent: ToolEvent | null;
   message: ChatMessage | null;
   error: string | null;
+}
+
+export interface ArchitectProposalInput {
+  businessDescription: string;
+  teamSize?: number;
+  providerId?: CliProviderId | null;
+  detectedDefault?: CliProviderId | null;
+  useStarterBlueprint?: boolean;
+}
+
+export interface ProposedCustomRole {
+  name: string;
+  purpose: string;
+  tone: RoleTone;
+  instructions: string;
+}
+
+export interface ProposedMinion {
+  id: string;
+  name: string;
+  characterId: MinionCharacterId;
+  paletteId: MinionPaletteId;
+  existingRoleId: string | null;
+  customRole: ProposedCustomRole | null;
+  roleName: string;
+  roleTone: RoleTone;
+  rolePurpose: string;
+  rationale: string;
+  instructions: string;
+  recommendedPin: boolean;
+}
+
+export interface ArchitectProposal {
+  source: 'ai' | 'blueprint';
+  providerId: CliProviderId | null;
+  providerName: string | null;
+  summary: string;
+  businessBrief: string;
+  minions: ProposedMinion[];
+}
+
+export interface HireArchitectMinionItem {
+  name: string;
+  characterId: MinionCharacterId;
+  paletteId: MinionPaletteId;
+  existingRoleId: string | null;
+  customRole: ProposedCustomRole | null;
+  instructions: string;
+  pin: boolean;
+}
+
+export interface HireArchitectTeamInput {
+  businessBrief: string;
+  saveBusinessBriefToMemory: boolean;
+  minions: HireArchitectMinionItem[];
+}
+
+export interface HireArchitectTeamResult {
+  createdRoles: Role[];
+  hiredMinions: Minion[];
+  pinnedCount: number;
+  leadMinionId: string;
 }
 
 export interface CreateRoleInput {
@@ -487,6 +550,7 @@ function slugifyName(name: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 40)
     .replace(/-+$/g, '');
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(cleaned)) return 'minion-' + cleaned;
   return cleaned || 'minion';
 }
 
@@ -639,6 +703,7 @@ export function resetBrowserApiState(): void {
   }
   browserActiveTimers.clear();
   browserMockProviders = null;
+  browserProposal = null;
   memoryFallback = null;
   if (typeof window !== 'undefined') {
     try {
@@ -665,15 +730,21 @@ export async function createRole(input: CreateRoleInput): Promise<Role> {
   if (isTauriEnvironment()) {
     return invoke<Role>('create_role', { input });
   }
+  const draft = { ...readBrowserDb() };
+  const result = createRoleInDraft(draft, input);
+  writeBrowserDb(draft);
+  return result;
+}
+
+function createRoleInDraft(db: BrowserDbState, input: CreateRoleInput): Role {
   const name = input.name.trim();
   const purpose = input.purpose.trim();
   const instructions = input.instructions.trim();
   if (!name) throw new Error('Role name is required.');
-  if (name.length > 40) throw new Error('Role name must be 40 characters or fewer.');
+  if (Array.from(name).length > 40) throw new Error('Role name must be 40 characters or fewer.');
   if (!purpose) throw new Error('Role purpose is required.');
   if (!instructions) throw new Error('Role instructions are required.');
 
-  const db = readBrowserDb();
   const now = Date.now();
   const nextSort = db.roles.reduce((max, r) => Math.max(max, r.sort), 0) + 1;
   const role: Role = {
@@ -688,7 +759,7 @@ export async function createRole(input: CreateRoleInput): Promise<Role> {
     createdAt: now,
     updatedAt: now,
   };
-  writeBrowserDb({ ...db, roles: [...db.roles, role] });
+  Object.assign(db, { ...db, roles: [...db.roles, role] });
   return role;
 }
 
@@ -700,7 +771,7 @@ export async function updateRole(input: UpdateRoleInput): Promise<Role> {
   const purpose = input.purpose.trim();
   const instructions = input.instructions.trim();
   if (!name) throw new Error('Role name is required.');
-  if (name.length > 40) throw new Error('Role name must be 40 characters or fewer.');
+  if (Array.from(name).length > 40) throw new Error('Role name must be 40 characters or fewer.');
   if (!purpose) throw new Error('Role purpose is required.');
   if (!instructions) throw new Error('Role instructions are required.');
 
@@ -795,11 +866,17 @@ export async function createMinion(input: CreateMinionInput): Promise<Minion> {
   if (isTauriEnvironment()) {
     return invoke<Minion>('create_minion', { input });
   }
+  const draft = { ...readBrowserDb() };
+  const result = createMinionInDraft(draft, input);
+  writeBrowserDb(draft);
+  return result;
+}
+
+function createMinionInDraft(db: BrowserDbState, input: CreateMinionInput): Minion {
   const name = input.name.trim();
   if (!name) throw new Error('Minion name is required.');
-  if (name.length > 40) throw new Error('Minion name must be 40 characters or fewer.');
+  if (Array.from(name).length > 40) throw new Error('Minion name must be 40 characters or fewer.');
 
-  const db = readBrowserDb();
   const role = db.roles.find((r) => r.id === input.roleId);
   if (!role) throw new Error('Selected role was not found.');
 
@@ -815,7 +892,7 @@ export async function createMinion(input: CreateMinionInput): Promise<Minion> {
   }
 
   const now = Date.now();
-  const createdAt = Math.max(now, (db.minions[0]?.createdAt ?? 0) + 1);
+  const createdAt = Math.max(now, db.minions.reduce((max, m) => Math.max(max, m.createdAt), 0) + 1);
   const minion: Minion = {
     id: randomHexId(),
     name,
@@ -848,7 +925,7 @@ export async function createMinion(input: CreateMinionInput): Promise<Minion> {
   const body = input.instructions?.trim() || role.instructions;
   const agentsMd = renderAgentsMd(name, role.name, role.purpose, body);
 
-  writeBrowserDb({
+  Object.assign(db, {
     ...db,
     minions: [minion, ...db.minions],
     instructionsByMinionId: {
@@ -877,7 +954,7 @@ export async function updateMinion(input: UpdateMinionInput): Promise<Minion> {
   }
   const name = input.name.trim();
   if (!name) throw new Error('Minion name is required.');
-  if (name.length > 40) throw new Error('Minion name must be 40 characters or fewer.');
+  if (Array.from(name).length > 40) throw new Error('Minion name must be 40 characters or fewer.');
 
   const db = readBrowserDb();
   const existing = db.minions.find((m) => m.id === input.id);
@@ -979,7 +1056,13 @@ export async function setMinionPinned(id: string, pinned: boolean): Promise<Mini
   if (isTauriEnvironment()) {
     return invoke<Minion>('set_minion_pinned', { id, pinned });
   }
-  const db = readBrowserDb();
+  const draft = { ...readBrowserDb() };
+  const result = setMinionPinnedInDraft(draft, id, pinned);
+  writeBrowserDb(draft);
+  return result;
+}
+
+function setMinionPinnedInDraft(db: BrowserDbState, id: string, pinned: boolean): Minion {
   const existing = db.minions.find((m) => m.id === id);
   if (!existing) throw new Error('Minion was not found.');
 
@@ -994,13 +1077,15 @@ export async function setMinionPinned(id: string, pinned: boolean): Promise<Mini
   }
 
   const now = Date.now();
+  const maxPinnedAt = db.minions.reduce((max, m) => Math.max(max, m.pinnedAt ?? 0), 0);
+  const pinnedAt = pinned ? Math.max(now, maxPinnedAt + 1) : null;
   const updated: Minion = {
     ...existing,
-    pinnedAt: pinned ? now : null,
+    pinnedAt,
     updatedAt: now,
   };
 
-  writeBrowserDb({
+  Object.assign(db, {
     ...db,
     minions: db.minions.map((m) => (m.id === updated.id ? updated : m)),
   });
@@ -1550,5 +1635,117 @@ export async function subscribeChatEvents(
   browserChatListeners.add(handler);
   return () => {
     browserChatListeners.delete(handler);
+  };
+}
+
+// ---- Team Architect (B3) ----
+
+let browserProposal: symbol | null = null;
+
+export async function proposeArchitectTeam(
+  input: ArchitectProposalInput,
+): Promise<ArchitectProposal> {
+  if (isTauriEnvironment()) {
+    return invoke<ArchitectProposal>('propose_architect_team', { input });
+  }
+  const desc = plainText(input.businessDescription).trim();
+  if (!desc || Array.from(desc).length > 2000) throw new Error('Describe your business in up to 2,000 characters.');
+  if (browserProposal) throw new Error('The Architect is already designing your team.');
+  const key = Symbol();
+  browserProposal = key;
+  try {
+    const { buildBrowserBlueprint } = await import('./architectBlueprint');
+    const size = input.teamSize ?? 5;
+    if (browserProposal !== key) throw new Error('Team design cancelled.');
+    if (input.useStarterBlueprint) {
+      return buildBrowserBlueprint(readBrowserDb(), desc, size, 'blueprint', null, 'Starter blueprint');
+    }
+    const providers = await detectCliProviders();
+    const chosenId = input.providerId ?? input.detectedDefault ?? providers.find((p) => p.ready)?.id;
+    const chosen = providers.find((p) => p.id === chosenId && p.ready);
+    if (!chosen) throw new Error('Connect an AI tool or use the starter blueprint.');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (browserProposal !== key) throw new Error('Team design cancelled.');
+    return buildBrowserBlueprint(readBrowserDb(), desc, size, 'ai', chosen.id, chosen.name);
+  } finally {
+    if (browserProposal === key) browserProposal = null;
+  }
+}
+
+export async function cancelArchitectProposal(): Promise<boolean> {
+  if (isTauriEnvironment()) return invoke<boolean>('cancel_architect_proposal');
+  const pending = browserProposal !== null;
+  browserProposal = null;
+  return pending;
+}
+
+function cleanLabel(raw: string) {
+  return plainText(raw).replace(/[\\/]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export async function hireArchitectTeam(input: HireArchitectTeamInput): Promise<HireArchitectTeamResult> {
+  if (isTauriEnvironment()) return invoke<HireArchitectTeamResult>('hire_architect_team', { input });
+  const brief = plainText(input.businessBrief).trim();
+  if (!input.minions.length || input.minions.length > 10 || Array.from(brief).length > 4000) {
+    throw new Error('Check your team size and business overview.');
+  }
+
+  // Helpers replace collections on the draft. Publish once, only after the whole hire succeeds.
+  const draft = { ...readBrowserDb() };
+  const names = new Set(draft.minions.map((m) => m.name.trim().toLowerCase()));
+  const createdRoles: Role[] = [];
+  const hires = input.minions.map((item) => {
+    const name = cleanLabel(item.name);
+    const instructions = plainText(item.instructions).trim();
+    if (names.has(name.toLowerCase())) throw new Error('Choose a different name for each teammate.');
+    names.add(name.toLowerCase());
+    if (!MINION_CHARACTERS.some((c) => c.id === item.characterId)
+        || !MINION_PALETTE_IDS.includes(item.paletteId) || Array.from(instructions).length > 8000) {
+      throw new Error('Check your teammate’s appearance and instructions.');
+    }
+    let roleId = item.existingRoleId;
+    const custom = item.customRole;
+    if ((roleId === null) === (custom === null)) throw new Error('Choose one role for each teammate.');
+    if (custom) {
+      const role = {
+        ...custom,
+        name: cleanLabel(custom.name),
+        purpose: plainText(custom.purpose).trim(),
+        instructions: plainText(custom.instructions).trim(),
+      };
+      if (!role.name || !role.purpose || !role.instructions || Array.from(role.name).length > 40
+          || Array.from(role.purpose).length > 160 || Array.from(role.instructions).length > 8000
+          || !ROLE_TONE_OPTIONS.some((t) => t.id === role.tone)) {
+        throw new Error('Check the details of the new role.');
+      }
+      roleId = draft.roles.find((r) => cleanLabel(r.name).toLowerCase() === role.name.toLowerCase())?.id ?? null;
+      if (!roleId) {
+        const created = createRoleInDraft(draft, role);
+        createdRoles.push(created);
+        roleId = created.id;
+      }
+    }
+    if (!roleId) throw new Error('Please choose a role.');
+    return { ...item, name, instructions, roleId };
+  });
+
+  let remaining = MAX_PINNED_MINIONS - draft.minions.filter((m) => m.pinnedAt !== null).length;
+  const hiredMinions = hires.reverse().map((item) => {
+    const m = createMinionInDraft(draft, item);
+    if (input.saveBusinessBriefToMemory && brief) {
+      draft.memoryByMinionId[m.id] = '# Memory — ' + m.name + '\n\n## About the business\n\n' +
+        brief + '\n\n## Ongoing work\n\n## Things to remember\n';
+    }
+    return m;
+  }).reverse().map((m, i) => {
+    if (!input.minions[i]?.pin || remaining <= 0) return m;
+    remaining -= 1;
+    return setMinionPinnedInDraft(draft, m.id, true);
+  });
+  writeBrowserDb(draft);
+  const pinned = hiredMinions.filter((m) => m.pinnedAt !== null);
+  return {
+    createdRoles, hiredMinions, pinnedCount: pinned.length,
+    leadMinionId: (pinned[0] ?? hiredMinions[0]!).id,
   };
 }

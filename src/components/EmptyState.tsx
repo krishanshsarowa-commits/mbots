@@ -1,20 +1,18 @@
-import type { CSSProperties } from 'react';
-import { Cpu, Sparkles } from 'lucide-react';
-import { MINION_PALETTES, MinionSprite } from '../minions';
+import { Cpu, Sparkles, UserPlus } from 'lucide-react';
 import { useProvidersStore } from '../stores/providersStore';
-import { Button } from '../ui';
-
-const HERO_TILE_STYLE = {
-  '--tile-light': MINION_PALETTES.indigo.surface,
-  '--tile-dark': MINION_PALETTES.indigo.surfaceDark,
-} as CSSProperties;
+import { Avatar, Button } from '../ui';
 
 export interface EmptyStateProps {
   onHire: () => void;
+  onOpenArchitect?: () => void;
   onOpenProviders?: () => void;
 }
 
-export function EmptyState({ onHire, onOpenProviders }: EmptyStateProps) {
+export function EmptyState({
+  onHire,
+  onOpenArchitect,
+  onOpenProviders,
+}: EmptyStateProps) {
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const hasReadyProvider = useProvidersStore((state) =>
     state.providers.some((p) => p.ready),
@@ -23,38 +21,39 @@ export function EmptyState({ onHire, onOpenProviders }: EmptyStateProps) {
   return (
     <main
       aria-label="Workspace"
-      className="flex-1 min-w-0 h-full bg-canvas flex items-center justify-center p-8"
+      className="flex-1 min-w-0 h-full bg-canvas flex items-center justify-center overflow-y-auto p-5"
     >
       <div className="max-w-md w-full flex flex-col items-center text-center">
-        <div
-          className="minion-tile mb-6 flex h-28 w-28 items-center justify-center rounded-xl border border-border-subtle shadow-sm transition-transform duration-normal ease-out hover:-translate-y-0.5"
-          style={HERO_TILE_STYLE}
-        >
-          <MinionSprite
-            characterId="cobalt"
-            paletteId="indigo"
-            size={84}
-            title="Cobalt pixel minion"
-            decorative={false}
-          />
+        <div className="mb-6 flex items-end justify-center" aria-hidden="true">
+          <Avatar characterId="mochi" paletteId="mint" size="lg" className="-rotate-12 shadow-sm" />
+          <Avatar characterId="cobalt" paletteId="indigo" size="xl" className="z-10 -mx-1 shadow-md" />
+          <Avatar characterId="bramble" paletteId="amber" size="lg" className="rotate-12 shadow-sm" />
         </div>
 
         <h1 className="text-xl font-semibold tracking-tight text-fg-primary">
-          Hire your first minion
+          Hire your AI team
         </h1>
-        <p className="mt-2 text-sm text-fg-muted">
-          Choose a role, give your minion a name, then ask for help with a task like planning your week or reviewing costs.
+        <p className="mt-2 max-w-sm text-sm leading-relaxed text-fg-secondary">
+          Tell the Architect what fills your week. In about a minute, you’ll have a team to review, personalize and hire.
         </p>
 
-        <Button
-          variant="primary"
-          size="lg"
-          className="mt-6"
-          onClick={onHire}
-        >
-          <Sparkles className="h-4 w-4" aria-hidden="true" />
-          <span>Hire a minion</span>
-        </Button>
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+          {onOpenArchitect ? (
+            <Button variant="primary" size="lg" onClick={onOpenArchitect}>
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span>Build my team with the Architect</span>
+            </Button>
+          ) : null}
+
+          <Button
+            variant={onOpenArchitect ? 'secondary' : 'primary'}
+            size="lg"
+            onClick={onHire}
+          >
+            <UserPlus className="h-4 w-4" aria-hidden="true" />
+            <span>Hire a minion</span>
+          </Button>
+        </div>
 
         {providersLoaded && !hasReadyProvider && onOpenProviders ? (
           <button

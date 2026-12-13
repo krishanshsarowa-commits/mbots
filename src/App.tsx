@@ -27,6 +27,9 @@ const ProvidersModal = lazy(() =>
 const RolesModal = lazy(() =>
   import('./components/RolesModal').then((m) => ({ default: m.RolesModal })),
 );
+const TeamArchitectModal = lazy(() =>
+  import('./components/TeamArchitectModal').then((m) => ({ default: m.TeamArchitectModal })),
+);
 
 let startupReported = false;
 
@@ -42,6 +45,7 @@ export function App() {
   const showToast = useToastStore((state) => state.showToast);
 
   const [hireModalOpen, setHireModalOpen] = useState(false);
+  const [architectModalOpen, setArchitectModalOpen] = useState(false);
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [profileId, setProfileId] = useState<string | null>(null);
@@ -128,6 +132,7 @@ export function App() {
     <div className="flex h-full w-full overflow-hidden bg-canvas text-fg-primary">
       <Sidebar
         onOpenHire={() => setHireModalOpen(true)}
+        onOpenArchitect={() => setArchitectModalOpen(true)}
         onOpenRoles={() => setRolesModalOpen(true)}
         onOpenProviders={() => setProvidersModalOpen(true)}
         onSelectMinion={() => setProfileId(null)}
@@ -156,9 +161,21 @@ export function App() {
       ) : (
         <EmptyState
           onHire={() => setHireModalOpen(true)}
+          onOpenArchitect={() => setArchitectModalOpen(true)}
           onOpenProviders={() => setProvidersModalOpen(true)}
         />
       )}
+
+      {architectModalOpen ? (
+        <Suspense fallback={null}>
+          <TeamArchitectModal
+            open={architectModalOpen}
+            onClose={() => setArchitectModalOpen(false)}
+            onOpenProviders={() => setProvidersModalOpen(true)}
+            onTeamHired={() => setProfileId(null)}
+          />
+        </Suspense>
+      ) : null}
 
       {hireModalOpen ? (
         <Suspense fallback={null}>

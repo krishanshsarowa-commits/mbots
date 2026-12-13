@@ -21,7 +21,7 @@ function resetAllState() {
   useToastStore.setState({ toasts: [] });
 }
 
-describe('M Bots B1 & B2 user flows', () => {
+describe('M Bots B1, B2 & B3 user flows', () => {
   beforeEach(() => {
     resetAllState();
   });
@@ -31,7 +31,7 @@ describe('M Bots B1 & B2 user flows', () => {
 
     // Empty state shown initially
     expect(
-      await screen.findByRole('heading', { name: /hire your first minion/i }),
+      await screen.findByRole('heading', { name: /hire your ai team/i }),
     ).toBeInTheDocument();
 
     // Open hire modal from empty state CTA
@@ -109,7 +109,7 @@ describe('M Bots B1 & B2 user flows', () => {
 
   it('validates that minion name is required in hire step 2', async () => {
     render(<App />);
-    await screen.findByRole('heading', { name: /hire your first minion/i });
+    await screen.findByRole('heading', { name: /hire your ai team/i });
 
     fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: /hire a minion/i }));
     const dialog = await screen.findByRole('dialog', { name: /hire a minion/i });
@@ -169,7 +169,7 @@ describe('M Bots B1 & B2 user flows', () => {
 
   it('creates a custom role inline during step 1 and hires a minion with it', async () => {
     render(<App />);
-    await screen.findByRole('heading', { name: /hire your first minion/i });
+    await screen.findByRole('heading', { name: /hire your ai team/i });
 
     fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: /hire a minion/i }));
     const dialog = await screen.findByRole('dialog', { name: /hire a minion/i });
@@ -201,7 +201,7 @@ describe('M Bots B1 & B2 user flows', () => {
 
   it('shows no file names in the role library modal across all built-in roles', async () => {
     render(<App />);
-    await screen.findByRole('heading', { name: /hire your first minion/i });
+    await screen.findByRole('heading', { name: /hire your ai team/i });
 
     fireEvent.click(screen.getByRole('button', { name: /open profile and theme menu/i }));
     fireEvent.click(screen.getByRole('menuitem', { name: /^roles$/i }));
@@ -347,5 +347,187 @@ describe('M Bots B1 & B2 user flows', () => {
     expect(within(dialog).getByText('OpenCode')).toBeInTheDocument();
     expect(within(dialog).getByText('Antigravity')).toBeInTheDocument();
     expect(within(dialog).getByText(/no ai tool is ready yet/i)).toBeInTheDocument();
+  });
+
+  it('builds a tailored multi-minion team with Team Architect, creates custom roles, and seeds memory', async () => {
+    render(<App />);
+
+    expect(
+      await screen.findByRole('heading', { name: /hire your ai team/i }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /build my team with the architect/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /team architect/i });
+
+    // Pick a starting point chip and choose Starter crew (3 minions)
+    fireEvent.click(within(dialog).getByRole('button', { name: /software/i }));
+    fireEvent.click(within(dialog).getByRole('radio', { name: /starter crew/i }));
+    expect(dialog.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|minion\.json/i);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /design my team/i }));
+
+    // Step 3: Review proposed roster
+    expect(
+      await within(dialog).findByText(/new custom role/i, {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText('Product Strategist')).toBeInTheDocument();
+    expect(dialog.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|minion\.json/i);
+
+    // Customize the Product Strategist's name
+    const strategistName = within(dialog).getByLabelText(/name for product strategist/i);
+    fireEvent.change(strategistName, { target: { value: 'Nova' } });
+
+    // Expand instructions and verify clean plain text
+    const instructionButtons = within(dialog).getAllByRole('button', { name: /instructions/i });
+    fireEvent.click(instructionButtons[0]!);
+    const expandedTextarea = within(dialog).getByLabelText(/instructions for /i) as HTMLTextAreaElement;
+    expect(expandedTextarea.value).not.toMatch(/AGENTS\.md|MEMORY\.md|minion\.json/i);
+
+    // Hire the 3-minion team
+    fireEvent.click(within(dialog).getByRole('button', { name: /hire 3 minions/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /team architect/i })).not.toBeInTheDocument();
+    });
+
+    expect(await screen.findByText('Your 3-minion team is ready!')).toBeInTheDocument();
+    expect(document.querySelectorAll('button[data-minion-item="true"]')).toHaveLength(3);
+    expect(screen.getAllByText('Nova').length).toBeGreaterThanOrEqual(1);
+
+    // Verify 3 pinned minions in sidebar
+    const pinnedSection = screen.getByRole('region', { name: /pinned minions/i });
+    expect(pinnedSection.querySelectorAll('button')).toHaveLength(3);
+
+    // Verify shared business overview was saved to the lead minion's memory cleanly
+    const profileBtn = screen.getByRole('button', { name: /open .* profile/i });
+    fireEvent.click(profileBtn);
+    fireEvent.click(await screen.findByRole('tab', { name: /memory/i }));
+    const memoryEditor = (await screen.findByLabelText(/minion memory/i)) as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(memoryEditor.value).toMatch(/software business/i);
+    });
+    expect(memoryEditor.value).not.toMatch(/MEMORY\.md|AGENTS\.md|# Memory —/i);
+  });
+
+  it('offers starter blueprint fallback in Team Architect when no AI tool is connected', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: null,
+        installed: false,
+        signedIn: false,
+        ready: false,
+        version: null,
+        statusNote: 'Not installed',
+        models: [],
+        installHint: 'Install Codex CLI.',
+        loginCommand: 'codex login',
+      },
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        binaryPath: null,
+        installed: false,
+        signedIn: false,
+        ready: false,
+        version: null,
+        statusNote: 'Not installed',
+        models: [],
+        installHint: 'Install Claude Code CLI.',
+        loginCommand: 'claude auth login',
+      },
+      {
+        id: 'opencode',
+        name: 'OpenCode',
+        binaryPath: null,
+        installed: false,
+        signedIn: false,
+        ready: false,
+        version: null,
+        statusNote: 'Not installed',
+        models: [],
+        installHint: 'Install OpenCode CLI.',
+        loginCommand: 'opencode auth login',
+      },
+      {
+        id: 'antigravity',
+        name: 'Antigravity',
+        binaryPath: null,
+        installed: false,
+        signedIn: false,
+        ready: false,
+        version: null,
+        statusNote: 'Not installed',
+        models: [],
+        installHint: 'Install Antigravity CLI.',
+        loginCommand: 'agy login',
+      },
+    ]);
+
+    render(<App />);
+    await screen.findByRole('heading', { name: /hire your ai team/i });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /build my team with the architect/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /team architect/i });
+
+    expect(
+      await within(dialog).findByText(/no ai tool is connected yet/i),
+    ).toBeInTheDocument();
+
+    const setup = within(dialog).getByRole('button', { name: /set up ai providers/i });
+    setup.focus();
+    fireEvent.click(setup);
+    const nested = await screen.findByRole('dialog', { name: 'AI Providers' });
+    expect(nested.textContent).not.toMatch(/\b(?:CLI|JSON|slug)\b/i);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(nested).not.toBeInTheDocument();
+    expect(dialog).toBeInTheDocument();
+    expect(setup).toHaveFocus();
+    fireEvent.click(within(dialog).getByRole('button', { name: /e-commerce store/i }));
+    fireEvent.click(within(dialog).getByRole('radio', { name: /starter crew/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /build starter team/i }));
+
+    expect(
+      await within(dialog).findByText('Store Merchandiser'),
+    ).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: /hire 3 minions/i }));
+
+    expect(await screen.findByText('Your 3-minion team is ready!')).toBeInTheDocument();
+    expect(document.querySelectorAll('button[data-minion-item="true"]')).toHaveLength(3);
+  });
+
+  it('expands an existing team via Team Architect while respecting the 3-pin limit', async () => {
+    await useRolesStore.getState().loadRoles();
+    const { hireMinion, setPinned } = useMinionsStore.getState();
+    const m1 = await hireMinion({ name: 'Alpha', roleId: 'ceo', characterId: 'bramble', paletteId: 'amber' });
+    const m2 = await hireMinion({ name: 'Beta', roleId: 'cfo', characterId: 'kip', paletteId: 'sky' });
+    const m3 = await hireMinion({ name: 'Gamma', roleId: 'sales', characterId: 'mochi', paletteId: 'mint' });
+    await setPinned(m1.id, true);
+    await setPinned(m2.id, true);
+    await setPinned(m3.id, true);
+
+    render(<App />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Gamma' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /open profile and theme menu/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /team architect/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /team architect/i });
+    fireEvent.click(within(dialog).getByRole('button', { name: /agency \/ consulting/i }));
+    fireEvent.click(within(dialog).getByRole('radio', { name: /starter crew/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /starter blueprint/i }));
+
+    expect(await within(dialog).findByText('Client Success Lead')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: /hire 3 minions/i }));
+
+    expect(await screen.findByText('Added 3 new minions to your team')).toBeInTheDocument();
+    expect(document.querySelectorAll('button[data-minion-item="true"]')).toHaveLength(6);
+    const pinnedSection = screen.getByRole('region', { name: /pinned minions/i });
+    expect(pinnedSection.querySelectorAll('button')).toHaveLength(3);
   });
 });

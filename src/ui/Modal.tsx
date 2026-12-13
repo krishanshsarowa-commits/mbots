@@ -38,7 +38,7 @@ const openModalStack: string[] = [];
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => el.getAttribute('aria-hidden') !== 'true',
+    (el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getAttribute('aria-hidden') !== 'true',
   );
 }
 
@@ -71,7 +71,7 @@ export function Modal({
     // Move focus inside the dialog if nothing inside it already has focus
     const frameId = requestAnimationFrame(() => {
       const dialog = dialogRef.current;
-      if (!dialog) return;
+      if (!dialog || openModalStack.at(-1) !== modalId) return;
       if (!dialog.contains(document.activeElement)) {
         const focusables = getFocusableElements(dialog);
         const firstNonClose = focusables.find(
@@ -85,7 +85,7 @@ export function Modal({
       // Only handle keyboard events for the topmost open modal
       if (openModalStack[openModalStack.length - 1] !== modalId) return;
 
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
         event.preventDefault();
         onCloseRef.current();
         return;

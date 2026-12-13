@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Briefcase, Check, Cpu, Monitor, Moon, Sun, User } from 'lucide-react';
+import { Briefcase, Check, Cpu, Monitor, Moon, Sparkles, Sun, User } from 'lucide-react';
 import { useProvidersStore } from '../stores/providersStore';
 import { useThemeStore, type ThemePreference } from '../stores/themeStore';
 import { IconButton, cn } from '../ui';
@@ -15,11 +15,16 @@ const THEME_OPTIONS: ReadonlyArray<{
 ];
 
 export interface ProfileMenuProps {
+  onOpenArchitect: () => void;
   onOpenRoles: () => void;
   onOpenProviders: () => void;
 }
 
-export function ProfileMenu({ onOpenRoles, onOpenProviders }: ProfileMenuProps) {
+export function ProfileMenu({
+  onOpenArchitect,
+  onOpenRoles,
+  onOpenProviders,
+}: ProfileMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const preference = useThemeStore((state) => state.preference);
@@ -79,6 +84,19 @@ export function ProfileMenu({ onOpenRoles, onOpenProviders }: ProfileMenuProps) 
           <div className="px-2 py-1.5 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
             Team
           </div>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              containerRef.current?.querySelector('button')?.focus();
+              onOpenArchitect();
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <span>Team Architect</span>
+          </button>
           <button
             type="button"
             role="menuitem"

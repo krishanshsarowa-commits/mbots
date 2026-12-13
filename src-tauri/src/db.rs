@@ -207,7 +207,252 @@ pub struct Database {
     conn: Mutex<Connection>,
 }
 
+pub(crate) struct HireTransaction<'a>(&'a Connection);
+
+impl HireTransaction<'_> {
+    pub fn get_role(&self, id: &str) -> Result<Role, String> {
+        get_role_with_conn(self.0, id)
+    }
+
+    pub fn list_roles(&self) -> Result<Vec<Role>, String> {
+        let conn = self.0;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, purpose, instructions, tone, builtin, sort, created_at, updated_at
+                 FROM roles
+                 ORDER BY sort ASC, created_at ASC",
+            )
+            .map_err(|e| format!("Failed to prepare role query: {e}"))?;
+
+        let rows = stmt
+            .query_map([], map_role_row)
+            .map_err(|e| format!("Failed to load roles: {e}"))?;
+
+        let mut roles = Vec::new();
+        for row in rows {
+            roles.push(row.map_err(|e| format!("Failed to read role row: {e}"))?);
+        }
+        Ok(roles)
+    }
+
+    pub fn create_role(
+        &self,
+        name: &str,
+        purpose: &str,
+        instructions: &str,
+        tone: &str,
+    ) -> Result<Role, String> {
+        let (name, purpose, instructions, tone) =
+            validate_role_fields(name, purpose, instructions, tone)?;
+        let conn = self.0;
+        let now = now_unix_ms();
+        let id = generate_id();
+        let next_sort: i64 = conn
+            .query_row("SELECT COALESCE(MAX(sort), 0) + 1 FROM roles", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| format!("Failed to calculate role order: {e}"))?;
+
+        conn.execute(
+            "INSERT INTO roles (id, name, purpose, instructions, tone, builtin, sort, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+            params![id, name, purpose, instructions, tone, next_sort, now, now],
+        )
+        .map_err(|e| format!("Failed to create role: {e}"))?;
+
+        Ok(Role {
+            id,
+            name,
+            purpose,
+            instructions,
+            tone,
+            builtin: false,
+            is_modified: false,
+            sort: next_sort,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_minions(&self) -> Result<Vec<Minion>, String> {
+        let conn = self.0;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
+                        provider_id, model_id, permission_level, last_message_preview,
+                        last_message_at, created_at, updated_at
+                 FROM minions
+                 ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
+            )
+            .map_err(|e| format!("Failed to prepare minion query: {e}"))?;
+
+        let rows = stmt
+            .query_map([], map_minion_row)
+            .map_err(|e| format!("Failed to load minions: {e}"))?;
+
+        let mut minions = Vec::new();
+        for row in rows {
+            minions.push(row.map_err(|e| format!("Failed to read minion row: {e}"))?);
+        }
+        Ok(minions)
+    }
+
+    pub fn next_minion_created_at(&self) -> Result<i64, String> {
+        let conn = self.0;
+        let max_created_at: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(created_at), 0) FROM minions",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to read minion timestamps: {e}"))?;
+        Ok(now_unix_ms().max(max_created_at.checked_add(1).ok_or("Invalid creation time.")?))
+    }
+
+    pub fn list_minion_folders(&self) -> Result<HashSet<String>, String> {
+        let conn = self.0;
+        let mut stmt = conn
+            .prepare("SELECT folder FROM minions")
+            .map_err(|e| format!("Failed to query minion folders: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Failed to read minion folders: {e}"))?;
+
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row.map_err(|e| format!("Failed to read folder name: {e}"))?);
+        }
+        Ok(set)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_minion(
+        &self,
+        name: &str,
+        role_id: &str,
+        character_id: &str,
+        palette_id: &str,
+        folder: &str,
+        created_at: i64,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        permission_level: Option<&str>,
+    ) -> Result<Minion, String> {
+        let (name, character_id, palette_id) =
+            validate_minion_fields(name, character_id, palette_id)?;
+        let clean_provider = validate_optional_provider(provider_id)?;
+        let clean_model = validate_optional_model(model_id)?;
+        let clean_permission = match permission_level {
+            Some(lvl) => validate_permission_level(lvl)?,
+            None => DEFAULT_PERMISSION_LEVEL.to_string(),
+        };
+
+        let conn = self.0;
+        // Ensure role exists
+        let _ = get_role_with_conn(conn, role_id)?;
+
+        let id = generate_id();
+        let main_thread_id = generate_id();
+        conn.execute(
+            "INSERT INTO minions (id, name, role_id, character_id, palette_id, folder, pinned_at,
+                                  provider_id, model_id, permission_level, last_message_preview,
+                                  last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, NULL, NULL, ?10, ?10)",
+            params![
+                id,
+                name,
+                role_id,
+                character_id,
+                palette_id,
+                folder,
+                clean_provider,
+                clean_model,
+                clean_permission,
+                created_at
+            ],
+        )
+        .map_err(|e| format!("Failed to save minion: {e}"))?;
+
+        conn.execute(
+            "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
+             VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, ?3, ?3)",
+            params![main_thread_id, id, created_at],
+        )
+        .map_err(|e| format!("Failed to create main chat thread: {e}"))?;
+
+        Ok(Minion {
+            id,
+            name,
+            role_id: role_id.to_string(),
+            character_id,
+            palette_id,
+            folder: folder.to_string(),
+            pinned_at: None,
+            provider_id: clean_provider,
+            model_id: clean_model,
+            permission_level: clean_permission,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at,
+            updated_at: created_at,
+        })
+    }
+
+    pub fn set_minion_pinned(&self, id: &str, pinned: bool) -> Result<Minion, String> {
+        let conn = self.0;
+        let existing = get_minion_with_conn(conn, id)?;
+        let now = now_unix_ms();
+
+        let next_pinned_at = if pinned {
+            if existing.pinned_at.is_some() {
+                return Ok(existing);
+            }
+            let (pinned_count, max_pinned_at): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(pinned_at), 0) FROM minions WHERE pinned_at IS NOT NULL",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| format!("Failed to count pinned minions: {e}"))?;
+            if pinned_count >= MAX_PINNED_MINIONS {
+                return Err(PIN_LIMIT_ERROR.to_string());
+            }
+            Some(now.max(max_pinned_at.checked_add(1).ok_or("Invalid pin time.")?))
+        } else {
+            if existing.pinned_at.is_none() {
+                return Ok(existing);
+            }
+            None
+        };
+
+        conn.execute(
+            "UPDATE minions SET pinned_at = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next_pinned_at, now, id],
+        )
+        .map_err(|e| format!("Failed to update pinned state: {e}"))?;
+
+        Ok(Minion {
+            pinned_at: next_pinned_at,
+            updated_at: now,
+            ..existing
+        })
+    }
+}
+
 impl Database {
+    // Serialize allocation, role checks and pin limits across windows and processes.
+    pub(crate) fn hire_transaction<T>(
+        &self,
+        work: impl FnOnce(&HireTransaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Cannot begin hire: {e}"))?;
+        let result = work(&HireTransaction(&tx))?;
+        tx.commit().map_err(|e| format!("Cannot save hire: {e}"))?;
+        Ok(result)
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -271,23 +516,7 @@ impl Database {
 
     pub fn list_roles(&self) -> Result<Vec<Role>, String> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, purpose, instructions, tone, builtin, sort, created_at, updated_at
-                 FROM roles
-                 ORDER BY sort ASC, created_at ASC",
-            )
-            .map_err(|e| format!("Failed to prepare role query: {e}"))?;
-
-        let rows = stmt
-            .query_map([], map_role_row)
-            .map_err(|e| format!("Failed to load roles: {e}"))?;
-
-        let mut roles = Vec::new();
-        for row in rows {
-            roles.push(row.map_err(|e| format!("Failed to read role row: {e}"))?);
-        }
-        Ok(roles)
+        HireTransaction(&conn).list_roles()
     }
 
     pub fn get_role(&self, id: &str) -> Result<Role, String> {
@@ -302,36 +531,7 @@ impl Database {
         instructions: &str,
         tone: &str,
     ) -> Result<Role, String> {
-        let (name, purpose, instructions, tone) =
-            validate_role_fields(name, purpose, instructions, tone)?;
-        let conn = self.lock_conn()?;
-        let now = now_unix_ms();
-        let id = generate_id();
-        let next_sort: i64 = conn
-            .query_row("SELECT COALESCE(MAX(sort), 0) + 1 FROM roles", [], |row| {
-                row.get(0)
-            })
-            .map_err(|e| format!("Failed to calculate role order: {e}"))?;
-
-        conn.execute(
-            "INSERT INTO roles (id, name, purpose, instructions, tone, builtin, sort, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
-            params![id, name, purpose, instructions, tone, next_sort, now, now],
-        )
-        .map_err(|e| format!("Failed to create role: {e}"))?;
-
-        Ok(Role {
-            id,
-            name,
-            purpose,
-            instructions,
-            tone,
-            builtin: false,
-            is_modified: false,
-            sort: next_sort,
-            created_at: now,
-            updated_at: now,
-        })
+        self.hire_transaction(|tx| tx.create_role(name, purpose, instructions, tone))
     }
 
     pub fn update_role(
@@ -452,25 +652,7 @@ impl Database {
 
     pub fn list_minions(&self) -> Result<Vec<Minion>, String> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                        provider_id, model_id, permission_level, last_message_preview,
-                        last_message_at, created_at, updated_at
-                 FROM minions
-                 ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
-            )
-            .map_err(|e| format!("Failed to prepare minion query: {e}"))?;
-
-        let rows = stmt
-            .query_map([], map_minion_row)
-            .map_err(|e| format!("Failed to load minions: {e}"))?;
-
-        let mut minions = Vec::new();
-        for row in rows {
-            minions.push(row.map_err(|e| format!("Failed to read minion row: {e}"))?);
-        }
-        Ok(minions)
+        HireTransaction(&conn).list_minions()
     }
 
     pub fn get_minion(&self, id: &str) -> Result<Minion, String> {
@@ -482,102 +664,6 @@ impl Database {
         let conn = self.lock_conn()?;
         conn.query_row("SELECT COUNT(*) FROM minions", [], |row| row.get(0))
             .map_err(|e| format!("Failed to count minions: {e}"))
-    }
-
-    pub fn list_minion_folders(&self) -> Result<HashSet<String>, String> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT folder FROM minions")
-            .map_err(|e| format!("Failed to query minion folders: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| format!("Failed to read minion folders: {e}"))?;
-
-        let mut set = HashSet::new();
-        for row in rows {
-            set.insert(row.map_err(|e| format!("Failed to read folder name: {e}"))?);
-        }
-        Ok(set)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_minion(
-        &self,
-        name: &str,
-        role_id: &str,
-        character_id: &str,
-        palette_id: &str,
-        folder: &str,
-        created_at: i64,
-        provider_id: Option<&str>,
-        model_id: Option<&str>,
-        permission_level: Option<&str>,
-    ) -> Result<Minion, String> {
-        let (name, character_id, palette_id) =
-            validate_minion_fields(name, character_id, palette_id)?;
-        let clean_provider = validate_optional_provider(provider_id)?;
-        let clean_model = validate_optional_model(model_id)?;
-        let clean_permission = match permission_level {
-            Some(lvl) => validate_permission_level(lvl)?,
-            None => DEFAULT_PERMISSION_LEVEL.to_string(),
-        };
-
-        let mut conn = self.lock_conn()?;
-        // Ensure role exists
-        let _ = get_role_with_conn(&conn, role_id)?;
-
-        let id = generate_id();
-        let main_thread_id = generate_id();
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("Failed to begin minion transaction: {e}"))?;
-
-        tx.execute(
-            "INSERT INTO minions (id, name, role_id, character_id, palette_id, folder, pinned_at,
-                                  provider_id, model_id, permission_level, last_message_preview,
-                                  last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, NULL, NULL, ?10, ?10)",
-            params![
-                id,
-                name,
-                role_id,
-                character_id,
-                palette_id,
-                folder,
-                clean_provider,
-                clean_model,
-                clean_permission,
-                created_at
-            ],
-        )
-        .map_err(|e| format!("Failed to save minion: {e}"))?;
-
-        tx.execute(
-            "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
-             VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, ?3, ?3)",
-            params![main_thread_id, id, created_at],
-        )
-        .map_err(|e| format!("Failed to create main chat thread: {e}"))?;
-
-        tx.commit()
-            .map_err(|e| format!("Failed to commit minion creation: {e}"))?;
-
-        Ok(Minion {
-            id,
-            name,
-            role_id: role_id.to_string(),
-            character_id,
-            palette_id,
-            folder: folder.to_string(),
-            pinned_at: None,
-            provider_id: clean_provider,
-            model_id: clean_model,
-            permission_level: clean_permission,
-            last_message_preview: None,
-            last_message_at: None,
-            created_at,
-            updated_at: created_at,
-        })
     }
 
     pub fn update_minion(
@@ -667,43 +753,7 @@ impl Database {
     }
 
     pub fn set_minion_pinned(&self, id: &str, pinned: bool) -> Result<Minion, String> {
-        let conn = self.lock_conn()?;
-        let existing = get_minion_with_conn(&conn, id)?;
-        let now = now_unix_ms();
-
-        let next_pinned_at = if pinned {
-            if existing.pinned_at.is_some() {
-                return Ok(existing);
-            }
-            let pinned_count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM minions WHERE pinned_at IS NOT NULL",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("Failed to count pinned minions: {e}"))?;
-            if pinned_count >= MAX_PINNED_MINIONS {
-                return Err(PIN_LIMIT_ERROR.to_string());
-            }
-            Some(now)
-        } else {
-            if existing.pinned_at.is_none() {
-                return Ok(existing);
-            }
-            None
-        };
-
-        conn.execute(
-            "UPDATE minions SET pinned_at = ?1, updated_at = ?2 WHERE id = ?3",
-            params![next_pinned_at, now, id],
-        )
-        .map_err(|e| format!("Failed to update pinned state: {e}"))?;
-
-        Ok(Minion {
-            pinned_at: next_pinned_at,
-            updated_at: now,
-            ..existing
-        })
+        self.hire_transaction(|tx| tx.set_minion_pinned(id, pinned))
     }
 
     pub fn delete_minion(&self, id: &str) -> Result<Minion, String> {
@@ -1541,7 +1591,7 @@ mod tests {
     fn thread_crud_and_paginated_messages() {
         let db = Database::open_in_memory().expect("open db");
         let minion = db
-            .insert_minion("Bramble", "ceo", "bramble", "amber", "bramble", 1000, None, None, None)
+            .hire_transaction(|tx| tx.insert_minion("Bramble", "ceo", "bramble", "amber", "bramble", 1000, None, None, None))
             .expect("insert minion");
         let threads = db.list_threads(&minion.id).expect("list threads");
         assert_eq!(threads.len(), 1);
@@ -1616,7 +1666,7 @@ mod tests {
     fn failed_reply_insert_rolls_back_the_whole_turn() {
         let db = Database::open_in_memory().unwrap();
         let minion = db
-            .insert_minion("Kip", "ceo", "kip", "sky", "kip", 1000, None, None, None)
+            .hire_transaction(|tx| tx.insert_minion("Kip", "ceo", "kip", "sky", "kip", 1000, None, None, None))
             .unwrap();
         let main = db.list_threads(&minion.id).unwrap().remove(0);
         db.lock_conn()
