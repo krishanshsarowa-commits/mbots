@@ -51,6 +51,7 @@ describe('Sidebar with 50 minions', () => {
     render(
       <Sidebar
         onOpenHire={vi.fn()}
+        onOpenArchitect={vi.fn()}
         onOpenRoles={vi.fn()}
         onOpenProviders={vi.fn()}
       />,

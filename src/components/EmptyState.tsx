@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { Cpu, Sparkles } from 'lucide-react';
+import { Cpu, Sparkles, UserPlus } from 'lucide-react';
 import { MINION_PALETTES, MinionSprite } from '../minions';
 import { useProvidersStore } from '../stores/providersStore';
 import { Button } from '../ui';
@@ -11,10 +11,15 @@ const HERO_TILE_STYLE = {
 
 export interface EmptyStateProps {
   onHire: () => void;
+  onOpenArchitect?: () => void;
   onOpenProviders?: () => void;
 }
 
-export function EmptyState({ onHire, onOpenProviders }: EmptyStateProps) {
+export function EmptyState({
+  onHire,
+  onOpenArchitect,
+  onOpenProviders,
+}: EmptyStateProps) {
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const hasReadyProvider = useProvidersStore((state) =>
     state.providers.some((p) => p.ready),
@@ -40,21 +45,29 @@ export function EmptyState({ onHire, onOpenProviders }: EmptyStateProps) {
         </div>
 
         <h1 className="text-xl font-semibold tracking-tight text-fg-primary">
-          Hire your first minion
+          Hire your AI team
         </h1>
         <p className="mt-2 text-sm text-fg-muted">
-          Choose a role, give your minion a name, then ask for help with a task like planning your week or reviewing costs.
+          Describe your business to build a full team in a minute, or hire one minion at a time.
         </p>
 
-        <Button
-          variant="primary"
-          size="lg"
-          className="mt-6"
-          onClick={onHire}
-        >
-          <Sparkles className="h-4 w-4" aria-hidden="true" />
-          <span>Hire a minion</span>
-        </Button>
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+          {onOpenArchitect ? (
+            <Button variant="primary" size="lg" onClick={onOpenArchitect}>
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span>Build my team with Architect</span>
+            </Button>
+          ) : null}
+
+          <Button
+            variant={onOpenArchitect ? 'secondary' : 'primary'}
+            size="lg"
+            onClick={onHire}
+          >
+            <UserPlus className="h-4 w-4" aria-hidden="true" />
+            <span>Hire a minion</span>
+          </Button>
+        </div>
 
         {providersLoaded && !hasReadyProvider && onOpenProviders ? (
           <button

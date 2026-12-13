@@ -1,7 +1,7 @@
 import { useShallow } from 'zustand/react/shallow';
 import { plainText } from '../lib/ownerText';
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Plus, Search, X } from 'lucide-react';
+import { Plus, Search, Sparkles, X } from 'lucide-react';
 import type { Role } from '../lib/api';
 import { formatRelativeTime } from '../lib/starterPrompts';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
@@ -21,6 +21,7 @@ import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
   onOpenHire: () => void;
+  onOpenArchitect: () => void;
   onOpenRoles: () => void;
   onOpenProviders: () => void;
   onSelectMinion?: (id: string) => void;
@@ -121,6 +122,7 @@ const PinnedTile = memo(function PinnedTile({
 
 export function Sidebar({
   onOpenHire,
+  onOpenArchitect,
   onOpenRoles,
   onOpenProviders,
   onSelectMinion,
@@ -219,6 +221,7 @@ export function Sidebar({
       <header className="h-14 shrink-0 px-3 flex items-center justify-between gap-2 border-b border-border-subtle">
         <div className="flex items-center gap-2.5">
           <ProfileMenu
+            onOpenArchitect={onOpenArchitect}
             onOpenRoles={onOpenRoles}
             onOpenProviders={onOpenProviders}
           />
@@ -236,7 +239,14 @@ export function Sidebar({
           >
             <Search className="h-4 w-4" />
           </IconButton>
-          <IconButton aria-label="Hire a minion" onClick={onOpenHire}>
+          <IconButton
+            aria-label="Build team with Architect"
+            title="Team Architect"
+            onClick={onOpenArchitect}
+          >
+            <Sparkles className="h-4 w-4" />
+          </IconButton>
+          <IconButton aria-label="Hire a minion" title="Hire a minion" onClick={onOpenHire}>
             <Plus className="h-4 w-4" />
           </IconButton>
         </div>

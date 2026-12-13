@@ -484,6 +484,18 @@ impl Database {
             .map_err(|e| format!("Failed to count minions: {e}"))
     }
 
+    pub fn next_minion_created_at(&self) -> Result<i64, String> {
+        let conn = self.lock_conn()?;
+        let max_created_at: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(created_at), 0) FROM minions",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to read minion timestamps: {e}"))?;
+        Ok(now_unix_ms().max(max_created_at + 1))
+    }
+
     pub fn list_minion_folders(&self) -> Result<HashSet<String>, String> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -675,17 +687,17 @@ impl Database {
             if existing.pinned_at.is_some() {
                 return Ok(existing);
             }
-            let pinned_count: i64 = conn
+            let (pinned_count, max_pinned_at): (i64, i64) = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM minions WHERE pinned_at IS NOT NULL",
+                    "SELECT COUNT(*), COALESCE(MAX(pinned_at), 0) FROM minions WHERE pinned_at IS NOT NULL",
                     [],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .map_err(|e| format!("Failed to count pinned minions: {e}"))?;
             if pinned_count >= MAX_PINNED_MINIONS {
                 return Err(PIN_LIMIT_ERROR.to_string());
             }
-            Some(now)
+            Some(now.max(max_pinned_at + 1))
         } else {
             if existing.pinned_at.is_none() {
                 return Ok(existing);

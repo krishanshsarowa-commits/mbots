@@ -1,4 +1,4 @@
-use crate::db::{now_unix_ms, validate_minion_fields, Database, Minion};
+use crate::db::{validate_minion_fields, Database, Minion};
 use crate::workspace::{MinionInstructions, MinionMetadata, RunLogEntry, WorkspaceRoot};
 use std::path::{Path, PathBuf};
 
@@ -62,7 +62,7 @@ pub fn create_minion_impl(
     let role = db.get_role(role_id)?;
     let existing_folders = db.list_minion_folders()?;
     let folder = workspace.allocate_unique_folder(&clean_name, &existing_folders)?;
-    let created_at = now_unix_ms();
+    let created_at = db.next_minion_created_at()?;
 
     let instructions_body = match instructions {
         Some(text) if !text.trim().is_empty() => text.trim(),

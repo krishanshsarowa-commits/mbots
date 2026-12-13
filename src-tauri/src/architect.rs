@@ -716,11 +716,25 @@ pub fn generate_starter_blueprint(
         .iter()
         .map(|m| m.name.trim().to_lowercase())
         .collect();
+    let existing_chars: HashSet<&str> = existing_minions
+        .iter()
+        .map(|m| m.character_id.as_str())
+        .collect();
+    let mut character_pool: Vec<(&str, &str, &str)> = CHARACTER_CATALOG
+        .iter()
+        .copied()
+        .filter(|(cid, _, _)| !existing_chars.contains(*cid))
+        .collect();
+    for entry in CHARACTER_CATALOG {
+        if !character_pool.iter().any(|(cid, _, _)| *cid == entry.0) {
+            character_pool.push(*entry);
+        }
+    }
 
     let mut minions = Vec::new();
     for (idx, slot) in prioritized.into_iter().take(count).enumerate() {
         let (char_id, default_name, palette_id) =
-            CHARACTER_CATALOG[idx % CHARACTER_CATALOG.len()];
+            character_pool[idx % character_pool.len()];
         let name = allocate_unique_display_name(default_name, &mut used_names);
 
         if slot == "custom" {
@@ -746,6 +760,7 @@ pub fn generate_starter_blueprint(
                 recommended_pin: idx < 3,
             });
         } else if let Some(role) = role_by_id.get(slot).copied() {
+            let clean_purpose = role.purpose.trim().trim_end_matches('.');
             minions.push(ProposedMinion {
                 id: format!("prop-{}", idx + 1),
                 name,
@@ -756,7 +771,7 @@ pub fn generate_starter_blueprint(
                 role_name: role.name.clone(),
                 role_tone: role.tone.clone(),
                 role_purpose: role.purpose.clone(),
-                rationale: format!("Covers {} so you stay focused on growth.", role.name.to_lowercase()),
+                rationale: format!("{clean_purpose}."),
                 instructions: role.instructions.clone(),
                 recommended_pin: idx < 3,
             });
@@ -926,7 +941,9 @@ pub fn hire_architect_team_impl(
     let result: Result<Vec<(Minion, bool)>, String> = (|| {
         let mut hired_with_pin = Vec::with_capacity(input.minions.len());
 
-        for item in &input.minions {
+        // Create in reverse roster order so the lead minion (index 0) gets the newest created_at
+        // and lands at the top of the Team list, while we pin in forward order below.
+        for item in input.minions.iter().rev() {
             let role_id = if let Some(ref existing_id) = item.existing_role_id {
                 existing_id.clone()
             } else {
@@ -982,6 +999,7 @@ pub fn hire_architect_team_impl(
             hired_with_pin.push((minion, item.pin));
         }
 
+        hired_with_pin.reverse();
         Ok(hired_with_pin)
     })();
 

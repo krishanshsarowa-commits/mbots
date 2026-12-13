@@ -115,6 +115,68 @@ export interface ChatStreamEvent {
   error: string | null;
 }
 
+export interface ArchitectProposalInput {
+  businessDescription: string;
+  teamSize?: number;
+  providerId?: CliProviderId | null;
+  detectedDefault?: CliProviderId | null;
+  useStarterBlueprint?: boolean;
+}
+
+export interface ProposedCustomRole {
+  name: string;
+  purpose: string;
+  tone: RoleTone;
+  instructions: string;
+}
+
+export interface ProposedMinion {
+  id: string;
+  name: string;
+  characterId: MinionCharacterId;
+  paletteId: MinionPaletteId;
+  existingRoleId: string | null;
+  customRole: ProposedCustomRole | null;
+  roleName: string;
+  roleTone: RoleTone;
+  rolePurpose: string;
+  rationale: string;
+  instructions: string;
+  recommendedPin: boolean;
+}
+
+export interface ArchitectProposal {
+  source: 'ai' | 'blueprint';
+  providerId: CliProviderId | null;
+  providerName: string | null;
+  summary: string;
+  businessBrief: string;
+  minions: ProposedMinion[];
+}
+
+export interface HireArchitectMinionItem {
+  name: string;
+  characterId: MinionCharacterId;
+  paletteId: MinionPaletteId;
+  existingRoleId: string | null;
+  customRole: ProposedCustomRole | null;
+  instructions: string;
+  pin: boolean;
+}
+
+export interface HireArchitectTeamInput {
+  businessBrief: string;
+  saveBusinessBriefToMemory: boolean;
+  minions: HireArchitectMinionItem[];
+}
+
+export interface HireArchitectTeamResult {
+  createdRoles: Role[];
+  hiredMinions: Minion[];
+  pinnedCount: number;
+  leadMinionId: string;
+}
+
 export interface CreateRoleInput {
   name: string;
   purpose: string;
@@ -994,9 +1056,11 @@ export async function setMinionPinned(id: string, pinned: boolean): Promise<Mini
   }
 
   const now = Date.now();
+  const maxPinnedAt = db.minions.reduce((max, m) => Math.max(max, m.pinnedAt ?? 0), 0);
+  const pinnedAt = pinned ? Math.max(now, maxPinnedAt + 1) : null;
   const updated: Minion = {
     ...existing,
-    pinnedAt: pinned ? now : null,
+    pinnedAt,
     updatedAt: now,
   };
 
@@ -1550,5 +1614,314 @@ export async function subscribeChatEvents(
   browserChatListeners.add(handler);
   return () => {
     browserChatListeners.delete(handler);
+  };
+}
+
+// ---- Team Architect (B3) ----
+
+const BROWSER_ARCHITECT_LOOKS: ReadonlyArray<{
+  characterId: MinionCharacterId;
+  name: string;
+  paletteId: MinionPaletteId;
+}> = [
+  { characterId: 'cobalt', name: 'Cobalt', paletteId: 'indigo' },
+  { characterId: 'mochi', name: 'Mochi', paletteId: 'mint' },
+  { characterId: 'bramble', name: 'Bramble', paletteId: 'amber' },
+  { characterId: 'zinnia', name: 'Zinnia', paletteId: 'berry' },
+  { characterId: 'kip', name: 'Kip', paletteId: 'teal' },
+  { characterId: 'saffron', name: 'Saffron', paletteId: 'coral' },
+  { characterId: 'fennel', name: 'Fennel', paletteId: 'slate' },
+  { characterId: 'wren', name: 'Wren', paletteId: 'amber' },
+  { characterId: 'clover', name: 'Clover', paletteId: 'mint' },
+  { characterId: 'opal', name: 'Opal', paletteId: 'sky' },
+];
+
+let browserArchitectCancelled = false;
+
+function buildBrowserBlueprint(
+  description: string,
+  teamSize: number,
+  source: 'ai' | 'blueprint',
+  providerId: CliProviderId | null,
+  providerName: string | null,
+): ArchitectProposal {
+  const db = readBrowserDb();
+  const cleanDesc = description.trim();
+  const lower = cleanDesc.toLowerCase();
+  const count = Math.max(1, Math.min(10, teamSize));
+
+  let domainLabel = 'business';
+  let specialist: ProposedCustomRole = {
+    name: 'Chief of Staff',
+    purpose: 'Turns owner priorities into tidy weekly plans, drafts, and follow-ups',
+    tone: 'violet',
+    instructions:
+      'You are the Chief of Staff for this business. Help the owner stay organized, clear their inbox faster, and follow through on top priorities.\n\nResponsibilities:\n- Turn rough notes into crisp weekly action plans.\n- Draft internal memos, checklists, and decision summaries.\n\nAlways ask the owner before:\n- Contacting anyone outside the business or committing to spend.',
+  };
+  let roleOrder: string[] = ['ceo', 'cfo', 'sales', 'ops', 'marketing', 'custom', 'support'];
+
+  if (lower.includes('saas') || lower.includes('software') || lower.includes('app')) {
+    domainLabel = 'software business';
+    specialist = {
+      name: 'Product Strategist',
+      purpose: 'Shapes the roadmap, customer feedback, and launch priorities',
+      tone: 'violet',
+      instructions:
+        'You are the Product Strategist for this software business. Turn customer feedback into focused roadmap priorities and clear launch checklists.\n\nAlways ask the owner before:\n- Promising dates or pricing to customers.',
+    };
+    roleOrder = ['ceo', 'custom', 'sales', 'marketing', 'support', 'cfo', 'analyst'];
+  } else if (lower.includes('agency') || lower.includes('consult') || lower.includes('client')) {
+    domainLabel = 'client services agency';
+    specialist = {
+      name: 'Client Success Lead',
+      purpose: 'Keeps client onboarding, weekly updates, and renewals running smoothly',
+      tone: 'teal',
+      instructions:
+        'You are the Client Success Lead for this agency. Draft crisp weekly client updates, smooth onboarding checklists, and renewal prep notes.\n\nAlways ask the owner before:\n- Sending emails or scope changes directly to clients.',
+    };
+    roleOrder = ['ceo', 'sales', 'custom', 'ops', 'cfo', 'marketing', 'hr'];
+  } else if (
+    lower.includes('shop') ||
+    lower.includes('store') ||
+    lower.includes('ecommerce') ||
+    lower.includes('e-commerce')
+  ) {
+    domainLabel = 'e-commerce store';
+    specialist = {
+      name: 'Store Merchandiser',
+      purpose: 'Improves product listings, bundles, inventory plans, and conversion',
+      tone: 'rose',
+      instructions:
+        'You are the Store Merchandiser for this online store. Improve product copy, bundle offers, and reorder timing.\n\nAlways ask the owner before:\n- Changing live prices, discounts, or supplier orders.',
+    };
+    roleOrder = ['marketing', 'custom', 'support', 'cfo', 'ops', 'analyst', 'ceo'];
+  } else if (
+    lower.includes('local') ||
+    lower.includes('clinic') ||
+    lower.includes('salon') ||
+    lower.includes('restaurant') ||
+    lower.includes('bakery')
+  ) {
+    domainLabel = 'local service business';
+    specialist = {
+      name: 'Booking & Front Desk',
+      purpose: 'Organizes inquiries, appointment follow-ups, reviews, and scheduling',
+      tone: 'sky',
+      instructions:
+        'You are the Booking & Front Desk coordinator. Draft warm quote replies, appointment reminders, and customer review follow-ups.\n\nAlways ask the owner before:\n- Confirming bookings or messaging customers directly.',
+    };
+    roleOrder = ['custom', 'ops', 'marketing', 'cfo', 'support', 'sales', 'ceo'];
+  }
+
+  const existingRoleIds = new Set(db.minions.map((m) => m.roleId));
+  const usedNames = new Set(db.minions.map((m) => m.name.toLowerCase()));
+  const existingChars = new Set(db.minions.map((m) => m.characterId));
+  const characterPool = [
+    ...BROWSER_ARCHITECT_LOOKS.filter((look) => !existingChars.has(look.characterId)),
+    ...BROWSER_ARCHITECT_LOOKS.filter((look) => existingChars.has(look.characterId)),
+  ];
+  const prioritized = [
+    ...roleOrder.filter((id) => id === 'custom' || !existingRoleIds.has(id)),
+    ...roleOrder,
+    'ceo',
+    'cfo',
+    'sales',
+    'marketing',
+    'ops',
+    'support',
+    'analyst',
+    'hr',
+  ].filter((val, idx, arr) => arr.indexOf(val) === idx);
+
+  const minions: ProposedMinion[] = [];
+  for (let i = 0; i < Math.min(count, prioritized.length); i += 1) {
+    const slot = prioritized[i]!;
+    const look = characterPool[i % characterPool.length]!;
+    let name = look.name;
+    let suffix = 2;
+    while (usedNames.has(name.toLowerCase())) {
+      name = `${look.name} ${suffix}`;
+      suffix += 1;
+    }
+    usedNames.add(name.toLowerCase());
+
+    if (slot === 'custom') {
+      minions.push({
+        id: `prop-${i + 1}`,
+        name,
+        characterId: look.characterId,
+        paletteId: look.paletteId,
+        existingRoleId: null,
+        customRole: specialist,
+        roleName: specialist.name,
+        roleTone: specialist.tone,
+        rolePurpose: specialist.purpose,
+        rationale: `Tailored specialist role built specifically for your ${domainLabel}.`,
+        instructions: specialist.instructions,
+        recommendedPin: i < 3,
+      });
+    } else {
+      const role = db.roles.find((r) => r.id === slot);
+      if (!role) continue;
+      minions.push({
+        id: `prop-${i + 1}`,
+        name,
+        characterId: look.characterId,
+        paletteId: look.paletteId,
+        existingRoleId: role.id,
+        customRole: null,
+        roleName: role.name,
+        roleTone: role.tone,
+        rolePurpose: role.purpose,
+        rationale: `${role.purpose.trim().replace(/\.+$/, '')}.`,
+        instructions: role.instructions,
+        recommendedPin: i < 3,
+      });
+    }
+  }
+
+  return {
+    source,
+    providerId,
+    providerName,
+    summary: `A focused ${minions.length}-person team built for your ${domainLabel}, pairing core roles with a dedicated ${specialist.name}.`,
+    businessBrief: `- About our business: ${cleanDesc.slice(0, 500)}\n- Working style: Keep updates concise and always confirm before spending money or contacting customers.`,
+    minions,
+  };
+}
+
+export async function proposeArchitectTeam(
+  input: ArchitectProposalInput,
+): Promise<ArchitectProposal> {
+  if (isTauriEnvironment()) {
+    return invoke<ArchitectProposal>('propose_architect_team', { input });
+  }
+  const desc = input.businessDescription.trim();
+  if (!desc) throw new Error('Tell the Architect a little about your business first.');
+  const size = input.teamSize ?? 5;
+
+  if (input.useStarterBlueprint) {
+    return buildBrowserBlueprint(desc, size, 'blueprint', null, 'Starter blueprint');
+  }
+
+  const providers = await detectCliProviders();
+  const chosenId =
+    input.providerId ??
+    input.detectedDefault ??
+    providers.find((p) => p.ready)?.id ??
+    null;
+  const chosen = chosenId ? providers.find((p) => p.id === chosenId) : undefined;
+  if (!chosen || !chosen.ready) {
+    throw new Error(
+      'No AI tool is connected yet. Connect one in AI Providers or use the instant starter blueprint.',
+    );
+  }
+
+  browserArchitectCancelled = false;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  if (browserArchitectCancelled) {
+    throw new Error('Architect proposal cancelled.');
+  }
+
+  return buildBrowserBlueprint(desc, size, 'ai', chosen.id, chosen.name);
+}
+
+export async function cancelArchitectProposal(): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    return invoke<boolean>('cancel_architect_proposal');
+  }
+  browserArchitectCancelled = true;
+  return true;
+}
+
+export async function hireArchitectTeam(
+  input: HireArchitectTeamInput,
+): Promise<HireArchitectTeamResult> {
+  if (isTauriEnvironment()) {
+    return invoke<HireArchitectTeamResult>('hire_architect_team', { input });
+  }
+  if (input.minions.length === 0) {
+    throw new Error('Select at least one teammate to hire.');
+  }
+
+  const createdRoles: Role[] = [];
+  const createdRolesByName = new Map<string, Role>();
+  const hiredInReverse: Minion[] = [];
+  const existingRoles = await listRoles();
+
+  // Create in reverse roster order so index 0 (lead minion) sits at the top of Team
+  for (const item of [...input.minions].reverse()) {
+    let roleId = item.existingRoleId;
+    if (!roleId && item.customRole) {
+      const key = item.customRole.name.trim().toLowerCase();
+      const existing = existingRoles.find((r) => r.name.toLowerCase() === key);
+      const created = createdRolesByName.get(key);
+      if (existing) {
+        roleId = existing.id;
+      } else if (created) {
+        roleId = created.id;
+      } else {
+        const newRole = await createRole({
+          name: item.customRole.name,
+          purpose: item.customRole.purpose,
+          instructions: item.customRole.instructions,
+          tone: item.customRole.tone,
+        });
+        createdRoles.push(newRole);
+        createdRolesByName.set(key, newRole);
+        roleId = newRole.id;
+      }
+    }
+    if (!roleId) {
+      throw new Error(`Missing role for ${item.name}.`);
+    }
+
+    const minion = await createMinion({
+      name: item.name,
+      roleId,
+      characterId: item.characterId,
+      paletteId: item.paletteId,
+      instructions: item.instructions,
+    });
+
+    if (input.saveBusinessBriefToMemory && input.businessBrief.trim()) {
+      await setMinionMemory(
+        minion.id,
+        `# Memory — ${minion.name}\n\n## About the business\n\n${input.businessBrief.trim()}\n\n## Ongoing work\n\n## Things to remember\n`,
+      );
+    }
+
+    hiredInReverse.push(minion);
+  }
+  const hiredMinions = hiredInReverse.reverse();
+
+  const allNow = await listMinions();
+  let remainingPins = Math.max(
+    0,
+    MAX_PINNED_MINIONS - allNow.filter((m) => m.pinnedAt !== null).length,
+  );
+  let pinnedCount = 0;
+  let leadMinionId: string | null = null;
+  const finalMinions: Minion[] = [];
+
+  for (let i = 0; i < hiredMinions.length; i += 1) {
+    const minion = hiredMinions[i]!;
+    const wantsPin = input.minions[i]?.pin ?? false;
+    if (wantsPin && remainingPins > 0) {
+      const pinned = await setMinionPinned(minion.id, true);
+      remainingPins -= 1;
+      pinnedCount += 1;
+      if (!leadMinionId) leadMinionId = pinned.id;
+      finalMinions.push(pinned);
+    } else {
+      finalMinions.push(minion);
+    }
+  }
+
+  return {
+    createdRoles,
+    hiredMinions: finalMinions,
+    pinnedCount,
+    leadMinionId: leadMinionId ?? finalMinions[0]!.id,
   };
 }
