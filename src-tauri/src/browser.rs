@@ -1264,13 +1264,14 @@ impl BrowserManager {
 
         let profile_dir = self.profile_dir_for(minion_id)?;
         for dir in [&self.profiles_root, &profile_dir] {
-            let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let created = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            if let Err(e) = builder.create(dir) {
+                std::fs::DirBuilder::new().mode(0o700).create(dir)
+            };
+            #[cfg(not(unix))]
+            let created = std::fs::create_dir(dir);
+            if let Err(e) = created {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
                     return Err("Could not create this browser folder.".into());
                 }
