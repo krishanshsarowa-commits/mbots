@@ -36,6 +36,7 @@ import {
   type PermissionLevel,
   type Role,
 } from '../lib/api';
+import { formatScheduleSummary } from '../lib/scheduleFormat';
 import { PERMISSION_OPTIONS } from '../lib/starterPrompts';
 import { isTauriEnvironment } from '../lib/tauri';
 import { useAppsStore } from '../stores/appsStore';
@@ -109,6 +110,8 @@ export function MinionProfile({
   const automationsLoaded = useAutomationsStore((state) => state.loaded);
   const loadAutomationsData = useAutomationsStore((state) => state.loadAutomationsData);
   const toggleAutomation = useAutomationsStore((state) => state.toggleAutomation);
+  const runs = useAutomationsStore((s) => s.runs);
+  const stopRun = useAutomationsStore((s) => s.stopRun);
   const triggerRunNow = useAutomationsStore((state) => state.triggerRunNow);
   const showToast = useToastStore((state) => state.showToast);
 
@@ -446,6 +449,7 @@ export function MinionProfile({
       const removedName = minion.name;
       await letGoMinion(minion.id);
       clearMinionState(minion.id);
+      void useAutomationsStore.getState().refreshBriefing().catch(() => {});
       useBrowserStore.getState().clearMinionBrowserState(minion.id);
       useChannelsStore.getState().removeMinionFromChannels(minion.id);
       if (useAutomationsStore.getState().loaded) {
@@ -726,14 +730,14 @@ export function MinionProfile({
                   selectedBackupStatus && selectedBackupStatus.models.length > 0 ? (
                     <select
                       id={backupModelInputId}
-                      value={backupModelDraft}
-                      onChange={(e) => {
-                        setBackupModelDraft(e.target.value);
-                        void handleBackupModelSave(e.target.value);
-                      }}
+                      value={minion.backupModelId ?? ''}
+                      onChange={(e) => void handleBackupModelSave(e.target.value)}
                       className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
                     >
                       <option value="">Automatic</option>
+                      {minion.backupModelId && !selectedBackupStatus.models.includes(minion.backupModelId) ? (
+                        <option value={minion.backupModelId}>{minion.backupModelId}</option>
+                      ) : null}
                       {selectedBackupStatus.models.map((m) => (
                         <option key={m} value={m}>
                           {m}
@@ -769,13 +773,15 @@ export function MinionProfile({
                   >
                     {globalBackupProviderId
                       ? 'Uses app backup model'
-                      : 'Choose a backup provider to set'}
+                      : 'No backup selected'}
                   </div>
                 )}
               </div>
 
               <p className="text-2xs leading-snug text-fg-secondary sm:col-span-2 lg:col-span-1">
-                If the primary AI tool is busy or hits a limit overnight, {minion.name} switches automatically so your morning briefing stays on time.
+                {selectedBackupStatus && !selectedBackupStatus.ready
+                  ? 'Sign in to this provider in AI Providers before using it as a backup.'
+                  : 'If the first provider is unavailable, scheduled work can switch to a different provider or model.'}
               </p>
             </div>
           </div>
@@ -1039,7 +1045,7 @@ export function MinionProfile({
                     Scheduled automations for {minion.name}
                   </h2>
                   <p className="text-xs text-fg-muted">
-                    Runs on schedule in your local time with finish checks, backup failover, and Morning Briefing delivery.
+                    Times are local. Review results and requests in Morning Briefing.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1088,86 +1094,97 @@ export function MinionProfile({
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {minionAutomations.map((auto) => (
-                    <div
-                      key={auto.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-sm font-semibold text-fg-primary">
-                            {auto.name}
-                          </span>
-                          <span
-                            className={cn(
-                              'rounded-full px-2 py-0.5 text-2xs font-medium',
-                              auto.enabled
-                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-subtle text-fg-muted',
-                            )}
-                          >
-                            {auto.enabled ? 'Active' : 'Paused'}
-                          </span>
+                  {minionAutomations.map((auto) => {
+                    const active = runs.find((r) => r.automationId === auto.id && r.completedAt === null);
+                    return (
+                      <div
+                        key={auto.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs"
+                      >
+                        <div className="min-w-0 flex-1 basis-60 space-y-1 [overflow-wrap:anywhere]">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-semibold text-fg-primary">
+                              {auto.name}
+                            </span>
+                            <span
+                              className={cn(
+                                'rounded-full px-2 py-0.5 text-2xs font-medium',
+                                auto.enabled
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-subtle text-fg-muted',
+                              )}
+                            >
+                              {auto.enabled ? 'Active' : 'Paused'}
+                            </span>
+                          </div>
+                          <p className="text-xs font-medium text-fg-secondary">
+                            {formatScheduleSummary(auto.scheduleKind, auto.scheduleTime, auto.scheduleDays, auto.intervalHours)}
+                            {active?.status === 'needs_approval' ? ' · Waiting for approval' : null}
+                          </p>
+                          <p className="text-xs text-fg-secondary line-clamp-2">{auto.prompt}</p>
                         </div>
-                        <p className="text-xs text-fg-secondary line-clamp-2">{auto.prompt}</p>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={busyAutoId === auto.id}
+                            onClick={async () => {
+                              setBusyAutoId(auto.id);
+                              try {
+                                if (active) {
+                                  await stopRun(active.id);
+                                  return;
+                                }
+                                await triggerRunNow(auto.id, defaultProviderId);
+                                showToast(`Started "${auto.name}" now.`);
+                              } catch (err) {
+                                showToast(formatApiError(err));
+                              } finally {
+                                setBusyAutoId(null);
+                              }
+                            }}
+                          >
+                            {!active ? <Play className="h-3 w-3" aria-hidden="true" /> : null}
+                            <span>{active ? 'Stop' : 'Run now'}</span>
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={busyAutoId === auto.id}
+                            onClick={async () => {
+                              setBusyAutoId(auto.id);
+                              try {
+                                await toggleAutomation(auto.id, !auto.enabled);
+                                showToast(auto.enabled ? `Paused "${auto.name}".` : `Resumed "${auto.name}".`);
+                              } catch (err) {
+                                showToast(formatApiError(err));
+                              } finally {
+                                setBusyAutoId(null);
+                              }
+                            }}
+                          >
+                            {auto.enabled ? (
+                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>{auto.enabled ? 'Pause' : 'Resume'}</span>
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Edit ${auto.name}`}
+                            onClick={() => {
+                              setEditingAuto(auto);
+                              setAutoEditorOpen(true);
+                            }}
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          </Button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={busyAutoId === auto.id}
-                          onClick={async () => {
-                            setBusyAutoId(auto.id);
-                            try {
-                              await triggerRunNow(auto.id, defaultProviderId);
-                              showToast(`Started "${auto.name}" now.`);
-                            } catch (err) {
-                              showToast(formatApiError(err));
-                            } finally {
-                              setBusyAutoId(null);
-                            }
-                          }}
-                        >
-                          <Play className="h-3 w-3" aria-hidden="true" />
-                          <span>Run now</span>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busyAutoId === auto.id}
-                          onClick={async () => {
-                            setBusyAutoId(auto.id);
-                            try {
-                              await toggleAutomation(auto.id, !auto.enabled);
-                              showToast(auto.enabled ? `Paused "${auto.name}".` : `Resumed "${auto.name}".`);
-                            } catch (err) {
-                              showToast(formatApiError(err));
-                            } finally {
-                              setBusyAutoId(null);
-                            }
-                          }}
-                        >
-                          {auto.enabled ? (
-                            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                          ) : (
-                            <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                          )}
-                          <span>{auto.enabled ? 'Pause' : 'Resume'}</span>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          aria-label={`Edit ${auto.name}`}
-                          onClick={() => {
-                            setEditingAuto(auto);
-                            setAutoEditorOpen(true);
-                          }}
-                        >
-                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>

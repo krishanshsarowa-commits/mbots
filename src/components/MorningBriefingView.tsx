@@ -8,6 +8,7 @@ import {
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  Square,
   Sun,
 } from 'lucide-react';
 import { formatApiError, type AutomationRun } from '../lib/api';
@@ -27,7 +28,7 @@ const MarkdownContent = lazy(() =>
 
 export interface MorningBriefingViewProps {
   onOpenAutomations: () => void;
-  onOpenMinionChat: (minionId: string) => void;
+  onOpenMinionChat: (minionId: string, threadId?: string) => void;
 }
 
 function formatRunTime(ts: number): string {
@@ -67,6 +68,7 @@ export function MorningBriefingView({
   const loadAutomationsData = useAutomationsStore((s) => s.loadAutomationsData);
   const refreshBriefing = useAutomationsStore((s) => s.refreshBriefing);
   const markBriefingRead = useAutomationsStore((s) => s.markBriefingRead);
+  const stopRun = useAutomationsStore((s) => s.stopRun);
   const generateDigest = useAutomationsStore((s) => s.generateDigest);
   const triggerRunNow = useAutomationsStore((s) => s.triggerRunNow);
   const showToast = useToastStore((s) => s.showToast);
@@ -83,15 +85,10 @@ export function MorningBriefingView({
     }
   }, [loaded, loadAutomationsData, refreshBriefing, showToast]);
 
-  useEffect(() => {
-    if (loaded) {
-      void refreshBriefing().catch(() => {});
-    }
-  }, [livePendingApprovals.length, loaded, refreshBriefing]);
-
-  const pendingApprovals = appsLoaded
-    ? livePendingApprovals
-    : (briefing?.pendingApprovals ?? []);
+  const pendingApprovals = (appsLoaded ? livePendingApprovals : briefing?.pendingApprovals ?? [])
+    .filter((card) => card.status === 'pending');
+  const digestRun = briefing?.runs.find((r) => r.triggerKind === 'briefing');
+  const digestBusy = generating || digestRun?.status === 'running';
   const teamRuns: AutomationRun[] = (briefing?.runs ?? []).filter(
     (r) => r.triggerKind !== 'briefing',
   );
@@ -100,8 +97,8 @@ export function MorningBriefingView({
   const handleGenerateDigest = async () => {
     setGenerating(true);
     try {
-      await generateDigest(defaultProviderId);
-      showToast('Morning Executive Digest updated.');
+      const run = await generateDigest(defaultProviderId);
+      if (run.status === 'completed') showToast('Executive digest updated.');
     } catch (err) {
       showToast(formatApiError(err));
     } finally {
@@ -111,7 +108,7 @@ export function MorningBriefingView({
 
   const handleMarkAllRead = async () => {
     try {
-      await markBriefingRead(null);
+      await markBriefingRead(unreadRuns.map((r) => r.id));
       showToast('Morning Briefing marked as read.');
     } catch (err) {
       showToast(formatApiError(err));
@@ -142,13 +139,13 @@ export function MorningBriefingView({
     }
   };
 
-  const unreadRuns = teamRuns.filter(
-    (r) => r.acknowledgedAt === null && r.status !== 'running',
-  ).length;
+  const unreadRuns = (briefing?.runs ?? []).filter(
+    (r) => r.acknowledgedAt === null && r.completedAt !== null,
+  );
 
   return (
     <main aria-label="Morning Business Briefing" className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-canvas">
-      <header className="shrink-0 border-b border-border-subtle bg-surface px-6 py-4">
+      <header className="shrink-0 border-b border-border-subtle bg-surface px-4 lg:px-6 py-3">
         <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -159,12 +156,12 @@ export function MorningBriefingView({
               <span className="text-xs text-fg-muted">{formatTodayHeading()}</span>
             </div>
             <p className="mt-0.5 text-xs text-fg-secondary">
-              Everything your AI team prepared while you were away — ready to scan in 60 seconds.
+              Your team’s latest work, open decisions and priorities for today.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {unreadRuns > 0 ? (
+            {unreadRuns.length > 0 ? (
               <Button variant="ghost" size="sm" onClick={() => void handleMarkAllRead()}>
                 <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Mark all read</span>
@@ -173,6 +170,7 @@ export function MorningBriefingView({
             <Button
               variant="ghost"
               size="sm"
+              aria-label="Refresh"
               disabled={refreshing}
               onClick={() => void handleRefresh()}
             >
@@ -180,56 +178,56 @@ export function MorningBriefingView({
                 className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')}
                 aria-hidden="true"
               />
-              <span>Refresh</span>
+              <span className="hidden lg:inline">Refresh</span>
             </Button>
-            <Button variant="secondary" size="sm" onClick={onOpenAutomations}>
+            <Button variant="secondary" size="sm" aria-label="Automations" onClick={onOpenAutomations}>
               <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Automations</span>
+              <span className="hidden lg:inline">Automations</span>
             </Button>
             <Button
               variant="primary"
               size="sm"
-              disabled={generating || minions.length === 0}
+              disabled={digestBusy || minions.length === 0}
               onClick={() => void handleGenerateDigest()}
             >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{generating ? 'Synthesizing…' : 'Generate executive digest'}</span>
+              <span>{digestBusy ? 'Preparing digest…' : 'Generate executive digest'}</span>
             </Button>
           </div>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto mbots-scroll px-6 py-5">
-        <div className="max-w-4xl mx-auto space-y-6">
+      <div className="flex-1 overflow-y-auto mbots-scroll px-4 lg:px-6 py-4 [overflow-wrap:anywhere]">
+        <div className="max-w-4xl mx-auto space-y-4">
           {/* Summary Metrics */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div className="rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs">
-              <p className="text-2xs font-medium text-fg-muted">Completed</p>
+          <div className="grid grid-cols-4 gap-2 lg:gap-2.5">
+            <div className="rounded-xl border border-border-subtle bg-surface p-2 lg:p-3.5 shadow-xs">
+              <p className="text-2xs font-medium text-fg-secondary">Completed</p>
               <p className="mt-1 text-xl font-semibold text-fg-primary">
                 {briefing?.completedCount ?? 0}
               </p>
             </div>
-            <div className="rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs">
-              <p className="text-2xs font-medium text-fg-muted">Needs approval</p>
+            <div className="rounded-xl border border-border-subtle bg-surface p-2 lg:p-3.5 shadow-xs">
+              <p className="text-2xs font-medium text-fg-secondary">Needs approval</p>
               <p
                 className={cn(
                   'mt-1 text-xl font-semibold',
                   pendingApprovals.length > 0
-                    ? 'text-amber-600 dark:text-amber-400'
+                    ? 'text-amber-700 dark:text-amber-400'
                     : 'text-fg-primary',
                 )}
               >
                 {pendingApprovals.length}
               </p>
             </div>
-            <div className="rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs">
-              <p className="text-2xs font-medium text-fg-muted">Backup recoveries</p>
+            <div className="rounded-xl border border-border-subtle bg-surface p-2 lg:p-3.5 shadow-xs">
+              <p className="text-2xs font-medium text-fg-secondary">Used backup</p>
               <p className="mt-1 text-xl font-semibold text-violet-600 dark:text-violet-400">
                 {briefing?.backupUsedCount ?? 0}
               </p>
             </div>
-            <div className="rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs">
-              <p className="text-2xs font-medium text-fg-muted">Needs attention</p>
+            <div className="rounded-xl border border-border-subtle bg-surface p-2 lg:p-3.5 shadow-xs">
+              <p className="text-2xs font-medium text-fg-secondary">Needs attention</p>
               <p
                 className={cn(
                   'mt-1 text-xl font-semibold',
@@ -258,6 +256,17 @@ export function MorningBriefingView({
                 </Suspense>
               </div>
             </section>
+          ) : null}
+
+          {digestRun && digestRun.status !== 'completed' ? (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface p-3 text-xs text-fg-secondary">
+              {digestBusy ? 'Preparing your executive digest…' : digestRun.errorText ?? 'Digest stopped.'}
+              {digestRun.status === 'running' ? (
+                <Button size="sm" variant="secondary" onClick={() => void stopRun(digestRun.id).catch((err) => showToast(formatApiError(err)))}>
+                  Stop digest
+                </Button>
+              ) : null}
+            </div>
           ) : null}
 
           {/* Executive Digest */}
@@ -297,17 +306,17 @@ export function MorningBriefingView({
           {/* Overnight Team Updates */}
           <section className="space-y-3">
             <h2 className="text-sm font-semibold text-fg-primary">
-              Overnight team updates ({teamRuns.length})
+              Team updates ({teamRuns.length})
             </h2>
 
             {teamRuns.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border-strong bg-surface p-8 text-center space-y-3">
                 <Sun className="mx-auto h-7 w-7 text-amber-500/80" aria-hidden="true" />
                 <p className="text-sm font-semibold text-fg-primary">
-                  Your morning briefing is ready to fill
+                  No team updates yet
                 </p>
                 <p className="text-xs text-fg-secondary max-w-md mx-auto">
-                  Schedule daily or weekly routines in Automations — every completed run, backup recovery, and waiting approval will greet you right here.
+                  Schedule a routine to see your team’s results and review requests here.
                 </p>
                 <div className="flex items-center justify-center gap-2 pt-1">
                   <Button variant="primary" size="sm" onClick={onOpenAutomations}>
@@ -363,7 +372,7 @@ export function MorningBriefingView({
                                   ? 'Waiting on approval'
                                   : run.status === 'running'
                                     ? 'Running…'
-                                    : 'Needs attention'}
+                                    : run.status === 'stopped' ? 'Stopped' : 'Needs attention'}
                             </span>
 
                             {run.finishCheckPassed ? (
@@ -389,22 +398,28 @@ export function MorningBriefingView({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {run.minionId ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {run.minionId && run.threadId ? (
                           <Button
                             variant="ghost"
                             size="sm"
-                            onClick={() => onOpenMinionChat(run.minionId!)}
+                            onClick={() => onOpenMinionChat(run.minionId!, run.threadId!)}
                           >
                             <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Open in chat</span>
                           </Button>
                         ) : null}
-                        {run.automationId && run.status !== 'running' ? (
+                        {run.completedAt === null ? (
+                          <Button variant="secondary" size="sm"
+                            onClick={() => void stopRun(run.id).catch((err) => showToast(formatApiError(err)))}>
+                            <Square className="h-3 w-3" aria-hidden="true" />
+                            Stop
+                          </Button>
+                        ) : run.automationId ? (
                           <Button
                             variant="secondary"
                             size="sm"
-                            disabled={rerunningId === run.id}
+                            disabled={rerunningId === run.id || teamRuns.some((r) => r.automationId === run.automationId && r.completedAt === null)}
                             onClick={() => void handleRunAgain(run)}
                           >
                             <Play className="h-3 w-3" aria-hidden="true" />
@@ -426,7 +441,8 @@ export function MorningBriefingView({
                           <MarkdownContent content={run.summaryMarkdown} />
                         </Suspense>
                       </div>
-                    ) : run.errorText ? (
+                    ) : null}
+                    {run.errorText ? (
                       <p className="text-xs text-rose-700 dark:text-rose-300">{run.errorText}</p>
                     ) : null}
                   </article>

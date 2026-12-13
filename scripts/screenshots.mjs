@@ -64,7 +64,22 @@ async function verifySmallWindow(page, locator, name) {
   await page.setViewportSize({ width: 760, height: 520 });
   await sleep(160);
   await locator.scrollIntoViewIfNeeded();
+  if (name === 'automation-editor-light') {
+    await locator.getByLabel(/Quality check note/i).scrollIntoViewIfNeeded();
+  }
   await verifyCleanSurface(page, locator, name);
+  const overflow = await page.locator('main .mbots-scroll, [role="dialog"] .mbots-scroll').evaluateAll(
+    (panels) => panels.some((panel) => panel.scrollWidth > panel.clientWidth + 2),
+  );
+  const truncated = await page.locator('aside button[aria-label^="Open "] .truncate').evaluateAll(
+    (labels) => labels.filter((label) => label.scrollWidth > label.clientWidth + 1)
+      .map((label) => [label.textContent, label.scrollWidth, label.clientWidth]),
+  );
+  if (overflow) throw new Error(`${name} has horizontal overflow at 760x520`);
+  if (process.env.MBOTS_SMALL_SCREENSHOTS) {
+    await page.screenshot({ path: path.join(ROOT_DIR, 'target', `${name}-small.png`), scale: 'css' });
+  }
+  if (truncated.length) throw new Error(`${name} clipped sidebar at 760x520: ${truncated}`);
   await page.setViewportSize(size);
   await sleep(140);
 }
@@ -206,13 +221,14 @@ async function main() {
       const runNowBtns = page.getByRole('button', { name: 'Run now' });
       const runCount = await runNowBtns.count();
       for (let i = 0; i < runCount; i += 1) {
-        await runNowBtns.nth(i).click();
+        await runNowBtns.first().click();
         await sleep(160);
       }
       await sleep(300);
       await dismissAllToasts(page);
 
       // 3. Capture Automations Hub (light)
+      await page.locator('main .mbots-scroll').first().evaluate((el) => { el.scrollTop = 0; });
       await verifyCleanSurface(page, page.locator('main'), 'automations-hub-light');
       await capture(page, 'automations-hub-light.png');
       await verifySmallWindow(page, page.getByRole('heading', { name: /Your schedules/i }), 'automations-hub-light');

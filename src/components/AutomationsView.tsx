@@ -145,7 +145,7 @@ export function AutomationsView({
 
   return (
     <main aria-label="Scheduled Automations" className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-canvas">
-      <header className="shrink-0 border-b border-border-subtle bg-surface px-6 py-4">
+      <header className="shrink-0 border-b border-border-subtle bg-surface px-4 lg:px-6 py-3">
         <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -160,7 +160,7 @@ export function AutomationsView({
               ) : null}
             </div>
             <p className="mt-0.5 text-xs text-fg-secondary">
-              Your team works on schedule while you sleep — with automatic backup models, finish checks, and approval cards.
+              Keep M Bots open for scheduled work. Missed runs can catch up within 12 hours.
             </p>
           </div>
 
@@ -186,11 +186,11 @@ export function AutomationsView({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto mbots-scroll px-6 py-5">
-        <div className="max-w-4xl mx-auto space-y-6">
+      <div className="flex-1 overflow-y-auto mbots-scroll px-4 lg:px-6 py-4 [overflow-wrap:anywhere]">
+        <div className="max-w-4xl mx-auto space-y-4">
           {/* Background startup bar */}
           {autostart.supported ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface px-4 py-3 shadow-xs">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface px-4 py-3 shadow-xs">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-accent dark:text-indigo-300">
                   <Power className="h-4 w-4" aria-hidden="true" />
@@ -205,10 +205,13 @@ export function AutomationsView({
               <Button
                 variant={autostart.enabled ? 'secondary' : 'ghost'}
                 size="sm"
+                className="shrink-0 whitespace-nowrap"
+                aria-pressed={autostart.enabled}
+                aria-label="Launch M Bots at sign-in"
                 disabled={autostartBusy}
                 onClick={() => void handleToggleAutostart()}
               >
-                {autostart.enabled ? 'Enabled' : 'Turn on'}
+                {autostart.enabled ? 'Turn off' : 'Turn on'}
               </Button>
             </div>
           ) : null}
@@ -226,47 +229,6 @@ export function AutomationsView({
             </div>
           ) : (
             <>
-              {/* Starter Templates */}
-              {templates.length > 0 ? (
-                <section className="space-y-2.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-fg-muted">
-                    <Sparkles className="h-3.5 w-3.5 text-accent dark:text-indigo-300" aria-hidden="true" />
-                    <span>1-click business schedules</span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {templates.map((tpl) => (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        onClick={() => {
-                          setEditingAuto(null);
-                          setSelectedTemplate(tpl);
-                          setEditorOpen(true);
-                        }}
-                        className="group text-left rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs hover:border-accent/50 hover:bg-hover/40 transition-colors"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-fg-primary group-hover:text-accent dark:group-hover:text-indigo-300">
-                            {tpl.name}
-                          </span>
-                          <span className="shrink-0 rounded-full bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">
-                            {formatScheduleSummary(
-                              tpl.scheduleKind,
-                              tpl.scheduleTime,
-                              tpl.scheduleDays,
-                              4,
-                            )}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs text-fg-secondary line-clamp-2">
-                          {tpl.prompt}
-                        </p>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              ) : null}
-
               {/* Active & Paused Automations */}
               <section className="space-y-2.5">
                 <h2 className="text-sm font-semibold text-fg-primary">
@@ -279,7 +241,7 @@ export function AutomationsView({
                       No scheduled automations yet
                     </p>
                     <p className="text-xs text-fg-secondary max-w-md mx-auto">
-                      Pick a starter schedule above or click <strong>New automation</strong> to have your team prepare overnight updates for your Morning Briefing.
+                      Pick a starter schedule below or click <strong>New automation</strong> to have your team prepare overnight updates for your Morning Briefing.
                     </p>
                   </div>
                 ) : (
@@ -293,7 +255,7 @@ export function AutomationsView({
                           )
                         : null;
                       const activeRun = runs.find(
-                        (r) => r.automationId === auto.id && r.status === 'running',
+                        (r) => r.automationId === auto.id && r.completedAt === null,
                       );
                       const hasBackup = Boolean(minion?.backupProviderId || backupProviderId);
                       const isConfirmDelete = confirmDeleteId === auto.id;
@@ -303,9 +265,7 @@ export function AutomationsView({
                           key={auto.id}
                           className={cn(
                             'rounded-xl border bg-surface p-4 shadow-xs space-y-3',
-                            auto.enabled
-                              ? 'border-border-subtle'
-                              : 'border-border-subtle/70 opacity-75',
+                            auto.enabled ? 'border-border-subtle' : 'border-dashed border-border-strong',
                           )}
                         >
                           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -347,7 +307,7 @@ export function AutomationsView({
                                       auto.intervalHours,
                                     )}
                                   </span>
-                                  <span>· Next: {formatNextRun(auto.nextRunAt)}</span>
+                                  <span>{auto.enabled ? `· Next ${formatNextRun(auto.nextRunAt)}` : '· Paused'}</span>
                                   {wf ? (
                                     <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2 py-0.5 font-medium text-sky-700 dark:text-sky-300">
                                       <Globe className="h-2.5 w-2.5" aria-hidden="true" />
@@ -357,13 +317,13 @@ export function AutomationsView({
                                   {auto.finishCheck.requiredTerms.length > 0 ? (
                                     <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
                                       <CheckCircle2 className="h-2.5 w-2.5" aria-hidden="true" />
-                                      {auto.finishCheck.requiredTerms.length} finish{' '}
-                                      {auto.finishCheck.requiredTerms.length === 1 ? 'check' : 'checks'}
+                                      {auto.finishCheck.requiredTerms.length} required{' '}
+                                      {auto.finishCheck.requiredTerms.length === 1 ? 'topic' : 'topics'}
                                     </span>
                                   ) : null}
                                   {hasBackup ? (
                                     <span className="rounded-full bg-violet-500/12 px-2 py-0.5 font-medium text-violet-700 dark:text-violet-300">
-                                      Backup ready
+                                      Backup set
                                     </span>
                                   ) : null}
                                 </div>
@@ -371,11 +331,14 @@ export function AutomationsView({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-1.5">
+                              {activeRun?.status === 'needs_approval' ? (
+                                <Button size="sm" variant="secondary" onClick={onOpenBriefing}>Review request</Button>
+                              ) : null}
                               {activeRun ? (
                                 <Button
                                   variant="secondary"
                                   size="sm"
-                                  onClick={() => void stopRun(activeRun.id)}
+                                  onClick={() => void stopRun(activeRun.id).catch((err) => showToast(formatApiError(err)))}
                                 >
                                   <Square className="h-3 w-3 fill-current" aria-hidden="true" />
                                   <span>Stop</span>
@@ -396,6 +359,7 @@ export function AutomationsView({
                                 variant="ghost"
                                 size="sm"
                                 disabled={busyId === auto.id}
+                                title={auto.enabled ? "Pause future runs" : "Resume future runs"}
                                 onClick={() => void handleToggleEnabled(auto)}
                               >
                                 {auto.enabled ? (
@@ -424,7 +388,7 @@ export function AutomationsView({
                                 <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                               </Button>
 
-                              {isConfirmDelete ? (
+                              {activeRun ? null : isConfirmDelete ? (
                                 <div className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-2xs">
                                   <button
                                     type="button"
@@ -466,17 +430,17 @@ export function AutomationsView({
 
               {/* Recent Run History */}
               {runs.length > 0 ? (
-                <section className="space-y-2.5">
-                  <h2 className="text-sm font-semibold text-fg-primary">
+                <details open className="space-y-2.5">
+                  <summary className="cursor-pointer text-sm font-semibold text-fg-primary">
                     Recent runs
-                  </h2>
+                  </summary>
                   <div className="rounded-xl border border-border-subtle bg-surface divide-y divide-border-subtle overflow-hidden">
                     {runs.slice(0, 8).map((run) => (
                       <div
                         key={run.id}
                         className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                           <span
                             className={cn(
                               'h-2 w-2 shrink-0 rounded-full',
@@ -507,14 +471,58 @@ export function AutomationsView({
                           ) : null}
                         </div>
 
-                        <span className="text-2xs text-fg-muted shrink-0">
-                          {run.finishCheckSummary ?? run.errorText ?? run.status}
+                        <span className="min-w-0 text-2xs text-fg-secondary">
+                          {run.status === 'needs_approval' ? 'Review in Morning Briefing'
+                            : run.status === 'stopped' ? 'Stopped'
+                            : run.status === 'running' ? 'Running…'
+                            : run.finishCheckSummary ?? run.errorText ?? 'Completed'}
                         </span>
                       </div>
                     ))}
                   </div>
+                </details>
+              ) : null}
+              {/* Starter Templates */}
+              {templates.length > 0 ? (
+                <section className="space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-fg-muted">
+                    <Sparkles className="h-3.5 w-3.5 text-accent dark:text-indigo-300" aria-hidden="true" />
+                    <span>Starter schedules</span>
+                  </div>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                    {templates.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => {
+                          setEditingAuto(null);
+                          setSelectedTemplate(tpl);
+                          setEditorOpen(true);
+                        }}
+                        className="group text-left rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs hover:border-accent/50 hover:bg-hover/40 transition-colors"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-fg-primary group-hover:text-accent dark:group-hover:text-indigo-300">
+                            {tpl.name}
+                          </span>
+                          <span className="shrink-0 rounded-full bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">
+                            {formatScheduleSummary(
+                              tpl.scheduleKind,
+                              tpl.scheduleTime,
+                              tpl.scheduleDays,
+                              4,
+                            )}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-fg-secondary line-clamp-2">
+                          {tpl.prompt}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
                 </section>
               ) : null}
+
             </>
           )}
         </div>

@@ -329,7 +329,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                 Automatic backup AI provider
               </h3>
               <p className="text-2xs text-fg-secondary">
-                If a teammate&apos;s primary AI tool is busy or hits a limit during scheduled runs, M Bots retries automatically with this backup. You can also set a different backup per minion in Profile.
+                Scheduled work can switch providers if the first one is unavailable. A teammate’s profile can override this choice.
               </p>
             </div>
           </div>
@@ -344,6 +344,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
               </label>
               <select
                 id={backupSelectId}
+                disabled={loading}
                 value={backupProviderId ?? ''}
                 onChange={(e) => void handleSetBackup(e.target.value)}
                 className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
@@ -377,6 +378,9 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                     className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
                   >
                     <option value="">Automatic (provider default)</option>
+                    {backupModels[backupProviderId] && !selectedBackupStatus.models.includes(backupModels[backupProviderId]) ? (
+                      <option value={backupModels[backupProviderId]}>{backupModels[backupProviderId]}</option>
+                    ) : null}
                     {selectedBackupStatus.models.map((m) => (
                       <option key={m} value={m}>
                         {m}
@@ -419,6 +423,16 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
               </div>
             ) : null}
           </div>
+          {selectedBackupStatus && !selectedBackupStatus.ready ? (
+            <p role="status" className="text-xs text-amber-800 dark:text-amber-300">
+              Sign in to {selectedBackupStatus.name} to use this backup.
+            </p>
+          ) : backupProviderId && backupProviderId === defaultProviderId &&
+            (backupModels[backupProviderId] ?? '') === (defaultModels[backupProviderId] ?? '') ? (
+            <p role="status" className="text-xs text-amber-800 dark:text-amber-300">
+              This matches your default. Choose a different provider or model for those schedules.
+            </p>
+          ) : null}
         </div>
       </div>
     </Modal>

@@ -5,6 +5,7 @@ import {
   PIN_LIMIT_MESSAGE,
   resetBrowserApiState,
   setBrowserMockProviders,
+  setMinionBrowserSettings,
 } from './lib/api';
 import { useAppsStore } from './stores/appsStore';
 import {
@@ -872,6 +873,7 @@ describe('M Bots B1–B4 user flows', () => {
       characterId: 'bramble',
       paletteId: 'amber',
     });
+    await setMinionBrowserSettings({ minionId: bramble.id, accessMode: 'interactive', headless: false });
     await useBrowserStore.getState().saveWorkflow({
       minionId: bramble.id,
       name: 'Check weekly supplier orders',
@@ -911,9 +913,17 @@ describe('M Bots B1–B4 user flows', () => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
 
+    expect(await screen.findByText('3 required topics')).toBeInTheDocument();
+
     // Schedule a second automation for Bramble attaching the saved Show Me workflow + triggering an overnight approval
     fireEvent.click(screen.getByRole('button', { name: /new automation/i }));
     const autoDialog2 = await screen.findByRole('dialog', { name: /schedule an automation/i });
+    fireEvent.click(within(autoDialog2).getByRole('button', { name: 'Monthly' }));
+    fireEvent.change(within(autoDialog2).getByLabelText('Day of month'), { target: { value: '28' } });
+    fireEvent.click(within(autoDialog2).getByRole('button', { name: 'Weekly' }));
+    expect(within(autoDialog2).getByRole('button', { name: 'Mon' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(within(autoDialog2).getByRole('button', { name: 'Monthly' }));
+    expect(within(autoDialog2).getByLabelText('Day of month')).toHaveValue('28');
     fireEvent.change(within(autoDialog2).getByLabelText(/^teammate$/i), {
       target: { value: bramble.id },
     });
@@ -954,6 +964,8 @@ describe('M Bots B1–B4 user flows', () => {
     );
     expect(within(overnightCard).getByText(/\$1,240\.00 USD/i)).toBeInTheDocument();
 
+    expect(within(briefingMain).getByRole('button', { name: 'Stop' })).toBeEnabled();
+    expect(within(briefingMain).getAllByRole('button', { name: 'Run again' })).toHaveLength(1);
     // Generate executive digest
     fireEvent.click(within(briefingMain).getByRole('button', { name: /generate executive digest/i }));
     expect(
@@ -971,7 +983,21 @@ describe('M Bots B1–B4 user flows', () => {
     });
     expect(briefingMain.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|cron/i);
 
-    // Ensure Mochi's automation exists in Mochi's Profile -> Automations tab too
-    expect(mochi.id).toBeTruthy();
+    await waitFor(() => expect(useAutomationsStore.getState().runs.find((r) =>
+      r.minionId === bramble.id)?.status).toBe('completed'));
+    fireEvent.click(within(briefingMain).getByRole('button', { name: 'Mark all read' }));
+    await waitFor(() => expect(within(briefingMain).queryByText('Mark all read')).not.toBeInTheDocument());
+    fireEvent.click(within(sidebar).getByRole('button', { name: /open automations/i }));
+    const newSchedule = await screen.findByRole('button', { name: 'New automation' });
+    newSchedule.focus();
+    fireEvent.click(newSchedule);
+    const editor = await screen.findByRole('dialog', { name: /schedule an automation/i });
+    fireEvent.change(within(editor).getByLabelText('Automation name'), { target: { value: 'Keep draft' } });
+    fireEvent.click(within(editor).getByRole('button', { name: 'Save schedule' }));
+    expect(await within(editor).findByRole('alert')).toHaveFocus();
+    expect(within(editor).getByLabelText('Automation name')).toHaveValue('Keep draft');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(newSchedule).toHaveFocus());
+    expect(useAutomationsStore.getState().automations.some((a) => a.minionId === mochi.id)).toBe(true);
   });
 });

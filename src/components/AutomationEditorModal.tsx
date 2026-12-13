@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { CalendarClock, CheckCircle2, Globe, Save, ShieldCheck } from 'lucide-react';
 import {
   formatApiError,
@@ -72,7 +72,10 @@ export function AutomationEditorModal({
     editing?.scheduleTime ?? template?.scheduleTime ?? '07:30',
   );
   const [scheduleDays, setScheduleDays] = useState<number[]>(
-    editing?.scheduleDays ?? template?.scheduleDays ?? [1],
+    editing?.scheduleKind === 'weekly' ? editing.scheduleDays : template?.scheduleDays.length ? template.scheduleDays : [1],
+  );
+  const [monthDay, setMonthDay] = useState(
+    editing?.scheduleKind === 'monthly' ? editing.scheduleDays[0] ?? 1 : 1,
   );
   const [intervalHours, setIntervalHours] = useState<number>(editing?.intervalHours ?? 4);
   const [workflowId, setWorkflowId] = useState<string>(editing?.workflowId ?? '');
@@ -90,45 +93,21 @@ export function AutomationEditorModal({
     (editing?.finishCheck.maxRetries ?? 1) > 0,
   );
   const [saving, setSaving] = useState(false);
+  const errorRef = useRef<HTMLDivElement>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (errorText) errorRef.current?.focus();
+  }, [errorText]);
 
   useEffect(() => {
     if (!open) return;
     if (!browserLoaded) {
       void loadBrowserData().catch(() => {});
     }
-    const nextMinion = editing
-      ? editing.minionId
-      : defaultMinionId && minions.some((m) => m.id === defaultMinionId)
-        ? defaultMinionId
-        : template
-          ? (minions.find((m) => m.roleId === template.roleHint)?.id ?? minions[0]?.id ?? '')
-          : (minions[0]?.id ?? '');
-    setMinionId(nextMinion);
-    setName(editing?.name ?? template?.name ?? '');
-    setPrompt(editing?.prompt ?? template?.prompt ?? '');
-    setScheduleKind(editing?.scheduleKind ?? template?.scheduleKind ?? 'weekdays');
-    setScheduleTime(editing?.scheduleTime ?? template?.scheduleTime ?? '07:30');
-    setScheduleDays(
-      editing?.scheduleDays.length
-        ? editing.scheduleDays
-        : template?.scheduleDays.length
-          ? template.scheduleDays
-          : [1],
-    );
-    setIntervalHours(editing?.intervalHours ?? 4);
-    setWorkflowId(editing?.workflowId ?? '');
-    setDeliveryMode(editing?.deliveryMode ?? 'briefing_and_chat');
-    setCatchUpMissed(editing?.catchUpMissed ?? true);
-    setRequiredTermsText(
-      (editing?.finishCheck.requiredTerms ?? template?.requiredTerms ?? []).join(', '),
-    );
-    setCheckInstructions(
-      editing?.finishCheck.checkInstructions ?? template?.checkInstructions ?? '',
-    );
-    setAutoRetry((editing?.finishCheck.maxRetries ?? 1) > 0);
-    setErrorText(null);
-  }, [open, editing, template, defaultMinionId, minions, browserLoaded, loadBrowserData]);
+    // The parent mounts a fresh editor for every schedule. Loading workflows
+    // or refreshing the team must never overwrite an in-progress draft.
+  }, [open, browserLoaded, loadBrowserData]);
 
   const minionWorkflows = useMemo(
     () => (minionId ? (workflowsByMinionId[minionId] ?? []) : []),
@@ -157,14 +136,21 @@ export function AutomationEditorModal({
       setErrorText('Describe what this teammate should do on each run.');
       return;
     }
+    if (!scheduleTime && scheduleKind !== 'interval_hours') {
+      setErrorText('Choose a local time for this schedule.');
+      return;
+    }
     setSaving(true);
     setErrorText(null);
     try {
       const terms = requiredTermsText
         .split(',')
         .map((s) => s.trim())
-        .filter(Boolean)
-        .slice(0, 10);
+        .filter(Boolean);
+      if (terms.length > 10 || terms.some((term) => term.length > 80)) {
+        setErrorText('Use up to 10 topics, each 80 characters or fewer.');
+        return;
+      }
       const saved = await saveAutomationItem({
         id: editing?.id ?? null,
         minionId,
@@ -172,12 +158,12 @@ export function AutomationEditorModal({
         prompt: prompt.trim(),
         workflowId: workflowId || null,
         scheduleKind,
-        scheduleTime,
+        scheduleTime: scheduleTime || '08:00',
         scheduleDays:
           scheduleKind === 'weekly'
             ? scheduleDays
             : scheduleKind === 'monthly'
-              ? [scheduleDays[0] ?? 1]
+              ? [monthDay]
               : [],
         intervalHours,
         enabled: editing?.enabled ?? true,
@@ -202,13 +188,13 @@ export function AutomationEditorModal({
   const previewSummary = formatScheduleSummary(
     scheduleKind,
     scheduleTime,
-    scheduleDays,
+    scheduleKind === 'monthly' ? [monthDay] : scheduleDays,
     intervalHours,
   );
 
   const footer = (
     <>
-      <Button variant="ghost" size="sm" onClick={onClose}>
+      <Button variant="ghost" size="sm" disabled={saving} onClick={onClose}>
         Cancel
       </Button>
       <Button
@@ -226,16 +212,18 @@ export function AutomationEditorModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!saving) onClose(); }}
       title={editing ? `Edit "${editing.name}"` : 'Schedule an automation'}
-      description="Your teammate runs on your local clock and posts results to your Morning Briefing."
+      description="Schedules use your local time. Results appear in Morning Briefing."
       footer={footer}
       size="lg"
     >
-      <div className="space-y-4">
+      <div className="space-y-2.5">
         {errorText ? (
           <div
             role="alert"
+            tabIndex={-1}
+            ref={errorRef}
             className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
           >
             {errorText}
@@ -281,7 +269,7 @@ export function AutomationEditorModal({
         </div>
 
         {/* Plain-English Schedule Builder */}
-        <div className="rounded-xl border border-border-subtle bg-subtle/40 p-3.5 space-y-3">
+        <div className="rounded-xl border border-border-subtle bg-subtle/40 p-2.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
               <CalendarClock className="h-3.5 w-3.5 text-accent dark:text-indigo-300" aria-hidden="true" />
@@ -374,7 +362,7 @@ export function AutomationEditorModal({
                         'rounded-md px-2 py-1 text-2xs font-medium border transition-colors',
                         active
                           ? 'border-accent bg-accent-subtle text-accent dark:text-indigo-300'
-                          : 'border-border-subtle bg-surface text-fg-muted hover:text-fg-primary',
+                          : 'border-border-subtle bg-surface text-fg-secondary hover:text-fg-primary',
                       )}
                     >
                       {day.short}
@@ -391,8 +379,8 @@ export function AutomationEditorModal({
                 </label>
                 <select
                   id={monthDayId}
-                  value={scheduleDays[0] ?? 1}
-                  onChange={(e) => setScheduleDays([Number(e.target.value)])}
+                  value={monthDay}
+                  onChange={(e) => setMonthDay(Number(e.target.value))}
                   className="h-8 rounded-md border border-border-subtle bg-canvas px-2 text-xs text-fg-primary focus:border-accent focus:outline-none"
                 >
                   {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
@@ -413,7 +401,8 @@ export function AutomationEditorModal({
           </label>
           <textarea
             id={promptInputId}
-            rows={3}
+            rows={2}
+            maxLength={8000}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             placeholder="Summarize cash position, flag any overdue invoices, and list our top 3 priorities for today."
@@ -464,7 +453,7 @@ export function AutomationEditorModal({
         </div>
 
         {/* Finish Checks */}
-        <div className="rounded-xl border border-border-subtle bg-surface p-3.5 space-y-2.5">
+        <div className="rounded-xl border border-border-subtle bg-surface p-2.5 space-y-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
             <span>Finish checks</span>
@@ -492,6 +481,7 @@ export function AutomationEditorModal({
               <input
                 id={checkNoteId}
                 type="text"
+                maxLength={400}
                 value={checkInstructions}
                 onChange={(e) => setCheckInstructions(e.target.value)}
                 placeholder="Include dollar totals and top 3 actions"
@@ -508,7 +498,7 @@ export function AutomationEditorModal({
                 onChange={(e) => setAutoRetry(e.target.checked)}
                 className="rounded border-border-strong text-accent focus:ring-accent"
               />
-              <span>Retry once automatically if a check is missed</span>
+              <span>Retry a missed check once if safe</span>
             </label>
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
@@ -517,7 +507,7 @@ export function AutomationEditorModal({
                 onChange={(e) => setCatchUpMissed(e.target.checked)}
                 className="rounded border-border-strong text-accent focus:ring-accent"
               />
-              <span>Catch up if computer was asleep</span>
+              <span>Catch up within 12 hours</span>
             </label>
           </div>
         </div>
@@ -526,7 +516,7 @@ export function AutomationEditorModal({
         <div className="flex items-start gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-2xs text-fg-primary">
           <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
           <p>
-            <strong>Safe while you sleep:</strong> sensitive emails, payments, or portal submits never fire unattended — they wait in your Morning Briefing for your one-click approval.
+            Review sensitive app and browser actions in Morning Briefing. Requests expire after 12 hours.
           </p>
         </div>
       </div>
