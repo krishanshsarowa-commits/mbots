@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
 pub const DEFAULT_PERMISSION_LEVEL: &str = "full";
@@ -30,6 +30,7 @@ pub struct Minion {
     pub palette_id: String,
     pub folder: String,
     pub pinned_at: Option<i64>,
+    pub manager_id: Option<String>,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub permission_level: String,
@@ -83,6 +84,75 @@ pub struct ChatMessage {
 #[serde(rename_all = "camelCase")]
 pub struct MessagePage {
     pub messages: Vec<ChatMessage>,
+    pub has_more: bool,
+    pub next_before_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationRecord {
+    pub id: String,
+    pub parent_thread_id: String,
+    pub parent_message_id: String,
+    pub from_minion_id: Option<String>,
+    pub to_minion_id: Option<String>,
+    pub to_minion_name: String,
+    pub to_role_name: String,
+    pub to_character_id: String,
+    pub to_palette_id: String,
+    pub task: String,
+    pub result: String,
+    pub thinking: Option<String>,
+    pub status: String,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub error_text: Option<String>,
+    pub depth: i64,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub member_ids: Vec<String>,
+    pub last_message_preview: Option<String>,
+    pub last_message_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub sender_type: String,
+    pub sender_minion_id: Option<String>,
+    pub sender_name: String,
+    pub sender_role_name: Option<String>,
+    pub sender_character_id: Option<String>,
+    pub sender_palette_id: Option<String>,
+    pub handoff_from_minion_id: Option<String>,
+    pub handoff_from_name: Option<String>,
+    pub content: String,
+    pub thinking: Option<String>,
+    pub tool_events: Vec<ToolEvent>,
+    pub status: String,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub error_text: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelMessagePage {
+    pub messages: Vec<ChannelMessage>,
     pub has_more: bool,
     pub next_before_id: Option<String>,
 }
@@ -186,6 +256,33 @@ pub fn validate_thread_title(title: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+pub fn validate_channel_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        return Err("Channel name is required.".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Keep the channel name on one line.".to_string());
+    }
+    if trimmed.chars().count() > 60 {
+        return Err("Channel name must be 60 characters or fewer.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_channel_description(desc: &str) -> Result<String, String> {
+    let cleaned = desc
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.chars().count() > 240 {
+        return Err("Channel topic must be 240 characters or fewer.".to_string());
+    }
+    Ok(cleaned)
+}
+
 pub fn preview_snippet(text: &str) -> String {
     let cleaned = text
         .replace("**", "")
@@ -279,7 +376,7 @@ impl HireTransaction<'_> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                        provider_id, model_id, permission_level, last_message_preview,
+                        manager_id, provider_id, model_id, permission_level, last_message_preview,
                         last_message_at, created_at, updated_at
                  FROM minions
                  ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
@@ -355,9 +452,9 @@ impl HireTransaction<'_> {
         let main_thread_id = generate_id();
         conn.execute(
             "INSERT INTO minions (id, name, role_id, character_id, palette_id, folder, pinned_at,
-                                  provider_id, model_id, permission_level, last_message_preview,
+                                  manager_id, provider_id, model_id, permission_level, last_message_preview,
                                   last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, NULL, NULL, ?10, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, NULL, NULL, ?10, ?10)",
             params![
                 id,
                 name,
@@ -388,6 +485,7 @@ impl HireTransaction<'_> {
             palette_id,
             folder: folder.to_string(),
             pinned_at: None,
+            manager_id: None,
             provider_id: clean_provider,
             model_id: clean_model,
             permission_level: clean_permission,
@@ -435,6 +533,107 @@ impl HireTransaction<'_> {
             pinned_at: next_pinned_at,
             updated_at: now,
             ..existing
+        })
+    }
+
+    pub fn set_minion_manager(
+        &self,
+        minion_id: &str,
+        manager_id: Option<&str>,
+    ) -> Result<Minion, String> {
+        let conn = self.0;
+        let existing = get_minion_with_conn(conn, minion_id)?;
+        let clean_manager = manager_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(ref mgr_id) = clean_manager {
+            if mgr_id == minion_id {
+                return Err("A minion cannot report to itself.".to_string());
+            }
+            let mut cursor = Some(get_minion_with_conn(conn, mgr_id)?);
+            let mut visited = HashSet::new();
+            visited.insert(minion_id.to_string());
+            while let Some(node) = cursor {
+                if !visited.insert(node.id.clone()) {
+                    return Err(
+                        "That would create a circular reporting loop. Pick a different manager."
+                            .to_string(),
+                    );
+                }
+                cursor = match node.manager_id {
+                    Some(ref next_id) => Some(get_minion_with_conn(conn, next_id)?),
+                    None => None,
+                };
+            }
+        }
+
+        let now = now_unix_ms();
+        conn.execute(
+            "UPDATE minions SET manager_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean_manager, now, minion_id],
+        )
+        .map_err(|e| format!("Failed to update reporting line: {e}"))?;
+
+        Ok(Minion {
+            manager_id: clean_manager,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn create_channel(
+        &self,
+        name: &str,
+        description: &str,
+        member_ids: &[String],
+    ) -> Result<Channel, String> {
+        let clean_name = validate_channel_name(name)?;
+        let clean_desc = validate_channel_description(description)?;
+        let conn = self.0;
+
+        let mut deduped_members = Vec::new();
+        let mut seen = HashSet::new();
+        for raw_id in member_ids {
+            let clean = raw_id.trim();
+            if clean.is_empty() || !seen.insert(clean.to_string()) {
+                continue;
+            }
+            let _ = get_minion_with_conn(conn, clean)?;
+            deduped_members.push(clean.to_string());
+        }
+        if deduped_members.is_empty() {
+            return Err("Add at least one minion to the channel.".to_string());
+        }
+
+        let id = generate_id();
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO channels (id, name, description, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?4)",
+            params![id, clean_name, clean_desc, now],
+        )
+        .map_err(|e| format!("Failed to create channel: {e}"))?;
+
+        for (idx, mid) in deduped_members.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO channel_members (channel_id, minion_id, added_at)
+                 VALUES (?1, ?2, ?3)",
+                params![id, mid, now + idx as i64],
+            )
+            .map_err(|e| format!("Failed to add teammate to channel: {e}"))?;
+        }
+
+        Ok(Channel {
+            id,
+            name: clean_name,
+            description: clean_desc,
+            member_ids: deduped_members,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: now,
+            updated_at: now,
         })
     }
 }
@@ -697,6 +896,7 @@ impl Database {
             palette_id,
             folder: existing.folder,
             pinned_at: existing.pinned_at,
+            manager_id: existing.manager_id,
             provider_id: existing.provider_id,
             model_id: existing.model_id,
             permission_level: existing.permission_level,
@@ -754,6 +954,66 @@ impl Database {
 
     pub fn set_minion_pinned(&self, id: &str, pinned: bool) -> Result<Minion, String> {
         self.hire_transaction(|tx| tx.set_minion_pinned(id, pinned))
+    }
+
+    pub fn set_minion_manager(
+        &self,
+        minion_id: &str,
+        manager_id: Option<&str>,
+    ) -> Result<Minion, String> {
+        self.hire_transaction(|tx| tx.set_minion_manager(minion_id, manager_id))
+    }
+
+    pub fn list_direct_reports(&self, manager_id: &str) -> Result<Vec<Minion>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
+                        manager_id, provider_id, model_id, permission_level, last_message_preview,
+                        last_message_at, created_at, updated_at
+                 FROM minions
+                 WHERE manager_id = ?1
+                 ORDER BY created_at DESC, rowid DESC",
+            )
+            .map_err(|e| format!("Failed to prepare direct reports query: {e}"))?;
+        let rows = stmt
+            .query_map(params![manager_id], map_minion_row)
+            .map_err(|e| format!("Failed to load direct reports: {e}"))?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("Failed to read direct report: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn auto_organize_team(&self) -> Result<Vec<Minion>, String> {
+        self.hire_transaction(|tx| {
+            let minions = tx.list_minions()?;
+            if minions.len() < 2 {
+                return Ok(minions);
+            }
+            let lead = minions
+                .iter()
+                .find(|m| m.role_id == "ceo" && m.manager_id.is_none())
+                .or_else(|| minions.iter().find(|m| m.role_id == "ceo"))
+                .or_else(|| {
+                    minions
+                        .iter()
+                        .filter(|m| m.pinned_at.is_some())
+                        .min_by_key(|m| m.pinned_at.unwrap_or(i64::MAX))
+                })
+                .unwrap_or(&minions[0]);
+            let lead_id = lead.id.clone();
+            if lead.manager_id.is_some() {
+                let _ = tx.set_minion_manager(&lead_id, None)?;
+            }
+            for minion in &minions {
+                if minion.id != lead_id && minion.manager_id.is_none() {
+                    let _ = tx.set_minion_manager(&minion.id, Some(&lead_id))?;
+                }
+            }
+            tx.list_minions()
+        })
     }
 
     pub fn delete_minion(&self, id: &str) -> Result<Minion, String> {
@@ -1146,7 +1406,543 @@ impl Database {
             params![now],
         )
         .map_err(|e| format!("Failed to finalize interrupted streams: {e}"))?;
+        conn.execute(
+            "UPDATE delegations
+             SET status = 'stopped', completed_at = COALESCE(completed_at, ?1)
+             WHERE status IN ('queued', 'running')",
+            params![now],
+        )
+        .map_err(|e| format!("Failed to finalize interrupted delegations: {e}"))?;
+        conn.execute(
+            "UPDATE channel_messages
+             SET status = 'stopped', completed_at = COALESCE(completed_at, ?1)
+             WHERE status = 'streaming'",
+            params![now],
+        )
+        .map_err(|e| format!("Failed to finalize interrupted channel streams: {e}"))?;
         Ok(())
+    }
+
+    // ---- Delegations ----
+
+    pub fn list_thread_delegations(&self, thread_id: &str) -> Result<Vec<DelegationRecord>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, parent_thread_id, parent_message_id, from_minion_id, to_minion_id,
+                        to_minion_name, to_role_name, to_character_id, to_palette_id,
+                        task, result, thinking, status, provider_id, model_id, error_text,
+                        depth, created_at, completed_at
+                 FROM delegations
+                 WHERE parent_thread_id = ?1
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| format!("Failed to prepare delegations query: {e}"))?;
+        let rows = stmt
+            .query_map(params![thread_id], map_delegation_row)
+            .map_err(|e| format!("Failed to load delegations: {e}"))?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("Failed to read delegation row: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_delegation(
+        &self,
+        parent_thread_id: &str,
+        parent_message_id: &str,
+        from_minion_id: &str,
+        to_minion: &Minion,
+        to_role_name: &str,
+        task: &str,
+        depth: i64,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<DelegationRecord, String> {
+        let conn = self.lock_conn()?;
+        let id = generate_id();
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO delegations (
+                 id, parent_thread_id, parent_message_id, from_minion_id, to_minion_id,
+                 to_minion_name, to_role_name, to_character_id, to_palette_id,
+                 task, result, thinking, status, provider_id, model_id, error_text,
+                 depth, created_at, completed_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '', NULL, 'queued', ?11, ?12, NULL, ?13, ?14, NULL)",
+            params![
+                id,
+                parent_thread_id,
+                parent_message_id,
+                from_minion_id,
+                to_minion.id,
+                to_minion.name,
+                to_role_name,
+                to_minion.character_id,
+                to_minion.palette_id,
+                task,
+                provider_id,
+                model_id,
+                depth,
+                now
+            ],
+        )
+        .map_err(|e| format!("Failed to save delegated task: {e}"))?;
+
+        Ok(DelegationRecord {
+            id,
+            parent_thread_id: parent_thread_id.to_string(),
+            parent_message_id: parent_message_id.to_string(),
+            from_minion_id: Some(from_minion_id.to_string()),
+            to_minion_id: Some(to_minion.id.clone()),
+            to_minion_name: to_minion.name.clone(),
+            to_role_name: to_role_name.to_string(),
+            to_character_id: to_minion.character_id.clone(),
+            to_palette_id: to_minion.palette_id.clone(),
+            task: task.to_string(),
+            result: String::new(),
+            thinking: None,
+            status: "queued".to_string(),
+            provider_id: provider_id.map(str::to_string),
+            model_id: model_id.map(str::to_string),
+            error_text: None,
+            depth,
+            created_at: now,
+            completed_at: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_delegation(
+        &self,
+        id: &str,
+        status: &str,
+        result: &str,
+        thinking: Option<&str>,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        error_text: Option<&str>,
+    ) -> Result<DelegationRecord, String> {
+        let conn = self.lock_conn()?;
+        let completed_at = if matches!(status, "completed" | "stopped" | "error") {
+            Some(now_unix_ms())
+        } else {
+            None
+        };
+        let clean_thinking = thinking.filter(|t| !t.trim().is_empty());
+        conn.execute(
+            "UPDATE delegations
+             SET status = ?1, result = ?2, thinking = COALESCE(?3, thinking),
+                 provider_id = COALESCE(?4, provider_id), model_id = COALESCE(?5, model_id),
+                 error_text = ?6, completed_at = COALESCE(?7, completed_at)
+             WHERE id = ?8",
+            params![
+                status,
+                result,
+                clean_thinking,
+                provider_id,
+                model_id,
+                error_text,
+                completed_at,
+                id
+            ],
+        )
+        .map_err(|e| format!("Failed to update delegated task: {e}"))?;
+
+        conn.query_row(
+            "SELECT id, parent_thread_id, parent_message_id, from_minion_id, to_minion_id,
+                    to_minion_name, to_role_name, to_character_id, to_palette_id,
+                    task, result, thinking, status, provider_id, model_id, error_text,
+                    depth, created_at, completed_at
+             FROM delegations
+             WHERE id = ?1",
+            params![id],
+            map_delegation_row,
+        )
+        .map_err(|e| format!("Failed to reload delegated task: {e}"))
+    }
+
+    // ---- Channels & Group Chat ----
+
+    pub fn list_channels(&self) -> Result<Vec<Channel>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, description, last_message_preview, last_message_at, created_at, updated_at
+                 FROM channels
+                 ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
+            )
+            .map_err(|e| format!("Failed to prepare channels query: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to load channels: {e}"))?;
+
+        let mut channels = Vec::new();
+        for row in rows {
+            let (id, name, description, last_message_preview, last_message_at, created_at, updated_at) =
+                row.map_err(|e| format!("Failed to read channel row: {e}"))?;
+            let member_ids = list_channel_member_ids_with_conn(&conn, &id)?;
+            channels.push(Channel {
+                id,
+                name,
+                description,
+                member_ids,
+                last_message_preview,
+                last_message_at,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(channels)
+    }
+
+    pub fn get_channel(&self, id: &str) -> Result<Channel, String> {
+        let conn = self.lock_conn()?;
+        get_channel_with_conn(&conn, id)
+    }
+
+    pub fn create_channel(
+        &self,
+        name: &str,
+        description: &str,
+        member_ids: &[String],
+    ) -> Result<Channel, String> {
+        self.hire_transaction(|tx| tx.create_channel(name, description, member_ids))
+    }
+
+    pub fn update_channel(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        member_ids: &[String],
+    ) -> Result<Channel, String> {
+        let clean_name = validate_channel_name(name)?;
+        let clean_desc = validate_channel_description(description)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin channel update: {e}"))?;
+        let existing = get_channel_with_conn(&tx, id)?;
+
+        let mut deduped = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in member_ids {
+            let clean = raw.trim();
+            if clean.is_empty() || !seen.insert(clean.to_string()) {
+                continue;
+            }
+            let _ = get_minion_with_conn(&tx, clean)?;
+            deduped.push(clean.to_string());
+        }
+        if deduped.is_empty() {
+            return Err("Keep at least one minion in the channel.".to_string());
+        }
+
+        let now = now_unix_ms();
+        tx.execute(
+            "UPDATE channels SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
+            params![clean_name, clean_desc, now, id],
+        )
+        .map_err(|e| format!("Failed to update channel: {e}"))?;
+
+        tx.execute("DELETE FROM channel_members WHERE channel_id = ?1", params![id])
+            .map_err(|e| format!("Failed to update channel members: {e}"))?;
+        for (idx, mid) in deduped.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO channel_members (channel_id, minion_id, added_at) VALUES (?1, ?2, ?3)",
+                params![id, mid, now + idx as i64],
+            )
+            .map_err(|e| format!("Failed to save channel member: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed to save channel update: {e}"))?;
+
+        Ok(Channel {
+            name: clean_name,
+            description: clean_desc,
+            member_ids: deduped,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn delete_channel(&self, id: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let _ = get_channel_with_conn(&conn, id)?;
+        conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed to delete channel: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_channel_messages(
+        &self,
+        channel_id: &str,
+        limit: usize,
+        before_id: Option<&str>,
+    ) -> Result<ChannelMessagePage, String> {
+        let conn = self.lock_conn()?;
+        let _ = get_channel_with_conn(&conn, channel_id)?;
+        let page_size = limit.clamp(1, 200) as i64;
+        let fetch_limit = page_size + 1;
+
+        let mut messages = Vec::new();
+        if let Some(cursor_id) = before_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let before_rowid: Option<i64> = conn
+                .query_row(
+                    "SELECT rowid FROM channel_messages WHERE id = ?1 AND channel_id = ?2",
+                    params![cursor_id, channel_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to resolve channel cursor: {e}"))?;
+            if let Some(rowid) = before_rowid {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, channel_id, sender_type, sender_minion_id, sender_name,
+                                sender_role_name, sender_character_id, sender_palette_id,
+                                handoff_from_minion_id, handoff_from_name, content, thinking,
+                                tool_events_json, status, provider_id, model_id, error_text,
+                                created_at, completed_at
+                         FROM channel_messages
+                         WHERE channel_id = ?1 AND rowid < ?2
+                         ORDER BY rowid DESC
+                         LIMIT ?3",
+                    )
+                    .map_err(|e| format!("Failed to prepare channel message query: {e}"))?;
+                let rows = stmt
+                    .query_map(params![channel_id, rowid, fetch_limit], map_channel_message_row)
+                    .map_err(|e| format!("Failed to load channel messages: {e}"))?;
+                for row in rows {
+                    messages.push(row.map_err(|e| format!("Failed to read channel message: {e}"))?);
+                }
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, channel_id, sender_type, sender_minion_id, sender_name,
+                            sender_role_name, sender_character_id, sender_palette_id,
+                            handoff_from_minion_id, handoff_from_name, content, thinking,
+                            tool_events_json, status, provider_id, model_id, error_text,
+                            created_at, completed_at
+                     FROM channel_messages
+                     WHERE channel_id = ?1
+                     ORDER BY rowid DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| format!("Failed to prepare channel message query: {e}"))?;
+            let rows = stmt
+                .query_map(params![channel_id, fetch_limit], map_channel_message_row)
+                .map_err(|e| format!("Failed to load channel messages: {e}"))?;
+            for row in rows {
+                messages.push(row.map_err(|e| format!("Failed to read channel message: {e}"))?);
+            }
+        }
+
+        let has_more = (messages.len() as i64) > page_size;
+        if has_more {
+            messages.truncate(page_size as usize);
+        }
+        messages.reverse();
+        let next_before_id = if has_more {
+            messages.first().map(|m| m.id.clone())
+        } else {
+            None
+        };
+        Ok(ChannelMessagePage {
+            messages,
+            has_more,
+            next_before_id,
+        })
+    }
+
+    pub fn list_recent_channel_messages(
+        &self,
+        channel_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ChannelMessage>, String> {
+        Ok(self.list_channel_messages(channel_id, limit, None)?.messages)
+    }
+
+    pub fn insert_channel_user_message(
+        &self,
+        channel_id: &str,
+        content: &str,
+    ) -> Result<ChannelMessage, String> {
+        let conn = self.lock_conn()?;
+        let _ = get_channel_with_conn(&conn, channel_id)?;
+        let id = generate_id();
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO channel_messages (
+                 id, channel_id, sender_type, sender_minion_id, sender_name,
+                 sender_role_name, sender_character_id, sender_palette_id,
+                 handoff_from_minion_id, handoff_from_name, content, thinking,
+                 tool_events_json, status, provider_id, model_id, error_text,
+                 created_at, completed_at
+             )
+             VALUES (?1, ?2, 'user', NULL, 'You', NULL, NULL, NULL, NULL, NULL, ?3, NULL, '[]', 'completed', NULL, NULL, NULL, ?4, ?4)",
+            params![id, channel_id, content, now],
+        )
+        .map_err(|e| format!("Failed to save channel message: {e}"))?;
+
+        let preview = preview_snippet(content);
+        conn.execute(
+            "UPDATE channels SET last_message_preview = ?1, last_message_at = ?2, updated_at = ?2 WHERE id = ?3",
+            params![preview, now, channel_id],
+        )
+        .map_err(|e| format!("Failed to update channel activity: {e}"))?;
+
+        Ok(ChannelMessage {
+            id,
+            channel_id: channel_id.to_string(),
+            sender_type: "user".to_string(),
+            sender_minion_id: None,
+            sender_name: "You".to_string(),
+            sender_role_name: None,
+            sender_character_id: None,
+            sender_palette_id: None,
+            handoff_from_minion_id: None,
+            handoff_from_name: None,
+            content: content.to_string(),
+            thinking: None,
+            tool_events: Vec::new(),
+            status: "completed".to_string(),
+            provider_id: None,
+            model_id: None,
+            error_text: None,
+            created_at: now,
+            completed_at: Some(now),
+        })
+    }
+
+    pub fn begin_channel_minion_message(
+        &self,
+        channel_id: &str,
+        minion: &Minion,
+        role_name: &str,
+        handoff_from: Option<(&str, &str)>,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Result<ChannelMessage, String> {
+        let conn = self.lock_conn()?;
+        let _ = get_channel_with_conn(&conn, channel_id)?;
+        let id = generate_id();
+        let now = now_unix_ms();
+        let (hf_id, hf_name) = match handoff_from {
+            Some((hid, hname)) => (Some(hid.to_string()), Some(hname.to_string())),
+            None => (None, None),
+        };
+        conn.execute(
+            "INSERT INTO channel_messages (
+                 id, channel_id, sender_type, sender_minion_id, sender_name,
+                 sender_role_name, sender_character_id, sender_palette_id,
+                 handoff_from_minion_id, handoff_from_name, content, thinking,
+                 tool_events_json, status, provider_id, model_id, error_text,
+                 created_at, completed_at
+             )
+             VALUES (?1, ?2, 'minion', ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', NULL, '[]', 'streaming', ?10, ?11, NULL, ?12, NULL)",
+            params![
+                id,
+                channel_id,
+                minion.id,
+                minion.name,
+                role_name,
+                minion.character_id,
+                minion.palette_id,
+                hf_id,
+                hf_name,
+                provider,
+                model,
+                now
+            ],
+        )
+        .map_err(|e| format!("Failed to start minion channel reply: {e}"))?;
+
+        Ok(ChannelMessage {
+            id,
+            channel_id: channel_id.to_string(),
+            sender_type: "minion".to_string(),
+            sender_minion_id: Some(minion.id.clone()),
+            sender_name: minion.name.clone(),
+            sender_role_name: Some(role_name.to_string()),
+            sender_character_id: Some(minion.character_id.clone()),
+            sender_palette_id: Some(minion.palette_id.clone()),
+            handoff_from_minion_id: hf_id,
+            handoff_from_name: hf_name,
+            content: String::new(),
+            thinking: None,
+            tool_events: Vec::new(),
+            status: "streaming".to_string(),
+            provider_id: Some(provider.to_string()),
+            model_id: model.map(str::to_string),
+            error_text: None,
+            created_at: now,
+            completed_at: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_channel_message(
+        &self,
+        message_id: &str,
+        content: &str,
+        thinking: Option<&str>,
+        tool_events: &[ToolEvent],
+        status: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        error_text: Option<&str>,
+    ) -> Result<ChannelMessage, String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        let events_json = serde_json::to_string(tool_events)
+            .map_err(|e| format!("Failed to serialize channel tool events: {e}"))?;
+        let clean_thinking = thinking.filter(|t| !t.trim().is_empty());
+
+        conn.execute(
+            "UPDATE channel_messages
+             SET content = ?1, thinking = ?2, tool_events_json = ?3, status = ?4,
+                 provider_id = COALESCE(?5, provider_id), model_id = COALESCE(?6, model_id),
+                 error_text = ?7, completed_at = ?8
+             WHERE id = ?9",
+            params![
+                content,
+                clean_thinking,
+                events_json,
+                status,
+                provider_id,
+                model_id,
+                error_text,
+                now,
+                message_id
+            ],
+        )
+        .map_err(|e| format!("Failed to finalize channel message: {e}"))?;
+
+        let msg = get_channel_message_with_conn(&conn, message_id)?;
+        if !content.trim().is_empty() {
+            let preview = format!("{}: {}", msg.sender_name, preview_snippet(content));
+            let trimmed_preview = preview_snippet(&preview);
+            conn.execute(
+                "UPDATE channels SET last_message_preview = ?1, last_message_at = ?2, updated_at = ?2 WHERE id = ?3",
+                params![trimmed_preview, now, msg.channel_id],
+            )
+            .map_err(|e| format!("Failed to update channel preview: {e}"))?;
+        }
+        Ok(msg)
     }
 }
 
@@ -1187,13 +1983,67 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
         palette_id: row.get(4)?,
         folder: row.get(5)?,
         pinned_at: row.get(6)?,
-        provider_id: row.get(7)?,
-        model_id: row.get(8)?,
-        permission_level: row.get(9)?,
-        last_message_preview: row.get(10)?,
-        last_message_at: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        manager_id: row.get(7)?,
+        provider_id: row.get(8)?,
+        model_id: row.get(9)?,
+        permission_level: row.get(10)?,
+        last_message_preview: row.get(11)?,
+        last_message_at: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+    })
+}
+
+fn map_delegation_row(row: &rusqlite::Row<'_>) -> Result<DelegationRecord, rusqlite::Error> {
+    Ok(DelegationRecord {
+        id: row.get(0)?,
+        parent_thread_id: row.get(1)?,
+        parent_message_id: row.get(2)?,
+        from_minion_id: row.get(3)?,
+        to_minion_id: row.get(4)?,
+        to_minion_name: row.get(5)?,
+        to_role_name: row.get(6)?,
+        to_character_id: row.get(7)?,
+        to_palette_id: row.get(8)?,
+        task: row.get(9)?,
+        result: row.get(10)?,
+        thinking: row.get(11)?,
+        status: row.get(12)?,
+        provider_id: row.get(13)?,
+        model_id: row.get(14)?,
+        error_text: row.get(15)?,
+        depth: row.get(16)?,
+        created_at: row.get(17)?,
+        completed_at: row.get(18)?,
+    })
+}
+
+fn map_channel_message_row(row: &rusqlite::Row<'_>) -> Result<ChannelMessage, rusqlite::Error> {
+    let raw_events: Option<String> = row.get(12)?;
+    let tool_events = raw_events
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<Vec<ToolEvent>>(json).ok())
+        .unwrap_or_default();
+    Ok(ChannelMessage {
+        id: row.get(0)?,
+        channel_id: row.get(1)?,
+        sender_type: row.get(2)?,
+        sender_minion_id: row.get(3)?,
+        sender_name: row.get(4)?,
+        sender_role_name: row.get(5)?,
+        sender_character_id: row.get(6)?,
+        sender_palette_id: row.get(7)?,
+        handoff_from_minion_id: row.get(8)?,
+        handoff_from_name: row.get(9)?,
+        content: row.get(10)?,
+        thinking: row.get(11)?,
+        tool_events,
+        status: row.get(13)?,
+        provider_id: row.get(14)?,
+        model_id: row.get(15)?,
+        error_text: row.get(16)?,
+        created_at: row.get(17)?,
+        completed_at: row.get(18)?,
     })
 }
 
@@ -1250,7 +2100,7 @@ fn get_role_with_conn(conn: &Connection, id: &str) -> Result<Role, String> {
 fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
     conn.query_row(
         "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                provider_id, model_id, permission_level, last_message_preview,
+                manager_id, provider_id, model_id, permission_level, last_message_preview,
                 last_message_at, created_at, updated_at
          FROM minions
          WHERE id = ?1",
@@ -1260,6 +2110,74 @@ fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
     .optional()
     .map_err(|e| format!("Failed to load minion '{id}': {e}"))?
     .ok_or_else(|| format!("Minion '{id}' was not found."))
+}
+
+fn list_channel_member_ids_with_conn(conn: &Connection, channel_id: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT minion_id FROM channel_members WHERE channel_id = ?1 ORDER BY added_at ASC, rowid ASC",
+        )
+        .map_err(|e| format!("Failed to prepare channel members query: {e}"))?;
+    let rows = stmt
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("Failed to load channel members: {e}"))?;
+    let mut list = Vec::new();
+    for row in rows {
+        list.push(row.map_err(|e| format!("Failed to read channel member: {e}"))?);
+    }
+    Ok(list)
+}
+
+fn get_channel_with_conn(conn: &Connection, id: &str) -> Result<Channel, String> {
+    let row = conn
+        .query_row(
+            "SELECT id, name, description, last_message_preview, last_message_at, created_at, updated_at
+             FROM channels
+             WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("Failed to load channel '{id}': {e}"))?
+        .ok_or_else(|| "Channel was not found.".to_string())?;
+    let member_ids = list_channel_member_ids_with_conn(conn, &row.0)?;
+    Ok(Channel {
+        id: row.0,
+        name: row.1,
+        description: row.2,
+        member_ids,
+        last_message_preview: row.3,
+        last_message_at: row.4,
+        created_at: row.5,
+        updated_at: row.6,
+    })
+}
+
+fn get_channel_message_with_conn(conn: &Connection, id: &str) -> Result<ChannelMessage, String> {
+    conn.query_row(
+        "SELECT id, channel_id, sender_type, sender_minion_id, sender_name,
+                sender_role_name, sender_character_id, sender_palette_id,
+                handoff_from_minion_id, handoff_from_name, content, thinking,
+                tool_events_json, status, provider_id, model_id, error_text,
+                created_at, completed_at
+         FROM channel_messages
+         WHERE id = ?1",
+        params![id],
+        map_channel_message_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load channel message '{id}': {e}"))?
+    .ok_or_else(|| "Channel message was not found.".to_string())
 }
 
 fn get_thread_with_conn(conn: &Connection, id: &str) -> Result<Thread, String> {
@@ -1456,6 +2374,87 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
         version = 3;
     }
 
+    if version < 4 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to begin migration 4: {e}"))?;
+        tx.execute_batch(
+            "ALTER TABLE minions ADD COLUMN manager_id TEXT REFERENCES minions(id) ON DELETE SET NULL;
+             CREATE INDEX IF NOT EXISTS idx_minions_manager_id ON minions(manager_id);
+
+             CREATE TABLE IF NOT EXISTS delegations (
+                 id TEXT PRIMARY KEY,
+                 parent_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                 parent_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                 from_minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                 to_minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                 to_minion_name TEXT NOT NULL,
+                 to_role_name TEXT NOT NULL,
+                 to_character_id TEXT NOT NULL,
+                 to_palette_id TEXT NOT NULL,
+                 task TEXT NOT NULL,
+                 result TEXT NOT NULL DEFAULT '',
+                 thinking TEXT,
+                 status TEXT NOT NULL DEFAULT 'queued',
+                 provider_id TEXT,
+                 model_id TEXT,
+                 error_text TEXT,
+                 depth INTEGER NOT NULL DEFAULT 1,
+                 created_at INTEGER NOT NULL,
+                 completed_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_delegations_thread ON delegations(parent_thread_id);
+             CREATE INDEX IF NOT EXISTS idx_delegations_parent_msg ON delegations(parent_message_id);
+
+             CREATE TABLE IF NOT EXISTS channels (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 description TEXT NOT NULL DEFAULT '',
+                 last_message_preview TEXT,
+                 last_message_at INTEGER,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS channel_members (
+                 channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                 minion_id TEXT NOT NULL REFERENCES minions(id) ON DELETE CASCADE,
+                 added_at INTEGER NOT NULL,
+                 PRIMARY KEY (channel_id, minion_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_channel_members_minion ON channel_members(minion_id);
+
+             CREATE TABLE IF NOT EXISTS channel_messages (
+                 id TEXT PRIMARY KEY,
+                 channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                 sender_type TEXT NOT NULL,
+                 sender_minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                 sender_name TEXT NOT NULL,
+                 sender_role_name TEXT,
+                 sender_character_id TEXT,
+                 sender_palette_id TEXT,
+                 handoff_from_minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                 handoff_from_name TEXT,
+                 content TEXT NOT NULL,
+                 thinking TEXT,
+                 tool_events_json TEXT,
+                 status TEXT NOT NULL DEFAULT 'completed',
+                 provider_id TEXT,
+                 model_id TEXT,
+                 error_text TEXT,
+                 created_at INTEGER NOT NULL,
+                 completed_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_channel_messages_channel ON channel_messages(channel_id);
+
+             PRAGMA user_version = 4;",
+        )
+        .map_err(|e| format!("failed to apply migration 4 schema: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 4: {e}"))?;
+        version = 4;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -1571,8 +2570,8 @@ mod tests {
         }
 
         {
-            let db = Database::open(&db_path).expect("upgrade v2 -> v3");
-            assert_eq!(db.schema_version().expect("version"), 3);
+            let db = Database::open(&db_path).expect("upgrade v2 -> latest");
+            assert_eq!(db.schema_version().expect("version"), LATEST_SCHEMA_VERSION);
             let minions = db.list_minions().expect("list minions");
             assert_eq!(minions.len(), 1);
             assert_eq!(minions[0].permission_level, "full");
@@ -1732,5 +2731,114 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_3_to_4_org_chart_cycles_delegations_and_channels() {
+        let db = Database::open_in_memory().expect("open db");
+        assert_eq!(db.schema_version().expect("version"), 4);
+
+        let ceo = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Cobalt", "ceo", "cobalt", "indigo", "cobalt", 1000, None, None, None)
+            })
+            .expect("ceo");
+        let cfo = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Mochi", "cfo", "mochi", "mint", "mochi", 1001, None, None, None)
+            })
+            .expect("cfo");
+        let sales = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Bramble", "sales", "bramble", "amber", "bramble", 1002, None, None, None)
+            })
+            .expect("sales");
+
+        // Self-reporting and cycles are rejected cleanly
+        assert!(db.set_minion_manager(&ceo.id, Some(&ceo.id)).is_err());
+        let cfo = db
+            .set_minion_manager(&cfo.id, Some(&ceo.id))
+            .expect("cfo reports to ceo");
+        assert_eq!(cfo.manager_id.as_deref(), Some(ceo.id.as_str()));
+        let sales = db
+            .set_minion_manager(&sales.id, Some(&cfo.id))
+            .expect("sales reports to cfo");
+        assert_eq!(sales.manager_id.as_deref(), Some(cfo.id.as_str()));
+        // Transitive cycle ceo -> sales -> cfo -> ceo must fail
+        assert!(db.set_minion_manager(&ceo.id, Some(&sales.id)).is_err());
+
+        // Deleting a manager clears direct reports' manager_id via ON DELETE SET NULL
+        db.delete_minion(&cfo.id).expect("delete cfo");
+        let sales_after = db.get_minion(&sales.id).expect("reload sales");
+        assert!(sales_after.manager_id.is_none());
+
+        // Auto-organize connects unassigned minions under CEO
+        let organized = db.auto_organize_team().expect("auto organize");
+        let sales_org = organized.iter().find(|m| m.id == sales.id).unwrap();
+        assert_eq!(sales_org.manager_id.as_deref(), Some(ceo.id.as_str()));
+        assert_eq!(db.list_direct_reports(&ceo.id).expect("reports").len(), 1);
+
+        // Delegations persist linked to parent message
+        let ceo_thread = db.list_threads(&ceo.id).unwrap().remove(0);
+        let (_, parent_msg) = db
+            .begin_turn(&ceo_thread.id, "Plan launch", "codex", None)
+            .expect("begin turn");
+        let del = db
+            .create_delegation(
+                &ceo_thread.id,
+                &parent_msg.id,
+                &ceo.id,
+                &sales_after,
+                "Sales Executive",
+                "Draft outreach plan",
+                1,
+                Some("codex"),
+                None,
+            )
+            .expect("create delegation");
+        let done_del = db
+            .update_delegation(&del.id, "completed", "3 outreach touches", None, Some("codex"), None, None)
+            .expect("complete delegation");
+        assert_eq!(done_del.status, "completed");
+        assert_eq!(
+            db.list_thread_delegations(&ceo_thread.id).expect("list dels").len(),
+            1
+        );
+
+        // Channels CRUD, pagination, and minion deletion snapshot preservation
+        let ch = db
+            .create_channel("Team HQ", "Weekly leadership sync", &[ceo.id.clone(), sales.id.clone()])
+            .expect("create channel");
+        assert_eq!(ch.member_ids.len(), 2);
+        let _u1 = db.insert_channel_user_message(&ch.id, "@Cobalt check in").expect("user msg");
+        let m1 = db
+            .begin_channel_minion_message(&ch.id, &ceo, "CEO", None, "codex", None)
+            .expect("minion msg");
+        let m1 = db
+            .finalize_channel_message(&m1.id, "Looks good, @Bramble over to you.", None, &[], "completed", Some("codex"), None, None)
+            .expect("finalize");
+        let m2 = db
+            .begin_channel_minion_message(
+                &ch.id,
+                &sales_after,
+                "Sales Executive",
+                Some((&ceo.id, &ceo.name)),
+                "codex",
+                None,
+            )
+            .expect("handoff msg");
+        db.finalize_channel_message(&m2.id, "On it!", None, &[], "completed", Some("codex"), None, None)
+            .expect("finalize handoff");
+
+        let page1 = db.list_channel_messages(&ch.id, 2, None).expect("page 1");
+        assert_eq!(page1.messages.len(), 2);
+        assert!(page1.has_more);
+        assert_eq!(page1.messages[1].handoff_from_name.as_deref(), Some("Cobalt"));
+        let page2 = db
+            .list_channel_messages(&ch.id, 2, page1.next_before_id.as_deref())
+            .expect("page 2");
+        assert_eq!(page2.messages.len(), 1);
+        assert!(!page2.has_more);
+        assert_eq!(m1.sender_name, "Cobalt");
     }
 }

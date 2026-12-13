@@ -8,9 +8,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_CONCURRENT_TEAM_RUNS: usize = 4;
 
 #[cfg(all(test, unix))]
 pub(crate) static MOCK_ENV: Mutex<()> = Mutex::new(());
@@ -252,6 +254,28 @@ impl Reservation {
     pub fn is_cancelled(&self) -> bool {
         self.run.cancelled.load(Ordering::Acquire)
     }
+
+    pub fn reserve_child(&self, suffix: &str) -> Result<Reservation, String> {
+        let child_id = format!("{}::{suffix}", self.id);
+        let mut active = self.runtime.active.lock().unwrap();
+        if self.runtime.exiting.load(Ordering::Acquire) || self.is_cancelled() {
+            return Err("Stopped before starting.".into());
+        }
+        if active.contains_key(&child_id) {
+            return Err("That teammate task is already running.".into());
+        }
+        let run = Arc::new(ActiveRun::default());
+        active.insert(child_id.clone(), run.clone());
+        Ok(Reservation {
+            runtime: self.runtime.clone(),
+            id: child_id,
+            run,
+        })
+    }
+
+    pub fn acquire_team_slot(&self) -> Result<TeamSlotPermit, String> {
+        self.runtime.acquire_team_slot(self)
+    }
 }
 
 impl Drop for Reservation {
@@ -260,10 +284,24 @@ impl Drop for Reservation {
     }
 }
 
+pub struct TeamSlotPermit {
+    runtime: Arc<ChatRuntime>,
+}
+
+impl Drop for TeamSlotPermit {
+    fn drop(&mut self) {
+        let mut count = self.runtime.team_slots_in_use.lock().unwrap();
+        *count = count.saturating_sub(1);
+        self.runtime.team_slots_cv.notify_one();
+    }
+}
+
 #[derive(Default)]
 pub struct ChatRuntime {
     active: Mutex<HashMap<String, Arc<ActiveRun>>>,
     exiting: AtomicBool,
+    team_slots_in_use: Mutex<usize>,
+    team_slots_cv: Condvar,
 }
 
 impl ChatRuntime {
@@ -293,14 +331,44 @@ impl ChatRuntime {
         })
     }
 
-    pub fn cancel_thread(&self, id: &str) -> bool {
-        let run = self.active.lock().unwrap().get(id).cloned();
-        if let Some(run) = run {
-            run.cancel();
-            true
-        } else {
-            false
+    pub fn acquire_team_slot(
+        self: &Arc<Self>,
+        reservation: &Reservation,
+    ) -> Result<TeamSlotPermit, String> {
+        let mut count = self.team_slots_in_use.lock().unwrap();
+        loop {
+            if self.exiting.load(Ordering::Acquire) || reservation.is_cancelled() {
+                return Err("Stopped before starting.".into());
+            }
+            if *count < MAX_CONCURRENT_TEAM_RUNS {
+                *count += 1;
+                return Ok(TeamSlotPermit {
+                    runtime: self.clone(),
+                });
+            }
+            let (guard, _) = self
+                .team_slots_cv
+                .wait_timeout(count, Duration::from_millis(50))
+                .unwrap();
+            count = guard;
         }
+    }
+
+    pub fn cancel_thread(&self, id: &str) -> bool {
+        let prefix = format!("{id}::");
+        let runs: Vec<Arc<ActiveRun>> = {
+            let active = self.active.lock().unwrap();
+            active
+                .iter()
+                .filter(|(key, _)| key.as_str() == id || key.starts_with(&prefix))
+                .map(|(_, run)| run.clone())
+                .collect()
+        };
+        for run in &runs {
+            run.cancel();
+        }
+        self.team_slots_cv.notify_all();
+        !runs.is_empty()
     }
 
     pub fn cancel_all(&self) {
@@ -308,6 +376,7 @@ impl ChatRuntime {
         for run in self.active.lock().unwrap().values() {
             run.cancel();
         }
+        self.team_slots_cv.notify_all();
     }
 }
 
