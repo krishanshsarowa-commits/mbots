@@ -1,6 +1,6 @@
 # M Bots — Decisions Log & Remaining Tasks
 
-**Updated:** 2026-12-13 (B4 merged to `main`; planning B5: Real actions)
+**Updated:** 2026-12-13 (B5 merged to `main`; planning B6: Minion browser)
 **Repo (private):** https://github.com/krishanshsarowa-commits/mbots
 **Latest preview download:** https://github.com/krishanshsarowa-commits/mbots/releases/tag/v0.1.0-b1
 
@@ -24,6 +24,7 @@
 | **B2: Talk to a minion** | Done & merged to `main` | Unified 4-CLI streaming engine (OpenCode, Claude Code, Codex, Antigravity), Chat-first UI + Threads drawer + plain-English Memory & Activity Log tabs, `com.mbots.desktop` ID with WAL-safe migration, GPT 6.3 Astra review & polish (`1.98 MB` Windows installer, `1.39–1.57 s` cold start, `233.5 MB` settled idle RAM PSS) |
 | **B3: Architect** | Done & merged to `main` | Signature Moment #1 (*Hire your AI team*): 3-step Team Architect modal with 4-CLI read-only proposal engine + offline starter blueprints, bespoke custom role creation, atomic batch hiring with rollback & shared memory seeding, GPT 6.3 Astra review & polish (`1.93 MB` Windows installer, `2.92 MB` `.deb`, `1.20 s` cold start, `207.4 MB` settled idle RAM PSS) |
 | **B4: Team at work** | Done & merged to `main` | Signature Moment #2 (*Team at work*): SQLite Migration 4, acyclic Org Chart modal & `Reports to` pickers, 4-CLI parallel manager delegation & synthesis engine with collapsible `Team at work` cards, group Channels with stacked pixel avatars, `@mention` autocomplete & automatic minion-to-minion handoffs with loop guard, live Codex delegation + handoff smoke test, GPT 6.3 Astra review & polish (`2.03 MB` Windows installer, `3.03 MB` `.deb`, `77.82 MB` `.AppImage`, `1.39 s` cold start, `209.4 MB` settled idle RAM PSS) |
+| **B5: Real actions** | Done & merged to `main` | Signature Moment #3 (*Real actions*): SQLite Migration 5, Windows DPAPI / Unix `0600` owner-private secret store, Composio (8 starter business apps) + Direct MCP (HTTP & stdio) connectors, conservative risk classifier, in-process loopback approval MCP gateway wired across all 4 CLIs, per-minion `Off`/`Read only`/`Can act` switches, inline Approval Cards & sidebar `Needs approval` badges, live Codex approval-card smoke test, GPT 6.3 Astra security & UI/UX polish (`2.66 MB` Windows installer, `4.11 MB` `.deb`, `78.74 MB` `.AppImage`, `89.79 kB` gzip entry JS, `1.51 s` cold start, `213.0 MB` settled idle RAM PSS) |
 
 ---
 
@@ -56,8 +57,8 @@
 - [x] **B2 — Talk to a minion** *(merged to `main`)*
 - [x] **B3 — Architect** *(Signature moment: Hire your AI team — merged to `main`)*
 - [x] **B4 — Team at work** *(Signature moment: Team at work — merged to `main`)*
-- [ ] **B5 — Real actions** *(Signature moment: Real actions — plan ready in [B5-PLAN.md](buckets/B5-PLAN.md))*
-- [ ] **B6 — Minion browser** *(AI-agent browser spike + separate browser per minion + Show Me recorder)*
+- [x] **B5 — Real actions** *(Signature moment: Real actions — merged to `main`)*
+- [ ] **B6 — Minion browser** *(AI-agent browser spike complete; separate browser per minion + Show Me recorder — plan ready in [B6-PLAN.md](buckets/B6-PLAN.md))*
 - [ ] **B7 — Runs while you sleep** *(Signature moment: Runs while you sleep)*
 - [ ] **Owner full end-to-end test checkpoint (post-B7)** — including Windows installer, live multi-CLI chat, Architect, Teams, Connected Apps, Browser, and Schedules
 - [ ] **B8 — Ship it** *(production installers, code signing, safe auto-updates with rollback)*

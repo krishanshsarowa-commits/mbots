@@ -39,3 +39,7 @@ Signature Moment #3 (*Real actions*) lands with both **power and trust**: a busi
 ## Decision needed from you
 
 - **Approve merging `b5-actions` into `main`**, then I'll present the plan (starting with the short AI-agent browser architecture spike per Charter §6 & DEC-10) for **B6: Minion browser** (separate browser per minion + Show Me workflow recorder).
+
+## Resolution (owner approved 2026-12-13)
+
+- `b5-actions` merged into `main` (`5738bcf`). Completed the B6 Chromium CDP spike and drafted [B6-PLAN.md](B6-PLAN.md).
