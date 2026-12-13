@@ -35,3 +35,7 @@ Signature Moment #1 (*Hire your AI team*) now lands cleanly: a small-business ow
 ## Decision needed from you
 
 - **Approve merging `b3-architect` into `main`**, then I'll present the plan for **B4: Team at work** (signature moment #2: minions collaborating & delegating work across your team).
+
+## Resolution (owner approved 2026-12-13)
+
+- `b3-architect` merged into `main` (`53fd878`). Proceeding to plan **B4: Team at work** (signature moment #2: *Team at work*).
