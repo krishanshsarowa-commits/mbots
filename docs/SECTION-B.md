@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md) and [B.05 Providers](buckets/V2-B05-CHECKPOINT.md) approved · 15 December 2026** · [Proposed B.06 plan](buckets/V2-B06-PLAN.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md) and [B.05 Providers](buckets/V2-B05-CHECKPOINT.md) approved · 15 December 2026** · [Approved B.06 plan](buckets/V2-B06-PLAN.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -68,7 +68,7 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 | Bucket | Deliverable | Uses | Owner checkpoint |
 |---|---|---|---|
 | **B.05** | [Providers by computer and account](buckets/V2-B05-PLAN.md) | B.02 | [Approved](buckets/V2-B05-CHECKPOINT.md) after review of [ten views](buckets/v2-b05/index.html), isolated accounts, binary 8 → 9 upgrade and 50-bot performance. |
-| **B.06** | [Local usage records and optional provider history](buckets/V2-B06-PLAN.md) | B.05 | Proposed for owner approval. Run chat, delegation, a schedule and a fallback. Import overlapping history twice. Reconcile the totals, disable access and remove imported data without losing M Bots records. |
+| **B.06** | [Local usage records and optional provider history](buckets/V2-B06-PLAN.md) | B.05 | Approved for implementation. Run chat, delegation, a schedule and a fallback. Import overlapping history twice. Reconcile the totals, disable access and remove imported data without losing M Bots records. |
 | **B.07** | Usage dashboard, budgets and alerts | B.06 | Reconcile known sessions across 24 hours, 7, 30 and 90 days. Filter by provider, account, model, bot and computer using test data. Inspect cost, tokens and limits. Cross a test warning threshold once. |
 | **B.08** | Automatic model selection and safe fallback | B.05–07, B7 | Choose a fixed model or Auto. See why Auto selected an eligible model. Simulate an unavailable primary and a failure after an external action. Confirm no duplicate action. |
 

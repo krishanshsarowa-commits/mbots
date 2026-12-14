@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.06 · Local usage records and optional provider history
 
-**Proposed for owner approval · 15 December 2026** · [Section B](../SECTION-B.md) · [Approved B.05 Providers](V2-B05-CHECKPOINT.md) · [Builder checklist](../superpowers/plans/2026-12-15-usage-records-history.md)
+**Approved for implementation · 15 December 2026** · [Section B](../SECTION-B.md) · [Approved B.05 Providers](V2-B05-CHECKPOINT.md) · [Builder checklist](../superpowers/plans/2026-12-15-usage-records-history.md)
 
 **Owner decision** — Can you audit every provider attempt M Bots runs (chat, delegation, schedules, retries and fallbacks), optionally import outside CLI history for an account twice without double-counting overlaps, reconcile the totals, and remove imported data without losing a single M Bots record?
 
