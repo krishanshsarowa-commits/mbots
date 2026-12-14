@@ -59,7 +59,7 @@ export function EmptyState({
           <button
             type="button"
             onClick={onOpenProviders}
-            className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-fg-secondary hover:text-accent transition-colors duration-fast"
+            className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-danger-border bg-danger-subtle px-3 py-1.5 text-xs font-medium text-danger-ink hover:border-danger transition-colors duration-fast"
           >
             <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Connect an AI tool to start chatting</span>

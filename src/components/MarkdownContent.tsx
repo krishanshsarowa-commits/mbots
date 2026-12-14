@@ -44,7 +44,7 @@ function CodeBlock({ className, children }: CodeBlockProps) {
         >
           {copied ? (
             <>
-              <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+              <Check className="h-3 w-3 text-fg-primary" />
               <span>Copied</span>
             </>
           ) : (
@@ -116,7 +116,7 @@ export const MarkdownContent = memo(function MarkdownContent({
               href={href}
               target="_blank"
               rel="noreferrer"
-              className="text-accent dark:text-indigo-300 underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
+              className="text-fg-primary underline decoration-border-strong underline-offset-2 hover:decoration-fg-primary"
             >
               {children}
             </a>

@@ -211,7 +211,7 @@ export function ChannelModal({
         {error ? (
           <div
             role="alert"
-            className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-fg-primary"
+            className="rounded-md border border-danger-border bg-danger-subtle px-3 py-2 text-xs text-danger-ink"
           >
             {error}
           </div>
@@ -257,7 +257,7 @@ export function ChannelModal({
                 <button
                   type="button"
                   onClick={() => setSelectedIds(minions.map((m) => m.id))}
-                  className="font-medium text-accent dark:text-indigo-300 hover:underline"
+                  className="font-medium text-fg-primary hover:underline"
                 >
                   Select all
                 </button>
@@ -289,9 +289,9 @@ export function ChannelModal({
                   <label
                     key={minion.id}
                     className={cn(
-                      'flex items-center gap-2.5 rounded-lg border px-2.5 py-2 cursor-pointer focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent transition-colors duration-fast',
+                      'flex items-center gap-2.5 rounded-md border px-2.5 py-2 cursor-pointer focus-within:ring-2 focus-within:ring-inset focus-within:ring-border-focus transition-colors duration-fast',
                       checked
-                        ? 'border-indigo-300 bg-indigo-50 dark:border-indigo-700 dark:bg-indigo-950/40'
+                        ? 'border-border-strong bg-active'
                         : 'border-border-subtle bg-surface hover:bg-hover',
                     )}
                   >

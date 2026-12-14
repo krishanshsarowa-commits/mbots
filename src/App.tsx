@@ -2,7 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { EmptyState } from './components/EmptyState';
 import { Sidebar } from './components/Sidebar';
-import { formatApiError, type Channel } from './lib/api';
+import type { ReviewInChatResult } from './components/MorningBriefingView';
+import { formatApiError, listThreads, type ActionApproval, type Channel } from './lib/api';
 import { reportReady, showMainWindow } from './lib/tauri';
 import {
   ensureActionApprovalSubscription,
@@ -62,6 +63,62 @@ const AutomationsView = lazy(() =>
 
 let ready: Promise<void> | undefined;
 
+async function resolveThreadOwner(
+  threadId: string,
+  hintMinionId: string | null,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const activeMinions = useMinionsStore.getState().minions;
+  const activeSet = new Set(activeMinions.map((m) => m.id));
+  const cachedByMinion = useChatStore.getState().threadsByMinionId;
+
+  // 1. Check already-cached threads for active minions first.
+  for (const [mid, list] of Object.entries(cachedByMinion)) {
+    if (activeSet.has(mid) && list.some((t) => t.id === threadId)) {
+      return mid;
+    }
+  }
+
+  // 2. Build search order: hinted minion, its manager chain (delegations), then remaining active minions.
+  const searchOrder: string[] = [];
+  const queued = new Set<string>();
+  const enqueue = (id: string | null | undefined) => {
+    if (id && activeSet.has(id) && !queued.has(id)) {
+      queued.add(id);
+      searchOrder.push(id);
+    }
+  };
+
+  let cursorId = hintMinionId;
+  while (cursorId) {
+    enqueue(cursorId);
+    const mgr = activeMinions.find((m) => m.id === cursorId)?.managerId ?? null;
+    if (!mgr || queued.has(mgr)) break;
+    cursorId = mgr;
+  }
+  for (const m of activeMinions) {
+    enqueue(m.id);
+  }
+
+  for (const mid of searchOrder) {
+    if (signal?.aborted) return null;
+    try {
+      const threads = await listThreads(mid);
+      if (signal?.aborted) return null;
+      if (threads.some((t) => t.id === threadId)) {
+        useChatStore.setState((state) => ({
+          threadsByMinionId: { ...state.threadsByMinionId, [mid]: threads },
+        }));
+        return mid;
+      }
+    } catch {
+      // Ignore individual lookup failures; continue checking active minions.
+    }
+  }
+
+  return null;
+}
+
 export function App() {
   const hydrateTheme = useThemeStore((state) => state.hydrateTheme);
   const syncSystemTheme = useThemeStore((state) => state.syncSystemTheme);
@@ -80,6 +137,7 @@ export function App() {
   const hydrateProviders = useProvidersStore((state) => state.hydrateProviders);
   const showToast = useToastStore((state) => state.showToast);
 
+  const [listCollapsed, setListCollapsed] = useState(false);
   const [hireModalOpen, setHireModalOpen] = useState(false);
   const [architectModalOpen, setArchitectModalOpen] = useState(false);
   const [orgChartModalOpen, setOrgChartModalOpen] = useState(false);
@@ -99,18 +157,100 @@ export function App() {
     setWorkspaceView(null);
     closeProfile();
   }, [closeProfile]);
+
   const openMinionChat = useCallback(
-    (minionId: string, threadId?: string) => {
-      if (threadId) {
-        void useChatStore.getState().selectThread(minionId, threadId)
-          .catch((err) => showToast(formatApiError(err)));
+    async (minionId: string, threadId?: string): Promise<ReviewInChatResult> => {
+      const exists = useMinionsStore.getState().minions.some((m) => m.id === minionId);
+      if (!exists) {
+        const message = 'This conversation is no longer available.';
+        showToast(message);
+        return { ok: false, message };
       }
+
+      if (threadId) {
+        const ownerId = await resolveThreadOwner(threadId, minionId);
+        if (!ownerId) {
+          const message = 'Original conversation is no longer available.';
+          showToast(message);
+          return { ok: false, message };
+        }
+        try {
+          await useChatStore.getState().selectThread(ownerId, threadId);
+        } catch (err) {
+          const message = formatApiError(err);
+          showToast(message);
+          return { ok: false, message };
+        }
+        setWorkspaceView(null);
+        selectChannel(null);
+        selectMinion(ownerId);
+        closeProfile();
+        return { ok: true };
+      }
+
       setWorkspaceView(null);
       selectChannel(null);
       selectMinion(minionId);
       closeProfile();
+      return { ok: true };
     },
     [closeProfile, selectChannel, selectMinion, showToast],
+  );
+
+  const openApprovalConversation = useCallback(
+    async (approval: ActionApproval, signal: AbortSignal): Promise<ReviewInChatResult> => {
+      if (approval.channelId) {
+        let currentChannels = useChannelsStore.getState().channels;
+        if (!useChannelsStore.getState().loaded) {
+          try {
+            currentChannels = await loadChannels();
+          } catch {
+            // Fall through to availability check below.
+          }
+        }
+        const channelExists = currentChannels.some((c) => c.id === approval.channelId);
+        if (signal.aborted || !channelExists) {
+          return {
+            ok: false,
+            message: 'This channel is no longer available. Stayed in Briefing.',
+          };
+        }
+        setWorkspaceView(null);
+        selectChannel(approval.channelId);
+        closeProfile();
+        return { ok: true };
+      }
+
+      if (approval.threadId) {
+        const ownerId = await resolveThreadOwner(approval.threadId, approval.minionId, signal);
+        if (signal.aborted || !ownerId) {
+          return {
+            ok: false,
+            message: 'Original conversation is no longer available. Stayed in Briefing.',
+          };
+        }
+        try {
+          await useChatStore.getState().selectThread(ownerId, approval.threadId, signal);
+          if (signal.aborted) return { ok: true };
+        } catch {
+          return {
+            ok: false,
+            message: 'Original conversation could not be opened. Stayed in Briefing.',
+          };
+        }
+        setWorkspaceView(null);
+        selectChannel(null);
+        selectMinion(ownerId);
+        closeProfile();
+        return { ok: true };
+      }
+
+      return {
+        ok: false,
+        message: 'This request is not linked to a conversation. Stayed in Briefing.',
+      };
+    },
+    [closeProfile, loadChannels, selectChannel, selectMinion],
   );
 
   useEffect(() => {
@@ -155,23 +295,29 @@ export function App() {
       if (cancelled) return;
       void hydrateProviders();
       void loadApps().catch((err) => showToast(formatApiError(err)));
-      void import('./stores/automationsStore').then(async (store) => {
-        if (cancelled) return;
-        teardownAutomations = store.teardownAutomationEventSubscription;
-        await store.ensureAutomationEventSubscription();
-        if (!cancelled) await store.useAutomationsStore.getState().loadAutomationsData();
-      }).catch((err) => {
-        if (!cancelled) showToast(formatApiError(err));
-      });
-      void import('./stores/browserStore').then(async (browser) => {
-        if (cancelled) return;
-        teardownBrowser = browser.teardownBrowserEventSubscription;
-        setBrowserReady(true);
-        await Promise.all([
-          browser.ensureBrowserEventSubscription(),
-          browser.useBrowserStore.getState().loadBrowserData(),
-        ]);
-      }).catch((err) => { if (!cancelled) showToast(formatApiError(err)); });
+      void import('./stores/automationsStore')
+        .then(async (store) => {
+          if (cancelled) return;
+          teardownAutomations = store.teardownAutomationEventSubscription;
+          await store.ensureAutomationEventSubscription();
+          if (!cancelled) await store.useAutomationsStore.getState().loadAutomationsData();
+        })
+        .catch((err) => {
+          if (!cancelled) showToast(formatApiError(err));
+        });
+      void import('./stores/browserStore')
+        .then(async (browser) => {
+          if (cancelled) return;
+          teardownBrowser = browser.teardownBrowserEventSubscription;
+          setBrowserReady(true);
+          await Promise.all([
+            browser.ensureBrowserEventSubscription(),
+            browser.useBrowserStore.getState().loadBrowserData(),
+          ]);
+        })
+        .catch((err) => {
+          if (!cancelled) showToast(formatApiError(err));
+        });
     });
     return () => {
       cancelled = true;
@@ -191,10 +337,7 @@ export function App() {
   );
 
   const selectedRole = useMemo(
-    () =>
-      selectedMinion
-        ? roles.find((r) => r.id === selectedMinion.roleId)
-        : undefined,
+    () => (selectedMinion ? roles.find((r) => r.id === selectedMinion.roleId) : undefined),
     [roles, selectedMinion],
   );
 
@@ -202,6 +345,9 @@ export function App() {
     <div className="flex h-full w-full overflow-hidden bg-canvas text-fg-primary">
       <Sidebar
         activeWorkspace={workspaceView}
+        listCollapsed={listCollapsed}
+        onToggleListCollapsed={() => setListCollapsed((prev) => !prev)}
+        onOpenTeam={() => setWorkspaceView(null)}
         onOpenBriefing={() => {
           closeProfile();
           setWorkspaceView('briefing');
@@ -229,13 +375,14 @@ export function App() {
           <MorningBriefingView
             onOpenAutomations={() => setWorkspaceView('automations')}
             onOpenMinionChat={openMinionChat}
+            onReviewApprovalInChat={openApprovalConversation}
           />
         </Suspense>
       ) : workspaceView === 'automations' ? (
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
           <AutomationsView
             onOpenBriefing={() => setWorkspaceView('briefing')}
-            onOpenMinionChat={openMinionChat}
+            onOpenMinionChat={(id) => void openMinionChat(id)}
             onOpenHire={() => setHireModalOpen(true)}
           />
         </Suspense>
@@ -291,10 +438,14 @@ export function App() {
               setProfileTab('apps');
               setProfileId(selectedMinion.id);
             }}
-            onOpenMinionBrowser={browserReady ? () => {
-              setProfileTab('browser');
-              setProfileId(selectedMinion.id);
-            } : undefined}
+            onOpenMinionBrowser={
+              browserReady
+                ? () => {
+                    setProfileTab('browser');
+                    setProfileId(selectedMinion.id);
+                  }
+                : undefined
+            }
             onOpenProviders={() => setProvidersModalOpen(true)}
             onOpenOrgChart={() => setOrgChartModalOpen(true)}
           />
@@ -326,7 +477,7 @@ export function App() {
           <OrgChartModal
             open={orgChartModalOpen}
             onClose={() => setOrgChartModalOpen(false)}
-            onSelectMinion={openMinionChat}
+            onSelectMinion={(id) => void openMinionChat(id)}
           />
         </Suspense>
       ) : null}
@@ -346,28 +497,19 @@ export function App() {
 
       {hireModalOpen ? (
         <Suspense fallback={null}>
-          <HireMinionModal
-            open={hireModalOpen}
-            onClose={() => setHireModalOpen(false)}
-          />
+          <HireMinionModal open={hireModalOpen} onClose={() => setHireModalOpen(false)} />
         </Suspense>
       ) : null}
 
       {rolesModalOpen ? (
         <Suspense fallback={null}>
-          <RolesModal
-            open={rolesModalOpen}
-            onClose={() => setRolesModalOpen(false)}
-          />
+          <RolesModal open={rolesModalOpen} onClose={() => setRolesModalOpen(false)} />
         </Suspense>
       ) : null}
 
       {appsModalOpen ? (
         <Suspense fallback={null}>
-          <ConnectedAppsModal
-            open={appsModalOpen}
-            onClose={() => setAppsModalOpen(false)}
-          />
+          <ConnectedAppsModal open={appsModalOpen} onClose={() => setAppsModalOpen(false)} />
         </Suspense>
       ) : null}
 

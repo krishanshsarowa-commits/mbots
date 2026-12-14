@@ -217,7 +217,7 @@ export function ThreadsDrawer({
                       </span>
                       {isStreaming ? (
                         <span
-                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent animate-pulse"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-fg-primary motion-safe:animate-pulse"
                           aria-label="Replying"
                         />
                       ) : null}
@@ -249,7 +249,7 @@ export function ThreadsDrawer({
                       size="sm"
                       onClick={() => setConfirmDeleteId(thread.id)}
                     >
-                      <Trash2 className="h-3 w-3 text-rose-500" />
+                      <Trash2 className="h-3 w-3 text-danger-ink" />
                     </IconButton>
                   </div>
                 ) : null}

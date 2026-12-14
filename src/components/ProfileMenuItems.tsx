@@ -63,17 +63,19 @@ export function ProfileMenuItems({
         e.preventDefault();
         const buttons = Array.from(e.currentTarget.querySelectorAll('button'));
         const step = e.key === 'ArrowUp' ? -1 : 1;
-        const index = (buttons.indexOf(document.activeElement as HTMLButtonElement) + step + buttons.length) % buttons.length;
+        const index =
+          (buttons.indexOf(document.activeElement as HTMLButtonElement) + step + buttons.length) %
+          buttons.length;
         buttons[e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 : index]?.focus();
       }}
       aria-label="Profile and settings"
       className={cn(
-        'absolute left-0 top-10 z-40 w-48 rounded-lg border border-border-subtle',
-        'bg-surface p-1.5 shadow-md transition-all duration-fast ease-out',
+        'absolute left-full bottom-0 ml-2 z-50 w-52 max-h-[calc(100vh-1.5rem)] overflow-y-auto mbots-scroll',
+        'rounded-lg border border-border-strong bg-surface p-1.5 shadow-lg transition-colors duration-fast ease-out',
       )}
     >
-      <div className="px-2 py-1.5 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
-        Team
+      <div className="px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
+        Workspace
       </div>
       {onOpenBriefing ? (
         <button
@@ -83,14 +85,14 @@ export function ProfileMenuItems({
             close();
             onOpenBriefing();
           }}
-          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
         >
           <span className="flex items-center gap-2">
-            <Sun className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+            <Sun className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>Morning Briefing</span>
           </span>
           {briefingUnread > 0 ? (
-            <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-2xs font-semibold text-amber-700 dark:text-amber-300">
+            <span className="rounded-full bg-danger px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white">
               {briefingUnread}
             </span>
           ) : null}
@@ -104,14 +106,14 @@ export function ProfileMenuItems({
             close();
             onOpenAutomations();
           }}
-          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
         >
           <span className="flex items-center gap-2">
-            <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Automations</span>
+            <CalendarClock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Schedules</span>
           </span>
           {activeAutomationsCount > 0 ? (
-            <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-2xs font-semibold text-emerald-700 dark:text-emerald-300">
+            <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-fg-primary">
               {activeAutomationsCount}
             </span>
           ) : null}
@@ -124,9 +126,9 @@ export function ProfileMenuItems({
           close();
           onOpenArchitect();
         }}
-        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
       >
-        <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+        <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span>Team Architect</span>
       </button>
       <button
@@ -136,9 +138,9 @@ export function ProfileMenuItems({
           close();
           onOpenOrgChart();
         }}
-        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
       >
-        <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
+        <GitFork className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span>Team org chart</span>
       </button>
       <button
@@ -148,14 +150,14 @@ export function ProfileMenuItems({
           close();
           onOpenApps();
         }}
-        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
       >
         <span className="flex items-center gap-2">
-          <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+          <Plug className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>Connected Apps</span>
         </span>
         {connectedAppCount > 0 ? (
-          <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-2xs font-semibold text-emerald-700 dark:text-emerald-300">
+          <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-fg-primary">
             {connectedAppCount}
           </span>
         ) : null}
@@ -167,20 +169,28 @@ export function ProfileMenuItems({
           close();
           onOpenProviders();
         }}
-        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
       >
         <span className="flex items-center gap-2">
-          <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+          <Cpu className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>AI Providers</span>
         </span>
         {providersLoaded ? (
           <span
             className={cn(
-              'h-2 w-2 rounded-full',
-              hasReadyProvider ? 'bg-emerald-500' : 'bg-amber-500',
+              'inline-flex items-center gap-1 text-[10px] font-medium',
+              hasReadyProvider ? 'text-fg-muted' : 'text-danger-ink',
             )}
-            aria-label={hasReadyProvider ? 'Ready' : 'Needs setup'}
-          />
+          >
+            <span
+              className={cn(
+                'h-1.5 w-1.5 rounded-full',
+                hasReadyProvider ? 'bg-fg-primary' : 'bg-danger',
+              )}
+              aria-hidden="true"
+            />
+            <span>{hasReadyProvider ? 'Ready' : 'Setup'}</span>
+          </span>
         ) : null}
       </button>
       <button
@@ -190,16 +200,16 @@ export function ProfileMenuItems({
           close();
           onOpenRoles();
         }}
-        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-sm text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
       >
-        <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
+        <Briefcase className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span>Roles</span>
       </button>
 
       <div className="my-1.5 border-t border-border-subtle" />
 
-      <div className="px-2 py-1 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
-        Theme
+      <div className="px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
+        Appearance
       </div>
       {THEME_OPTIONS.map(({ value, label, Icon }) => {
         const active = preference === value;
@@ -214,18 +224,18 @@ export function ProfileMenuItems({
               close();
             }}
             className={cn(
-              'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-sm',
+              'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium',
               'transition-colors duration-fast ease-out',
               active
-                ? 'bg-active text-accent font-medium'
+                ? 'bg-accent text-accent-fg'
                 : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
             )}
           >
             <span className="flex items-center gap-2">
-              <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{label}</span>
             </span>
-            {active ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : null}
+            {active ? <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> : null}
           </button>
         );
       })}

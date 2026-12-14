@@ -1,7 +1,20 @@
 import { useShallow } from 'zustand/react/shallow';
 import { plainText } from '../lib/ownerText';
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { CalendarClock, GitFork, Hash, Plug, Plus, Search, Sparkles, Sun, X } from 'lucide-react';
+import {
+  CalendarClock,
+  GitFork,
+  Hash,
+  LayoutGrid,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Search,
+  Sparkles,
+  Sun,
+  X,
+} from 'lucide-react';
 import type { Channel, Minion, Role } from '../lib/api';
 import { formatRelativeTime } from '../lib/starterPrompts';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
@@ -10,21 +23,24 @@ import { useScheduleCounts } from '../stores/scheduleCounts';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
+import { useProvidersStore } from '../stores/providersStore';
 import { useRolesStore } from '../stores/rolesStore';
 import {
   Avatar,
   AvatarGroup,
+  DotText,
   IconButton,
   Input,
   ListItem,
-  RoleBadge,
-  type RoleTone,
   cn,
 } from '../ui';
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
   activeWorkspace?: 'briefing' | 'automations' | null;
+  listCollapsed?: boolean;
+  onToggleListCollapsed?: () => void;
+  onOpenTeam?: () => void;
   onOpenBriefing?: () => void;
   onOpenAutomations?: () => void;
   onOpenHire: () => void;
@@ -40,9 +56,17 @@ export interface SidebarProps {
 
 function ApprovalIndicator() {
   return (
-    <span className="inline-flex items-center gap-1 font-semibold text-amber-800 dark:text-amber-300">
-      <span aria-hidden="true" className="h-2 w-2 rounded-full bg-amber-500" />
-      Needs approval
+    <span className="inline-flex items-center gap-1 text-2xs font-semibold text-danger-ink">
+      <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
+      <span>Needs approval</span>
+    </span>
+  );
+}
+
+function DraftPill() {
+  return (
+    <span className="shrink-0 rounded-full min-[900px]:border border-border-strong min-[900px]:px-1.5 py-px font-mono text-[10px] font-medium leading-tight text-fg-secondary">
+      Draft
     </span>
   );
 }
@@ -53,11 +77,11 @@ interface MinionRowProps {
   characterId: MinionCharacterId;
   paletteId: MinionPaletteId;
   roleName: string;
-  roleTone: RoleTone;
   subtitle: string;
   timeLabel: string;
   working: boolean;
   pending: boolean;
+  hasDraft: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
 }
@@ -68,11 +92,11 @@ const MinionRow = memo(function MinionRow({
   characterId,
   paletteId,
   roleName,
-  roleTone,
   subtitle,
   timeLabel,
   working,
   pending,
+  hasDraft,
   selected,
   onSelect,
 }: MinionRowProps) {
@@ -87,13 +111,15 @@ const MinionRow = memo(function MinionRow({
           paletteId={paletteId}
           size="md"
           name={name}
-          status={pending || working ? 'busy' : undefined}
+          status={pending ? 'busy' : working ? 'online' : undefined}
         />
       }
       title={name}
-      badge={pending ? undefined : <RoleBadge label={roleName} tone={roleTone} />}
-      subtitle={pending ? roleName : working ? 'Replying…' : subtitle}
-      trailing={pending ? <ApprovalIndicator /> : timeLabel || undefined}
+      badge={hasDraft ? <DraftPill /> : undefined}
+      subtitle={pending ? <ApprovalIndicator /> : working ? 'Replying…' : subtitle || roleName}
+      trailing={pending || hasDraft ? undefined : timeLabel && (
+        <span className="hidden min-[900px]:inline">{timeLabel}</span>
+      )}
     />
   );
 });
@@ -123,22 +149,24 @@ const PinnedTile = memo(function PinnedTile({
     <button
       type="button"
       aria-pressed={selected}
-      aria-label={pending ? name + ', needs approval' : name}
+      aria-label={pending ? `${name}, needs approval` : name}
       onClick={() => onSelect(id)}
       className={cn(
-        'flex flex-col items-center gap-1.5 py-2 px-1 rounded-lg',
+        'flex flex-col items-center gap-1 py-1.5 px-0.5 rounded-md border min-w-0',
         'transition-colors duration-fast ease-out',
-        selected ? 'bg-active' : 'hover:bg-hover',
+        selected
+          ? 'bg-surface border-border-strong shadow-xs'
+          : 'border-transparent hover:bg-hover',
       )}
     >
       <Avatar
         characterId={characterId}
         paletteId={paletteId}
-        size="lg"
+        size="md"
         name={name}
-        status={pending || working ? 'busy' : undefined}
+        status={pending ? 'busy' : working ? 'online' : undefined}
       />
-      <span className="max-w-full truncate text-xs font-medium text-fg-primary">
+      <span className="max-w-full truncate text-[10px] min-[900px]:text-[11px] font-semibold text-fg-primary">
         {name}
       </span>
     </button>
@@ -150,6 +178,7 @@ interface ChannelRowProps {
   members: Minion[];
   working: boolean;
   pending: boolean;
+  hasDraft: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
 }
@@ -159,6 +188,7 @@ const ChannelRow = memo(function ChannelRow({
   members,
   working,
   pending,
+  hasDraft,
   selected,
   onSelect,
 }: ChannelRowProps) {
@@ -178,23 +208,36 @@ const ChannelRow = memo(function ChannelRow({
       onClick={() => onSelect(channel.id)}
       leading={
         members.length > 0 ? (
-          <AvatarGroup members={members} busy={working} />
+          <AvatarGroup members={members} busy={pending || working} />
         ) : (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-subtle text-fg-muted">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-subtle text-fg-muted">
             <Hash className="h-4 w-4" aria-hidden="true" />
           </span>
         )
       }
       title={`#${channel.name}`}
-      badge={<span className="shrink-0 rounded-full bg-surface px-1.5 text-2xs text-fg-secondary">{members.length}</span>}
-      subtitle={pending ? 'Waiting for you' : subtitle}
-      trailing={pending ? <ApprovalIndicator /> : formatRelativeTime(channel.lastMessageAt) || undefined}
+      badge={
+        hasDraft ? (
+          <DraftPill />
+        ) : (
+          <span className="shrink-0 rounded-full border border-border-subtle bg-surface px-1.5 font-mono text-[10px] text-fg-secondary">
+            {members.length}
+          </span>
+        )
+      }
+      subtitle={pending ? <ApprovalIndicator /> : subtitle}
+      trailing={pending || hasDraft ? undefined : (
+        <span className="hidden min-[900px]:inline">{formatRelativeTime(channel.lastMessageAt)}</span>
+      )}
     />
   );
 });
 
 export function Sidebar({
   activeWorkspace = null,
+  listCollapsed: controlledCollapsed,
+  onToggleListCollapsed,
+  onOpenTeam,
   onOpenBriefing,
   onOpenAutomations,
   onOpenHire,
@@ -214,31 +257,77 @@ export function Sidebar({
   const selectedChannelId = useChannelsStore((state) => state.selectedChannelId);
   const selectChannel = useChannelsStore((state) => state.selectChannel);
   const activeChannelIds = useChannelsStore((state) => state.activeChannelIds);
+  const channelDrafts = useChannelsStore((state) => state.drafts);
   const roles = useRolesStore((state) => state.roles);
+  const connectedApps = useAppsStore((state) => state.apps);
   const pendingApprovals = useAppsStore((state) => state.pendingApprovals);
+  const providersLoaded = useProvidersStore((state) => state.loaded);
+  const hasReadyProvider = useProvidersStore((state) => state.providers.some((p) => p.ready));
   const { active: activeAutomationsCount, unread: briefingUnreadRuns } = useScheduleCounts();
   const briefingUnreadCount = briefingUnreadRuns + pendingApprovals.length;
+  const appNeedsAttention = useMemo(
+    () =>
+      pendingApprovals.length > 0 ||
+      connectedApps.some((a) => a.status === 'needs_auth' || a.status === 'error'),
+    [connectedApps, pendingApprovals.length],
+  );
+
   // Delegated requests belong to the manager's conversation.
   const threads = useChatStore((state) => state.threadsByMinionId);
+  const threadDrafts = useChatStore((state) => state.drafts);
   const waiting = useMemo(() => {
     const byMinion = new Map<string, string>();
     const byChannel = new Set<string>();
     for (const card of pendingApprovals) {
       if (card.channelId) byChannel.add(card.channelId);
       else if (card.threadId) {
-        const owner = Object.values(threads).flat().find((t) => t.id === card.threadId)?.minionId ?? card.minionId;
+        const owner =
+          Object.values(threads).flat().find((t) => t.id === card.threadId)?.minionId ??
+          card.minionId;
         if (owner && !byMinion.has(owner)) byMinion.set(owner, card.threadId);
       }
     }
     return { byMinion, byChannel };
   }, [pendingApprovals, threads]);
-  const activeMinionIds = useChatStore(useShallow((state) =>
-    new Set(Object.values(state.streamingByThreadId).map((buffer) => buffer.minionId)),
-  ));
+
+  const minionsWithDrafts = useMemo(() => {
+    const set = new Set<string>();
+    for (const [minionId, minionThreads] of Object.entries(threads)) {
+      if (minionThreads.some((t) => Boolean(threadDrafts[t.id]?.trim()))) {
+        set.add(minionId);
+      }
+    }
+    return set;
+  }, [threads, threadDrafts]);
+
+  const activeMinionIds = useChatStore(
+    useShallow((state) =>
+      new Set(Object.values(state.streamingByThreadId).map((buffer) => buffer.minionId)),
+    ),
+  );
+
+  const [uncontrolledCollapsed, setUncontrolledCollapsed] = useState(false);
+  const isCollapsed = controlledCollapsed ?? uncontrolledCollapsed;
+  const collapseBtnRef = useRef<HTMLButtonElement>(null);
+  const expandBtnRef = useRef<HTMLButtonElement>(null);
+
+  const toggleCollapse = useCallback(() => {
+    const nextCollapsed = !isCollapsed;
+    if (onToggleListCollapsed) {
+      onToggleListCollapsed();
+    } else {
+      setUncontrolledCollapsed(nextCollapsed);
+    }
+    requestAnimationFrame(() => {
+      if (nextCollapsed) expandBtnRef.current?.focus();
+      else collapseBtnRef.current?.focus();
+    });
+  }, [isCollapsed, onToggleListCollapsed]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchButtonRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   const roleMap = useMemo(() => {
@@ -264,10 +353,18 @@ export function Sidebar({
     return map;
   }, [minions]);
 
-  const channelMembers = useMemo(() => new Map(channels.map((channel) => [
-    channel.id,
-    channel.memberIds.map((id) => minionMap.get(id)).filter((m): m is Minion => Boolean(m)),
-  ])), [channels, minionMap]);
+  const channelMembers = useMemo(
+    () =>
+      new Map(
+        channels.map((channel) => [
+          channel.id,
+          channel.memberIds
+            .map((id) => minionMap.get(id))
+            .filter((m): m is Minion => Boolean(m)),
+        ]),
+      ),
+    [channels, minionMap],
+  );
 
   const filteredChannels = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
@@ -301,12 +398,18 @@ export function Sidebar({
     (id: string) => {
       const chat = useChatStore.getState();
       const main = chat.threadsByMinionId[id]?.find((thread) => thread.isMain);
-      const target = waiting.byMinion.get(id) ??
+      const pendingThread = waiting.byMinion.get(id);
+      const target =
+        pendingThread ??
         (id !== useMinionsStore.getState().selectedMinionId ? main?.id : undefined);
       if (target) {
-        useChatStore.setState({
-          activeThreadIdByMinionId: { ...chat.activeThreadIdByMinionId, [id]: target },
-        });
+        if (target in chat.messagesByThreadId) {
+          useChatStore.setState({
+            activeThreadIdByMinionId: { ...chat.activeThreadIdByMinionId, [id]: target },
+          });
+        } else {
+          void chat.selectThread(id, target).catch(() => {});
+        }
       }
       selectChannel(null);
       selectMinion(id);
@@ -323,15 +426,20 @@ export function Sidebar({
     [onSelectChannel, selectChannel],
   );
 
+  const handleOpenTeam = () => {
+    if (activeWorkspace !== null) {
+      onOpenTeam?.();
+    } else if (isCollapsed) {
+      toggleCollapse();
+    }
+  };
+
   const toggleSearch = () => {
-    setSearchOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        requestAnimationFrame(() => searchInputRef.current?.focus());
-      } else {
-        setQuery('');
-      }
-      return next;
+    setSearchOpen(!searchOpen);
+    if (searchOpen) setQuery('');
+    requestAnimationFrame(() => {
+      if (searchOpen) searchButtonRef.current?.focus();
+      else searchInputRef.current?.focus();
     });
   };
 
@@ -351,293 +459,419 @@ export function Sidebar({
     buttons[nextIndex]?.focus();
   };
 
+  const railBtnBase =
+    'relative w-full flex flex-col items-center justify-center gap-1 rounded-md py-2 transition-colors duration-fast ease-out select-none';
+
   return (
     <aside
       aria-label="Team sidebar"
-      className="w-sidebar shrink-0 h-full flex flex-col border-r border-border-subtle bg-sidebar select-none"
+      data-list-collapsed={isCollapsed ? 'true' : 'false'}
+      className="shrink-0 h-full flex select-none"
     >
-      {/* Top bar */}
-      <header className="h-14 shrink-0 px-2 lg:px-3 flex items-center justify-between gap-1 border-b border-border-subtle">
-        <div className="flex items-center gap-2.5">
-          <ProfileMenu
-            onOpenBriefing={onOpenBriefing}
-            onOpenAutomations={onOpenAutomations}
-            onOpenArchitect={onOpenArchitect}
-            onOpenOrgChart={onOpenOrgChart}
-            onOpenApps={onOpenApps}
-            onOpenRoles={onOpenRoles}
-            onOpenProviders={onOpenProviders}
-          />
-          <span className="whitespace-nowrap text-sm font-semibold tracking-tight text-fg-primary">
-            M Bots
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1">
+      {/* Primary Section Rail — 72px desktop / 60px compact */}
+      <nav
+        aria-label="Primary navigation"
+        className="w-rail shrink-0 h-full flex flex-col items-center px-0.5 min-[900px]:px-1 py-2.5 min-[900px]:py-3 gap-1.5 bg-rail border-r border-border-subtle"
+      >
+        {/* Expand button when team list is collapsed */}
+        {isCollapsed ? (
           <IconButton
-            aria-label={searchOpen ? 'Close search' : 'Search team'}
-            aria-pressed={searchOpen}
-            active={searchOpen}
-            onClick={toggleSearch}
+            ref={expandBtnRef}
+            aria-label="Expand team list"
+            aria-expanded="false"
+            title="Expand team list"
+            size="sm"
+            onClick={toggleCollapse}
+            className="mb-1"
           >
-            <Search className="h-4 w-4" />
+            <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
           </IconButton>
-          <div className="relative">
-            <IconButton
-              aria-label="Open Connected Apps"
-              title="Connected Apps"
-              onClick={onOpenApps}
-            >
-              <Plug className="h-4 w-4" />
-            </IconButton>
-            {pendingApprovals.length > 0 ? (
-              <span
-                aria-label={`${pendingApprovals.length} pending approval`}
-                className="pointer-events-none absolute right-1 top-1 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-sidebar"
-              />
-            ) : null}
+        ) : (
+          <div
+            aria-hidden="true"
+            className="mb-1 flex h-7 w-7 items-center justify-center rounded-full border border-border-subtle bg-surface"
+          >
+            <span className="h-2 w-2 rounded-full bg-danger" />
           </div>
-          <IconButton
-            aria-label="Build team with Architect"
-            title="Team Architect"
-            onClick={onOpenArchitect}
-          >
-            <Sparkles className="h-4 w-4" />
-          </IconButton>
-          <IconButton aria-label="Hire a minion" title="Hire a minion" onClick={onOpenHire}>
-            <Plus className="h-4 w-4" />
-          </IconButton>
-        </div>
-      </header>
+        )}
 
-      {/* Morning Briefing & Automations quick switch */}
-      {onOpenBriefing || onOpenAutomations ? (
-        <div className="px-2.5 py-2 shrink-0 grid grid-cols-[0.85fr_1.15fr] lg:grid-cols-2 gap-1.5 border-b border-border-subtle">
-          {onOpenBriefing ? (
-            <button
-              type="button"
-              aria-label="Open Morning Briefing"
-              aria-description={briefingUnreadCount ? `${briefingUnreadCount} unread updates` : undefined}
-              aria-pressed={activeWorkspace === 'briefing'}
-              onClick={onOpenBriefing}
-              className={cn(
-                'relative flex items-center justify-center gap-1 lg:gap-1.5 rounded-lg border px-1 lg:px-2 py-1.5 text-xs font-medium transition-colors duration-fast',
-                activeWorkspace === 'briefing'
-                  ? 'border-accent/40 bg-accent-subtle text-accent dark:text-indigo-300'
-                  : 'border-border-subtle bg-surface/80 text-fg-secondary hover:bg-hover hover:text-fg-primary',
-              )}
-            >
-              <Sun className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden="true" />
-              <span className="truncate">Briefing</span>
-              {briefingUnreadCount > 0 ? (
-                <span
-                  aria-label={`${briefingUnreadCount} unread briefing updates`}
-                  className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-amber-200 px-1 text-[10px] font-semibold leading-4 text-amber-950 dark:bg-amber-400"
-                >
-                  {briefingUnreadCount > 9 ? '9+' : briefingUnreadCount}
-                </span>
-              ) : null}
-            </button>
+        <button
+          type="button"
+          aria-label="Team"
+          aria-current={activeWorkspace === null ? 'page' : undefined}
+          onClick={handleOpenTeam}
+          className={cn(
+            railBtnBase,
+            activeWorkspace === null
+              ? 'bg-accent text-accent-fg'
+              : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+          )}
+        >
+          <MessageSquare className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+          <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+            Team
+          </span>
+          {pendingApprovals.length > 0 && activeWorkspace !== null ? (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute right-2 top-1.5 h-2 w-2 rounded-full bg-danger ring-2 ring-rail"
+            />
           ) : null}
-          {onOpenAutomations ? (
-            <button
-              type="button"
-              aria-label="Open Automations"
-              aria-description={`${activeAutomationsCount} active schedules`}
-              aria-pressed={activeWorkspace === 'automations'}
-              onClick={onOpenAutomations}
-              className={cn(
-                'flex items-center justify-center gap-1 lg:gap-1.5 rounded-lg border px-1 lg:px-2 py-1.5 text-xs font-medium transition-colors duration-fast',
-                activeWorkspace === 'automations'
-                  ? 'border-accent/40 bg-accent-subtle text-accent dark:text-indigo-300'
-                  : 'border-border-subtle bg-surface/80 text-fg-secondary hover:bg-hover hover:text-fg-primary',
-              )}
-            >
-              <CalendarClock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate">Automations</span>
-              {activeAutomationsCount > 0 ? (
-                <span className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-semibold leading-4 text-emerald-700 dark:text-emerald-300">
-                  {activeAutomationsCount > 9 ? '9+' : activeAutomationsCount}
-                </span>
-              ) : null}
-            </button>
-          ) : null}
-        </div>
-      ) : null}
+        </button>
 
-      {/* Expandable search filter */}
-      {searchOpen ? (
-        <div className="px-3 pt-2.5 pb-1 shrink-0">
-          <Input
-            ref={searchInputRef}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                setSearchOpen(false);
-                setQuery('');
-              }
-              if (event.key === 'Enter' && filteredMinions[0]) handleSelectMinion(filteredMinions[0].id);
-            }}
-            placeholder="Search minions or roles…"
-            aria-label="Search team"
-            leadingIcon={<Search className="h-3.5 w-3.5" />}
-            trailingSlot={
-              query ? (
-                <IconButton
-                  aria-label="Clear search"
-                  size="sm"
-                  onClick={() => setQuery('')}
-                >
-                  <X className="h-3 w-3" />
-                </IconButton>
-              ) : null
+        {onOpenBriefing ? (
+          <button
+            type="button"
+            aria-label="Briefing — Open Morning Briefing"
+            aria-description={
+              briefingUnreadCount > 0 ? `${briefingUnreadCount} unread updates` : undefined
             }
-          />
-        </div>
-      ) : null}
+            aria-current={activeWorkspace === 'briefing' ? 'page' : undefined}
+            onClick={onOpenBriefing}
+            className={cn(
+              railBtnBase,
+              activeWorkspace === 'briefing'
+                ? 'bg-accent text-accent-fg'
+                : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+            )}
+          >
+            <Sun className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+            <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+              Briefing
+            </span>
+            {briefingUnreadCount > 0 ? (
+              <span
+                aria-label={`${briefingUnreadCount} unread briefing updates`}
+                className="pointer-events-none absolute right-1 min-[900px]:right-1.5 top-1 inline-flex min-w-[15px] h-[15px] items-center justify-center rounded-full bg-danger px-1 font-mono text-[9.5px] font-bold leading-none text-white"
+              >
+                {briefingUnreadCount > 9 ? '9+' : briefingUnreadCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
 
-      {/* Pinned minions (hidden when empty) */}
-      {pinnedMinions.length > 0 ? (
-        <>
-          <section aria-label="Pinned minions" className="px-3 pt-3 pb-2.5 shrink-0">
-            <h2 className="px-1 mb-2 text-2xs font-semibold uppercase tracking-wider text-fg-muted">
-              Pinned
-            </h2>
-            <div className="grid grid-cols-3 gap-2">
-              {pinnedMinions.map((minion) => (
-                <PinnedTile
-                  key={minion.id}
-                  id={minion.id}
-                  name={minion.name}
-                  characterId={minion.characterId}
-                  paletteId={minion.paletteId}
-                  pending={waiting.byMinion.has(minion.id)}
-                  working={activeMinionIds.has(minion.id)}
-                  selected={
-                    activeWorkspace === null &&
-                    selectedChannelId === null &&
-                    selectedMinionId === minion.id
+        {onOpenAutomations ? (
+          <button
+            type="button"
+            aria-label="Schedules — Open Automations"
+            aria-description={`${activeAutomationsCount} active schedules`}
+            aria-current={activeWorkspace === 'automations' ? 'page' : undefined}
+            onClick={onOpenAutomations}
+            className={cn(
+              railBtnBase,
+              activeWorkspace === 'automations'
+                ? 'bg-accent text-accent-fg'
+                : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+            )}
+          >
+            <CalendarClock className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+            <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+              Schedules
+            </span>
+            {activeAutomationsCount > 0 ? (
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute right-1 min-[900px]:right-1.5 top-1 inline-flex min-w-[15px] h-[15px] items-center justify-center rounded-full px-1 font-mono text-[9.5px] font-bold leading-none border',
+                  activeWorkspace === 'automations'
+                    ? 'border-accent-fg/30 bg-accent-fg/15 text-accent-fg'
+                    : 'border-border-strong bg-surface text-fg-primary',
+                )}
+              >
+                {activeAutomationsCount > 9 ? '9+' : activeAutomationsCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
+
+        <button
+          type="button"
+          aria-label="Apps — Open Connected Apps"
+          title="Connected Apps"
+          onClick={onOpenApps}
+          className={cn(railBtnBase, 'text-fg-secondary hover:bg-hover hover:text-fg-primary')}
+        >
+          <LayoutGrid className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+          <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+            Apps
+          </span>
+          {appNeedsAttention ? (
+            <span
+              aria-label={
+                pendingApprovals.length > 0
+                  ? `${pendingApprovals.length} pending approval`
+                  : 'App needs attention'
+              }
+              className="pointer-events-none absolute right-2 top-1.5 h-2 w-2 rounded-full bg-danger ring-2 ring-rail"
+            />
+          ) : null}
+        </button>
+
+        <div className="flex-1" />
+        <div className="w-7 h-px bg-border-subtle my-0.5" aria-hidden="true" />
+
+        <ProfileMenu
+          onOpenBriefing={onOpenBriefing}
+          onOpenAutomations={onOpenAutomations}
+          onOpenArchitect={onOpenArchitect}
+          onOpenOrgChart={onOpenOrgChart}
+          onOpenApps={onOpenApps}
+          onOpenRoles={onOpenRoles}
+          onOpenProviders={onOpenProviders}
+          providerAttention={providersLoaded && !hasReadyProvider}
+        />
+      </nav>
+
+      {/* Collapsible Contextual Team List — 240px desktop / 186px compact */}
+      {!isCollapsed ? (
+        <div
+          aria-label="Team list panel"
+          className="w-sidebar shrink-0 h-full flex flex-col border-r border-border-subtle bg-sidebar min-h-0 overflow-hidden"
+        >
+          {/* Wordmark + collapse control */}
+          <header className="h-11 min-[900px]:h-12 shrink-0 px-2.5 min-[900px]:px-3 flex items-center justify-between gap-2 border-b border-border-subtle">
+            <div className="flex items-center gap-2 min-w-0">
+              <DotText
+                text="M BOTS"
+                label="M Bots"
+                height={15}
+                className="text-fg-primary"
+              />
+            </div>
+
+            <IconButton
+              ref={collapseBtnRef}
+              aria-label="Collapse team list"
+              aria-expanded="true"
+              title="Collapse team list"
+              size="sm"
+              onClick={toggleCollapse}
+            >
+              <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+            </IconButton>
+          </header>
+
+          {/* Search & quick team actions */}
+          <div className="px-2 min-[900px]:px-2.5 py-2 shrink-0 flex items-center gap-1 border-b border-border-subtle">
+            {searchOpen ? (
+              <Input
+                ref={searchInputRef}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    toggleSearch();
                   }
-                  onSelect={handleSelectMinion}
-                />
-              ))}
+                  if (event.key === 'Enter' && filteredMinions[0]) {
+                    handleSelectMinion(filteredMinions[0].id);
+                  }
+                }}
+                placeholder="Search team…"
+                aria-label="Search team"
+                wrapperClassName="flex-1 min-w-0 h-7 px-2 rounded-full"
+                className="text-xs"
+                leadingIcon={<Search className="h-3.5 w-3.5" />}
+                trailingSlot={
+                  query ? (
+                    <IconButton
+                      aria-label="Clear search"
+                      size="sm"
+                      onClick={() => setQuery('')}
+                      className="h-5 w-5"
+                    >
+                      <X className="h-3 w-3" />
+                    </IconButton>
+                  ) : (
+                    <IconButton
+                      aria-label="Close search"
+                      size="sm"
+                      onClick={toggleSearch}
+                      className="h-5 w-5"
+                    >
+                      <X className="h-3 w-3" />
+                    </IconButton>
+                  )
+                }
+              />
+            ) : (
+              <>
+                <button
+                  type="button"
+                  aria-label="Search team"
+                  ref={searchButtonRef}
+                  onClick={toggleSearch}
+                  className="flex-1 min-w-0 h-7 inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface px-2.5 text-xs text-fg-muted hover:border-border-strong hover:text-fg-primary transition-colors duration-fast"
+                >
+                  <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">Search</span>
+                </button>
+                <IconButton
+                  aria-label="Build team with Architect"
+                  title="Team Architect"
+                  size="sm"
+                  onClick={onOpenArchitect}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                </IconButton>
+                <IconButton
+                  aria-label="Hire a minion"
+                  title="Hire a minion"
+                  size="sm"
+                  variant="subtle"
+                  onClick={onOpenHire}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </IconButton>
+              </>
+            )}
+          </div>
+
+          {/* Pinned minions (hidden when empty) */}
+          {pinnedMinions.length > 0 ? (
+            <section
+              aria-label="Pinned minions"
+              className="px-2 min-[900px]:px-2.5 pt-2.5 pb-2 shrink-0 border-b border-border-subtle"
+            >
+              <div className="px-1 mb-1.5 flex items-center justify-between font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-fg-muted">
+                <h2>Pinned</h2>
+                <span>{pinnedMinions.length}</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {pinnedMinions.map((minion) => (
+                  <PinnedTile
+                    key={minion.id}
+                    id={minion.id}
+                    name={minion.name}
+                    characterId={minion.characterId}
+                    paletteId={minion.paletteId}
+                    pending={waiting.byMinion.has(minion.id)}
+                    working={activeMinionIds.has(minion.id)}
+                    selected={
+                      activeWorkspace === null &&
+                      selectedChannelId === null &&
+                      selectedMinionId === minion.id
+                    }
+                    onSelect={handleSelectMinion}
+                  />
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {/* Channels (shown once at least one minion exists or channels exist) */}
+          {minions.length > 0 || channels.length > 0 ? (
+            <section
+              aria-label="Channels"
+              className="px-1.5 min-[900px]:px-2 pt-2.5 pb-2 shrink-0 border-b border-border-subtle"
+            >
+              <div className="px-1.5 mb-1 flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-fg-muted">
+                  <h2>Channels</h2>
+                  <span>{filteredChannels.length}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenNewChannel}
+                  aria-label="New channel"
+                  title="New team channel"
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-full text-fg-muted hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              {filteredChannels.length > 0 ? (
+                <div className="space-y-0.5 max-h-[min(9rem,22vh)] overflow-y-auto mbots-scroll">
+                  {filteredChannels.map((ch) => {
+                    const members = channelMembers.get(ch.id) ?? [];
+                    return (
+                      <ChannelRow
+                        key={ch.id}
+                        channel={ch}
+                        members={members}
+                        pending={waiting.byChannel.has(ch.id)}
+                        working={Boolean(activeChannelIds[ch.id])}
+                        hasDraft={Boolean(channelDrafts[ch.id]?.trim())}
+                        selected={activeWorkspace === null && selectedChannelId === ch.id}
+                        onSelect={handleSelectChannel}
+                      />
+                    );
+                  })}
+                </div>
+              ) : !query.trim() ? (
+                <button
+                  type="button"
+                  onClick={onOpenNewChannel}
+                  className="w-full rounded-md px-2 py-1.5 text-left text-xs text-fg-muted hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+                >
+                  + Create a group channel
+                </button>
+              ) : null}
+            </section>
+          ) : null}
+
+          {/* Team list */}
+          <section aria-label="Team" className="flex-1 min-h-0 flex flex-col pt-2.5">
+            <div className="px-3 mb-1.5 flex items-center justify-between gap-1.5 shrink-0">
+              <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-fg-muted">
+                <h2>Team</h2>
+                <span>{filteredMinions.length}</span>
+              </div>
+              {minions.length >= 2 ? (
+                <button
+                  type="button"
+                  onClick={onOpenOrgChart}
+                  aria-label="Open team org chart"
+                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-2xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+                >
+                  <GitFork className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span className="truncate">Org chart</span>
+                </button>
+              ) : null}
+            </div>
+
+            <div
+              ref={listRef}
+              onKeyDown={handleListKeyDown}
+              className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-1.5 min-[900px]:px-2 pb-3 space-y-0.5"
+            >
+              {minions.length === 0 ? (
+                <p className="px-2 py-6 text-center text-xs text-fg-muted">
+                  Your team will appear here.
+                </p>
+              ) : filteredMinions.length === 0 ? (
+                <p className="px-2 py-6 text-center text-xs text-fg-muted">
+                  No minions match “{query}”.
+                </p>
+              ) : (
+                filteredMinions.map((minion) => {
+                  const role = roleMap.get(minion.roleId);
+                  return (
+                    <MinionRow
+                      key={minion.id}
+                      id={minion.id}
+                      name={minion.name}
+                      characterId={minion.characterId}
+                      paletteId={minion.paletteId}
+                      roleName={role?.name ?? 'Minion'}
+                      subtitle={plainText(minion.lastMessagePreview ?? '')}
+                      timeLabel={formatRelativeTime(minion.lastMessageAt)}
+                      pending={waiting.byMinion.has(minion.id)}
+                      working={activeMinionIds.has(minion.id)}
+                      hasDraft={minionsWithDrafts.has(minion.id)}
+                      selected={
+                        activeWorkspace === null &&
+                        selectedChannelId === null &&
+                        selectedMinionId === minion.id
+                      }
+                      onSelect={handleSelectMinion}
+                    />
+                  );
+                })
+              )}
             </div>
           </section>
-          <div className="mx-3 border-t border-border-subtle shrink-0" />
-        </>
-      ) : null}
-
-      {/* Channels (shown once at least one minion exists or channels exist) */}
-      {minions.length > 0 || channels.length > 0 ? (
-        <section aria-label="Channels" className="px-2 pt-2.5 pb-1 shrink-0">
-          <div className="px-2 mb-1 flex items-center justify-between gap-2">
-            <h2 className="text-2xs font-semibold uppercase tracking-wider text-fg-muted">
-              Channels
-            </h2>
-            <button
-              type="button"
-              onClick={onOpenNewChannel}
-              aria-label="New channel"
-              title="New team channel"
-              className="inline-flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-          {filteredChannels.length > 0 ? (
-            <div className="space-y-0.5 max-h-[min(10rem,23vh)] overflow-y-auto mbots-scroll">
-              {filteredChannels.map((ch) => {
-                const members = channelMembers.get(ch.id) ?? [];
-                return (
-                  <ChannelRow
-                    key={ch.id}
-                    channel={ch}
-                    members={members}
-                    pending={waiting.byChannel.has(ch.id)}
-                    working={Boolean(activeChannelIds[ch.id])}
-                    selected={activeWorkspace === null && selectedChannelId === ch.id}
-                    onSelect={handleSelectChannel}
-                  />
-                );
-              })}
-            </div>
-          ) : !query.trim() ? (
-            <button
-              type="button"
-              onClick={onOpenNewChannel}
-              className="w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-fg-muted hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
-            >
-              + Create a group channel
-            </button>
-          ) : null}
-          <div className="mx-1 mt-2 border-t border-border-subtle" />
-        </section>
-      ) : null}
-
-      {/* Team list */}
-      <section aria-label="Team" className="flex-1 min-h-0 flex flex-col pt-2.5">
-        <div className="px-4 mb-1.5 flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2">
-            <h2 className="text-2xs font-semibold uppercase tracking-wider text-fg-muted">
-              Team
-            </h2>
-            <span className="text-2xs text-fg-muted">{filteredMinions.length}</span>
-          </div>
-          {minions.length >= 2 ? (
-            <button
-              type="button"
-              onClick={onOpenOrgChart}
-              aria-label="Open team org chart"
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
-            >
-              <GitFork className="h-3 w-3" aria-hidden="true" />
-              <span>Org chart</span>
-            </button>
-          ) : null}
         </div>
-
-        <div
-          ref={listRef}
-          onKeyDown={handleListKeyDown}
-          className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-2 pb-3 space-y-0.5"
-        >
-          {minions.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-fg-muted">
-              Your team will appear here.
-            </p>
-          ) : filteredMinions.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-fg-muted">
-              No minions match “{query}”.
-            </p>
-          ) : (
-            filteredMinions.map((minion) => {
-              const role = roleMap.get(minion.roleId);
-              return (
-                <MinionRow
-                  key={minion.id}
-                  id={minion.id}
-                  name={minion.name}
-                  characterId={minion.characterId}
-                  paletteId={minion.paletteId}
-                  roleName={role?.name ?? 'Minion'}
-                  roleTone={role?.tone ?? 'neutral'}
-                  subtitle={plainText(minion.lastMessagePreview ?? role?.purpose ?? '')}
-                  timeLabel={formatRelativeTime(minion.lastMessageAt)}
-                  pending={waiting.byMinion.has(minion.id)}
-                  working={activeMinionIds.has(minion.id)}
-                  selected={
-                    activeWorkspace === null &&
-                    selectedChannelId === null &&
-                    selectedMinionId === minion.id
-                  }
-                  onSelect={handleSelectMinion}
-                />
-              );
-            })
-          )}
-        </div>
-      </section>
+      ) : null}
     </aside>
   );
 }

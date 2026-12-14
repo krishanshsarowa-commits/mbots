@@ -45,7 +45,7 @@ export interface ChatState {
   streamingByThreadId: Record<string, StreamingBuffer>;
   threadAccessOrder: string[];
   loadThreads: (minionId: string) => Promise<Thread[]>;
-  selectThread: (minionId: string, threadId: string) => Promise<void>;
+  selectThread: (minionId: string, threadId: string, signal?: AbortSignal) => Promise<void>;
   refreshScheduledMessages: (threadId: string) => Promise<void>;
   loadMessages: (threadId: string) => Promise<void>;
   loadOlderMessages: (threadId: string) => Promise<void>;
@@ -252,13 +252,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     return threads;
   },
 
-  selectThread: async (minionId, threadId) => {
+  selectThread: async (minionId, threadId, signal) => {
+    // Briefing can be dismissed or superseded while the conversation loads.
+    // Leave the previously selected thread intact until this request is ready.
+    if (signal) {
+      await get().loadMessages(threadId);
+      if (signal.aborted) return;
+    }
     set((state) => ({
       activeThreadIdByMinionId: {
         ...state.activeThreadIdByMinionId,
         [minionId]: threadId,
       },
     }));
+    if (signal) return;
     try {
       await get().loadMessages(threadId);
     } catch (err) {

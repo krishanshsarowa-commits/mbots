@@ -5,7 +5,7 @@ export interface ListItemProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   leading?: ReactNode;
   title: string;
   badge?: ReactNode;
-  subtitle?: string;
+  subtitle?: ReactNode;
   trailing?: ReactNode;
   selected?: boolean;
 }
@@ -20,21 +20,21 @@ export const ListItem = forwardRef<HTMLButtonElement, ListItemProps>(function Li
       type="button"
       aria-pressed={selected}
       className={cn(
-        'group w-full flex items-center gap-3 px-2.5 py-2 rounded-md text-left',
+        'group w-full flex items-center gap-1.5 min-[900px]:gap-2.5 px-1 min-[900px]:px-2 py-1.5 min-[900px]:py-2 rounded-md border text-left',
         'transition-colors duration-fast ease-out',
         'contain-[layout_style]',
         selected
-          ? 'bg-active text-fg-primary'
-          : 'bg-transparent text-fg-primary hover:bg-hover',
+          ? 'bg-surface border-border-strong text-fg-primary shadow-xs'
+          : 'bg-transparent border-transparent text-fg-primary hover:bg-hover',
         className,
       )}
       {...props}
     >
       {leading ? <span className="shrink-0">{leading}</span> : null}
       <span className="min-w-0 flex-1">
-        <span className="flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5 min-w-0">
-            <span className="truncate text-sm font-medium text-fg-primary">
+        <span className="flex items-center justify-between gap-1.5">
+          <span className="flex items-center gap-1 min-[900px]:gap-1.5 min-w-0">
+            <span data-row-title title={title} className="truncate text-sm font-semibold text-fg-primary">
               {title}
             </span>
             {badge}

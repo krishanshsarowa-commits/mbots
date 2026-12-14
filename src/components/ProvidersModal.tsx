@@ -132,7 +132,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
         onClick={() => void handleRecheck()}
         disabled={loading}
       >
-        <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
+        <RefreshCw className={cn('h-3.5 w-3.5', loading && 'motion-safe:animate-spin')} />
         <span>{loading ? 'Checking…' : 'Re-check'}</span>
       </Button>
       <Button variant="primary" size="sm" onClick={onClose}>
@@ -155,8 +155,8 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
           <p role="status" className="p-4 text-sm text-fg-secondary">Checking this computer for AI tools…</p>
         )}
         {readyCount === 0 && !loading ? (
-          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-fg-primary">
-            <p className="font-semibold">No AI tool is ready yet</p>
+          <div className="rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-fg-primary">
+            <p className="font-semibold text-danger-ink">No AI tool is ready yet</p>
             <p className="mt-1 text-fg-secondary">
               Install and sign in to any tool below (OpenCode, Claude Code, Codex, or Antigravity),
               then click <strong>Re-check</strong>. You can still hire and organize minions in the
@@ -179,7 +179,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                 className={cn(
                   'rounded-lg border p-3 transition-colors duration-fast',
                   isDefault
-                    ? 'border-accent bg-accent-subtle'
+                    ? 'border-border-strong bg-surface-2 shadow-xs'
                     : 'border-border-subtle bg-surface',
                 )}
               >
@@ -190,23 +190,23 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                         {provider.name}
                       </h3>
                       {provider.ready ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-2xs font-medium text-emerald-700 dark:text-emerald-300">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface px-2 py-0.5 text-2xs font-medium text-fg-primary">
                           <CheckCircle2 className="h-3 w-3" />
                           Ready
                         </span>
                       ) : provider.installed ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-2xs font-medium text-amber-700 dark:text-amber-300">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-medium text-danger-ink">
                           <AlertCircle className="h-3 w-3" />
                           Needs sign-in
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-muted">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-muted">
                           <XCircle className="h-3 w-3" />
                           Not installed
                         </span>
                       )}
                       {isDefault ? (
-                        <span className="rounded-full bg-accent px-2 py-0.5 text-2xs font-semibold text-white dark:bg-indigo-600">
+                        <span className="rounded-full bg-accent px-2 py-0.5 text-2xs font-semibold text-accent-fg">
                           Default
                         </span>
                       ) : null}
@@ -243,7 +243,7 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
                       >
                         {copiedId === provider.id ? (
                           <>
-                            <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                            <Check className="h-3 w-3 text-fg-primary" />
                             <span>Copied</span>
                           </>
                         ) : (
@@ -321,9 +321,9 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
         </div>
 
         {/* Global Backup AI Provider */}
-        <div className="rounded-xl border border-violet-500/25 bg-violet-500/5 p-3.5 space-y-2.5">
+        <div className="rounded-lg border border-border-strong bg-surface-2 p-3.5 space-y-2.5">
           <div className="flex items-start gap-2">
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-violet-600 dark:text-violet-400" aria-hidden="true" />
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-fg-primary" aria-hidden="true" />
             <div className="min-w-0">
               <h3 className="text-xs font-semibold text-fg-primary">
                 Automatic backup AI provider
@@ -424,12 +424,12 @@ export function ProvidersModal({ open, onClose }: ProvidersModalProps) {
             ) : null}
           </div>
           {selectedBackupStatus && !selectedBackupStatus.ready ? (
-            <p role="status" className="text-xs text-amber-800 dark:text-amber-300">
+            <p role="status" className="text-xs font-medium text-danger-ink">
               Sign in to {selectedBackupStatus.name} to use this backup.
             </p>
           ) : backupProviderId && backupProviderId === defaultProviderId &&
             (backupModels[backupProviderId] ?? '') === (defaultModels[backupProviderId] ?? '') ? (
-            <p role="status" className="text-xs text-amber-800 dark:text-amber-300">
+            <p role="status" className="text-xs font-medium text-danger-ink">
               This matches your default. Choose a different provider or model for those schedules.
             </p>
           ) : null}

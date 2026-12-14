@@ -26,7 +26,7 @@ import { useMinionsStore } from '../stores/minionsStore';
 import { useProvidersStore } from '../stores/providersStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, Button, RoleBadge, cn } from '../ui';
+import { Avatar, Button, DotText, RoleBadge, cn } from '../ui';
 import { formatScheduleSummary } from '../lib/scheduleFormat';
 
 const AutomationEditorModal = lazy(() =>
@@ -145,16 +145,15 @@ export function AutomationsView({
 
   return (
     <main aria-label="Scheduled Automations" className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-canvas">
-      <header className="shrink-0 border-b border-border-subtle bg-surface px-4 lg:px-6 py-3">
-        <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
+      <header className="shrink-0 border-b border-border-subtle bg-surface px-3 min-[900px]:px-5 py-2.5 min-[900px]:py-3">
+        <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <CalendarClock className="h-5 w-5 text-accent dark:text-indigo-300" aria-hidden="true" />
-              <h1 className="text-lg font-semibold tracking-tight text-fg-primary">
-                Automations
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h1 className="inline-flex items-center text-fg-primary">
+                <DotText text="SCHEDULES" label="Automations" height={16} />
               </h1>
               {activeCount > 0 ? (
-                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-2xs font-medium text-emerald-700 dark:text-emerald-300">
+                <span className="rounded-full border border-border-strong bg-subtle px-2 py-0.5 font-mono text-2xs font-semibold text-fg-primary">
                   {activeCount} active
                 </span>
               ) : null}
@@ -190,9 +189,9 @@ export function AutomationsView({
         <div className="max-w-4xl mx-auto space-y-4">
           {/* Background startup bar */}
           {autostart.supported ? (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface px-4 py-3 shadow-xs">
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-border-subtle bg-surface px-4 py-3 shadow-xs">
               <div className="flex items-center gap-2.5 min-w-0">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-accent dark:text-indigo-300">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border-subtle bg-subtle text-fg-primary">
                   <Power className="h-4 w-4" aria-hidden="true" />
                 </span>
                 <div className="min-w-0">
@@ -289,7 +288,7 @@ export function AutomationsView({
                                     <button
                                       type="button"
                                       onClick={() => onOpenMinionChat(minion.id)}
-                                      className="text-xs font-medium text-accent dark:text-indigo-300 hover:underline"
+                                      className="text-xs font-medium text-fg-primary underline underline-offset-2 hover:opacity-80"
                                     >
                                       {minion.name}
                                     </button>
@@ -309,20 +308,20 @@ export function AutomationsView({
                                   </span>
                                   <span>{auto.enabled ? `· Next ${formatNextRun(auto.nextRunAt)}` : '· Paused'}</span>
                                   {wf ? (
-                                    <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2 py-0.5 font-medium text-sky-700 dark:text-sky-300">
+                                    <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 font-medium text-fg-primary">
                                       <Globe className="h-2.5 w-2.5" aria-hidden="true" />
                                       {wf.name}
                                     </span>
                                   ) : null}
                                   {auto.finishCheck.requiredTerms.length > 0 ? (
-                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                                    <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 font-medium text-fg-primary">
                                       <CheckCircle2 className="h-2.5 w-2.5" aria-hidden="true" />
                                       {auto.finishCheck.requiredTerms.length} required{' '}
                                       {auto.finishCheck.requiredTerms.length === 1 ? 'topic' : 'topics'}
                                     </span>
                                   ) : null}
                                   {hasBackup ? (
-                                    <span className="rounded-full bg-violet-500/12 px-2 py-0.5 font-medium text-violet-700 dark:text-violet-300">
+                                    <span className="rounded-full border border-border-subtle bg-subtle px-2 py-0.5 font-medium text-fg-secondary">
                                       Backup set
                                     </span>
                                   ) : null}
@@ -389,18 +388,18 @@ export function AutomationsView({
                               </Button>
 
                               {activeRun ? null : isConfirmDelete ? (
-                                <div className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-2xs">
+                                <div className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-2 py-1 text-2xs">
                                   <button
                                     type="button"
                                     onClick={() => void handleDelete(auto)}
-                                    className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-700"
+                                    className="rounded-full bg-danger px-2.5 py-0.5 font-semibold text-white hover:bg-danger-hover"
                                   >
                                     Delete
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => setConfirmDeleteId(null)}
-                                    className="px-1 text-fg-secondary hover:text-fg-primary"
+                                    className="px-1.5 text-fg-secondary hover:text-fg-primary"
                                   >
                                     Cancel
                                   </button>
@@ -445,12 +444,10 @@ export function AutomationsView({
                             className={cn(
                               'h-2 w-2 shrink-0 rounded-full',
                               run.status === 'completed'
-                                ? 'bg-emerald-500'
-                                : run.status === 'needs_approval'
-                                  ? 'bg-amber-500'
-                                  : run.status === 'running'
-                                    ? 'bg-accent animate-pulse'
-                                    : 'bg-rose-500',
+                                ? 'bg-fg-primary'
+                                : run.status === 'running'
+                                  ? 'bg-fg-secondary motion-safe:animate-pulse'
+                                  : 'bg-danger',
                             )}
                             aria-hidden="true"
                           />
@@ -459,12 +456,12 @@ export function AutomationsView({
                           </span>
                           <span className="text-fg-muted">· {run.minionName}</span>
                           {run.usedBackupModel ? (
-                            <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-2xs font-medium text-violet-700 dark:text-violet-300">
+                            <span className="rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">
                               Backup model used
                             </span>
                           ) : null}
                           {run.status === 'needs_approval' ? (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-2xs font-medium text-amber-700 dark:text-amber-300">
+                            <span className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-medium text-danger-ink">
                               <ShieldAlert className="h-3 w-3" aria-hidden="true" />
                               Needs approval
                             </span>
@@ -485,8 +482,8 @@ export function AutomationsView({
               {/* Starter Templates */}
               {templates.length > 0 ? (
                 <section className="space-y-2.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-fg-muted">
-                    <Sparkles className="h-3.5 w-3.5 text-accent dark:text-indigo-300" aria-hidden="true" />
+                  <div className="flex items-center gap-1.5 font-mono text-2xs font-semibold uppercase tracking-[0.08em] text-fg-muted">
+                    <Sparkles className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />
                     <span>Starter schedules</span>
                   </div>
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
@@ -499,10 +496,10 @@ export function AutomationsView({
                           setSelectedTemplate(tpl);
                           setEditorOpen(true);
                         }}
-                        className="group text-left rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs hover:border-accent/50 hover:bg-hover/40 transition-colors"
+                        className="group text-left rounded-lg border border-border-subtle bg-surface p-3.5 shadow-xs hover:border-border-strong hover:bg-hover transition-colors duration-fast"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-fg-primary group-hover:text-accent dark:group-hover:text-indigo-300">
+                          <span className="text-sm font-semibold text-fg-primary">
                             {tpl.name}
                           </span>
                           <span className="shrink-0 rounded-full bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">

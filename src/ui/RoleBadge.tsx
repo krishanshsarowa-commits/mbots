@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { cn } from './cn';
-import { isRoleTone, ROLE_TONE_CLASSES, type RoleTone } from './roleTones';
+import { ROLE_TONE_OPTIONS, type RoleTone } from './roleTones';
 
 export interface RoleBadgeProps {
   label: string;
@@ -13,17 +13,17 @@ export const RoleBadge = memo(function RoleBadge({
   tone = 'neutral',
   className,
 }: RoleBadgeProps) {
-  const safeTone: RoleTone = isRoleTone(tone) ? tone : 'neutral';
+  const swatch = tone !== 'neutral' && ROLE_TONE_OPTIONS.find((option) => option.id === tone);
   return (
     <span
       className={cn(
-        'inline-flex items-center shrink-0 px-1.5 py-0.5 rounded-sm border',
+        'inline-flex items-center gap-1.5 min-w-0 px-2 py-0.5 rounded-full border border-border-subtle bg-subtle text-fg-secondary',
         'text-2xs font-medium tracking-tight leading-none',
-        ROLE_TONE_CLASSES[safeTone],
         className,
       )}
     >
-      {label}
+      {swatch && <span aria-hidden="true" className={cn('size-1.5 shrink-0 rounded-full', swatch.swatchClass)} />}
+      <span className="truncate" title={label}>{label}</span>
     </span>
   );
 });

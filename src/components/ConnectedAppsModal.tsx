@@ -319,8 +319,8 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
     >
       <div className="space-y-4">
         {/* Safety guarantee callout */}
-        <div className="flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/30 dark:text-emerald-100">
-          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+        <div className="flex items-start gap-2.5 rounded-lg border border-border-strong bg-surface-2 px-3.5 py-2.5 text-xs text-fg-primary">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-fg-primary" aria-hidden="true" />
           <p className="leading-relaxed">
             <strong>You decide what changes.</strong> Start with <strong>Read only</strong>. Even with Full access, minions need your approval to send messages, move money or make changes through these apps.
           </p>
@@ -346,7 +346,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
             className={cn(
               'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors duration-fast',
               tab === 'starter'
-                ? 'border-accent text-accent dark:text-indigo-300'
+                ? 'border-fg-primary text-fg-primary'
                 : 'border-transparent text-fg-secondary hover:text-fg-primary',
             )}
           >
@@ -362,7 +362,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
             className={cn(
               'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors duration-fast',
               tab === 'direct'
-                ? 'border-accent text-accent dark:text-indigo-300'
+                ? 'border-fg-primary text-fg-primary'
                 : 'border-transparent text-fg-secondary hover:text-fg-primary',
             )}
           >
@@ -386,7 +386,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
               {composioStatus.configured && !editingKey ? (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs">
-                    <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    <CheckCircle2 className="h-4 w-4 text-fg-primary" aria-hidden="true" />
                     <span className="font-medium text-fg-primary">Composio key saved</span>
                     <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-2xs text-fg-muted border border-border-subtle">
                       {composioStatus.maskedKey}
@@ -432,8 +432,8 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                       type="password"
                       value={apiKeyDraft}
                       onChange={(e) => setApiKeyDraft(e.target.value)}
-                      placeholder="Paste your Composio API key (stored privately on this PC)"
-                      className="min-w-0 flex-1"
+                      placeholder="Paste your API key"
+                      wrapperClassName="min-w-[170px] flex-1"
                     />
                     <Button
                       variant="primary"
@@ -441,7 +441,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                       disabled={savingKey || !apiKeyDraft.trim()}
                       onClick={() => void handleSaveKey()}
                     >
-                      {savingKey ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                      {savingKey ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : null}
                       <span>Save & verify</span>
                     </Button>
                   </div>
@@ -465,10 +465,12 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                   <div
                     key={item.slug}
                     className={cn(
-                      'flex flex-col justify-between gap-2.5 rounded-xl border p-3 transition-colors duration-fast',
+                      'flex flex-col justify-between gap-2.5 rounded-lg border p-3 transition-colors duration-fast',
                       isConnected
-                        ? 'border-emerald-200 bg-emerald-50/30 dark:border-emerald-800/70 dark:bg-emerald-950/20'
-                        : 'border-border-subtle bg-surface',
+                        ? 'border-border-strong bg-surface-2'
+                        : needsAuth
+                          ? 'border-danger-border bg-surface'
+                          : 'border-border-subtle bg-surface',
                     )}
                   >
                     <div className="space-y-1.5">
@@ -476,10 +478,10 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                         <div className="flex items-center gap-2 min-w-0">
                           <span
                             className={cn(
-                              'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border',
+                              'flex h-8 w-8 shrink-0 items-center justify-center rounded-full border',
                               isConnected
-                                ? 'border-emerald-200 bg-emerald-100/80 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300'
-                                : 'border-border-subtle bg-subtle text-fg-secondary',
+                                ? 'border-accent bg-accent text-accent-fg'
+                                : 'border-border-subtle bg-subtle text-fg-primary',
                             )}
                           >
                             <AppIcon iconKey={item.iconKey} className="h-4 w-4" />
@@ -499,12 +501,12 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                         </div>
 
                         {isConnected ? (
-                          <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-2xs font-medium text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200">
+                          <span className="shrink-0 inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface px-2 py-0.5 text-2xs font-medium text-fg-primary">
                             <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                             Connected
                           </span>
                         ) : needsAuth ? (
-                          <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-2xs font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-200">
+                          <span className="shrink-0 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-medium text-danger-ink">
                             Sign in
                           </span>
                         ) : null}
@@ -525,7 +527,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                             onClick={() => void handleTest(existing)}
                           >
                             <RefreshCw
-                              className={cn('h-3 w-3', testingId === existing.id && 'animate-spin')}
+                              className={cn('h-3 w-3', testingId === existing.id && 'motion-safe:animate-spin')}
                               aria-hidden="true"
                             />
                             <span>{needsAuth ? 'Check sign-in' : 'Refresh'}</span>
@@ -549,7 +551,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                           className="w-full"
                         >
                           {isBusy ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
                           ) : (
                             <Plug className="h-3.5 w-3.5" aria-hidden="true" />
                           )}
@@ -588,12 +590,12 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                                 {app.name}
                               </span>
                               {app.status === 'connected' ? (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-2xs font-medium text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200">
+                                <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-primary">
                                   <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                                   Connected
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-2xs font-medium text-rose-800 dark:bg-rose-900/50 dark:text-rose-200">
+                                <span className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-medium text-danger-ink">
                                   <AlertCircle className="h-3 w-3" aria-hidden="true" />
                                   Needs attention
                                 </span>
@@ -613,7 +615,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                             onClick={() => void handleTest(app)}
                           >
                             <RefreshCw
-                              className={cn('h-3 w-3', testingId === app.id && 'animate-spin')}
+                              className={cn('h-3 w-3', testingId === app.id && 'motion-safe:animate-spin')}
                               aria-hidden="true"
                             />
                             <span>Test</span>
@@ -641,7 +643,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                       </div>
 
                       {app.lastError ? (
-                        <p className="rounded-md bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950/40 dark:text-rose-200">
+                        <p className="rounded-md border border-danger-border bg-danger-subtle px-2.5 py-1.5 text-xs text-danger-ink">
                           {app.lastError}
                         </p>
                       ) : null}
@@ -677,12 +679,10 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                                   </span>
                                   <span
                                     className={cn(
-                                      'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+                                      'shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium',
                                       t.riskLevel === 'read'
-                                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200'
-                                        : t.riskLevel === 'money'
-                                          ? 'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-200'
-                                          : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-200',
+                                        ? 'border-border-subtle bg-surface text-fg-secondary'
+                                        : 'border-danger-border bg-danger-subtle text-danger-ink',
                                     )}
                                   >
                                     {t.riskLevel === 'read'
@@ -731,16 +731,16 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                   <span className="text-xs font-semibold text-fg-primary">
                     {editing ? "Edit Direct MCP Server" : "Add Direct MCP Server"}
                   </span>
-                  <div className="inline-flex rounded-md border border-border-subtle bg-surface p-0.5 text-2xs">
+                  <div className="inline-flex rounded-full border border-border-subtle bg-subtle p-0.5 text-2xs">
                     <button
                       type="button"
                       aria-pressed={directKind === 'mcp_http'}
                       disabled={Boolean(editing)}
                       onClick={() => setDirectKind('mcp_http')}
                       className={cn(
-                        'rounded px-2 py-1 font-medium transition-colors',
+                        'rounded-full px-2.5 py-1 font-medium transition-colors duration-fast',
                         directKind === 'mcp_http'
-                          ? 'bg-accent text-white'
+                          ? 'bg-accent text-accent-fg'
                           : 'text-fg-secondary hover:text-fg-primary',
                       )}
                     >
@@ -752,9 +752,9 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                       disabled={Boolean(editing)}
                       onClick={() => setDirectKind('mcp_stdio')}
                       className={cn(
-                        'rounded px-2 py-1 font-medium transition-colors',
+                        'rounded-full px-2.5 py-1 font-medium transition-colors duration-fast',
                         directKind === 'mcp_stdio'
-                          ? 'bg-accent text-white'
+                          ? 'bg-accent text-accent-fg'
                           : 'text-fg-secondary hover:text-fg-primary',
                       )}
                     >
@@ -905,7 +905,7 @@ export function ConnectedAppsModal({ open, onClose }: ConnectedAppsModalProps) {
                     disabled={savingDirect}
                     type="submit"
                   >
-                    {savingDirect ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                    {savingDirect ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : null}
                     <span>{editing ? "Save & test" : "Connect & discover tools"}</span>
                   </Button>
                 </div>

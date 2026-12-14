@@ -97,7 +97,7 @@ const ChannelActivityDisclosure = memo(function ChannelActivityDisclosure({
           <ChevronRight className="h-3.5 w-3.5 text-fg-muted" />
         )}
         {isStreaming ? (
-          <Loader2 className="h-3 w-3 animate-spin text-accent" />
+          <Loader2 className="h-3 w-3 motion-safe:animate-spin text-fg-primary" />
         ) : (
           <Sparkles className="h-3 w-3 text-fg-muted" />
         )}
@@ -112,9 +112,9 @@ const ChannelActivityDisclosure = memo(function ChannelActivityDisclosure({
               {toolEvents.map((ev) => (
                 <li key={ev.id} className="flex items-center gap-1.5 text-2xs text-fg-secondary">
                   {ev.status === 'running' ? (
-                    <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                    <Loader2 className="h-3 w-3 motion-safe:animate-spin text-fg-primary" />
                   ) : (
-                    <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                    <CheckCircle2 className="h-3 w-3 text-fg-primary" />
                   )}
                   <Wrench className="h-3 w-3 text-fg-muted" />
                   <span className="font-medium text-fg-primary">{plainText(ev.name)}</span>
@@ -145,7 +145,7 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
   if (message.senderType === 'user') {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[82%] rounded-2xl rounded-br-sm bg-accent dark:bg-indigo-600 px-4 py-2.5 text-sm leading-relaxed text-white shadow-xs whitespace-pre-wrap break-words">
+        <div className="max-w-[82%] rounded-[17px] rounded-br-[4px] bg-accent px-4 py-2.5 text-sm leading-relaxed text-accent-fg shadow-xs whitespace-pre-wrap break-words">
           {plainText(message.content)}
         </div>
       </div>
@@ -178,7 +178,7 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
             />
           ) : null}
           {message.handoffFromName ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950 dark:text-indigo-200">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-subtle px-2 py-0.5 text-xs font-semibold text-fg-primary">
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Handed off from {message.handoffFromName}</span>
             </span>
@@ -200,8 +200,8 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
         />
 
         {message.content ? (
-          <div className={cn('rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-3 shadow-xs',
-            message.handoffFromName && 'border-l-[3px] border-l-indigo-500 dark:border-l-indigo-400')}>
+          <div className={cn('rounded-lg border border-border-subtle bg-surface px-4 py-3 shadow-xs',
+            message.handoffFromName && 'border-l-[3px] border-l-fg-primary')}>
             <Suspense
               fallback={
                 <p className="text-sm leading-relaxed text-fg-primary whitespace-pre-wrap">
@@ -213,14 +213,14 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
             </Suspense>
             {isStreaming ? (
               <span
-                className="mt-1 inline-block h-2 w-2 rounded-full bg-accent animate-pulse"
+                className="mt-1 inline-block h-2 w-2 rounded-full bg-fg-primary motion-safe:animate-pulse"
                 aria-label="Generating reply"
               />
             ) : null}
           </div>
         ) : isStreaming ? (
-          <div className="inline-flex items-center gap-2 rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-2.5 text-xs text-fg-muted shadow-xs">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+          <div className="inline-flex items-center gap-2 rounded-lg border border-border-subtle bg-surface px-4 py-2.5 text-xs text-fg-muted shadow-xs">
+            <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin text-fg-primary" />
             <span>{message.senderName} is replying…</span>
           </div>
         ) : null}
@@ -228,10 +228,10 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
         {message.status === 'error' ? (
           <div
             role="alert"
-            className="mt-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-fg-primary flex items-center justify-between gap-2 flex-wrap"
+            className="mt-2 rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-fg-primary flex items-center justify-between gap-2 flex-wrap"
           >
             <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger-ink" />
               <span>{plainText(message.errorText ?? 'Unable to complete this reply.')}</span>
             </div>
             <Button variant="ghost" size="sm" onClick={onOpenProviders}>
@@ -546,7 +546,7 @@ export function ChannelWorkspace({
       className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-canvas"
     >
       {/* Top channel header */}
-      <header className="h-14 shrink-0 px-4 flex items-center justify-between gap-3 border-b border-border-subtle bg-surface">
+      <header className="min-h-[48px] min-[900px]:min-h-[52px] shrink-0 px-3 min-[900px]:px-5 py-2 flex items-center justify-between gap-3 border-b border-border-subtle bg-surface">
         <div className="flex items-center gap-3 min-w-0">
           <ChannelAvatarBadge members={members} busy={isActive} />
           <div className="min-w-0">
@@ -589,7 +589,7 @@ export function ChannelWorkspace({
           stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
           setShowLatest(!stickToBottomRef.current);
         }}
-        className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-4 sm:px-6 py-5"
+        className="flex-1 min-h-0 overflow-y-auto mbots-scroll approval-viewport px-2.5 min-[900px]:px-5 py-4"
       >
         <div className="max-w-3xl mx-auto">
           {hasMore ? (
@@ -610,7 +610,7 @@ export function ChannelWorkspace({
             <div role="status" className="py-12 text-center text-sm text-fg-secondary">
               Opening channel…
             </div>
-          ) : messages.length === 0 ? (
+          ) : messages.length === 0 && unlinkedChannelApprovals.length === 0 ? (
             <div className="py-6 flex flex-col items-center text-center">
               <div className="mb-4 flex items-center justify-center">
                 <ChannelAvatarBadge members={members} />
@@ -691,7 +691,7 @@ export function ChannelWorkspace({
       ) : null}
 
       {/* Composer with @mention popover */}
-      <div className="shrink-0 border-t border-border-subtle bg-surface px-4 py-3">
+      <div className="shrink-0 border-t border-border-subtle bg-surface px-2.5 min-[900px]:px-5 py-2.5 min-[900px]:py-3">
         <div className="relative max-w-3xl mx-auto">
           {mentionOpen ? (
             <div
@@ -717,8 +717,8 @@ export function ChannelWorkspace({
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => insertMention(cand)}
                     className={cn(
-                      'w-full flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-fast',
-                      active ? 'bg-active text-fg-primary ring-1 ring-inset ring-indigo-400 dark:ring-indigo-500' : 'hover:bg-hover text-fg-secondary',
+                      'w-full flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors duration-fast',
+                      active ? 'bg-active text-fg-primary ring-1 ring-inset border-border-strong' : 'hover:bg-hover text-fg-secondary',
                     )}
                   >
                     {cand.minion ? (

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
   CheckCheck,
@@ -11,13 +11,13 @@ import {
   Square,
   Sun,
 } from 'lucide-react';
-import { formatApiError, type AutomationRun } from '../lib/api';
-import { useAppsStore } from '../stores/appsStore';
+import { formatApiError, type ActionApproval, type AutomationRun } from '../lib/api';
+import { approvalProgress, findApprovalInState, useAppsStore } from '../stores/appsStore';
 import { useAutomationsStore } from '../stores/automationsStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, Button, cn } from '../ui';
+import { Avatar, Button, DotText, cn } from '../ui';
 
 const ActionApprovalCard = lazy(() =>
   import('./ActionApprovalCard').then((m) => ({ default: m.ActionApprovalCard })),
@@ -26,9 +26,12 @@ const MarkdownContent = lazy(() =>
   import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
 );
 
+export type ReviewInChatResult = { ok: true } | { ok: false; message: string };
+
 export interface MorningBriefingViewProps {
   onOpenAutomations: () => void;
-  onOpenMinionChat: (minionId: string, threadId?: string) => void;
+  onOpenMinionChat: (minionId: string, threadId?: string) => void | Promise<ReviewInChatResult>;
+  onReviewApprovalInChat?: (approval: ActionApproval, signal: AbortSignal) => Promise<ReviewInChatResult>;
 }
 
 function formatRunTime(ts: number): string {
@@ -46,8 +49,8 @@ function formatRunTime(ts: number): string {
 function formatTodayHeading(): string {
   try {
     return new Intl.DateTimeFormat(undefined, {
-      weekday: 'long',
-      month: 'long',
+      weekday: 'short',
+      month: 'short',
       day: 'numeric',
     }).format(new Date());
   } catch {
@@ -55,14 +58,22 @@ function formatTodayHeading(): string {
   }
 }
 
+function padCount(n: number): string {
+  return String(Math.max(0, n)).padStart(2, '0');
+}
+
 export function MorningBriefingView({
   onOpenAutomations,
   onOpenMinionChat,
+  onReviewApprovalInChat,
 }: MorningBriefingViewProps) {
   const minions = useMinionsStore((s) => s.minions);
   const defaultProviderId = useProvidersStore((s) => s.defaultProviderId);
   const appsLoaded = useAppsStore((s) => s.loaded);
   const livePendingApprovals = useAppsStore((s) => s.pendingApprovals);
+  const approvalsByThreadId = useAppsStore((s) => s.approvalsByThreadId);
+  const approvalsByChannelId = useAppsStore((s) => s.approvalsByChannelId);
+  const briefingApprovals = useAppsStore((s) => s.briefingApprovals);
   const briefing = useAutomationsStore((s) => s.briefing);
   const loaded = useAutomationsStore((s) => s.loaded);
   const loadAutomationsData = useAutomationsStore((s) => s.loadAutomationsData);
@@ -76,6 +87,16 @@ export function MorningBriefingView({
   const [generating, setGenerating] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [rerunningId, setRerunningId] = useState<string | null>(null);
+  // A slow lookup must never take over the owner's next destination.
+  const reviewRequest = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => reviewRequest.current?.abort(), []);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
+  const [unavailableById, setUnavailableById] = useState<Record<string, string>>({});
+
+  // Retain approvals seen during this Briefing visit so decided outcomes and
+  // their "Review in chat" links stay visible after leaving pendingApprovals.
+  const [visitApprovalOrder, setVisitApprovalOrder] = useState<string[]>([]);
+  const [visitSnapshots, setVisitSnapshots] = useState<Record<string, ActionApproval>>({});
 
   useEffect(() => {
     if (!loaded) {
@@ -85,14 +106,136 @@ export function MorningBriefingView({
     }
   }, [loaded, loadAutomationsData, refreshBriefing, showToast]);
 
-  const pendingApprovals = (appsLoaded ? livePendingApprovals : briefing?.pendingApprovals ?? [])
-    .filter((card) => card.status === 'pending');
+  const currentPendingApprovals = useMemo(() => {
+    const source = appsLoaded ? livePendingApprovals : (briefing?.pendingApprovals ?? []);
+    return source.filter((card) => card.status === 'pending');
+  }, [appsLoaded, briefing?.pendingApprovals, livePendingApprovals]);
+
+  useEffect(() => {
+    if (currentPendingApprovals.length === 0) return;
+    setVisitApprovalOrder((prev) => {
+      const existing = new Set(prev);
+      const additions = currentPendingApprovals
+        .map((c) => c.id)
+        .filter((id) => !existing.has(id));
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+    setVisitSnapshots((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const card of currentPendingApprovals) {
+        const prior = prev[card.id];
+        if (!prior || approvalProgress(card) > approvalProgress(prior)) {
+          next[card.id] = card;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [currentPendingApprovals]);
+
+  // Resolve each visit-tracked card to its freshest state across appsStore so
+  // confirmed outcomes (completed, declined, cancelled, error) render immediately.
+  const displayedApprovals = useMemo(() => {
+    const orderedIds = [...visitApprovalOrder];
+    const seen = new Set(orderedIds);
+    for (const card of currentPendingApprovals) {
+      if (!seen.has(card.id)) {
+        seen.add(card.id);
+        orderedIds.push(card.id);
+      }
+    }
+
+    const appsSlice = {
+      approvalsByThreadId,
+      approvalsByChannelId,
+      briefingApprovals,
+      pendingApprovals: livePendingApprovals,
+    };
+
+    const resolved: ActionApproval[] = [];
+    for (const id of orderedIds) {
+      const snapshot = visitSnapshots[id] ?? currentPendingApprovals.find((c) => c.id === id);
+      const live = findApprovalInState(appsSlice, id, snapshot);
+      if (live && snapshot) {
+        resolved.push(approvalProgress(live) >= approvalProgress(snapshot) ? live : snapshot);
+      } else if (live) {
+        resolved.push(live);
+      } else if (snapshot) {
+        resolved.push(snapshot);
+      }
+    }
+    return resolved;
+  }, [
+    approvalsByChannelId,
+    approvalsByThreadId,
+    briefingApprovals,
+    currentPendingApprovals,
+    livePendingApprovals,
+    visitApprovalOrder,
+    visitSnapshots,
+  ]);
+
+  const pendingCount = useMemo(
+    () => displayedApprovals.filter((card) => card.status === 'pending').length,
+    [displayedApprovals],
+  );
+
   const digestRun = briefing?.runs.find((r) => r.triggerKind === 'briefing');
   const digestBusy = generating || digestRun?.status === 'running';
   const teamRuns: AutomationRun[] = (briefing?.runs ?? []).filter(
     (r) => r.triggerKind !== 'briefing',
   );
   const latestDigest = briefing?.latestDigest ?? null;
+
+  const handleReviewApproval = async (card: ActionApproval) => {
+    if (reviewingId === card.id) return;
+    reviewRequest.current?.abort();
+    const request = new AbortController();
+    reviewRequest.current = request;
+    setReviewingId(card.id);
+    setUnavailableById((prev) => {
+      if (!(card.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[card.id];
+      return next;
+    });
+    try {
+      if (onReviewApprovalInChat) {
+        const result = await onReviewApprovalInChat(card, request.signal);
+        if (!request.signal.aborted && !result.ok) {
+          setUnavailableById((prev) => ({ ...prev, [card.id]: result.message }));
+        }
+      } else if (card.minionId && card.threadId) {
+        const res = await onOpenMinionChat(card.minionId, card.threadId);
+        if (res && !res.ok) {
+          setUnavailableById((prev) => ({ ...prev, [card.id]: res.message }));
+          showToast(res.message);
+        }
+      } else {
+        const msg = 'Original conversation is no longer available.';
+        setUnavailableById((prev) => ({ ...prev, [card.id]: msg }));
+        showToast(msg);
+      }
+    } catch (err) {
+      const msg = formatApiError(err);
+      setUnavailableById((prev) => ({ ...prev, [card.id]: msg }));
+      showToast(msg);
+    } finally {
+      if (reviewRequest.current === request) {
+        reviewRequest.current = null;
+        setReviewingId(null);
+      }
+    }
+  };
+
+  const handleOpenRunChat = async (run: AutomationRun) => {
+    if (!run.minionId || !run.threadId) return;
+    const res = await onOpenMinionChat(run.minionId, run.threadId);
+    if (res && !res.ok) {
+      showToast(res.message);
+    }
+  };
 
   const handleGenerateDigest = async () => {
     setGenerating(true);
@@ -143,24 +286,34 @@ export function MorningBriefingView({
     (r) => r.acknowledgedAt === null && r.completedAt !== null,
   );
 
+  const completedCount = briefing?.completedCount ?? 0;
+  const backupUsedCount = briefing?.backupUsedCount ?? 0;
+  const failedCount = briefing?.failedCount ?? 0;
+
   return (
-    <main aria-label="Morning Business Briefing" className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-canvas">
-      <header className="shrink-0 border-b border-border-subtle bg-surface px-4 lg:px-6 py-3">
-        <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
+    <main
+      aria-label="Morning Business Briefing"
+      className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-canvas"
+    >
+      <header className="shrink-0 border-b border-border-subtle bg-surface px-3 min-[900px]:px-5 py-2.5 min-[900px]:py-3">
+        <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <Sun className="h-5 w-5 text-amber-500" aria-hidden="true" />
-              <h1 className="text-lg font-semibold tracking-tight text-fg-primary">
-                {briefing?.greeting ?? 'Good morning'}
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h1 className="inline-flex items-center text-fg-primary">
+                <DotText
+                  text="BRIEFING"
+                  label={briefing?.greeting ?? 'Morning Briefing'}
+                  height={16}
+                />
               </h1>
-              <span className="text-xs text-fg-muted">{formatTodayHeading()}</span>
+              <span className="text-xs font-medium text-fg-muted">{formatTodayHeading()}</span>
             </div>
-            <p className="mt-0.5 text-xs text-fg-secondary">
-              Your team’s latest work, open decisions and priorities for today.
+            <p className="mt-0.5 text-xs text-fg-secondary truncate">
+              {briefing?.greeting ?? 'Good morning'} · Team results, pending approvals and priorities.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {unreadRuns.length > 0 ? (
               <Button variant="ghost" size="sm" onClick={() => void handleMarkAllRead()}>
                 <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
@@ -175,14 +328,19 @@ export function MorningBriefingView({
               onClick={() => void handleRefresh()}
             >
               <RefreshCw
-                className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')}
+                className={cn('h-3.5 w-3.5', refreshing && 'motion-safe:animate-spin')}
                 aria-hidden="true"
               />
               <span className="hidden lg:inline">Refresh</span>
             </Button>
-            <Button variant="secondary" size="sm" aria-label="Automations" onClick={onOpenAutomations}>
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="Automations"
+              onClick={onOpenAutomations}
+            >
               <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden lg:inline">Automations</span>
+              <span className="hidden lg:inline">Schedules</span>
             </Button>
             <Button
               variant="primary"
@@ -197,61 +355,111 @@ export function MorningBriefingView({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto mbots-scroll px-4 lg:px-6 py-4 [overflow-wrap:anywhere]">
+      <div className="flex-1 min-h-0 overflow-y-auto mbots-scroll approval-viewport px-3 min-[900px]:px-5 py-3.5 min-[900px]:py-4 [overflow-wrap:anywhere]">
         <div className="max-w-4xl mx-auto space-y-4">
-          {/* Summary Metrics */}
-          <div className="grid grid-cols-4 gap-2 lg:gap-2.5">
-            <div className="rounded-xl border border-border-subtle bg-surface p-2 lg:p-3.5 shadow-xs">
-              <p className="text-2xs font-medium text-fg-secondary">Completed</p>
-              <p className="mt-1 text-xl font-semibold text-fg-primary">
-                {briefing?.completedCount ?? 0}
-              </p>
+          {/* Summary Metrics — Nothing OS KPI cards with dot-matrix counts */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div
+              className={cn(
+                'rounded-lg border bg-surface px-3 py-2.5 flex items-center justify-between gap-2 shadow-xs',
+                pendingCount > 0 ? 'border-danger-border' : 'border-border-subtle',
+              )}
+            >
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-fg-primary truncate">Needs approval</p>
+                <p className="text-2xs text-fg-muted truncate">
+                  {pendingCount > 0 ? 'Action waiting' : 'All clear'}
+                </p>
+              </div>
+              <DotText
+                text={padCount(pendingCount)}
+                label={String(pendingCount)}
+                height={18}
+                className={pendingCount > 0 ? 'text-danger' : 'text-fg-primary'}
+              />
             </div>
-            <div className="rounded-xl border border-border-subtle bg-surface p-2 lg:p-3.5 shadow-xs">
-              <p className="text-2xs font-medium text-fg-secondary">Needs approval</p>
-              <p
-                className={cn(
-                  'mt-1 text-xl font-semibold',
-                  pendingApprovals.length > 0
-                    ? 'text-amber-700 dark:text-amber-400'
-                    : 'text-fg-primary',
-                )}
-              >
-                {pendingApprovals.length}
-              </p>
+
+            <div className="rounded-lg border border-border-subtle bg-surface px-3 py-2.5 flex items-center justify-between gap-2 shadow-xs">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-fg-primary truncate">Completed</p>
+                <p className="text-2xs text-fg-muted truncate">Scheduled runs</p>
+              </div>
+              <DotText
+                text={padCount(completedCount)}
+                label={String(completedCount)}
+                height={18}
+                className="text-fg-primary"
+              />
             </div>
-            <div className="rounded-xl border border-border-subtle bg-surface p-2 lg:p-3.5 shadow-xs">
-              <p className="text-2xs font-medium text-fg-secondary">Used backup</p>
-              <p className="mt-1 text-xl font-semibold text-violet-600 dark:text-violet-400">
-                {briefing?.backupUsedCount ?? 0}
-              </p>
+
+            <div className="rounded-lg border border-border-subtle bg-surface px-3 py-2.5 flex items-center justify-between gap-2 shadow-xs">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-fg-primary truncate">Used backup</p>
+                <p className="text-2xs text-fg-muted truncate">Fallback model</p>
+              </div>
+              <DotText
+                text={padCount(backupUsedCount)}
+                label={String(backupUsedCount)}
+                height={18}
+                className="text-fg-secondary"
+              />
             </div>
-            <div className="rounded-xl border border-border-subtle bg-surface p-2 lg:p-3.5 shadow-xs">
-              <p className="text-2xs font-medium text-fg-secondary">Needs attention</p>
-              <p
-                className={cn(
-                  'mt-1 text-xl font-semibold',
-                  (briefing?.failedCount ?? 0) > 0
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-fg-primary',
-                )}
-              >
-                {briefing?.failedCount ?? 0}
-              </p>
+
+            <div
+              className={cn(
+                'rounded-lg border bg-surface px-3 py-2.5 flex items-center justify-between gap-2 shadow-xs',
+                failedCount > 0 ? 'border-danger-border' : 'border-border-subtle',
+              )}
+            >
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-fg-primary truncate">Needs attention</p>
+                <p className="text-2xs text-fg-muted truncate">
+                  {failedCount > 0 ? 'Check errors' : 'No issues'}
+                </p>
+              </div>
+              <DotText
+                text={padCount(failedCount)}
+                label={String(failedCount)}
+                height={18}
+                className={failedCount > 0 ? 'text-danger' : 'text-fg-primary'}
+              />
             </div>
           </div>
 
-          {/* Needs Approval Right Now */}
-          {pendingApprovals.length > 0 ? (
+          {/* Pending & Recently Decided Approvals (retained for this Briefing visit) */}
+          {displayedApprovals.length > 0 ? (
             <section aria-label="Pending overnight approvals" className="space-y-2.5">
-              <div className="flex items-center gap-1.5 text-sm font-semibold text-fg-primary">
-                <ShieldAlert className="h-4 w-4 text-amber-500" aria-hidden="true" />
-                <span>Waiting for your approval ({pendingApprovals.length})</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-sm font-semibold text-fg-primary">
+                  <ShieldAlert
+                    className={cn(
+                      'h-4 w-4 shrink-0',
+                      pendingCount > 0 ? 'text-danger' : 'text-fg-muted',
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {pendingCount > 0
+                      ? `Waiting for your approval (${pendingCount})`
+                      : 'Decisions from this visit'}
+                  </span>
+                </div>
+                {displayedApprovals.length > pendingCount && pendingCount > 0 ? (
+                  <span className="font-mono text-2xs text-fg-muted">
+                    {displayedApprovals.length - pendingCount} decided
+                  </span>
+                ) : null}
               </div>
               <div className="space-y-3">
                 <Suspense fallback={null}>
-                  {pendingApprovals.map((card) => (
-                    <ActionApprovalCard key={card.id} approval={card} />
+                  {displayedApprovals.map((card) => (
+                    <ActionApprovalCard
+                      key={card.id}
+                      approval={card}
+                      onReviewInChat={(target) => void handleReviewApproval(target)}
+                      reviewBusy={reviewingId === card.id}
+                      unavailableMessage={unavailableById[card.id] ?? null}
+                    />
                   ))}
                 </Suspense>
               </div>
@@ -259,10 +467,23 @@ export function MorningBriefingView({
           ) : null}
 
           {digestRun && digestRun.status !== 'completed' ? (
-            <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface p-3 text-xs text-fg-secondary">
-              {digestBusy ? 'Preparing your executive digest…' : digestRun.errorText ?? 'Digest stopped.'}
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface p-3 text-xs text-fg-secondary"
+            >
+              <span>
+                {digestBusy
+                  ? 'Preparing your executive digest…'
+                  : digestRun.errorText ?? 'Digest stopped.'}
+              </span>
               {digestRun.status === 'running' ? (
-                <Button size="sm" variant="secondary" onClick={() => void stopRun(digestRun.id).catch((err) => showToast(formatApiError(err)))}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    void stopRun(digestRun.id).catch((err) => showToast(formatApiError(err)))
+                  }
+                >
                   Stop digest
                 </Button>
               ) : null}
@@ -271,21 +492,21 @@ export function MorningBriefingView({
 
           {/* Executive Digest */}
           {latestDigest ? (
-            <section className="rounded-2xl border border-accent/30 bg-accent-subtle/40 p-5 shadow-xs space-y-3">
+            <section className="rounded-lg border border-border-strong bg-surface p-4 shadow-xs space-y-3">
               <div className="flex items-center justify-between gap-3 flex-wrap">
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <Avatar
                     characterId={latestDigest.minionCharacterId}
                     paletteId={latestDigest.minionPaletteId}
                     size="sm"
                     name={latestDigest.minionName}
                   />
-                  <div>
-                    <div className="flex items-center gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-sm font-semibold text-fg-primary">
                         Executive Digest by {latestDigest.minionName}
                       </span>
-                      <span className="rounded-full bg-accent/15 px-2 py-0.5 text-2xs font-medium text-accent dark:text-indigo-300">
+                      <span className="rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">
                         {latestDigest.minionRoleName}
                       </span>
                     </div>
@@ -295,8 +516,10 @@ export function MorningBriefingView({
                   </div>
                 </div>
               </div>
-              <div className="rounded-xl border border-border-subtle bg-surface px-4 py-3 text-sm">
-                <Suspense fallback={<p className="whitespace-pre-wrap">{latestDigest.summaryMarkdown}</p>}>
+              <div className="rounded-md border border-border-subtle bg-surface-2 px-4 py-3 text-sm">
+                <Suspense
+                  fallback={<p className="whitespace-pre-wrap">{latestDigest.summaryMarkdown}</p>}
+                >
                   <MarkdownContent content={latestDigest.summaryMarkdown} />
                 </Suspense>
               </div>
@@ -305,16 +528,14 @@ export function MorningBriefingView({
 
           {/* Overnight Team Updates */}
           <section className="space-y-3">
-            <h2 className="text-sm font-semibold text-fg-primary">
+            <h2 className="font-mono text-2xs font-semibold uppercase tracking-[0.08em] text-fg-muted">
               Team updates ({teamRuns.length})
             </h2>
 
             {teamRuns.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-border-strong bg-surface p-8 text-center space-y-3">
-                <Sun className="mx-auto h-7 w-7 text-amber-500/80" aria-hidden="true" />
-                <p className="text-sm font-semibold text-fg-primary">
-                  No team updates yet
-                </p>
+              <div className="rounded-lg border border-dashed border-border-strong bg-surface p-8 text-center space-y-3">
+                <Sun className="mx-auto h-6 w-6 text-fg-muted" aria-hidden="true" />
+                <p className="text-sm font-semibold text-fg-primary">No team updates yet</p>
                 <p className="text-xs text-fg-secondary max-w-md mx-auto">
                   Schedule a routine to see your team’s results and review requests here.
                 </p>
@@ -330,7 +551,12 @@ export function MorningBriefingView({
                 {teamRuns.map((run) => (
                   <article
                     key={run.id}
-                    className="rounded-xl border border-border-subtle bg-surface p-4 shadow-xs space-y-3"
+                    className={cn(
+                      'rounded-lg border bg-surface p-3.5 shadow-xs space-y-3',
+                      run.status === 'needs_approval' || run.status === 'failed'
+                        ? 'border-danger-border'
+                        : 'border-border-subtle',
+                    )}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="flex items-center gap-2.5 min-w-0">
@@ -339,7 +565,13 @@ export function MorningBriefingView({
                           paletteId={run.minionPaletteId}
                           size="sm"
                           name={run.minionName}
-                          status={run.status === 'running' ? 'busy' : undefined}
+                          status={
+                            run.status === 'needs_approval'
+                              ? 'busy'
+                              : run.status === 'running'
+                                ? 'online'
+                                : undefined
+                          }
                         />
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
@@ -356,14 +588,12 @@ export function MorningBriefingView({
                           <div className="mt-1 flex items-center gap-1.5 flex-wrap">
                             <span
                               className={cn(
-                                'rounded-full px-2 py-0.5 text-2xs font-medium',
-                                run.status === 'completed'
-                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                  : run.status === 'needs_approval'
-                                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                    : run.status === 'running'
-                                      ? 'bg-accent-subtle text-accent dark:text-indigo-300'
-                                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+                                'rounded-full border px-2 py-0.5 text-2xs font-medium',
+                                run.status === 'needs_approval' || run.status === 'failed'
+                                  ? 'border-danger-border bg-danger-subtle text-danger-ink'
+                                  : run.status === 'running'
+                                    ? 'border-border-strong bg-accent text-accent-fg'
+                                    : 'border-border-subtle bg-subtle text-fg-secondary',
                               )}
                             >
                               {run.status === 'completed'
@@ -372,16 +602,18 @@ export function MorningBriefingView({
                                   ? 'Waiting on approval'
                                   : run.status === 'running'
                                     ? 'Running…'
-                                    : run.status === 'stopped' ? 'Stopped' : 'Needs attention'}
+                                    : run.status === 'stopped'
+                                      ? 'Stopped'
+                                      : 'Needs attention'}
                             </span>
 
                             {run.finishCheckPassed ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-2xs font-medium text-emerald-700 dark:text-emerald-300">
+                              <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 text-2xs font-medium text-fg-secondary">
                                 <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                                 {run.finishCheckSummary ?? 'Finish checks passed'}
                               </span>
                             ) : run.finishCheckPassed === false && run.finishCheckSummary ? (
-                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-2xs font-medium text-amber-700 dark:text-amber-300">
+                              <span className="rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-medium text-danger-ink">
                                 {run.finishCheckSummary}
                               </span>
                             ) : null}
@@ -389,7 +621,7 @@ export function MorningBriefingView({
                             {run.usedBackupModel ? (
                               <span
                                 title={run.backupReason ?? 'Automatically switched to backup model'}
-                                className="rounded-full bg-violet-500/15 px-2 py-0.5 text-2xs font-medium text-violet-700 dark:text-violet-300"
+                                className="rounded-full border border-border-strong bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-primary"
                               >
                                 Backup: {run.providerId ? PROVIDER_LABELS[run.providerId] : 'fallback'}
                               </span>
@@ -401,17 +633,22 @@ export function MorningBriefingView({
                       <div className="flex flex-wrap items-center gap-1.5">
                         {run.minionId && run.threadId ? (
                           <Button
-                            variant="ghost"
+                            variant="secondary"
                             size="sm"
-                            onClick={() => onOpenMinionChat(run.minionId!, run.threadId!)}
+                            onClick={() => void handleOpenRunChat(run)}
                           >
                             <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Open in chat</span>
                           </Button>
                         ) : null}
                         {run.completedAt === null ? (
-                          <Button variant="secondary" size="sm"
-                            onClick={() => void stopRun(run.id).catch((err) => showToast(formatApiError(err)))}>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() =>
+                              void stopRun(run.id).catch((err) => showToast(formatApiError(err)))
+                            }
+                          >
                             <Square className="h-3 w-3" aria-hidden="true" />
                             Stop
                           </Button>
@@ -419,7 +656,12 @@ export function MorningBriefingView({
                           <Button
                             variant="secondary"
                             size="sm"
-                            disabled={rerunningId === run.id || teamRuns.some((r) => r.automationId === run.automationId && r.completedAt === null)}
+                            disabled={
+                              rerunningId === run.id ||
+                              teamRuns.some(
+                                (r) => r.automationId === run.automationId && r.completedAt === null,
+                              )
+                            }
                             onClick={() => void handleRunAgain(run)}
                           >
                             <Play className="h-3 w-3" aria-hidden="true" />
@@ -430,20 +672,22 @@ export function MorningBriefingView({
                     </div>
 
                     {run.backupReason ? (
-                      <p className="rounded-lg border border-violet-500/20 bg-violet-500/8 px-3 py-1.5 text-2xs text-violet-700 dark:text-violet-300">
+                      <p className="rounded-md border border-border-subtle bg-surface-2 px-3 py-1.5 text-2xs text-fg-secondary">
                         {run.backupReason}
                       </p>
                     ) : null}
 
                     {run.summaryMarkdown ? (
-                      <div className="rounded-lg border border-border-subtle bg-canvas px-3.5 py-2.5 text-sm">
-                        <Suspense fallback={<p className="whitespace-pre-wrap">{run.summaryMarkdown}</p>}>
+                      <div className="rounded-md border border-border-subtle bg-surface-2 px-3.5 py-2.5 text-sm">
+                        <Suspense
+                          fallback={<p className="whitespace-pre-wrap">{run.summaryMarkdown}</p>}
+                        >
                           <MarkdownContent content={run.summaryMarkdown} />
                         </Suspense>
                       </div>
                     ) : null}
                     {run.errorText ? (
-                      <p className="text-xs text-rose-700 dark:text-rose-300">{run.errorText}</p>
+                      <p className="text-xs font-medium text-danger-ink">{run.errorText}</p>
                     ) : null}
                   </article>
                 ))}

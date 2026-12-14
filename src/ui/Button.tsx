@@ -11,18 +11,21 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    'bg-accent text-accent-fg shadow-xs hover:bg-accent-hover active:scale-[0.99]',
+    'bg-accent text-accent-fg border border-accent shadow-xs hover:bg-accent-hover',
   secondary:
-    'bg-surface text-fg-primary border border-border-subtle shadow-xs hover:bg-hover',
-  ghost: 'bg-transparent text-fg-secondary hover:bg-hover hover:text-fg-primary',
-  danger: 'bg-danger text-white shadow-xs hover:opacity-90',
-  dangerGhost: 'bg-transparent text-danger hover:bg-danger-subtle',
+    'bg-surface text-fg-primary border border-border-strong shadow-xs hover:bg-hover hover:border-fg-primary',
+  ghost:
+    'bg-transparent text-fg-secondary border border-transparent hover:bg-hover hover:border-border-subtle hover:text-fg-primary',
+  danger:
+    'bg-danger text-white border border-danger shadow-xs hover:bg-danger-hover',
+  dangerGhost:
+    'bg-surface text-danger-ink border border-danger-border hover:bg-danger-subtle hover:border-danger',
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
-  sm: 'h-8 px-3 text-xs rounded-sm gap-1.5',
-  md: 'h-9 px-4 text-sm rounded-md gap-2',
-  lg: 'h-10 px-5 text-sm rounded-md gap-2',
+  sm: 'h-8 px-3 text-xs rounded-full gap-1.5',
+  md: 'h-9 px-4 text-sm rounded-full gap-2',
+  lg: 'h-10 px-5 text-sm rounded-full gap-2',
 };
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
@@ -35,7 +38,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       type={type}
       disabled={disabled}
       className={cn(
-        'inline-flex items-center justify-center font-medium select-none',
+        'inline-flex items-center justify-center font-semibold select-none whitespace-nowrap',
         'transition-colors duration-fast ease-out',
         'disabled:opacity-50 disabled:pointer-events-none',
         VARIANT_CLASSES[variant],

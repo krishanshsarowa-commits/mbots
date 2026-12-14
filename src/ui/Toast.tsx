@@ -1,6 +1,5 @@
 import { CheckCircle2, X } from 'lucide-react';
 import { useToastStore } from '../stores/toastStore';
-import { IconButton } from './IconButton';
 
 export function ToastViewport() {
   const toasts = useToastStore((state) => state.toasts);
@@ -20,17 +19,18 @@ export function ToastViewport() {
         <div
           key={toast.id}
           role="status"
-          className="pointer-events-auto flex items-center gap-3 rounded-lg border border-border-subtle bg-surface px-3.5 py-2.5 text-sm text-fg-primary shadow-md transition-all duration-normal ease-out"
+          className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-border-strong bg-accent px-4 py-2 text-xs font-medium text-accent-fg shadow-lg transition-colors duration-normal ease-out"
         >
-          {toast.success && <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-300" aria-hidden="true" />}
-          <span>{toast.message}</span>
-          <IconButton
+          {toast.success && <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />}
+          <span className="max-w-xs sm:max-w-md break-words">{toast.message}</span>
+          <button
+            type="button"
             aria-label="Dismiss notification"
-            size="sm"
             onClick={() => dismissToast(toast.id)}
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full opacity-80 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg"
           >
             <X className="h-3.5 w-3.5" />
-          </IconButton>
+          </button>
         </div>
       ))}
     </div>

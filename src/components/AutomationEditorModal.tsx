@@ -224,7 +224,7 @@ export function AutomationEditorModal({
             role="alert"
             tabIndex={-1}
             ref={errorRef}
-            className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+            className="rounded-lg border border-danger-border bg-danger-subtle px-3.5 py-2.5 text-xs text-danger-ink"
           >
             {errorText}
           </div>
@@ -269,13 +269,13 @@ export function AutomationEditorModal({
         </div>
 
         {/* Plain-English Schedule Builder */}
-        <div className="rounded-xl border border-border-subtle bg-subtle/40 p-2.5 space-y-2">
+        <div className="rounded-lg border border-border-subtle bg-surface-2 p-2.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
-              <CalendarClock className="h-3.5 w-3.5 text-accent dark:text-indigo-300" aria-hidden="true" />
+              <CalendarClock className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />
               <span>When should it run?</span>
             </div>
-            <span className="rounded-full bg-accent-subtle px-2.5 py-0.5 text-2xs font-medium text-accent dark:text-indigo-300">
+            <span className="rounded-full border border-border-strong bg-surface px-2.5 py-0.5 text-2xs font-medium text-fg-primary">
               {previewSummary}
             </span>
           </div>
@@ -302,9 +302,9 @@ export function AutomationEditorModal({
                   aria-pressed={selected}
                   onClick={() => setScheduleKind(opt.id)}
                   className={cn(
-                    'rounded-lg px-2.5 py-1.5 text-xs font-medium border transition-colors',
+                    'rounded-full px-3 py-1 text-xs font-medium border transition-colors duration-fast',
                     selected
-                      ? 'border-accent bg-accent text-white shadow-xs'
+                      ? 'border-accent bg-accent text-accent-fg shadow-xs'
                       : 'border-border-subtle bg-surface text-fg-secondary hover:text-fg-primary',
                   )}
                 >
@@ -359,9 +359,9 @@ export function AutomationEditorModal({
                       aria-pressed={active}
                       onClick={() => toggleWeekday(day.id)}
                       className={cn(
-                        'rounded-md px-2 py-1 text-2xs font-medium border transition-colors',
+                        'rounded-full px-2.5 py-1 text-2xs font-medium border transition-colors duration-fast',
                         active
-                          ? 'border-accent bg-accent-subtle text-accent dark:text-indigo-300'
+                          ? 'border-accent bg-accent text-accent-fg'
                           : 'border-border-subtle bg-surface text-fg-secondary hover:text-fg-primary',
                       )}
                     >
@@ -417,7 +417,7 @@ export function AutomationEditorModal({
               htmlFor={workflowSelectId}
               className="flex items-center gap-1.5 text-xs font-medium text-fg-primary"
             >
-              <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+              <Globe className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />
               <span>Attach Show Me routine (optional)</span>
             </label>
             <select
@@ -455,7 +455,7 @@ export function AutomationEditorModal({
         {/* Finish Checks */}
         <div className="rounded-xl border border-border-subtle bg-surface p-2.5 space-y-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            <CheckCircle2 className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />
             <span>Finish checks</span>
           </div>
 
@@ -513,8 +513,8 @@ export function AutomationEditorModal({
         </div>
 
         {/* Overnight Safety Reassurance */}
-        <div className="flex items-start gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-2xs text-fg-primary">
-          <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+        <div className="flex items-start gap-2 rounded-lg border border-border-strong bg-surface-2 px-3 py-2 text-2xs text-fg-primary">
+          <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-primary" aria-hidden="true" />
           <p>
             Review sensitive app and browser actions in Morning Briefing. Requests expire after 12 hours.
           </p>

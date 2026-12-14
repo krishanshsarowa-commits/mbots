@@ -13,12 +13,12 @@ export interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement>
 
 const VARIANT_CLASSES: Record<IconButtonVariant, string> = {
   ghost: 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
-  subtle: 'bg-subtle text-fg-primary hover:bg-hover',
+  subtle: 'bg-surface text-fg-primary border border-border-subtle hover:bg-hover hover:border-border-strong',
 };
 
 const SIZE_CLASSES: Record<IconButtonSize, string> = {
-  sm: 'h-7 w-7 rounded-sm',
-  md: 'h-8 w-8 rounded-md',
+  sm: 'h-7 w-7 rounded-full',
+  md: 'h-8 w-8 rounded-full',
 };
 
 export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(
@@ -43,7 +43,7 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(
           'disabled:opacity-50 disabled:pointer-events-none',
           VARIANT_CLASSES[variant],
           SIZE_CLASSES[size],
-          active && 'bg-active text-accent',
+          active && 'bg-accent text-accent-fg border-accent hover:bg-accent-hover hover:text-accent-fg',
           className,
         )}
         {...props}

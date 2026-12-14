@@ -76,11 +76,11 @@ function OrgTreeNode({
 
   return (
     <li className={cn('relative list-none', depth > 0 && depth <= 4 &&
-      'before:absolute before:top-8 before:-left-4 before:w-4 before:border-t-2 before:border-indigo-200 dark:before:border-indigo-800 after:absolute after:-top-2 after:-left-4 after:bottom-0 last:after:bottom-auto last:after:h-[42px] after:border-l-2 after:border-indigo-200 dark:after:border-indigo-800')}>
+      'before:absolute before:top-8 before:-left-4 before:w-4 before:border-t-2 before:border-border-strong after:absolute after:-top-2 after:-left-4 after:bottom-0 last:after:bottom-auto last:after:h-[42px] after:border-l-2 after:border-border-strong')}>
       <div
         className={cn(
           'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface px-3 py-2.5 shadow-xs transition-colors duration-fast hover:border-border-strong',
-          depth === 0 && reports.length > 0 && 'border-indigo-200 bg-indigo-50/60 dark:border-indigo-800 dark:bg-indigo-950/30',
+          depth === 0 && reports.length > 0 && 'border-border-strong bg-surface-2',
         )}
       >
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -117,7 +117,7 @@ function OrgTreeNode({
               </span>
               {role ? <RoleBadge label={role.name} tone={role.tone} /> : null}
               {reports.length > 0 ? (
-                <span className="inline-flex items-center gap-1 rounded-full bg-accent-subtle px-2 py-0.5 text-2xs font-medium text-accent dark:text-indigo-300">
+                <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-primary">
                   <Users className="h-2.5 w-2.5" aria-hidden="true" />
                   <span>
                     Manages {reports.length}

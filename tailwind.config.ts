@@ -7,14 +7,20 @@ const config: Config = {
     extend: {
       colors: {
         canvas: 'var(--bg-canvas)',
+        rail: 'var(--bg-rail)',
         sidebar: 'var(--bg-sidebar)',
-        surface: 'var(--bg-surface)',
+        surface: {
+          DEFAULT: 'var(--bg-surface)',
+          2: 'var(--bg-surface-2)',
+        },
         subtle: 'var(--bg-subtle)',
         hover: 'var(--bg-hover)',
         active: 'var(--bg-active)',
+        backdrop: 'var(--backdrop)',
         border: {
           subtle: 'var(--border-subtle)',
           strong: 'var(--border-strong)',
+          focus: 'var(--border-focus)',
         },
         fg: {
           primary: 'var(--text-primary)',
@@ -34,10 +40,14 @@ const config: Config = {
         },
         danger: {
           DEFAULT: 'var(--danger)',
+          hover: 'var(--danger-hover)',
+          ink: 'var(--danger-ink)',
           subtle: 'var(--danger-subtle)',
+          border: 'var(--danger-border)',
         },
       },
       spacing: {
+        rail: 'var(--rail-width)',
         sidebar: 'var(--sidebar-width)',
       },
       borderRadius: {

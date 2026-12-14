@@ -489,9 +489,9 @@ export function TeamArchitectModal({
                   className={cn(
                     'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium',
                     current
-                      ? 'bg-accent text-white dark:bg-indigo-600'
+                      ? 'bg-accent text-accent-fg'
                       : done
-                        ? 'bg-accent-subtle text-accent dark:text-indigo-200'
+                        ? 'border border-border-strong bg-subtle text-fg-primary'
                         : 'bg-subtle text-fg-muted',
                   )}
                 >
@@ -510,10 +510,10 @@ export function TeamArchitectModal({
         {error ? (
           <div
             role="alert"
-            className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-fg-primary"
+            className="flex items-start justify-between gap-3 rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-fg-primary"
           >
             <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger-ink" />
               <p className="leading-relaxed">{error}</p>
             </div>
             {step === 1 && businessDescription.trim() ? (
@@ -569,9 +569,9 @@ export function TeamArchitectModal({
                         setError(null);
                       }}
                       aria-pressed={businessDescription === chip.prompt}
-                      className={cn('rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                      className={cn('rounded-full border px-2.5 py-1 text-xs font-medium transition-colors duration-fast',
                         businessDescription === chip.prompt
-                          ? 'border-accent bg-accent-subtle text-accent dark:text-indigo-200'
+                          ? 'border-accent bg-accent text-accent-fg'
                           : 'border-border-subtle bg-surface text-fg-secondary hover:bg-hover')}
                     >
                       {chip.label}
@@ -616,7 +616,7 @@ export function TeamArchitectModal({
                         <div className="text-xs font-semibold text-fg-primary">{opt.label}</div>
                         <div className="mt-1 flex justify-between text-xs text-fg-secondary">
                           {opt.caption}
-                          {active && <Check className="h-4 w-4 text-accent dark:text-indigo-200" aria-hidden="true" />}
+                          {active && <Check className="h-4 w-4 text-fg-primary" aria-hidden="true" />}
                         </div>
                       </button>
                     );
@@ -652,8 +652,8 @@ export function TeamArchitectModal({
                     </p>
                   </>
                 ) : (
-                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-fg-secondary">
-                    <strong>{providersLoaded ? 'No AI tool is connected yet.' : 'Checking for AI tools…'}</strong>
+                  <div className="rounded-lg border border-danger-border bg-danger-subtle p-2.5 text-xs text-fg-secondary">
+                    <strong className="text-danger-ink">{providersLoaded ? 'No AI tool is connected yet.' : 'Checking for AI tools…'}</strong>
                     <p className="mt-1">Build a starter team offline now. Connect an AI tool when you’re ready to chat.</p>
                   </div>
                 )}
@@ -673,7 +673,7 @@ export function TeamArchitectModal({
                 name="Team Architect"
                 className="shadow-sm"
               />
-              <span className="absolute bottom-0 right-0 flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-accent text-white shadow-xs">
+              <span className="absolute bottom-0 right-0 flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-accent text-accent-fg shadow-xs">
                 <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
               </span>
             </div>
@@ -690,9 +690,9 @@ export function TeamArchitectModal({
         {step === 3 && proposal ? (
           <fieldset disabled={hiring} className="min-w-0 space-y-2.5">
             {/* Summary banner */}
-            <div className="rounded-lg border border-indigo-500/20 bg-accent-subtle px-3 py-2">
+            <div className="rounded-lg border border-border-strong bg-surface-2 px-3 py-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent dark:text-indigo-200">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
                   <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Proposed team</span>
                 </span>
@@ -783,12 +783,12 @@ export function TeamArchitectModal({
                               aria-label={`Name for ${item.roleName}`}
                               className={cn(
                                 'h-7 w-32 max-w-full rounded-sm border bg-canvas px-2 text-sm font-semibold text-fg-primary focus:border-accent focus:outline-none',
-                                nameBad ? 'border-rose-500' : 'border-border-subtle',
+                                nameBad ? 'border-danger' : 'border-border-subtle',
                               )}
                             />
                             <RoleBadge className="max-w-full" label={item.roleName} tone={item.roleTone} />
                             {isCustom ? (
-                              <span className="rounded-full bg-accent-subtle px-2 py-0.5 text-2xs font-medium text-accent dark:text-indigo-200">
+                              <span className="rounded-full border border-border-strong bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-primary">
                                 New custom role
                               </span>
                             ) : null}
@@ -804,7 +804,7 @@ export function TeamArchitectModal({
                               className={cn(
                                 'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-2xs font-medium transition-colors duration-fast disabled:opacity-60',
                                 item.pin
-                                  ? 'border-indigo-500/30 bg-accent-subtle text-accent dark:text-indigo-200'
+                                  ? 'border-accent bg-accent text-accent-fg'
                                   : 'border-border-subtle bg-canvas text-fg-muted hover:text-fg-primary',
                               )}
                             >

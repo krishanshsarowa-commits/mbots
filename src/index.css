@@ -15,6 +15,8 @@
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
 
   * {
@@ -23,7 +25,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--border-focus);
     outline-offset: 2px;
   }
 }
@@ -37,7 +39,25 @@
   background-color: var(--tile-dark);
 }
 
-/* Subtle custom scrollbars for chat list */
+/* Subtle Nothing OS dot-grid header surface for high-priority cards */
+.mbots-dot-grid {
+  background-color: var(--bg-surface-2);
+  background-image: radial-gradient(var(--dot-grid) 0.9px, transparent 1px);
+  background-size: 9px 9px;
+}
+
+/* Only the request body scrolls. An adjacent card can never project its
+   buttons over the request the owner is reading. */
+.approval-viewport {
+  container-type: size;
+}
+
+.approval-card {
+  max-height: calc(100vh - 192px);
+  max-height: max(268px, 100cqh - 8px);
+}
+
+/* Subtle custom scrollbars */
 .mbots-scroll {
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
@@ -45,6 +65,7 @@
 
 .mbots-scroll::-webkit-scrollbar {
   width: 6px;
+  height: 6px;
 }
 
 .mbots-scroll::-webkit-scrollbar-track {

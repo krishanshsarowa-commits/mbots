@@ -364,7 +364,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
                       <span className="text-sm font-semibold text-fg-primary">
                         {role.name}
                       </span>
-                      <RoleBadge label={role.name} tone={role.tone} />
+                      {active ? <Check className="h-4 w-4 shrink-0" aria-hidden="true" /> : null}
                     </div>
                     <p className="text-xs text-fg-muted line-clamp-2">{role.purpose}</p>
                   </button>

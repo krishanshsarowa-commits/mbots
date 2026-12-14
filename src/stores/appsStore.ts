@@ -77,30 +77,95 @@ function upsertApproval(list: ActionApproval[], card: ActionApproval): ActionApp
   return list.map((item, i) => (i === idx ? card : item));
 }
 
+// Decisions, events, and history reads can arrive in any order.
+export function approvalProgress(card: ActionApproval): number {
+  return card.status === 'pending'
+    ? 0
+    : card.status === 'approved'
+      ? 1
+      : card.status === 'running'
+        ? 2
+        : 3;
+}
+
+function shouldReplaceApproval(existing: ActionApproval | undefined, incoming: ActionApproval): boolean {
+  if (!existing) return true;
+  const curP = approvalProgress(existing);
+  const nextP = approvalProgress(incoming);
+  if (curP > nextP) return false;
+  // Once an approval reaches a terminal outcome (completed / declined / cancelled / error),
+  // ignore a conflicting terminal transition from a late or out-of-order event.
+  if (curP === 3 && nextP === 3 && existing.status !== incoming.status) {
+    return false;
+  }
+  return true;
+}
+
 function mergeHistory(history: ActionApproval[], live: ActionApproval[]): ActionApproval[] {
   const cards = new Map(history.map((card) => [card.id, card]));
   for (const card of live) {
     const existing = cards.get(card.id);
-    if (!existing || progress(existing) < progress(card)) cards.set(card.id, card);
+    // Keep the live card on ties, including conflicting terminal snapshots.
+    if (!existing || approvalProgress(card) >= approvalProgress(existing)) {
+      cards.set(card.id, card);
+    }
   }
   return [...cards.values()];
 }
 
-// Decisions, events, and history reads can arrive in any order.
-function progress(card: ActionApproval): number {
-  return card.status === 'pending' ? 0 : card.status === 'approved' ? 1 : card.status === 'running' ? 2 : 3;
+function removeResolved(pending: ActionApproval[], history: ActionApproval[]): ActionApproval[] {
+  if (!pending.length) return pending;
+  const resolved = new Set(history.filter((card) => card.status !== 'pending').map((card) => card.id));
+  return resolved.size ? pending.filter((card) => !resolved.has(card.id)) : pending;
 }
 
 function isApprovalPending(status: ActionApproval['status']): boolean {
   return status === 'pending';
 }
 
-function currentCard(state: AppsState, card: ActionApproval) {
-  const list = card.threadId
-    ? state.approvalsByThreadId[card.threadId]
-    : card.channelId ? state.approvalsByChannelId[card.channelId] : state.briefingApprovals;
-  return list?.find((a) => a.id === card.id);
+export function findApprovalInState(
+  state: Pick<
+    AppsState,
+    'approvalsByThreadId' | 'approvalsByChannelId' | 'briefingApprovals' | 'pendingApprovals'
+  >,
+  approvalId: string,
+  hint?: Pick<ActionApproval, 'threadId' | 'channelId'>,
+): ActionApproval | undefined {
+  let best: ActionApproval | undefined;
+  const consider = (card: ActionApproval | undefined) => {
+    if (!card) return;
+    if (!best || approvalProgress(card) > approvalProgress(best)) {
+      best = card;
+    }
+  };
+
+  if (hint?.threadId) {
+    consider(state.approvalsByThreadId[hint.threadId]?.find((a) => a.id === approvalId));
+  }
+  if (hint?.channelId) {
+    consider(state.approvalsByChannelId[hint.channelId]?.find((a) => a.id === approvalId));
+  }
+  consider(state.briefingApprovals.find((a) => a.id === approvalId));
+  consider(state.pendingApprovals.find((a) => a.id === approvalId));
+
+  if (!best) {
+    for (const list of Object.values(state.approvalsByThreadId)) {
+      const match = list.find((a) => a.id === approvalId);
+      if (match) consider(match);
+    }
+    for (const list of Object.values(state.approvalsByChannelId)) {
+      const match = list.find((a) => a.id === approvalId);
+      if (match) consider(match);
+    }
+  }
+  return best;
 }
+
+function currentCard(state: AppsState, card: ActionApproval): ActionApproval | undefined {
+  return findApprovalInState(state, card.id, card);
+}
+
+const inFlightDecisions = new Map<string, Promise<ActionApproval>>();
 
 const initialState = {
   starterApps: [] as StarterAppCatalogItem[],
@@ -114,7 +179,7 @@ const initialState = {
   loaded: false,
 };
 
-export const useAppsStore = create<AppsState>((set) => ({
+export const useAppsStore = create<AppsState>((set, get) => ({
   ...initialState,
 
   loadApps: async () => {
@@ -130,11 +195,10 @@ export const useAppsStore = create<AppsState>((set) => ({
       composioStatus,
       apps,
       permissionsByMinionId: indexPermissions(perms),
-      pendingApprovals: mergeHistory(pendingApprovals, state.pendingApprovals)
-        .filter((card) => {
-          const known = currentCard(state, card) ?? card;
-          return isApprovalPending(known.status);
-        }),
+      pendingApprovals: mergeHistory(pendingApprovals, state.pendingApprovals).filter((card) => {
+        const known = currentCard(state, card) ?? card;
+        return isApprovalPending(known.status);
+      }),
       loaded: true,
     }));
   },
@@ -220,6 +284,7 @@ export const useAppsStore = create<AppsState>((set) => ({
   loadThreadApprovals: async (threadId) => {
     const cards = await listThreadApprovals(threadId);
     set((state) => ({
+      pendingApprovals: removeResolved(state.pendingApprovals, cards),
       approvalsByThreadId: {
         ...state.approvalsByThreadId,
         [threadId]: mergeHistory(cards, state.approvalsByThreadId[threadId] ?? []),
@@ -231,6 +296,7 @@ export const useAppsStore = create<AppsState>((set) => ({
   loadChannelApprovals: async (channelId) => {
     const cards = await listChannelApprovals(channelId);
     set((state) => ({
+      pendingApprovals: removeResolved(state.pendingApprovals, cards),
       approvalsByChannelId: {
         ...state.approvalsByChannelId,
         [channelId]: mergeHistory(cards, state.approvalsByChannelId[channelId] ?? []),
@@ -240,16 +306,37 @@ export const useAppsStore = create<AppsState>((set) => ({
   },
 
   decideApproval: async (approvalId, approved, note) => {
-    const updated = await decideActionApproval(approvalId, approved, note);
-    useAppsStore.getState().applyApprovalEvent({ kind: 'updated', approval: updated });
-    return updated;
+    const existingInFlight = inFlightDecisions.get(approvalId);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const known = findApprovalInState(get(), approvalId);
+    if (known && !isApprovalPending(known.status)) {
+      return known;
+    }
+
+    const request: Promise<ActionApproval> = (async () => {
+      const updated = await decideActionApproval(approvalId, approved, note);
+      get().applyApprovalEvent({ kind: 'updated', approval: updated });
+      return findApprovalInState(get(), approvalId, updated) ?? updated;
+    })();
+
+    inFlightDecisions.set(approvalId, request);
+    try {
+      return await request;
+    } finally {
+      if (inFlightDecisions.get(approvalId) === request) {
+        inFlightDecisions.delete(approvalId);
+      }
+    }
   },
 
   applyApprovalEvent: (event) => {
     const card = event.approval;
     set((state) => {
       const current = currentCard(state, card);
-      if (current && progress(current) > progress(card)) return state;
+      if (!shouldReplaceApproval(current, card)) return state;
       const nextByThread = card.threadId
         ? {
             ...state.approvalsByThreadId,
@@ -275,9 +362,10 @@ export const useAppsStore = create<AppsState>((set) => ({
         : state.pendingApprovals.filter((a) => a.id !== card.id);
 
       return {
-        briefingApprovals: !card.channelId && !card.threadId
-          ? upsertApproval(state.briefingApprovals, card).slice(-100)
-          : state.briefingApprovals,
+        briefingApprovals:
+          !card.channelId && !card.threadId
+            ? upsertApproval(state.briefingApprovals, card).slice(-100)
+            : state.briefingApprovals,
         approvalsByThreadId: nextByThread,
         approvalsByChannelId: nextByChannel,
         pendingApprovals: nextPending,
@@ -285,7 +373,10 @@ export const useAppsStore = create<AppsState>((set) => ({
     });
   },
 
-  reset: () => set({ ...initialState }),
+  reset: () => {
+    inFlightDecisions.clear();
+    set({ ...initialState });
+  },
 }));
 
 let unlistenApprovals: (() => void) | null = null;

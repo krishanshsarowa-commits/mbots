@@ -39,18 +39,18 @@ type ModalPhase = 'setup' | 'recording' | 'review';
 
 function StepIcon({ kind, sensitive }: { kind: BrowserWorkflowStep['kind']; sensitive: boolean }) {
   if (sensitive) {
-    return <Lock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />;
+    return <Lock className="h-3.5 w-3.5 text-danger-ink" aria-hidden="true" />;
   }
   switch (kind) {
     case 'navigate':
-      return <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />;
+      return <Globe className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />;
     case 'click':
-      return <MousePointerClick className="h-3.5 w-3.5 text-accent dark:text-indigo-300" aria-hidden="true" />;
+      return <MousePointerClick className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />;
     case 'fill':
     case 'select':
-      return <Type className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />;
+      return <Type className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />;
     case 'press_key':
-      return <KeyRound className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" aria-hidden="true" />;
+      return <KeyRound className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />;
     default:
       return <CheckCircle2 className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />;
   }
@@ -279,15 +279,15 @@ export function ShowMeModal({
     <Modal open={open} onClose={() => void handleClose()} title={title} description={subtitle} size="lg">
       <div className="space-y-3">
         {/* Password privacy assurance */}
-        <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3.5 py-2.5 text-xs text-fg-primary">
-          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+        <div className="flex items-start gap-2.5 rounded-lg border border-border-strong bg-surface-2 px-3.5 py-2.5 text-xs text-fg-primary">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-fg-primary" aria-hidden="true" />
           <p className="leading-relaxed">
             <strong>Passwords are never recorded.</strong> Sign in before recording. Show Me skips private fields such as card numbers and login codes. Review other entries before saving.
           </p>
         </div>
 
         {discard ? (
-          <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-rose-500/30 p-2 text-xs text-fg-primary">
+          <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-danger-border bg-danger-subtle p-2.5 text-xs text-fg-primary">
             <span className="mr-auto">Discard these unsaved steps?</span>
             <Button autoFocus size="sm" onClick={() => setDiscard(false)}>Keep steps</Button>
             <Button size="sm" variant="danger" onClick={() => void handleClose(true)}>Discard</Button>
@@ -297,7 +297,7 @@ export function ShowMeModal({
         {errorText ? (
           <div
             role="alert"
-            className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+            className="rounded-lg border border-danger-border bg-danger-subtle px-3.5 py-2.5 text-xs text-danger-ink"
           >
             {errorText}
           </div>
@@ -341,7 +341,7 @@ export function ShowMeModal({
                 disabled={busy}
                 onClick={() => void handleStartRecording()}
               >
-                <Circle className="h-3 w-3 fill-current text-rose-300" aria-hidden="true" />
+                <Circle className="h-3 w-3 fill-current text-danger" aria-hidden="true" />
                 <span>{busy ? 'Opening browser…' : 'Start Show Me'}</span>
               </Button>
             </div>
@@ -350,9 +350,9 @@ export function ShowMeModal({
 
         {phase === 'recording' ? (
           <div className="space-y-3">
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/8 px-3.5 py-2.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-rose-700 dark:text-rose-300">
-                <span className="h-2.5 w-2.5 rounded-full bg-rose-500 animate-pulse" aria-hidden="true" />
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-danger-border bg-danger-subtle px-3.5 py-2.5">
+              <div className="flex items-center gap-2 text-xs font-medium text-danger-ink">
+                <span className="h-2.5 w-2.5 rounded-full bg-danger motion-safe:animate-pulse" aria-hidden="true" />
                 <span>Recording in {minion.name}’s browser window</span>
               </div>
               <span className="text-2xs font-medium text-fg-secondary">
@@ -382,7 +382,7 @@ export function ShowMeModal({
                       <StepIcon kind={step.kind} sensitive={step.sensitive} />
                       <span className="break-words [overflow-wrap:anywhere] text-fg-primary">{step.label}</span>
                       {step.sensitive ? (
-                        <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-2xs font-medium text-amber-700 dark:text-amber-300">
+                        <span className="shrink-0 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-medium text-danger-ink">
                           Private — not saved
                         </span>
                       ) : null}
@@ -477,7 +477,7 @@ export function ShowMeModal({
                   type="button"
                   disabled={saving || draftSteps.length >= 100}
                   onClick={handleAddWaitStep}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-2xs font-medium text-accent dark:text-indigo-300 hover:bg-accent-subtle transition-colors"
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-2xs font-medium text-fg-primary hover:bg-hover transition-colors duration-fast"
                 >
                   <Plus className="h-3 w-3" aria-hidden="true" />
                   <span>Add pause step</span>
@@ -502,7 +502,7 @@ export function ShowMeModal({
                         <StepIcon kind={step.kind} sensitive={step.sensitive} />
                         <span className="break-words [overflow-wrap:anywhere] text-fg-primary">{step.label}</span>
                         {step.sensitive ? (
-                          <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-2xs font-medium text-amber-700 dark:text-amber-300">
+                          <span className="shrink-0 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-medium text-danger-ink">
                             Skipped safely
                           </span>
                         ) : null}
@@ -536,7 +536,7 @@ export function ShowMeModal({
                           type="button"
                           aria-label={`Delete step ${idx + 1}`}
                           onClick={() => handleRemoveDraftStep(step.id)}
-                          className="rounded p-1 text-fg-muted hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                          className="rounded-full p-1 text-fg-muted hover:bg-danger-subtle hover:text-danger-ink"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>

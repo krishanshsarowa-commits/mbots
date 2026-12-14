@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { User } from 'lucide-react';
-import { IconButton } from '../ui';
+import { Settings } from 'lucide-react';
+import { cn } from '../ui';
 
 const ProfileMenuItems = lazy(() =>
   import('./ProfileMenuItems').then((m) => ({ default: m.ProfileMenuItems })),
@@ -14,14 +14,16 @@ export interface ProfileMenuProps {
   onOpenApps: () => void;
   onOpenRoles: () => void;
   onOpenProviders: () => void;
+  providerAttention?: boolean;
 }
 
 export function ProfileMenu(props: ProfileMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const close = () => {
     setOpen(false);
-    containerRef.current?.querySelector('button')?.focus();
+    triggerRef.current?.focus();
   };
 
   useEffect(() => {
@@ -38,6 +40,7 @@ export function ProfileMenu(props: ProfileMenuProps) {
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         close();
       }
     };
@@ -51,17 +54,33 @@ export function ProfileMenu(props: ProfileMenuProps) {
   }, [open]);
 
   return (
-    <div ref={containerRef} className="relative flex items-center gap-2">
-      <IconButton
-        aria-label="Open profile and theme menu"
+    <div ref={containerRef} className="relative w-full">
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label="Settings — Open profile and theme menu"
         aria-haspopup="menu"
         aria-expanded={open}
-        variant="subtle"
-        active={open}
         onClick={() => setOpen((prev) => !prev)}
+        className={cn(
+          'relative w-full flex flex-col items-center justify-center gap-1 rounded-md px-1 py-2',
+          'transition-colors duration-fast ease-out select-none',
+          open
+            ? 'bg-accent text-accent-fg'
+            : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+        )}
       >
-        <User className="h-4 w-4" />
-      </IconButton>
+        <Settings className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+        <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-[0.01em] truncate max-w-full">
+          Settings
+        </span>
+        {props.providerAttention ? (
+          <span
+            aria-label="AI provider setup needed"
+            className="pointer-events-none absolute right-2 top-1.5 h-2 w-2 rounded-full bg-danger ring-2 ring-rail"
+          />
+        ) : null}
+      </button>
 
       {open ? (
         <Suspense fallback={null}>

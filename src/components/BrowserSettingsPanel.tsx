@@ -225,12 +225,12 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
 
         <div className="flex items-center gap-1.5 shrink-0">
           {primaryBrowser ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-2xs font-medium text-emerald-700 dark:text-emerald-300">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-surface px-2.5 py-1 text-2xs font-medium text-fg-primary">
               <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
               <span>{primaryBrowser.name} ready</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-2xs font-medium text-amber-700 dark:text-amber-300">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-danger-border bg-danger-subtle px-2.5 py-1 text-2xs font-medium text-danger-ink">
               <Globe className="h-3 w-3" aria-hidden="true" />
               <span>{loaded ? 'Install Chrome, Edge, Brave or Chromium' : 'Checking browsers…'}</span>
             </span>
@@ -242,7 +242,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
             onClick={() => void handleRecheckBrowsers()}
           >
             <RefreshCw
-              className={cn('h-3.5 w-3.5', rechecking && 'animate-spin')}
+              className={cn('h-3.5 w-3.5', rechecking && 'motion-safe:animate-spin')}
               aria-hidden="true"
             />
             <span>Re-check</span>
@@ -265,7 +265,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
           <div
             role="group"
             aria-label={`Browser access for ${minion.name}`}
-            className="inline-flex flex-wrap rounded-lg border border-border-subtle bg-subtle p-0.5 text-xs"
+            className="inline-flex flex-wrap rounded-full border border-border-subtle bg-subtle p-0.5 text-xs"
           >
             {(
               [
@@ -294,13 +294,9 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                     )
                   }
                   className={cn(
-                    'inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-medium transition-colors duration-fast focus-visible:ring-2 focus-visible:ring-accent',
+                    'inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition-colors duration-fast',
                     selected
-                      ? opt.value === 'interactive'
-                        ? 'bg-accent text-white shadow-xs'
-                        : opt.value === 'read_only'
-                          ? 'bg-emerald-700 text-white shadow-xs'
-                          : 'bg-surface text-fg-primary shadow-xs'
+                      ? 'bg-accent text-accent-fg shadow-xs'
                       : 'text-fg-secondary hover:text-fg-primary',
                   )}
                 >
@@ -415,7 +411,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
             <span
               className={cn(
                 'h-2 w-2 shrink-0 rounded-full',
-                status?.running ? 'bg-emerald-500' : 'bg-fg-muted/40',
+                status?.running ? 'bg-fg-primary' : 'bg-fg-muted/40',
               )}
               aria-hidden="true"
             />
@@ -465,13 +461,13 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
             </Button>
 
             {confirmClear ? (
-              <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-xs">
-                <span className="text-rose-700 dark:text-rose-300">Close the browser and clear {minion.name}’s browsing data?</span>
+              <div className="inline-flex flex-wrap items-center gap-1.5 rounded-full border border-danger-border bg-danger-subtle px-2.5 py-1 text-xs">
+                <span className="text-danger-ink">Close the browser and clear {minion.name}’s browsing data?</span>
                 <button
                   type="button"
                   disabled={browserBusy}
                   onClick={() => void handleClearSession()}
-                  className="rounded bg-rose-600 px-2 py-0.5 text-2xs font-medium text-white hover:bg-rose-700"
+                  className="rounded-full bg-danger px-2.5 py-0.5 text-2xs font-semibold text-white hover:bg-danger-hover"
                 >
                   Clear
                 </button>
@@ -479,7 +475,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                   type="button"
                   autoFocus
                   onClick={() => setConfirmClear(false)}
-                  className="rounded px-1.5 py-0.5 text-2xs text-fg-secondary hover:text-fg-primary"
+                  className="rounded-full px-1.5 py-0.5 text-2xs text-fg-secondary hover:text-fg-primary"
                 >
                   Cancel
                 </button>
@@ -527,8 +523,8 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
         </div>
 
         {workflowList.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border-strong bg-surface p-6 text-center space-y-2">
-            <Circle className="mx-auto h-5 w-5 text-accent dark:text-indigo-300" aria-hidden="true" />
+          <div className="rounded-lg border border-dashed border-border-strong bg-surface p-6 text-center space-y-2">
+            <Circle className="mx-auto h-5 w-5 text-fg-primary" aria-hidden="true" />
             <p className="text-sm font-medium text-fg-primary">
               No Show Me workflows recorded yet
             </p>
@@ -564,7 +560,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                         <p className="text-xs text-fg-secondary">{wf.description}</p>
                       ) : null}
                       {wf.steps.some((s) => s.sensitive) ? (
-                        <p className="inline-flex items-center gap-1 text-2xs text-emerald-700 dark:text-emerald-300">
+                        <p className="inline-flex items-center gap-1 text-2xs font-medium text-fg-secondary">
                           <ShieldCheck className="h-3 w-3" aria-hidden="true" />
                           <span>Private fields skipped</span>
                         </p>
@@ -611,12 +607,12 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                       </Button>
 
                       {isConfirmDelete ? (
-                        <div className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-2xs">
+                        <div className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-2 py-1 text-2xs">
                           <button
                             type="button"
                             disabled={deleting}
                             onClick={() => void handleDeleteWorkflow(wf)}
-                            className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-700"
+                            className="rounded-full bg-danger px-2.5 py-0.5 font-semibold text-white hover:bg-danger-hover"
                           >
                             Delete
                           </button>
@@ -624,7 +620,7 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                             type="button"
                             autoFocus
                             onClick={() => setDeletingWorkflowId(null)}
-                            className="px-1 text-fg-secondary hover:text-fg-primary"
+                            className="px-1.5 text-fg-secondary hover:text-fg-primary"
                           >
                             Cancel
                           </button>
@@ -644,9 +640,9 @@ export function BrowserSettingsPanel({ minion, onAskInChat }: BrowserSettingsPan
                   </div>
 
                   {replay ? (
-                    <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-xs text-fg-primary flex items-center justify-between gap-3">
+                    <div className="rounded-md border border-border-strong bg-surface-2 px-3 py-2 text-xs text-fg-primary flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2 min-w-0">
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-fg-primary" aria-hidden="true" />
                         <span className="truncate">{replay.summary}</span>
                       </div>
                       {replay.screenshotDataUrl ? (

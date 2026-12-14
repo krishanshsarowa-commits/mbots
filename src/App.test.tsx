@@ -972,14 +972,12 @@ describe('M Bots B1–B4 user flows', () => {
       await within(briefingMain).findByText(/Executive Digest by /i, {}, { timeout: 3000 }),
     ).toBeInTheDocument();
 
-    // Approve the overnight request directly from Morning Briefing
+    // Approve the overnight request directly from Morning Briefing — B.02 retains the confirmed outcome & Review in chat link for the visit
     fireEvent.click(within(overnightCard).getByRole('button', { name: /approve & run/i }));
     await waitFor(() => {
-      expect(
-        within(briefingMain).queryByRole('region', {
-          name: /approval request:.*in minion browser/i,
-        }),
-      ).not.toBeInTheDocument();
+      expect(within(overnightCard).getByText(/approved & completed/i)).toBeInTheDocument();
+      expect(within(overnightCard).getByRole('button', { name: /review in chat/i })).toBeInTheDocument();
+      expect(useAppsStore.getState().pendingApprovals).toHaveLength(0);
     });
     expect(briefingMain.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|cron/i);
 

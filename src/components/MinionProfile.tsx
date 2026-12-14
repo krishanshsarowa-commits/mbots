@@ -690,12 +690,12 @@ export function MinionProfile({
           </div>
 
           {/* Automatic Backup AI Provider & Model */}
-          <div className="rounded-lg border border-violet-500/20 bg-violet-500/5 px-3 py-2.5">
+          <div className="rounded-lg border border-border-strong bg-surface-2 px-3 py-2.5">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 items-end">
               <div>
                 <label
                   htmlFor={backupProviderSelectId}
-                  className="flex items-center gap-1 text-2xs font-medium text-violet-700 dark:text-violet-300 mb-1"
+                  className="flex items-center gap-1 text-2xs font-medium text-fg-primary mb-1"
                 >
                   <ShieldCheck className="h-3 w-3" aria-hidden="true" />
                   <span>Backup AI Provider</span>
@@ -842,14 +842,14 @@ export function MinionProfile({
                   className={cn(
                     'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors duration-fast',
                     active
-                      ? 'border-accent text-accent dark:text-indigo-300'
+                      ? 'border-fg-primary text-fg-primary'
                       : 'border-transparent text-fg-secondary hover:text-fg-primary',
                   )}
                 >
                   <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>{label}</span>
                   {badge !== null ? (
-                    <span className="rounded-full bg-accent-subtle px-1.5 py-0.5 text-2xs font-semibold text-accent dark:text-indigo-300">
+                    <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-2xs font-semibold text-fg-primary">
                       {badge}
                     </span>
                   ) : null}
@@ -884,7 +884,7 @@ export function MinionProfile({
                 </div>
                 <div className="flex items-center gap-2.5">
                   {isDirty ? (
-                    <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                    <span className="text-xs font-medium text-danger-ink">
                       Unsaved changes
                     </span>
                   ) : null}
@@ -969,7 +969,7 @@ export function MinionProfile({
                                 {app.name}
                               </span>
                               {!isReady ? (
-                                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-2xs font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-200">
+                                <span className="rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-medium text-danger-ink">
                                   Finish setup
                                 </span>
                               ) : null}
@@ -983,7 +983,7 @@ export function MinionProfile({
                         <div
                           role="group"
                           aria-label={`${app.name} access for ${minion.name}`}
-                          className="inline-flex rounded-lg border border-border-subtle bg-subtle p-0.5 text-xs"
+                          className="inline-flex rounded-full border border-border-subtle bg-subtle p-0.5 text-xs"
                         >
                           {(
                             [
@@ -1003,13 +1003,9 @@ export function MinionProfile({
                                   void handleAppAccessChange(app.id, app.name, opt.value)
                                 }
                                 className={cn(
-                                  'inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-medium transition-colors duration-fast focus-visible:ring-2 focus-visible:ring-accent',
+                                  'inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition-colors duration-fast',
                                   selected
-                                    ? opt.value === 'ask_to_act'
-                                      ? 'bg-accent text-white shadow-xs'
-                                      : opt.value === 'read_only'
-                                        ? 'bg-emerald-700 text-white shadow-xs'
-                                        : 'bg-surface text-fg-primary shadow-xs'
+                                    ? 'bg-accent text-accent-fg shadow-xs'
                                     : 'text-fg-secondary hover:text-fg-primary',
                                 )}
                               >
@@ -1108,10 +1104,10 @@ export function MinionProfile({
                             </span>
                             <span
                               className={cn(
-                                'rounded-full px-2 py-0.5 text-2xs font-medium',
+                                'rounded-full border px-2 py-0.5 text-2xs font-medium',
                                 auto.enabled
-                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                  : 'bg-subtle text-fg-muted',
+                                  ? 'border-border-strong bg-subtle text-fg-primary'
+                                  : 'border-border-subtle bg-subtle text-fg-muted',
                               )}
                             >
                               {auto.enabled ? 'Active' : 'Paused'}
@@ -1204,7 +1200,7 @@ export function MinionProfile({
                 </div>
                 <div className="flex items-center gap-2.5">
                   {isMemoryDirty ? (
-                    <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                    <span className="text-xs font-medium text-danger-ink">
                       Unsaved changes
                     </span>
                   ) : null}
@@ -1245,7 +1241,7 @@ export function MinionProfile({
                   onClick={() => void handleRefreshLog()}
                   disabled={loadingLog}
                 >
-                  <RefreshCw className={cn('h-3.5 w-3.5', loadingLog && 'animate-spin')} />
+                  <RefreshCw className={cn('h-3.5 w-3.5', loadingLog && 'motion-safe:animate-spin')} />
                   <span>Refresh</span>
                 </Button>
               </div>

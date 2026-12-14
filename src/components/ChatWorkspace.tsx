@@ -128,7 +128,7 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
           <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
         )}
         {isStreaming && (runningCount > 0 || !hasTools) ? (
-          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" />
+          <Loader2 className="h-3 w-3 shrink-0 motion-safe:animate-spin text-fg-primary" />
         ) : (
           <Sparkles className="h-3 w-3 shrink-0 text-fg-muted" />
         )}
@@ -142,11 +142,11 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
               {toolEvents.map((ev) => (
                 <li key={ev.id} className="flex items-center gap-2 text-2xs text-fg-secondary">
                   {ev.status === 'running' ? (
-                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" />
+                    <Loader2 className="h-3 w-3 shrink-0 motion-safe:animate-spin text-fg-primary" />
                   ) : ev.status === 'error' ? (
-                    <AlertCircle className="h-3 w-3 shrink-0 text-rose-500" />
+                    <AlertCircle className="h-3 w-3 shrink-0 text-danger" />
                   ) : (
-                    <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <CheckCircle2 className="h-3 w-3 shrink-0 text-fg-primary" />
                   )}
                   <Wrench className="h-3 w-3 shrink-0 text-fg-muted" />
                   <span className="truncate font-medium text-fg-primary">{plainText(ev.name)}</span>
@@ -188,14 +188,14 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
     <div
       aria-label="Delegated team tasks"
       role="group"
-      className="mb-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-2.5 space-y-2 dark:border-indigo-800 dark:bg-indigo-950/30"
+      className="mb-2 rounded-lg border border-border-strong bg-surface-2 p-2.5 space-y-2"
     >
       <div className="flex items-center justify-between gap-2 text-xs">
         <div role="status" className="flex items-center gap-1.5 font-semibold text-fg-primary">
           {runningCount > 0 ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent shrink-0" aria-hidden="true" />
+            <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin text-fg-primary shrink-0" aria-hidden="true" />
           ) : (
-            <Users className="h-3.5 w-3.5 text-accent shrink-0" aria-hidden="true" />
+            <Users className="h-3.5 w-3.5 text-fg-primary shrink-0" aria-hidden="true" />
           )}
           <span>
             Team at work · {doneCount}/{delegations.length} completed
@@ -204,9 +204,9 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
         <div aria-hidden="true" className="flex shrink-0 gap-1">
           {delegations.slice(0, 8).map((d) => (
             <span key={d.id} className={cn('h-1.5 w-3 rounded-full transition-colors sm:w-4',
-              d.status === 'completed' ? 'bg-emerald-600 dark:bg-emerald-400' :
-              d.status === 'running' ? 'bg-accent motion-safe:animate-pulse' :
-              d.status === 'error' ? 'bg-rose-500' : 'bg-border-strong')} />
+              d.status === 'completed' ? 'bg-fg-primary' :
+              d.status === 'running' ? 'bg-fg-secondary motion-safe:animate-pulse' :
+              d.status === 'error' ? 'bg-danger' : 'bg-border-strong')} />
           ))}
         </div>
       </div>
@@ -256,18 +256,18 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
                 <div className="flex items-center gap-2 shrink-0">
                   <span
                     className={cn(
-                      'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium',
+                      'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium',
                       del.status === 'completed'
-                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        ? 'border-border-strong bg-subtle text-fg-primary'
                         : del.status === 'error'
-                          ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                          ? 'border-danger-border bg-danger-subtle text-danger-ink'
                           : del.status === 'running'
-                            ? 'bg-accent-subtle text-accent dark:text-indigo-300'
-                            : 'bg-subtle text-fg-muted',
+                            ? 'border-accent bg-accent text-accent-fg'
+                            : 'border-border-subtle bg-subtle text-fg-muted',
                     )}
                   >
                     {del.status === 'running' ? (
-                      <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+                      <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" aria-hidden="true" />
                     ) : del.status === 'completed' ? (
                       <CheckCircle2 className="h-2.5 w-2.5" aria-hidden="true" />
                     ) : null}
@@ -341,7 +341,7 @@ const MessageRow = memo(function MessageRow({
   if (isUser) {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[82%] rounded-2xl rounded-br-sm bg-accent dark:bg-indigo-600 px-4 py-2.5 text-sm leading-relaxed text-white shadow-xs whitespace-pre-wrap break-words">
+        <div className="max-w-[82%] rounded-[17px] rounded-br-[4px] bg-accent px-4 py-2.5 text-sm leading-relaxed text-accent-fg shadow-xs whitespace-pre-wrap break-words">
           {plainText(message.content)}
         </div>
       </div>
@@ -394,14 +394,14 @@ const MessageRow = memo(function MessageRow({
             </Suspense>
             {isStreaming ? (
               <span
-                className="mt-1 inline-block h-2 w-2 rounded-full bg-accent animate-pulse"
+                className="mt-1 inline-block h-2 w-2 rounded-full bg-fg-primary motion-safe:animate-pulse"
                 aria-label="Generating reply"
               />
             ) : null}
           </div>
         ) : isStreaming ? (
-          <div className="inline-flex items-center gap-2 rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-2.5 text-xs text-fg-muted shadow-xs">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+          <div className="inline-flex items-center gap-2 rounded-lg border border-border-subtle bg-surface px-4 py-2.5 text-xs text-fg-muted shadow-xs">
+            <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin text-fg-primary" />
             <span>{minion.name} is thinking…</span>
           </div>
         ) : null}
@@ -409,10 +409,10 @@ const MessageRow = memo(function MessageRow({
         {message.status === 'error' ? (
           <div
             role="alert"
-            className="mt-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-fg-primary space-y-2"
+            className="mt-2 rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-fg-primary space-y-2"
           >
             <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger-ink" />
               <p className="leading-relaxed break-words">
                 {plainText(message.errorText ?? 'Unable to complete this reply.')}
               </p>
@@ -728,18 +728,18 @@ export function ChatWorkspace({
         className="flex-1 min-w-0 h-full flex flex-col overflow-hidden"
       >
         {/* Top chat header */}
-        <header className="h-14 shrink-0 px-4 flex items-center justify-between gap-2 border-b border-border-subtle bg-surface">
+        <header className="min-h-[48px] min-[900px]:min-h-[52px] shrink-0 px-3 min-[900px]:px-5 py-2 flex items-center justify-between gap-2 border-b border-border-subtle bg-surface">
           <div className="flex items-center gap-2.5 min-w-0">
             <Avatar
               characterId={minion.characterId}
               paletteId={minion.paletteId}
               size="sm"
               name={minion.name}
-              status={isThreadStreaming ? 'busy' : undefined}
+              status={isThreadStreaming ? 'online' : undefined}
             />
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm font-semibold tracking-tight text-fg-primary truncate">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <h1 title={minion.name} className="max-w-full text-sm font-semibold tracking-tight text-fg-primary truncate">
                   {minion.name}
                 </h1>
                 {role ? <RoleBadge label={role.name} tone={role.tone} /> : null}
@@ -748,7 +748,7 @@ export function ChatWorkspace({
                     type="button"
                     onClick={onOpenOrgChart}
                     title="View team reporting lines"
-                    className="hidden min-[860px]:inline-flex items-center gap-1 rounded-full bg-accent-subtle px-2 py-0.5 text-2xs font-medium text-accent dark:text-indigo-300 hover:bg-accent/15 transition-colors duration-fast"
+                    className="hidden min-[860px]:inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-primary hover:border-border-strong transition-colors duration-fast"
                   >
                     <GitFork className="h-2.5 w-2.5" aria-hidden="true" />
                     <span>Manages {directReportCount}</span>
@@ -759,7 +759,7 @@ export function ChatWorkspace({
                     type="button"
                     onClick={onOpenMinionApps}
                     title="Manage connected apps for this minion"
-                    className="hidden min-[900px]:inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-2xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors duration-fast"
+                    className="hidden min-[900px]:inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-primary hover:border-border-strong transition-colors duration-fast"
                   >
                     <Plug className="h-2.5 w-2.5" aria-hidden="true" />
                     <span>
@@ -780,7 +780,7 @@ export function ChatWorkspace({
                     <button
                       type="button"
                       onClick={() => void selectThread(minion.id, mainThread.id).catch((err) => { setLoadError(true); showToast(formatApiError(err)); })}
-                      className="shrink-0 text-accent dark:text-indigo-300 hover:underline"
+                      className="shrink-0 font-medium text-fg-primary underline underline-offset-2 hover:opacity-80"
                     >
                       Back to Main
                     </button>
@@ -802,12 +802,10 @@ export function ChatWorkspace({
                 aria-label={`Permission level: ${permMeta.label}`}
                 onClick={() => setPermMenuOpen((prev) => !prev)}
                 className={cn(
-                  'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium transition-colors duration-fast',
+                  'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full border text-xs font-medium transition-colors duration-fast',
                   minion.permissionLevel === 'full'
-                    ? 'border-border-subtle bg-surface text-fg-secondary hover:bg-hover hover:text-fg-primary'
-                    : minion.permissionLevel === 'auto_edits'
-                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                      : 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300',
+                    ? 'border-border-strong bg-surface text-fg-primary hover:bg-hover'
+                    : 'border-border-strong bg-subtle text-fg-primary hover:bg-hover',
                 )}
               >
                 <Shield className="h-3.5 w-3.5" aria-hidden="true" />
@@ -871,12 +869,12 @@ export function ChatWorkspace({
                 type="button"
                 onClick={onOpenProviders}
                 title="Configure AI Providers"
-                className="hidden min-[980px]:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border-subtle bg-surface text-xs text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+                className="hidden min-[1100px]:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full border border-border-strong bg-surface text-xs text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
               >
                 <span
                   className={cn(
                     'h-1.5 w-1.5 rounded-full',
-                    effectiveProvider.ready ? 'bg-emerald-500' : 'bg-amber-500',
+                    effectiveProvider.ready ? 'bg-fg-primary' : 'bg-danger',
                   )}
                 />
                 <Cpu className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
@@ -919,9 +917,9 @@ export function ChatWorkspace({
 
         {/* First-run no-CLI banner */}
         {showSetupBanner ? (
-          <div className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2.5 flex items-center justify-between gap-3">
+          <div className="shrink-0 border-b border-danger-border bg-danger-subtle px-3 min-[900px]:px-5 py-2 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0 text-xs text-fg-primary">
-              <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <AlertCircle className="h-4 w-4 shrink-0 text-danger-ink" />
               <span>
                 {effectiveProvider.providerId
                   ? 'Connect ' + effectiveProvider.providerName + ' to chat with ' + minion.name + '.'
@@ -947,7 +945,7 @@ export function ChatWorkspace({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="flex-1 min-h-0 overflow-y-auto mbots-scroll [overflow-anchor:none] px-4 sm:px-6 py-5"
+          className="flex-1 min-h-0 overflow-y-auto mbots-scroll approval-viewport [overflow-anchor:none] px-2.5 min-[900px]:px-5 py-4"
         >
           <div className="max-w-3xl mx-auto">
             {hasMore && activeThreadId ? (
@@ -970,7 +968,7 @@ export function ChatWorkspace({
                   <Button variant="secondary" onClick={openConversation}>Try loading chat again</Button>
                 ) : 'Opening conversation…'}
               </div>
-            ) : messages.length === 0 ? (
+            ) : messages.length === 0 && unlinkedApprovals.length === 0 ? (
               <div className="py-6 flex flex-col items-center text-center">
                 <Avatar
                   characterId={minion.characterId}
@@ -1061,9 +1059,9 @@ export function ChatWorkspace({
         ) : null}
         <span className="sr-only" role="status">{isThreadStreaming ? 'Generating a reply' : ''}</span>
         {/* Composer */}
-        <footer className="shrink-0 border-t border-border-subtle bg-surface/65 px-4 sm:px-6 py-3">
+        <footer className="shrink-0 border-t border-border-subtle bg-surface px-2.5 min-[900px]:px-5 py-2.5 min-[900px]:py-3">
           <div className="max-w-3xl mx-auto">
-            <div className="flex items-end gap-2 rounded-2xl border border-border-subtle bg-surface p-2 shadow-xs focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+            <div className="flex items-end gap-2 rounded-xl border border-border-strong bg-canvas px-3 py-1.5 focus-within:border-border-focus transition-colors duration-fast">
               <textarea
                 ref={composerRef}
                 rows={1}
@@ -1073,7 +1071,7 @@ export function ChatWorkspace({
                 placeholder={`Message ${minion.name}…`}
                 aria-label={`Message ${minion.name}`}
                 readOnly={sending || !pageReady}
-                className="min-w-0 flex-1 max-h-40 resize-none bg-transparent px-2 py-1.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:outline-none"
+                className="min-w-0 flex-1 max-h-40 resize-none bg-transparent px-1 py-1.5 text-sm leading-relaxed text-fg-primary placeholder:text-fg-muted focus:outline-none"
               />
               {isThreadStreaming ? (
                 <Button
@@ -1081,7 +1079,7 @@ export function ChatWorkspace({
                   size="sm"
                   onClick={() => void handleStop()}
                   aria-label="Stop generating"
-                  className="shrink-0 rounded-xl"
+                  className="shrink-0"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                   <span>Stop</span>
@@ -1093,7 +1091,7 @@ export function ChatWorkspace({
                   onClick={() => void handleSendText(draft)}
                   disabled={!draft.trim() || sending || !pageReady || !providersLoaded}
                   aria-label="Send message"
-                  className="shrink-0 rounded-xl"
+                  className="shrink-0"
                 >
                   <ArrowUp className="h-4 w-4" />
                   <span>Send</span>

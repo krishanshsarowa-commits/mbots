@@ -133,7 +133,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/45 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-backdrop"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -148,13 +148,13 @@ export function Modal({
         aria-describedby={description ? descriptionId : undefined}
         tabIndex={-1}
         className={cn(
-          'w-full max-h-[calc(100vh-1.5rem)] sm:max-h-[calc(100vh-2rem)] flex flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface shadow-lg',
-          'transition-all duration-normal ease-out focus:outline-none',
+          'w-full max-h-[calc(100vh-1.5rem)] sm:max-h-[calc(100vh-2rem)] flex flex-col overflow-hidden rounded-xl border border-border-strong bg-surface shadow-lg',
+          'transition-colors duration-normal ease-out focus:outline-none',
           SIZE_CLASSES[size],
           className,
         )}
       >
-        <div className="flex items-start justify-between gap-3 px-5 pt-4 pb-3 border-b border-border-subtle shrink-0">
+        <div className="flex items-start justify-between gap-3 px-5 pt-4 pb-3 border-b border-border-subtle bg-surface-2 shrink-0">
           <div className="min-w-0 flex-1">
             <h2 id={titleId} className="text-base font-semibold text-fg-primary">
               {title}
@@ -184,7 +184,7 @@ export function Modal({
           {children}
         </div>
         {footer ? (
-          <div className="flex items-center justify-between gap-2 px-5 py-3 border-t border-border-subtle bg-surface shrink-0">
+          <div className="flex items-center justify-between gap-2 px-5 py-3 border-t border-border-subtle bg-surface-2 shrink-0">
             {footer}
           </div>
         ) : null}

@@ -98,4 +98,50 @@ describe('Sidebar with 50 minions', () => {
     fireEvent.click(screen.getByRole('button', { name: /clear search/i }));
     expect(document.querySelectorAll('button[data-minion-item="true"]')).toHaveLength(50);
   });
+
+  it('renders the labelled primary rail and collapses/expands the team list in one action', () => {
+    const onOpenBriefing = vi.fn();
+    const onOpenAutomations = vi.fn();
+    const onOpenApps = vi.fn();
+
+    render(
+      <Sidebar
+        onOpenBriefing={onOpenBriefing}
+        onOpenAutomations={onOpenAutomations}
+        onOpenHire={vi.fn()}
+        onOpenArchitect={vi.fn()}
+        onOpenOrgChart={vi.fn()}
+        onOpenApps={onOpenApps}
+        onOpenNewChannel={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenProviders={vi.fn()}
+      />,
+    );
+
+    const rail = screen.getByRole('navigation', { name: /primary navigation/i });
+    expect(rail).toHaveTextContent('Team');
+    expect(rail).toHaveTextContent('Briefing');
+    expect(rail).toHaveTextContent('Schedules');
+    expect(rail).toHaveTextContent('Apps');
+    expect(rail).toHaveTextContent('Settings');
+
+    // Collapse team list in one click
+    const collapseBtn = screen.getByRole('button', { name: /collapse team list/i });
+    fireEvent.click(collapseBtn);
+    expect(screen.queryByRole('region', { name: /pinned minions/i })).not.toBeInTheDocument();
+    expect(document.querySelectorAll('button[data-minion-item="true"]')).toHaveLength(0);
+
+    // Rail destinations stay clickable while collapsed
+    fireEvent.click(screen.getByRole('button', { name: /open morning briefing/i }));
+    expect(onOpenBriefing).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: /open automations/i }));
+    expect(onOpenAutomations).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: /open connected apps/i }));
+    expect(onOpenApps).toHaveBeenCalledTimes(1);
+
+    // Expand team list back in one click
+    const expandBtn = screen.getByRole('button', { name: /expand team list/i });
+    fireEvent.click(expandBtn);
+    expect(document.querySelectorAll('button[data-minion-item="true"]')).toHaveLength(50);
+  });
 });
