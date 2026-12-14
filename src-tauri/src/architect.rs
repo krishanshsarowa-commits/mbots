@@ -15,9 +15,9 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_INSTRUCTIONS: usize = 8_000;
 
 const CHARACTER_CATALOG: &[(&str, &str, &str)] = &[
-    ("cobalt", "Cobalt", "indigo"),
-    ("mochi", "Mochi", "mint"),
-    ("bramble", "Bramble", "amber"),
+    ("cobalt", "Cobalt", "amber"),
+    ("mochi", "Mochi", "lilac"),
+    ("bramble", "Bramble", "sky"),
     ("zinnia", "Zinnia", "berry"),
     ("kip", "Kip", "teal"),
     ("saffron", "Saffron", "coral"),
@@ -30,7 +30,7 @@ const CHARACTER_CATALOG: &[(&str, &str, &str)] = &[
 ];
 
 const VALID_PALETTES: &[&str] = &[
-    "indigo", "coral", "mint", "amber", "berry", "teal", "sky", "slate",
+    "indigo", "coral", "mint", "amber", "berry", "teal", "sky", "slate", "lilac",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1626,6 +1626,52 @@ printf '{"type":"text_delta","text":"{\\"summary\\":\\"Focused 3-person bakery t
         assert_eq!(proposal.minions.len(), 2);
         assert_eq!(proposal.minions[0].name, "Crumb");
         assert_eq!(proposal.minions[1].role_name, "Wholesale Coordinator");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lilac_palette_and_approved_defaults_supported() {
+        let (root, db, ws) = make_test_env("lilac-defaults");
+        let roles = db.list_roles().unwrap();
+        let proposal = generate_starter_blueprint("Small SaaS studio", 3, &roles, &[]);
+
+        assert_eq!(proposal.minions.len(), 3);
+        assert_eq!(proposal.minions[0].character_id, "cobalt");
+        assert_eq!(proposal.minions[0].palette_id, "amber");
+        assert_eq!(proposal.minions[1].character_id, "mochi");
+        assert_eq!(proposal.minions[1].palette_id, "lilac");
+        assert_eq!(proposal.minions[2].character_id, "bramble");
+        assert_eq!(proposal.minions[2].palette_id, "sky");
+
+        let hired = hire_architect_team_impl(
+            &db,
+            &ws,
+            &HireArchitectTeamInput {
+                business_brief: "Small SaaS studio".into(),
+                save_business_brief_to_memory: false,
+                create_team_channel: false,
+                minions: proposal
+                    .minions
+                    .iter()
+                    .map(|m| HireArchitectMinionItem {
+                        name: m.name.clone(),
+                        character_id: m.character_id.clone(),
+                        palette_id: m.palette_id.clone(),
+                        existing_role_id: m.existing_role_id.clone(),
+                        custom_role: m.custom_role.clone(),
+                        instructions: m.instructions.clone(),
+                        pin: m.recommended_pin,
+                    })
+                    .collect(),
+            },
+        )
+        .expect("hire with lilac and approved defaults");
+
+        assert_eq!(hired.hired_minions.len(), 3);
+        assert!(hired.hired_minions.iter().any(|m| m.character_id == "mochi" && m.palette_id == "lilac"));
+        assert!(hired.hired_minions.iter().any(|m| m.character_id == "bramble" && m.palette_id == "sky"));
+        assert!(hired.hired_minions.iter().any(|m| m.character_id == "cobalt" && m.palette_id == "amber"));
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { useScheduleCounts } from './scheduleCounts';
 import { useChatStore } from './chatStore';
+import { useBotActivityStore } from './botActivityStore';
 import {
   acknowledgeBriefingRuns,
   deleteAutomation,
@@ -89,7 +90,10 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
       listAutomationRuns(null, 40),
       listAutomations(),
     ]);
-    if (version === snapshotVersion) set({ briefing, runs, automations });
+    if (version === snapshotVersion) {
+      set({ briefing, runs, automations });
+      useBotActivityStore.getState().syncAutomationRuns(runs);
+    }
     return get().briefing ?? briefing;
   },
 
@@ -118,6 +122,7 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
 
   removeAutomation: async (id) => {
     await deleteAutomation(id);
+    useBotActivityStore.getState().clearAutomationActivity(id);
     set((state) => ({
       automations: state.automations.filter((a) => a.id !== id),
       runs: state.runs.filter((r) => r.automationId !== id),
@@ -130,6 +135,10 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
     // A fast completion event can arrive before the command acknowledgement.
     set((state) => state.runs.some((r) => r.id === run.id)
       ? state : { runs: [run, ...state.runs].slice(0, 50) });
+    useBotActivityStore.getState().onAutomationEvent({
+      kind: run.completedAt === null ? 'run_started' : 'run_updated',
+      run,
+    });
     return run;
   },
 
@@ -141,6 +150,7 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
 
   markBriefingRead: async (runIds = null) => {
     await acknowledgeBriefingRuns(runIds);
+    useBotActivityStore.getState().acknowledgeAutomationRuns(runIds ?? null);
     await get().refreshBriefing();
   },
 
@@ -160,11 +170,16 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
   applyAutomationEvent: (event) => {
     const run = event.run;
     if (run) {
+      let accepted = false;
       set((state) => {
         const current = state.runs.find((r) => r.id === run.id);
         if (current && (current.completedAt !== null || event.kind === 'run_started')) return state;
+        accepted = true;
         return { runs: [run, ...state.runs.filter((r) => r.id !== run.id)].slice(0, 50) };
       });
+      if (accepted) {
+        useBotActivityStore.getState().onAutomationEvent(event);
+      }
       if (run.threadId && run.completedAt !== null) {
         void useChatStore.getState().refreshScheduledMessages(run.threadId).catch(() => {});
       }
@@ -176,6 +191,7 @@ export const useAutomationsStore = create<AutomationsState>((set, get) => ({
     loadVersion += 1;
     autostartVersion += 1;
     snapshotVersion += 1;
+    useBotActivityStore.getState().reset();
     set({ ...initialState });
   },
 }));

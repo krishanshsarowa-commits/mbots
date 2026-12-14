@@ -30,13 +30,62 @@
   }
 }
 
-/* Adaptive avatar tile surface (light/dark) */
-.minion-tile {
-  background-color: var(--tile-light);
+/* Expressive bot faces: Colour / Mono mode and restrained activity motion */
+.bot-avatar {
+  flex: 0 0 auto;
+  display: block;
+  transition: opacity 140ms ease;
 }
 
-.dark .minion-tile {
-  background-color: var(--tile-dark);
+[data-avatar-palette="mono"] .bot-avatar {
+  filter: grayscale(1);
+}
+
+@keyframes botWorkBreath {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(0.45px);
+  }
+}
+
+@keyframes botWorkEyes {
+  0%, 100% {
+    transform: translateX(-0.6px);
+  }
+  50% {
+    transform: translateX(0.6px);
+  }
+}
+
+@keyframes botThinkGaze {
+  0%, 36%, 100% {
+    transform: translateX(0);
+  }
+  46%, 82% {
+    transform: translateX(-2px);
+  }
+}
+
+.bot-anim-work {
+  animation: botWorkBreath 1.8s ease-in-out infinite;
+}
+
+.bot-anim-work.bot-work-eyes {
+  animation: botWorkEyes 1.8s steps(2, end) infinite;
+}
+
+.bot-anim-think {
+  animation: botThinkGaze 2.8s ease-in-out infinite;
+}
+
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
 }
 
 /* Subtle Nothing OS dot-grid header surface for high-priority cards */

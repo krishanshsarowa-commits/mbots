@@ -642,10 +642,10 @@ describe('M Bots B1–B4 user flows', () => {
     const sendChannelBtn = await screen.findByRole('button', { name: /send channel message/i });
     fireEvent.click(sendChannelBtn);
     const request = await screen.findByRole('region', { name: /create invoice in stripe/i });
-    expect(screen.getByRole('button', { name: /launch room.*needs approval/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /launch room.*waiting for approval/i })).toBeInTheDocument();
     fireEvent.click(within(request).getByRole('button', { name: /approve & run/i }));
     expect(await within(request).findByText(/approved & completed/i)).toBeInTheDocument();
-    expect(screen.queryByText('Needs approval')).toBeNull();
+    expect(screen.queryByText('Waiting for approval')).toBeNull();
 
     // Edit and delete the channel
     fireEvent.click(screen.getByRole('button', { name: /edit channel launch room/i }));
@@ -724,7 +724,7 @@ describe('M Bots B1–B4 user flows', () => {
       { name: /approval request: send email in gmail/i },
       { timeout: 3000 },
     );
-    expect(screen.getByText('Needs approval')).toBeInTheDocument();
+    expect(screen.getAllByText('Waiting for approval').length).toBeGreaterThanOrEqual(1);
     expect(within(approvalRegion).getByText(/sends external message/i)).toBeInTheDocument();
     expect(within(approvalRegion).getByText('sarah@acme.co')).toBeInTheDocument();
 

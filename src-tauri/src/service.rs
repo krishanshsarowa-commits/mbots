@@ -275,7 +275,7 @@ const SEED_CHARACTERS: &[&str] = &[
 ];
 
 const SEED_PALETTES: &[&str] = &[
-    "indigo", "coral", "mint", "amber", "berry", "teal", "sky", "slate",
+    "sky", "amber", "lilac", "indigo", "coral", "mint", "berry", "teal", "slate",
 ];
 
 const SEED_ROLES: &[&str] = &[

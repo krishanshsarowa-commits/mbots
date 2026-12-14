@@ -1,4 +1,3 @@
-import { useShallow } from 'zustand/react/shallow';
 import { plainText } from '../lib/ownerText';
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
@@ -17,8 +16,13 @@ import {
 } from 'lucide-react';
 import type { Channel, Minion, Role } from '../lib/api';
 import { formatRelativeTime } from '../lib/starterPrompts';
-import type { MinionCharacterId, MinionPaletteId } from '../minions';
+import {
+  getBotExpressionLabel,
+  type MinionCharacterId,
+  type MinionPaletteId,
+} from '../minions';
 import { useAppsStore } from '../stores/appsStore';
+import { useBotExpression } from '../stores/botActivityStore';
 import { useScheduleCounts } from '../stores/scheduleCounts';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
@@ -28,6 +32,7 @@ import { useRolesStore } from '../stores/rolesStore';
 import {
   Avatar,
   AvatarGroup,
+  BotStatusBadge,
   DotText,
   IconButton,
   Input,
@@ -54,15 +59,6 @@ export interface SidebarProps {
   onSelectChannel?: (id: string) => void;
 }
 
-function ApprovalIndicator() {
-  return (
-    <span className="inline-flex items-center gap-1 text-2xs font-semibold text-danger-ink">
-      <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
-      <span>Needs approval</span>
-    </span>
-  );
-}
-
 function DraftPill() {
   return (
     <span className="shrink-0 rounded-full min-[900px]:border border-border-strong min-[900px]:px-1.5 py-px font-mono text-[10px] font-medium leading-tight text-fg-secondary">
@@ -79,8 +75,6 @@ interface MinionRowProps {
   roleName: string;
   subtitle: string;
   timeLabel: string;
-  working: boolean;
-  pending: boolean;
   hasDraft: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
@@ -94,12 +88,13 @@ const MinionRow = memo(function MinionRow({
   roleName,
   subtitle,
   timeLabel,
-  working,
-  pending,
   hasDraft,
   selected,
   onSelect,
 }: MinionRowProps) {
+  const expression = useBotExpression(id);
+  const isAttention = expression === 'waiting' || expression === 'error';
+
   return (
     <ListItem
       data-minion-item="true"
@@ -109,15 +104,21 @@ const MinionRow = memo(function MinionRow({
         <Avatar
           characterId={characterId}
           paletteId={paletteId}
-          size="md"
+          expression={expression}
+          size="sm"
           name={name}
-          status={pending ? 'busy' : working ? 'online' : undefined}
         />
       }
       title={name}
       badge={hasDraft ? <DraftPill /> : undefined}
-      subtitle={pending ? <ApprovalIndicator /> : working ? 'Replying…' : subtitle || roleName}
-      trailing={pending || hasDraft ? undefined : timeLabel && (
+      subtitle={
+        <BotStatusBadge
+          expression={expression}
+          className="max-[899px]:text-[11px] max-[899px]:gap-1"
+          secondary={expression === 'idle' ? subtitle || roleName : undefined}
+        />
+      }
+      trailing={isAttention || hasDraft ? undefined : timeLabel && (
         <span className="hidden min-[900px]:inline">{timeLabel}</span>
       )}
     />
@@ -129,8 +130,6 @@ interface PinnedTileProps {
   name: string;
   characterId: MinionCharacterId;
   paletteId: MinionPaletteId;
-  working: boolean;
-  pending: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
 }
@@ -140,31 +139,37 @@ const PinnedTile = memo(function PinnedTile({
   name,
   characterId,
   paletteId,
-  working,
-  pending,
   selected,
   onSelect,
 }: PinnedTileProps) {
+  const expression = useBotExpression(id);
+  const statusLabel = getBotExpressionLabel(expression);
+  const isAttention = expression === 'waiting' || expression === 'error';
+
   return (
     <button
       type="button"
       aria-pressed={selected}
-      aria-label={pending ? `${name}, needs approval` : name}
+      aria-label={name}
+      aria-description={statusLabel}
+      title={`${name} — ${statusLabel}`}
       onClick={() => onSelect(id)}
       className={cn(
         'flex flex-col items-center gap-1 py-1.5 px-0.5 rounded-md border min-w-0',
         'transition-colors duration-fast ease-out',
         selected
           ? 'bg-surface border-border-strong shadow-xs'
-          : 'border-transparent hover:bg-hover',
+          : isAttention
+            ? 'border-danger-border/60 hover:bg-hover'
+            : 'border-transparent hover:bg-hover',
       )}
     >
       <Avatar
         characterId={characterId}
         paletteId={paletteId}
+        expression={expression}
         size="md"
         name={name}
-        status={pending ? 'busy' : working ? 'online' : undefined}
       />
       <span className="max-w-full truncate text-[10px] min-[900px]:text-[11px] font-semibold text-fg-primary">
         {name}
@@ -208,9 +213,9 @@ const ChannelRow = memo(function ChannelRow({
       onClick={() => onSelect(channel.id)}
       leading={
         members.length > 0 ? (
-          <AvatarGroup members={members} busy={pending || working} />
+          <AvatarGroup members={members} />
         ) : (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-subtle text-fg-muted">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border-subtle bg-subtle text-fg-muted">
             <Hash className="h-4 w-4" aria-hidden="true" />
           </span>
         )
@@ -225,7 +230,9 @@ const ChannelRow = memo(function ChannelRow({
           </span>
         )
       }
-      subtitle={pending ? <ApprovalIndicator /> : subtitle}
+      subtitle={pending
+        ? <BotStatusBadge expression="waiting" className="max-[899px]:text-[11px] max-[899px]:gap-1" />
+        : subtitle}
       trailing={pending || hasDraft ? undefined : (
         <span className="hidden min-[900px]:inline">{formatRelativeTime(channel.lastMessageAt)}</span>
       )}
@@ -299,12 +306,6 @@ export function Sidebar({
     }
     return set;
   }, [threads, threadDrafts]);
-
-  const activeMinionIds = useChatStore(
-    useShallow((state) =>
-      new Set(Object.values(state.streamingByThreadId).map((buffer) => buffer.minionId)),
-    ),
-  );
 
   const [uncontrolledCollapsed, setUncontrolledCollapsed] = useState(false);
   const isCollapsed = controlledCollapsed ?? uncontrolledCollapsed;
@@ -744,8 +745,6 @@ export function Sidebar({
                     name={minion.name}
                     characterId={minion.characterId}
                     paletteId={minion.paletteId}
-                    pending={waiting.byMinion.has(minion.id)}
-                    working={activeMinionIds.has(minion.id)}
                     selected={
                       activeWorkspace === null &&
                       selectedChannelId === null &&
@@ -855,8 +854,6 @@ export function Sidebar({
                       roleName={role?.name ?? 'Minion'}
                       subtitle={plainText(minion.lastMessagePreview ?? '')}
                       timeLabel={formatRelativeTime(minion.lastMessageAt)}
-                      pending={waiting.byMinion.has(minion.id)}
-                      working={activeMinionIds.has(minion.id)}
                       hasDraft={minionsWithDrafts.has(minion.id)}
                       selected={
                         activeWorkspace === null &&

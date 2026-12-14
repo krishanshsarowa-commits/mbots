@@ -20,6 +20,7 @@ import {
 } from '../lib/api';
 import { useProvidersStore } from './providersStore';
 import { useMinionsStore } from './minionsStore';
+import { useBotActivityStore } from './botActivityStore';
 
 const PAGE_SIZE = 50;
 const MAX_CACHED_INACTIVE_THREADS = 6;
@@ -424,6 +425,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ...forgetThreads(state, [threadId]),
       };
     });
+    useBotActivityStore.getState().clearThreadActivity(minionId, threadId);
     if (fallbackThreadId && !(fallbackThreadId in get().messagesByThreadId)) {
       await get().loadMessages(fallbackThreadId);
     }
@@ -484,6 +486,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       };
     });
 
+    useBotActivityStore
+      .getState()
+      .onChatStart(minionId, threadId, ack.assistantMessage.id);
+
     useMinionsStore
       .getState()
       .updateMinionPreview(
@@ -510,10 +516,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
     if (get().streamingByThreadId[threadId]?.messageId !== parentMessageId) return;
+    let accepted = false;
     set((state) => {
       const prev = state.delegationsByThreadId[threadId] ?? [];
       const exists = prev.find((d) => d.id === delegation.id);
       if (exists && (exists.completedAt !== null || (exists.status === 'running' && delegation.status === 'queued'))) return state;
+      accepted = true;
       const next = exists
         ? prev.map((d) => (d.id === delegation.id ? delegation : d))
         : [...prev, delegation];
@@ -524,6 +532,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         },
       };
     });
+    if (accepted) {
+      useBotActivityStore.getState().onDelegationEvent(event);
+    }
   },
 
   handleStreamEvent: (event) => {
@@ -535,6 +546,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     const prevStream = get().streamingByThreadId[threadId];
     if (!prevStream || prevStream.messageId !== messageId || prevStream.minionId !== event.minionId) return;
+    useBotActivityStore.getState().onChatEvent(event);
     set((state) => {
       const prevMsgs = state.messagesByThreadId[threadId] ?? [];
 
@@ -637,6 +649,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   clearMinionState: (minionId) => {
     pendingLists.delete(minionId);
+    useBotActivityStore.getState().clearMinion(minionId);
     set((state) => ({
       threadsByMinionId: withoutKeys(state.threadsByMinionId, [minionId]),
       activeThreadIdByMinionId: withoutKeys(state.activeThreadIdByMinionId, [minionId]),
@@ -648,6 +661,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     pendingSends.clear();
     pendingPages.clear();
     pendingLists.clear();
+    useBotActivityStore.getState().reset();
     set({
       threadsByMinionId: {},
       activeThreadIdByMinionId: {},

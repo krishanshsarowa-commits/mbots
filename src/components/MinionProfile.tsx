@@ -41,13 +41,14 @@ import { PERMISSION_OPTIONS } from '../lib/starterPrompts';
 import { isTauriEnvironment } from '../lib/tauri';
 import { useAppsStore } from '../stores/appsStore';
 import { useAutomationsStore } from '../stores/automationsStore';
+import { useBotExpression } from '../stores/botActivityStore';
 import { useBrowserStore } from '../stores/browserStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { PROVIDER_IDS, PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, Button, Modal, RoleBadge, cn } from '../ui';
+import { Avatar, BotStatusBadge, Button, Modal, RoleBadge, cn } from '../ui';
 import { AppIcon } from './AppIcon';
 import { EditMinionModal } from './EditMinionModal';
 const MarkdownContent = lazy(() =>
@@ -83,6 +84,7 @@ export function MinionProfile({
   onOpenAutomations,
   onAskInChat,
 }: MinionProfileProps) {
+  const botExpression = useBotExpression(minion.id);
   const cachedInstructions = useMinionsStore(
     (state) => state.instructionsCache[minion.id],
   );
@@ -495,9 +497,9 @@ export function MinionProfile({
             <Avatar
               characterId={minion.characterId}
               paletteId={minion.paletteId}
+              expression={botExpression}
               size="xl"
               name={minion.name}
-              className="shadow-xs"
             />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2.5 flex-wrap">
@@ -505,6 +507,7 @@ export function MinionProfile({
                   {minion.name}
                 </h1>
                 {role ? <RoleBadge label={role.name} tone={role.tone} /> : null}
+                <BotStatusBadge expression={botExpression} />
                 {isPinned ? (
                   <span className="inline-flex items-center gap-1 rounded-sm bg-subtle px-1.5 py-0.5 text-2xs font-medium text-fg-muted">
                     <Pin className="h-3 w-3" aria-hidden="true" />

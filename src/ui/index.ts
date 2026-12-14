@@ -1,4 +1,13 @@
-export { Avatar, AvatarGroup, type AvatarGroupMember, type AvatarGroupProps, type AvatarProps, type AvatarSize, type AvatarStatus } from './Avatar';
+export {
+  Avatar,
+  AvatarGroup,
+  BotStatusBadge,
+  type AvatarGroupMember,
+  type AvatarGroupProps,
+  type AvatarProps,
+  type AvatarSize,
+  type BotStatusBadgeProps,
+} from './Avatar';
 export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from './Button';
 export { DotText, type DotTextProps } from './DotText';
 export { IconButton, type IconButtonProps, type IconButtonSize, type IconButtonVariant } from './IconButton';

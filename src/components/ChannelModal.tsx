@@ -304,6 +304,8 @@ export function ChannelModal({
                     <Avatar
                       characterId={minion.characterId}
                       paletteId={minion.paletteId}
+                      expression="idle"
+                      staticFace
                       size="sm"
                       name={minion.name}
                     />

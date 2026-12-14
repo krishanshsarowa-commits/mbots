@@ -40,7 +40,10 @@ import {
   type ToolEvent,
 } from '../lib/api';
 import { plainText } from '../lib/ownerText';
+import type { BotExpression } from '../minions';
 import { useAppsStore } from '../stores/appsStore';
+import { DismissBotAlert } from './DismissBotAlert';
+import { useBotActivityStore } from '../stores/botActivityStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
@@ -56,27 +59,27 @@ const MarkdownContent = lazy(() =>
 const EMPTY_CHANNEL_MESSAGES: ChannelMessage[] = [];
 const EMPTY_CHANNEL_APPROVALS: ActionApproval[] = [];
 
-function ChannelAvatarBadge({ members, busy }: { members: Minion[]; busy?: boolean }) {
+function ChannelAvatarBadge({ members }: { members: Minion[] }) {
   if (members.length === 0) {
     return (
-      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-subtle text-fg-muted">
+      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border-subtle bg-subtle text-fg-muted">
         <Hash className="h-4 w-4" aria-hidden="true" />
       </span>
     );
   }
-  return <AvatarGroup members={members} busy={busy} />;
+  return <AvatarGroup members={members} />;
 }
 
 interface ChannelActivityProps {
   thinking: string | null;
   toolEvents: ToolEvent[];
-  isStreaming: boolean;
+  isThinking: boolean;
 }
 
 const ChannelActivityDisclosure = memo(function ChannelActivityDisclosure({
   thinking,
   toolEvents,
-  isStreaming,
+  isThinking,
 }: ChannelActivityProps) {
   const [open, setOpen] = useState(false);
   const hasThinking = Boolean(thinking && thinking.trim());
@@ -96,13 +99,13 @@ const ChannelActivityDisclosure = memo(function ChannelActivityDisclosure({
         ) : (
           <ChevronRight className="h-3.5 w-3.5 text-fg-muted" />
         )}
-        {isStreaming ? (
+        {isThinking ? (
           <Loader2 className="h-3 w-3 motion-safe:animate-spin text-fg-primary" />
         ) : (
           <Sparkles className="h-3 w-3 text-fg-muted" />
         )}
         <span className="font-medium">
-          {hasTools ? `Activity (${toolEvents.length})` : isStreaming ? 'Thinking…' : 'Thought process'}
+          {hasTools ? `Activity (${toolEvents.length})` : isThinking ? 'Thinking…' : 'Thought process'}
         </span>
       </button>
       {open ? (
@@ -134,14 +137,21 @@ const ChannelActivityDisclosure = memo(function ChannelActivityDisclosure({
 interface ChannelMessageRowProps {
   message: ChannelMessage;
   roleToneMap: Map<string, Role>;
+  hasPendingApproval: boolean;
   onOpenProviders: () => void;
 }
 
 const ChannelMessageRow = memo(function ChannelMessageRow({
   message,
   roleToneMap,
+  hasPendingApproval,
   onOpenProviders,
 }: ChannelMessageRowProps) {
+  const isStreaming = message.status === 'streaming';
+  const livePhase = useBotActivityStore((state) =>
+    isStreaming ? state.messagePhaseById[message.id] : undefined,
+  );
+
   if (message.senderType === 'user') {
     return (
       <div className="flex justify-end">
@@ -152,20 +162,29 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
     );
   }
 
-  const isStreaming = message.status === 'streaming';
   const providerLabel = message.providerId ? PROVIDER_LABELS[message.providerId] : null;
   const matchedRole = message.senderRoleName
     ? roleToneMap.get(message.senderRoleName.toLowerCase())
     : undefined;
+  const messageExpression: BotExpression = isStreaming
+    ? hasPendingApproval
+      ? 'waiting'
+      : livePhase === 'thinking'
+        ? 'thinking'
+        : 'working'
+    : message.status === 'error'
+      ? 'error'
+      : 'idle';
 
   return (
     <div className="flex items-start gap-3">
       <Avatar
         characterId={message.senderCharacterId ?? 'cobalt'}
-        paletteId={message.senderPaletteId ?? 'indigo'}
+        paletteId={message.senderPaletteId ?? 'amber'}
+        expression={messageExpression}
+        staticFace={!isStreaming || hasPendingApproval}
         size="sm"
         name={message.senderName}
-        status={isStreaming ? 'busy' : undefined}
         className="mt-0.5 shrink-0"
       />
       <div className="min-w-0 flex-1 max-w-[88%]">
@@ -196,7 +215,7 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
         <ChannelActivityDisclosure
           thinking={message.thinking}
           toolEvents={message.toolEvents}
-          isStreaming={isStreaming}
+          isThinking={messageExpression === 'thinking'}
         />
 
         {message.content ? (
@@ -234,9 +253,12 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger-ink" />
               <span>{plainText(message.errorText ?? 'Unable to complete this reply.')}</span>
             </div>
-            <Button variant="ghost" size="sm" onClick={onOpenProviders}>
-              AI Providers
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button variant="ghost" size="sm" onClick={onOpenProviders}>
+                AI Providers
+              </Button>
+              <DismissBotAlert minionId={message.senderMinionId} alertId={message.id} />
+            </div>
           </div>
         ) : null}
       </div>
@@ -548,7 +570,7 @@ export function ChannelWorkspace({
       {/* Top channel header */}
       <header className="min-h-[48px] min-[900px]:min-h-[52px] shrink-0 px-3 min-[900px]:px-5 py-2 flex items-center justify-between gap-3 border-b border-border-subtle bg-surface">
         <div className="flex items-center gap-3 min-w-0">
-          <ChannelAvatarBadge members={members} busy={isActive} />
+          <ChannelAvatarBadge members={members} />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <Hash className="h-3.5 w-3.5 shrink-0 text-fg-muted" aria-hidden="true" />
@@ -653,6 +675,7 @@ export function ChannelWorkspace({
                     <ChannelMessageRow
                       message={msg}
                       roleToneMap={roleByNameLower}
+                      hasPendingApproval={msgApprovals.some((a) => a.status === 'pending')}
                       onOpenProviders={onOpenProviders}
                     />
                     {msgApprovals.length > 0 ? (
@@ -725,6 +748,8 @@ export function ChannelWorkspace({
                       <Avatar
                         characterId={cand.minion.characterId}
                         paletteId={cand.minion.paletteId}
+                        expression="idle"
+                        staticFace
                         size="sm"
                         name={cand.minion.name}
                       />

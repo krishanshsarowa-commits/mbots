@@ -18,6 +18,7 @@ import {
 } from '../lib/api';
 import { useToastStore } from './toastStore';
 import { useProvidersStore } from './providersStore';
+import { useBotActivityStore } from './botActivityStore';
 
 const PAGE_SIZE = 50;
 const MAX_CACHED_INACTIVE_CHANNELS = 6;
@@ -208,6 +209,7 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
     activeTurns.delete(id);
     pendingChannelPages.delete(id);
     pendingChannelSends.delete(id);
+    useBotActivityStore.getState().clearChannelActivity(id);
     set((state) => ({
       channels: state.channels.filter((c) => c.id !== id),
       selectedChannelId: state.selectedChannelId === id ? null : state.selectedChannelId,
@@ -353,17 +355,20 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
     }
     if (event.kind === 'wave_done') {
       activeTurns.delete(channelId);
+      useBotActivityStore.getState().onChannelEvent(event);
       set((state) => ({
         activeChannelIds: withoutKeys(state.activeChannelIds, [channelId]),
       }));
       return;
     }
 
+    let accepted = false;
     set((state) => {
       const prevMsgs = state.messagesByChannelId[channelId] ?? [];
 
       if (event.kind === 'start' && event.message) {
         if (prevMsgs.some((m) => m.id === messageId)) return state;
+        accepted = true;
         return {
           activeChannelIds: { ...state.activeChannelIds, [channelId]: true },
           messagesByChannelId: {
@@ -379,6 +384,7 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
       if (!current && !event.message) return state;
 
       if ((event.kind === 'delta' || event.kind === 'snapshot') && event.delta !== null) {
+        accepted = true;
         return {
           messagesByChannelId: {
             ...state.messagesByChannelId,
@@ -394,7 +400,9 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
         };
       }
 
-      if (event.kind === 'thinking' && event.delta) {
+      if (event.kind === 'thinking') {
+        accepted = true;
+        if (!event.delta) return state;
         return {
           messagesByChannelId: {
             ...state.messagesByChannelId,
@@ -408,6 +416,7 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
       }
 
       if (event.kind === 'tool' && event.toolEvent) {
+        accepted = true;
         const incoming: ToolEvent = event.toolEvent;
         return {
           messagesByChannelId: {
@@ -425,6 +434,7 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
       }
 
       if (event.kind === 'done' || event.kind === 'error') {
+        accepted = true;
         const finalMsg = event.message;
         const nextMsgs = prevMsgs.map((m) => {
           if (m.id !== messageId) return m;
@@ -462,6 +472,9 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
 
       return state;
     });
+    if (accepted) {
+      useBotActivityStore.getState().onChannelEvent(event);
+    }
   },
 
   removeMinionFromChannels: (minionId) => {
@@ -478,6 +491,7 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
     activeTurns.clear();
     pendingChannelPages.clear();
     pendingChannelSends.clear();
+    useBotActivityStore.getState().reset();
     set({
       channels: [],
       selectedChannelId: null,

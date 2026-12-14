@@ -22,7 +22,7 @@ export function EditMinionModal({ minion, open, onClose }: EditMinionModalProps)
   const [name, setName] = useState('');
   const [roleId, setRoleId] = useState('');
   const [characterId, setCharacterId] = useState<MinionCharacterId>('bramble');
-  const [paletteId, setPaletteId] = useState<MinionPaletteId>('amber');
+  const [paletteId, setPaletteId] = useState<MinionPaletteId>('sky');
   const [nameError, setNameError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 

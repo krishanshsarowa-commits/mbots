@@ -1,89 +1,123 @@
-import { memo, type CSSProperties } from 'react';
+import { memo } from 'react';
 import {
-  MINION_PALETTES,
   MinionSprite,
+  getBotExpressionLabel,
   getMinionCharacter,
+  type BotExpression,
   type MinionCharacterId,
   type MinionPaletteId,
 } from '../minions';
 import { cn } from './cn';
 
-function tileStyle(light: string, dark: string): CSSProperties {
-  return {
-    '--tile-light': light,
-    '--tile-dark': dark,
-  } as CSSProperties;
-}
-
 export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
-export type AvatarStatus = 'online' | 'busy' | 'offline';
 
 export interface AvatarProps {
   characterId: MinionCharacterId;
   paletteId?: MinionPaletteId;
-  size?: AvatarSize;
-  status?: AvatarStatus;
+  expression?: BotExpression;
+  /** Disables motion on this face even for thinking/working (e.g. pickers, history). */
+  staticFace?: boolean;
+  size?: AvatarSize | number;
   name?: string;
+  /** When true (default), hides the SVG from assistive tech so paired visible labels aren't announced twice. */
+  decorative?: boolean;
   className?: string;
 }
 
-const SIZE_CONFIG: Record<
-  AvatarSize,
-  { container: string; sprite: number; dot: string }
-> = {
-  xs: { container: 'h-6 w-6 rounded-md', sprite: 18, dot: 'h-2 w-2 border' },
-  sm: { container: 'h-8 w-8 rounded-md', sprite: 24, dot: 'h-2.5 w-2.5 border-2' },
-  md: { container: 'h-10 w-10 rounded-lg', sprite: 30, dot: 'h-3 w-3 border-2' },
-  lg: { container: 'h-12 w-12 rounded-xl', sprite: 36, dot: 'h-3 w-3 border-2' },
-  xl: { container: 'h-24 w-24 rounded-xl', sprite: 76, dot: 'h-3.5 w-3.5 border-2' },
+const SIZE_PIXELS: Record<AvatarSize, number> = {
+  xs: 24,
+  sm: 28,
+  md: 34,
+  lg: 42,
+  xl: 80,
 };
 
-const STATUS_CLASSES: Record<AvatarStatus, string> = {
-  online: 'bg-status-online',
-  busy: 'bg-status-busy',
-  offline: 'bg-status-offline',
-};
+function resolveAvatarPixels(size: AvatarSize | number): number {
+  return typeof size === 'number' ? size : SIZE_PIXELS[size];
+}
 
 export const Avatar = memo(function Avatar({
   characterId,
   paletteId,
+  expression = 'idle',
+  staticFace = false,
   size = 'md',
-  status,
   name,
+  decorative = true,
   className,
 }: AvatarProps) {
   const character = getMinionCharacter(characterId);
   const resolvedPaletteId = paletteId ?? character.defaultPalette;
-  const palette = MINION_PALETTES[resolvedPaletteId];
-  const cfg = SIZE_CONFIG[size];
+  const px = resolveAvatarPixels(size);
 
   return (
     <span
       className={cn(
-        'minion-tile relative inline-flex items-center justify-center shrink-0 select-none',
-        'border border-border-subtle/80',
-        cfg.container,
+        'relative inline-flex shrink-0 select-none items-center justify-center rounded-full',
         className,
       )}
-      style={tileStyle(palette.surface, palette.surfaceDark)}
-      title={name ?? character.name}
+      style={{ width: px, height: px }}
     >
       <MinionSprite
         characterId={characterId}
         paletteId={resolvedPaletteId}
-        size={cfg.sprite}
-        decorative
+        expression={expression}
+        staticFace={staticFace}
+        size={px}
+        title={name ?? character.name}
+        decorative={decorative}
       />
-      {status ? (
-        <span
-          aria-label={status}
-          className={cn(
-            'absolute -bottom-0.5 -right-0.5 rounded-full border-sidebar',
-            cfg.dot,
-            STATUS_CLASSES[status],
-          )}
-        />
-      ) : null}
+    </span>
+  );
+});
+
+export interface BotStatusBadgeProps {
+  expression: BotExpression;
+  /** Optional override label (e.g. 'Setup needed' when provider is unavailable). */
+  label?: string;
+  /** Optional subtle secondary text appended when idle/resting (e.g. role name). */
+  secondary?: string;
+  className?: string;
+}
+
+export const BotStatusBadge = memo(function BotStatusBadge({
+  expression,
+  label,
+  secondary,
+  className,
+}: BotStatusBadgeProps) {
+  const text = label ?? getBotExpressionLabel(expression);
+  const isAttention = expression === 'waiting' || expression === 'error';
+  const isActive = expression === 'working' || expression === 'thinking' || expression === 'success';
+
+  return (
+    <span
+      data-bot-status={expression}
+      className={cn(
+        'inline-flex max-w-full items-center gap-1.5 min-w-0 text-xs leading-tight',
+        isAttention
+          ? 'font-semibold text-danger-ink'
+          : isActive
+            ? 'font-medium text-fg-primary'
+            : 'text-fg-muted',
+        className,
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          'h-1.5 w-1.5 shrink-0 rounded-full',
+          isAttention
+            ? 'bg-danger'
+            : isActive
+              ? 'bg-fg-primary'
+              : 'bg-fg-muted/70',
+        )}
+      />
+      <span className={isAttention ? 'whitespace-normal' : 'truncate'}>
+        {text}
+        {secondary ? <span className="font-normal text-fg-muted"> · {secondary}</span> : null}
+      </span>
     </span>
   );
 });
@@ -96,17 +130,15 @@ export interface AvatarGroupMember {
 
 export interface AvatarGroupProps {
   members: readonly AvatarGroupMember[];
-  busy?: boolean;
   className?: string;
 }
 
 /**
- * Stacked mini avatars (1-3 minions) for group chat rows, matching the
- * 40x40 footprint of a regular Avatar so rows align cleanly.
+ * Stacked static mini faces (1–3 bots) for channel rows and headers.
+ * Always keeps tiny stacked faces neutral and still.
  */
 export const AvatarGroup = memo(function AvatarGroup({
   members,
-  busy = false,
   className,
 }: AvatarGroupProps) {
   const visible = members.slice(0, 3);
@@ -119,38 +151,31 @@ export const AvatarGroup = memo(function AvatarGroup({
 
   return (
     <span
-      className={cn('relative isolate inline-block h-10 w-10 shrink-0 select-none align-middle', className)}
+      className={cn('relative isolate inline-block h-9 w-9 shrink-0 select-none align-middle', className)}
       aria-hidden="true"
     >
       {visible.map((member, index) => {
         const character = getMinionCharacter(member.characterId);
         const paletteId = member.paletteId ?? character.defaultPalette;
-        const palette = MINION_PALETTES[paletteId];
         return (
           <span
             key={`${member.characterId}-${index}`}
             className={cn(
-              'minion-tile absolute inline-flex h-6 w-6 items-center justify-center rounded-md',
-              'border border-border-subtle ring-1 ring-surface shadow-xs',
+              'absolute inline-flex h-[22px] w-[22px] items-center justify-center rounded-full ring-1 ring-surface',
               positions[index],
             )}
-            style={tileStyle(palette.surface, palette.surfaceDark)}
           >
             <MinionSprite
               characterId={member.characterId}
               paletteId={paletteId}
-              size={16}
+              expression="idle"
+              staticFace
+              size={22}
               decorative
             />
           </span>
         );
       })}
-      {busy ? (
-        <span
-          aria-label="busy"
-          className="absolute -bottom-0.5 -right-0.5 z-40 h-3 w-3 rounded-full border-2 border-sidebar bg-status-busy"
-        />
-      ) : null}
     </span>
   );
 });

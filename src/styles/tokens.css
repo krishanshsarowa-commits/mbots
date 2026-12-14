@@ -37,6 +37,7 @@
   /* Surface accents & overlays */
   --dot-grid: rgba(17, 17, 17, 0.085);
   --backdrop: rgba(17, 17, 17, 0.42);
+  --bot-well: #e5e5df;
 
   /* Layout & Spacing — approved 72 / 240 px desktop widths */
   --rail-width: 72px;
@@ -109,6 +110,7 @@
 
   --dot-grid: rgba(255, 255, 255, 0.08);
   --backdrop: rgba(0, 0, 0, 0.64);
+  --bot-well: #242424;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.36);

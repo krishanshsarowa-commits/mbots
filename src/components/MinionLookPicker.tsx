@@ -43,6 +43,8 @@ export function MinionLookPicker({
         <Avatar
           characterId={characterId}
           paletteId={paletteId}
+          expression="idle"
+          staticFace
           size="xl"
           name={displayName}
         />
@@ -119,6 +121,8 @@ export function MinionLookPicker({
                 <Avatar
                   characterId={char.id}
                   paletteId={active ? paletteId : char.defaultPalette}
+                  expression="idle"
+                  staticFace
                   size="sm"
                   name={char.name}
                 />

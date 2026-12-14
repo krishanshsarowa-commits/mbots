@@ -668,10 +668,11 @@ export function TeamArchitectModal({
             <div className="relative mb-5">
               <Avatar
                 characterId="cobalt"
-                paletteId="indigo"
+                paletteId="amber"
+                expression="idle"
+                staticFace
                 size="xl"
                 name="Team Architect"
-                className="shadow-sm"
               />
               <span className="absolute bottom-0 right-0 flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-accent text-accent-fg shadow-xs">
                 <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
@@ -759,6 +760,8 @@ export function TeamArchitectModal({
                         <Avatar
                           characterId={item.characterId}
                           paletteId={item.paletteId}
+                          expression="idle"
+                          staticFace
                           size="lg"
                           name={item.name}
                         />
@@ -844,7 +847,7 @@ export function TeamArchitectModal({
                                   aria-pressed={item.characterId === character.id}
                                   className={cn('flex rounded-md', item.characterId === character.id && 'ring-2 ring-accent')}
                                   onClick={() => updateRosterItem(item.id, (prev) => ({ ...prev, characterId: character.id }))}>
-                                  <Avatar characterId={character.id} paletteId={item.paletteId} size="sm" />
+                                  <Avatar characterId={character.id} paletteId={item.paletteId} expression="idle" staticFace size="sm" />
                                 </button>
                               ))}
                             </div>

@@ -7,9 +7,9 @@ const BROWSER_ARCHITECT_LOOKS: ReadonlyArray<{
   name: string;
   paletteId: MinionPaletteId;
 }> = [
-  { characterId: 'cobalt', name: 'Cobalt', paletteId: 'indigo' },
-  { characterId: 'mochi', name: 'Mochi', paletteId: 'mint' },
-  { characterId: 'bramble', name: 'Bramble', paletteId: 'amber' },
+  { characterId: 'cobalt', name: 'Cobalt', paletteId: 'amber' },
+  { characterId: 'mochi', name: 'Mochi', paletteId: 'lilac' },
+  { characterId: 'bramble', name: 'Bramble', paletteId: 'sky' },
   { characterId: 'zinnia', name: 'Zinnia', paletteId: 'berry' },
   { characterId: 'kip', name: 'Kip', paletteId: 'teal' },
   { characterId: 'saffron', name: 'Saffron', paletteId: 'coral' },

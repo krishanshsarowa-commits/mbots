@@ -21,6 +21,7 @@ import {
   useChatStore,
 } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
+import { useBotActivityStore } from './stores/botActivityStore';
 import { useProvidersStore } from './stores/providersStore';
 import { useRolesStore } from './stores/rolesStore';
 import { useThemeStore } from './stores/themeStore';
@@ -122,6 +123,7 @@ async function resolveThreadOwner(
 export function App() {
   const hydrateTheme = useThemeStore((state) => state.hydrateTheme);
   const syncSystemTheme = useThemeStore((state) => state.syncSystemTheme);
+  const syncSystemMotion = useThemeStore((state) => state.syncSystemMotion);
   const loadRoles = useRolesStore((state) => state.loadRoles);
   const roles = useRolesStore((state) => state.roles);
   const loadMinions = useMinionsStore((state) => state.loadMinions);
@@ -133,8 +135,13 @@ export function App() {
   const selectedChannelId = useChannelsStore((state) => state.selectedChannelId);
   const selectChannel = useChannelsStore((state) => state.selectChannel);
   const loadApps = useAppsStore((state) => state.loadApps);
+  const appsLoaded = useAppsStore((state) => state.loaded);
   const [browserReady, setBrowserReady] = useState(false);
   const hydrateProviders = useProvidersStore((state) => state.hydrateProviders);
+  const providers = useProvidersStore((state) => state.providers);
+  const providersLoaded = useProvidersStore((state) => state.loaded);
+  const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const defaultModels = useProvidersStore((state) => state.defaultModels);
   const showToast = useToastStore((state) => state.showToast);
 
   const [listCollapsed, setListCollapsed] = useState(false);
@@ -264,10 +271,16 @@ export function App() {
 
     let cleanupMedia: (() => void) | undefined;
     if (typeof window.matchMedia === 'function') {
-      const media = window.matchMedia('(prefers-color-scheme: dark)');
-      const handleChange = () => syncSystemTheme();
-      media.addEventListener('change', handleChange);
-      cleanupMedia = () => media.removeEventListener('change', handleChange);
+      const colorMedia = window.matchMedia('(prefers-color-scheme: dark)');
+      const motionMedia = window.matchMedia('(prefers-reduced-motion: reduce)');
+      const handleThemeChange = () => syncSystemTheme();
+      const handleMotionChange = () => syncSystemMotion();
+      colorMedia.addEventListener('change', handleThemeChange);
+      motionMedia.addEventListener('change', handleMotionChange);
+      cleanupMedia = () => {
+        colorMedia.removeEventListener('change', handleThemeChange);
+        motionMedia.removeEventListener('change', handleMotionChange);
+      };
     }
 
     return () => {
@@ -276,7 +289,7 @@ export function App() {
       teardownChannelEventSubscription();
       teardownActionApprovalSubscription();
     };
-  }, [hydrateTheme, loadChannels, loadMinions, loadRoles, showToast, syncSystemTheme]);
+  }, [hydrateTheme, loadChannels, loadMinions, loadRoles, showToast, syncSystemMotion, syncSystemTheme]);
 
   useEffect(() => {
     let cancelled = false;
@@ -325,6 +338,17 @@ export function App() {
       teardownAutomations?.();
     };
   }, [hydrateProviders, loadApps, showToast]);
+
+  useEffect(() => {
+    useBotActivityStore.getState().syncEnvironment({
+      minions,
+      providers,
+      providersLoaded,
+      defaultProviderId,
+      defaultModels,
+      appsLoaded,
+    });
+  }, [appsLoaded, defaultModels, defaultProviderId, minions, providers, providersLoaded]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) ?? null,

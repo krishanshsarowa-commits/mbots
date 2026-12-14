@@ -12,6 +12,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { formatApiError, type ActionApproval, type AutomationRun } from '../lib/api';
+import type { BotExpression } from '../minions';
 import { approvalProgress, findApprovalInState, useAppsStore } from '../stores/appsStore';
 import { useAutomationsStore } from '../stores/automationsStore';
 import { useMinionsStore } from '../stores/minionsStore';
@@ -498,6 +499,8 @@ export function MorningBriefingView({
                   <Avatar
                     characterId={latestDigest.minionCharacterId}
                     paletteId={latestDigest.minionPaletteId}
+                    expression={digestRun?.status === 'running' ? 'working' : 'idle'}
+                    staticFace={digestRun?.status !== 'running'}
                     size="sm"
                     name={latestDigest.minionName}
                   />
@@ -563,15 +566,18 @@ export function MorningBriefingView({
                         <Avatar
                           characterId={run.minionCharacterId}
                           paletteId={run.minionPaletteId}
+                          expression={
+                            (run.status === 'needs_approval'
+                              ? 'waiting'
+                              : run.status === 'running'
+                                ? 'working'
+                                : run.status === 'failed'
+                                  ? 'error'
+                                  : 'idle') as BotExpression
+                          }
+                          staticFace={run.status !== 'running'}
                           size="sm"
                           name={run.minionName}
-                          status={
-                            run.status === 'needs_approval'
-                              ? 'busy'
-                              : run.status === 'running'
-                                ? 'online'
-                                : undefined
-                          }
                         />
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
@@ -599,7 +605,7 @@ export function MorningBriefingView({
                               {run.status === 'completed'
                                 ? 'Completed'
                                 : run.status === 'needs_approval'
-                                  ? 'Waiting on approval'
+                                  ? 'Waiting for approval'
                                   : run.status === 'running'
                                     ? 'Running…'
                                     : run.status === 'stopped'

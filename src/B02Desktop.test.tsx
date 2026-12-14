@@ -458,7 +458,7 @@ describe('B.02 desktop theme, navigation, drafts, and Briefing approval protecti
 
     // Selecting Bramble from sidebar prioritizes the side thread with the pending request
     const sidebar = screen.getByRole('complementary', { name: /team sidebar/i });
-    const brambleBtn = within(sidebar).getByRole('button', { name: /Bramble.*Needs approval/i });
+    const brambleBtn = within(sidebar).getByRole('button', { name: /Bramble.*Waiting for approval/i });
     fireEvent.click(brambleBtn);
 
     expect(await screen.findByText(/Thread: Urgent Approval/i)).toBeInTheDocument();

@@ -26,6 +26,7 @@ import {
   type MinionAppPermission,
   type StarterAppCatalogItem,
 } from '../lib/api';
+import { useBotActivityStore } from './botActivityStore';
 
 interface AppsState {
   starterApps: StarterAppCatalogItem[];
@@ -201,6 +202,7 @@ export const useAppsStore = create<AppsState>((set, get) => ({
       }),
       loaded: true,
     }));
+    useBotActivityStore.getState().syncPendingApprovals(get().pendingApprovals);
   },
 
   saveComposioKey: async (apiKey) => {
@@ -290,6 +292,7 @@ export const useAppsStore = create<AppsState>((set, get) => ({
         [threadId]: mergeHistory(cards, state.approvalsByThreadId[threadId] ?? []),
       },
     }));
+    useBotActivityStore.getState().syncPendingApprovals(get().pendingApprovals);
     return cards;
   },
 
@@ -302,6 +305,7 @@ export const useAppsStore = create<AppsState>((set, get) => ({
         [channelId]: mergeHistory(cards, state.approvalsByChannelId[channelId] ?? []),
       },
     }));
+    useBotActivityStore.getState().syncPendingApprovals(get().pendingApprovals);
     return cards;
   },
 
@@ -334,9 +338,11 @@ export const useAppsStore = create<AppsState>((set, get) => ({
 
   applyApprovalEvent: (event) => {
     const card = event.approval;
+    let accepted = false;
     set((state) => {
       const current = currentCard(state, card);
       if (!shouldReplaceApproval(current, card)) return state;
+      accepted = true;
       const nextByThread = card.threadId
         ? {
             ...state.approvalsByThreadId,
@@ -371,10 +377,14 @@ export const useAppsStore = create<AppsState>((set, get) => ({
         pendingApprovals: nextPending,
       };
     });
+    if (accepted) {
+      useBotActivityStore.getState().onApprovalEvent(card);
+    }
   },
 
   reset: () => {
     inFlightDecisions.clear();
+    useBotActivityStore.getState().reset();
     set({ ...initialState });
   },
 }));

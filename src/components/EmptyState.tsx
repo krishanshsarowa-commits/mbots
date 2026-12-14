@@ -25,9 +25,9 @@ export function EmptyState({
     >
       <div className="max-w-md w-full flex flex-col items-center text-center">
         <div className="mb-6 flex items-end justify-center" aria-hidden="true">
-          <Avatar characterId="mochi" paletteId="mint" size="lg" className="-rotate-12 shadow-sm" />
-          <Avatar characterId="cobalt" paletteId="indigo" size="xl" className="z-10 -mx-1 shadow-md" />
-          <Avatar characterId="bramble" paletteId="amber" size="lg" className="rotate-12 shadow-sm" />
+          <Avatar characterId="mochi" paletteId="lilac" expression="idle" staticFace size="lg" className="-rotate-12" />
+          <Avatar characterId="cobalt" paletteId="amber" expression="idle" staticFace size="xl" className="z-10 -mx-1" />
+          <Avatar characterId="bramble" paletteId="sky" expression="idle" staticFace size="lg" className="rotate-12" />
         </div>
 
         <h1 className="text-xl font-semibold tracking-tight text-fg-primary">

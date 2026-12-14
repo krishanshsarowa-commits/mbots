@@ -50,7 +50,10 @@ import {
   PERMISSION_OPTIONS,
 } from '../lib/starterPrompts';
 import { plainText, wordPreview } from '../lib/ownerText';
+import type { BotExpression } from '../minions';
 import { useAppsStore } from '../stores/appsStore';
+import { useBotActivityStore, useBotExpression } from '../stores/botActivityStore';
+import { DismissBotAlert } from './DismissBotAlert';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
@@ -59,7 +62,7 @@ import {
   useProvidersStore,
 } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, Button, IconButton, RoleBadge, cn } from '../ui';
+import { Avatar, BotStatusBadge, Button, IconButton, RoleBadge, cn } from '../ui';
 
 const BrowserShortcut = lazy(() => import('./BrowserShortcut'));
 
@@ -92,13 +95,13 @@ export interface ChatWorkspaceProps {
 interface ActivityDisclosureProps {
   thinking: string | null;
   toolEvents: ToolEvent[];
-  isStreaming: boolean;
+  isThinking: boolean;
 }
 
 const ActivityDisclosure = memo(function ActivityDisclosure({
   thinking,
   toolEvents,
-  isStreaming,
+  isThinking,
 }: ActivityDisclosureProps) {
   const [open, setOpen] = useState(false);
   const hasThinking = Boolean(thinking && thinking.trim());
@@ -110,7 +113,7 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
     ? runningCount > 0
       ? `Working (${toolEvents.length} ${toolEvents.length === 1 ? 'step' : 'steps'})…`
       : `Thought process & ${toolEvents.length} ${toolEvents.length === 1 ? 'action' : 'actions'}`
-    : isStreaming
+    : isThinking
       ? 'Thinking…'
       : 'Thought process';
 
@@ -127,7 +130,7 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
         ) : (
           <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
         )}
-        {isStreaming && (runningCount > 0 || !hasTools) ? (
+        {isThinking && (runningCount > 0 || !hasTools) ? (
           <Loader2 className="h-3 w-3 shrink-0 motion-safe:animate-spin text-fg-primary" />
         ) : (
           <Sparkles className="h-3 w-3 shrink-0 text-fg-muted" />
@@ -171,10 +174,12 @@ const ActivityDisclosure = memo(function ActivityDisclosure({
 
 interface DelegationGroupProps {
   delegations: DelegationRecord[];
+  pendingApprovalMinionIds: Set<string>;
 }
 
 const DelegationGroupCard = memo(function DelegationGroupCard({
   delegations,
+  pendingApprovalMinionIds,
 }: DelegationGroupProps) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   if (delegations.length === 0) return null;
@@ -217,8 +222,19 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
           const task = plainText(del.task);
           const preview = wordPreview(task, 66);
           const hasBody = Boolean(del.result.trim() || del.errorText || preview !== task);
-          const statusLabel =
-            del.status === 'running'
+          const isWaitingApproval =
+            (del.status === 'running' || del.status === 'queued') &&
+            Boolean(del.toMinionId && pendingApprovalMinionIds.has(del.toMinionId));
+          const delExpression: BotExpression = isWaitingApproval
+            ? 'waiting'
+            : del.status === 'running' || del.status === 'queued'
+              ? 'working'
+              : del.status === 'error'
+                ? 'error'
+                : 'idle';
+          const statusLabel = isWaitingApproval
+            ? 'Waiting for approval'
+            : del.status === 'running'
               ? 'Working…'
               : del.status === 'queued'
                 ? 'Queued'
@@ -226,7 +242,7 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
                   ? 'Done'
                   : del.status === 'stopped'
                     ? 'Stopped'
-                    : 'Issue';
+                    : 'Error';
           return (
             <div
               key={del.id}
@@ -237,9 +253,10 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
                   <Avatar
                     characterId={del.toCharacterId}
                     paletteId={del.toPaletteId}
+                    expression={delExpression}
+                    staticFace={delExpression !== 'working'}
                     size="sm"
                     name={del.toMinionName}
-                    status={del.status === 'running' ? 'busy' : undefined}
                     className="shrink-0"
                   />
                   <div className="min-w-0">
@@ -257,16 +274,16 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
                   <span
                     className={cn(
                       'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium',
-                      del.status === 'completed'
-                        ? 'border-border-strong bg-subtle text-fg-primary'
-                        : del.status === 'error'
-                          ? 'border-danger-border bg-danger-subtle text-danger-ink'
+                      isWaitingApproval || del.status === 'error'
+                        ? 'border-danger-border bg-danger-subtle text-danger-ink'
+                        : del.status === 'completed'
+                          ? 'border-border-strong bg-subtle text-fg-primary'
                           : del.status === 'running'
                             ? 'border-accent bg-accent text-accent-fg'
                             : 'border-border-subtle bg-subtle text-fg-muted',
                     )}
                   >
-                    {del.status === 'running' ? (
+                    {del.status === 'running' && !isWaitingApproval ? (
                       <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" aria-hidden="true" />
                     ) : del.status === 'completed' ? (
                       <CheckCircle2 className="h-2.5 w-2.5" aria-hidden="true" />
@@ -296,6 +313,9 @@ const DelegationGroupCard = memo(function DelegationGroupCard({
                 </div>
               </div>
 
+              {del.status === 'error' ? (
+                <DismissBotAlert minionId={del.toMinionId} alertId={`delegation:${del.id}`} />
+              ) : null}
               {hasBody ? (
                 <div
                   id={'task-' + del.id}
@@ -323,6 +343,8 @@ interface MessageRowProps {
   message: ChatMessage;
   minion: Minion;
   delegations: DelegationRecord[];
+  hasPendingApproval: boolean;
+  pendingApprovalMinionIds: Set<string>;
   onRetry?: () => void;
   onOpenProviders: () => void;
 }
@@ -331,11 +353,16 @@ const MessageRow = memo(function MessageRow({
   message,
   minion,
   delegations,
+  hasPendingApproval,
+  pendingApprovalMinionIds,
   onRetry,
   onOpenProviders,
 }: MessageRowProps) {
   const isUser = message.role === 'user';
   const isStreaming = message.status === 'streaming';
+  const livePhase = useBotActivityStore((state) =>
+    isStreaming ? state.messagePhaseById[message.id] : undefined,
+  );
   const providerLabel = message.providerId ? PROVIDER_LABELS[message.providerId] : null;
 
   if (isUser) {
@@ -348,11 +375,23 @@ const MessageRow = memo(function MessageRow({
     );
   }
 
+  const messageExpression: BotExpression = isStreaming
+    ? hasPendingApproval
+      ? 'waiting'
+      : livePhase === 'thinking'
+        ? 'thinking'
+        : 'working'
+    : message.status === 'error'
+      ? 'error'
+      : 'idle';
+
   return (
     <div className="flex items-start gap-3">
       <Avatar
         characterId={minion.characterId}
         paletteId={minion.paletteId}
+        expression={messageExpression}
+        staticFace={!isStreaming || hasPendingApproval}
         size="sm"
         name={minion.name}
         className="mt-0.5 shrink-0"
@@ -376,10 +415,13 @@ const MessageRow = memo(function MessageRow({
         <ActivityDisclosure
           thinking={message.thinking}
           toolEvents={message.toolEvents}
-          isStreaming={isStreaming}
+          isThinking={messageExpression === 'thinking'}
         />
 
-        <DelegationGroupCard delegations={delegations} />
+        <DelegationGroupCard
+          delegations={delegations}
+          pendingApprovalMinionIds={pendingApprovalMinionIds}
+        />
 
         {message.content ? (
           <div className="rounded-2xl rounded-tl-sm border border-border-subtle bg-surface px-4 py-3 shadow-xs">
@@ -417,7 +459,7 @@ const MessageRow = memo(function MessageRow({
                 {plainText(message.errorText ?? 'Unable to complete this reply.')}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {onRetry ? (
                 <Button variant="secondary" size="sm" onClick={onRetry}>
                   <RotateCcw className="h-3 w-3" />
@@ -427,6 +469,7 @@ const MessageRow = memo(function MessageRow({
               <Button variant="ghost" size="sm" onClick={onOpenProviders}>
                 AI Providers
               </Button>
+              <DismissBotAlert minionId={minion.id} alertId={message.id} />
             </div>
           </div>
         ) : null}
@@ -445,6 +488,7 @@ export function ChatWorkspace({
   onOpenOrgChart,
 }: ChatWorkspaceProps) {
   const allMinions = useMinionsStore((state) => state.minions);
+  const botExpression = useBotExpression(minion.id);
   const connectedApps = useAppsStore((state) => state.apps);
   const minionAppPerms = useAppsStore((state) => state.permissionsByMinionId[minion.id]);
   const loadThreadApprovals = useAppsStore((state) => state.loadThreadApprovals);
@@ -477,6 +521,13 @@ export function ChatWorkspace({
       map.set(card.messageId, list);
     }
     return map;
+  }, [threadApprovals]);
+  const pendingApprovalMinionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const card of threadApprovals) {
+      if (card.status === 'pending' && card.minionId) set.add(card.minionId);
+    }
+    return set;
   }, [threadApprovals]);
   const messages = useChatStore((state) =>
     activeThreadId ? (state.messagesByThreadId[activeThreadId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
@@ -733,9 +784,9 @@ export function ChatWorkspace({
             <Avatar
               characterId={minion.characterId}
               paletteId={minion.paletteId}
-              size="sm"
+              expression={botExpression}
+              size="md"
               name={minion.name}
-              status={isThreadStreaming ? 'online' : undefined}
             />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -773,22 +824,35 @@ export function ChatWorkspace({
                   </Suspense>
                 ) : null}
               </div>
-              {activeThread && !activeThread.isMain ? (
-                <div className="flex items-center gap-1.5 text-2xs text-fg-muted">
-                  <span className="truncate" title={plainText(activeThread.title)}>Thread: {plainText(activeThread.title)}</span>
-                  {mainThread ? (
-                    <button
-                      type="button"
-                      onClick={() => void selectThread(minion.id, mainThread.id).catch((err) => { setLoadError(true); showToast(formatApiError(err)); })}
-                      className="shrink-0 font-medium text-fg-primary underline underline-offset-2 hover:opacity-80"
-                    >
-                      Back to Main
-                    </button>
-                  ) : null}
-                </div>
-              ) : role ? (
-                <p className="text-xs text-fg-muted truncate">Main chat</p>
-              ) : null}
+              <div className="flex items-center gap-2 min-w-0">
+                <BotStatusBadge
+                  expression={botExpression}
+                  label={
+                    providersLoaded && !effectiveProvider.ready && botExpression === 'idle'
+                      ? 'Setup needed'
+                      : undefined
+                  }
+                  className="shrink-0"
+                />
+                {activeThread && !activeThread.isMain ? (
+                  <div className="flex items-center gap-1.5 min-w-0 text-2xs text-fg-muted">
+                    <span className="truncate" title={plainText(activeThread.title)}>
+                      · Thread: {plainText(activeThread.title)}
+                    </span>
+                    {mainThread ? (
+                      <button
+                        type="button"
+                        onClick={() => void selectThread(minion.id, mainThread.id).catch((err) => { setLoadError(true); showToast(formatApiError(err)); })}
+                        className="shrink-0 font-medium text-fg-primary underline underline-offset-2 hover:opacity-80"
+                      >
+                        Back to Main
+                      </button>
+                    ) : null}
+                  </div>
+                ) : role ? (
+                  <span className="text-2xs text-fg-muted truncate">· Main chat</span>
+                ) : null}
+              </div>
             </div>
           </div>
 
@@ -973,9 +1037,10 @@ export function ChatWorkspace({
                 <Avatar
                   characterId={minion.characterId}
                   paletteId={minion.paletteId}
+                  expression={botExpression}
                   size="xl"
                   name={minion.name}
-                  className="mb-4 shadow-sm"
+                  className="mb-4"
                 />
                 <h2 className="max-w-full break-words text-lg font-semibold tracking-tight text-fg-primary">
                   {activeThread && !activeThread.isMain ? plainText(activeThread.title) : 'Start talking with ' + minion.name}
@@ -1021,6 +1086,8 @@ export function ChatWorkspace({
                         message={msg}
                         minion={minion}
                         delegations={delegationsByMessageId.get(msg.id) ?? EMPTY_DELEGATIONS}
+                        hasPendingApproval={msgApprovals.some((a) => a.status === 'pending')}
+                        pendingApprovalMinionIds={pendingApprovalMinionIds}
                         onRetry={retryHandler}
                         onOpenProviders={onOpenProviders}
                       />

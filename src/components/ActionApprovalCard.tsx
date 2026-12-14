@@ -11,10 +11,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatApiError, type ActionApproval } from '../lib/api';
+import type { BotExpression } from '../minions';
 import { useAppsStore } from '../stores/appsStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, cn } from '../ui';
 import { AppIcon } from './AppIcon';
+import { DismissBotAlert } from './DismissBotAlert';
 
 export interface ActionApprovalCardProps {
   approval: ActionApproval;
@@ -82,6 +84,13 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
   const isRunning = approval.status === 'approved' || approval.status === 'running';
   const isDone = approval.status === 'completed';
   const isDeclined = approval.status === 'declined';
+  const cardExpression: BotExpression = isPending
+    ? 'waiting'
+    : isRunning
+      ? 'working'
+      : approval.status === 'error'
+        ? 'error'
+        : 'idle';
 
   useEffect(() => {
     const prev = prevStatusRef.current;
@@ -181,6 +190,8 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
           <Avatar
             characterId={approval.minionCharacterId}
             paletteId={approval.minionPaletteId}
+            expression={cardExpression}
+            staticFace={cardExpression !== 'working'}
             size="sm"
             name={approval.minionName}
           />
@@ -415,6 +426,9 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
               )}
             </div>
 
+            {approval.status === 'error' ? (
+              <DismissBotAlert minionId={approval.minionId} alertId={`approval:${approval.id}`} />
+            ) : null}
             {onReviewInChat ? (
               <Button
                 ref={reviewButtonRef}

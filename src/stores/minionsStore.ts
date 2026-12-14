@@ -19,6 +19,7 @@ import {
   type PermissionLevel,
   type UpdateMinionInput,
 } from '../lib/api';
+import { useBotActivityStore } from './botActivityStore';
 
 export interface MinionsState {
   minions: Minion[];
@@ -164,6 +165,7 @@ export const useMinionsStore = create<MinionsState>((set) => ({
 
   letGoMinion: async (id) => {
     await apiLetGoMinion(id);
+    useBotActivityStore.getState().clearMinion(id);
     set((state) => {
       const remaining = state.minions
         .filter((m) => m.id !== id)
@@ -204,6 +206,7 @@ export const useMinionsStore = create<MinionsState>((set) => ({
   },
 
   reset: () => {
+    useBotActivityStore.getState().reset();
     set({
       minions: [],
       selectedMinionId: null,

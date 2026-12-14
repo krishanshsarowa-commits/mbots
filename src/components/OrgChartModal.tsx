@@ -8,10 +8,11 @@ import {
   Users,
 } from 'lucide-react';
 import { formatApiError, type Minion, type Role } from '../lib/api';
+import { useBotExpression } from '../stores/botActivityStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, Button, Modal, RoleBadge, cn } from '../ui';
+import { Avatar, BotStatusBadge, Button, Modal, RoleBadge, cn } from '../ui';
 
 export interface OrgChartModalProps {
   open: boolean;
@@ -62,6 +63,7 @@ function OrgTreeNode({
   onOpenChat,
 }: OrgTreeNodeProps) {
   const role = roleMap.get(minion.roleId);
+  const expression = useBotExpression(minion.id);
   const reports = childrenMap.get(minion.id) ?? [];
   const isCollapsed = Boolean(collapsed[minion.id]);
   const descendants = useMemo(
@@ -105,6 +107,7 @@ function OrgTreeNode({
           <Avatar
             characterId={minion.characterId}
             paletteId={minion.paletteId}
+            expression={expression}
             size="md"
             name={minion.name}
             className="shrink-0"
@@ -116,6 +119,7 @@ function OrgTreeNode({
                 {minion.name}
               </span>
               {role ? <RoleBadge label={role.name} tone={role.tone} /> : null}
+              <BotStatusBadge expression={expression} />
               {reports.length > 0 ? (
                 <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-primary">
                   <Users className="h-2.5 w-2.5" aria-hidden="true" />

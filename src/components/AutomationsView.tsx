@@ -21,12 +21,13 @@ import {
   type StarterAutomationTemplate,
 } from '../lib/api';
 import { useAutomationsStore } from '../stores/automationsStore';
+import { useBotExpression } from '../stores/botActivityStore';
 import { useBrowserStore } from '../stores/browserStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useProvidersStore } from '../stores/providersStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, Button, DotText, RoleBadge, cn } from '../ui';
+import { Avatar, BotStatusBadge, Button, DotText, RoleBadge, cn } from '../ui';
 import { formatScheduleSummary } from '../lib/scheduleFormat';
 
 const AutomationEditorModal = lazy(() =>
@@ -50,6 +51,49 @@ function formatNextRun(ts: number | null): string {
   } catch {
     return 'Scheduled';
   }
+}
+
+function ScheduleBotBadge({
+  minion,
+  activeRunStatus,
+}: {
+  minion: { id: string; name: string; characterId: import('../minions').MinionCharacterId; paletteId: import('../minions').MinionPaletteId };
+  activeRunStatus?: 'running' | 'needs_approval' | string;
+}) {
+  const liveExpression = useBotExpression(minion.id);
+  const expression =
+    activeRunStatus === 'needs_approval'
+      ? 'waiting'
+      : activeRunStatus === 'running'
+        ? 'working'
+        : liveExpression;
+  return (
+    <Avatar
+      characterId={minion.characterId}
+      paletteId={minion.paletteId}
+      expression={expression}
+      size="sm"
+      name={minion.name}
+      className="mt-0.5 shrink-0"
+    />
+  );
+}
+
+function ScheduleBotStatus({
+  minionId,
+  activeRunStatus,
+}: {
+  minionId: string;
+  activeRunStatus?: 'running' | 'needs_approval' | string;
+}) {
+  const liveExpression = useBotExpression(minionId);
+  const expression =
+    activeRunStatus === 'needs_approval'
+      ? 'waiting'
+      : activeRunStatus === 'running'
+        ? 'working'
+        : liveExpression;
+  return <BotStatusBadge expression={expression} />;
 }
 
 export function AutomationsView({
@@ -270,13 +314,9 @@ export function AutomationsView({
                           <div className="flex flex-wrap items-start justify-between gap-3">
                             <div className="flex items-start gap-3 min-w-0">
                               {minion ? (
-                                <Avatar
-                                  characterId={minion.characterId}
-                                  paletteId={minion.paletteId}
-                                  size="sm"
-                                  name={minion.name}
-                                  status={activeRun ? 'busy' : undefined}
-                                  className="mt-0.5 shrink-0"
+                                <ScheduleBotBadge
+                                  minion={minion}
+                                  activeRunStatus={activeRun?.status}
                                 />
                               ) : null}
                               <div className="min-w-0 space-y-1">
@@ -294,6 +334,12 @@ export function AutomationsView({
                                     </button>
                                   ) : null}
                                   {role ? <RoleBadge label={role.name} tone={role.tone} /> : null}
+                                  {minion ? (
+                                    <ScheduleBotStatus
+                                      minionId={minion.id}
+                                      activeRunStatus={activeRun?.status}
+                                    />
+                                  ) : null}
                                 </div>
 
                                 <div className="flex items-center gap-2 flex-wrap text-2xs text-fg-muted">

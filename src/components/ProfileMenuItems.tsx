@@ -3,7 +3,6 @@ import { useEffect, useRef } from 'react';
 import {
   Briefcase,
   CalendarClock,
-  Check,
   Cpu,
   GitFork,
   Monitor,
@@ -15,7 +14,12 @@ import {
 import { useAppsStore } from '../stores/appsStore';
 import { useScheduleCounts } from '../stores/scheduleCounts';
 import { useProvidersStore } from '../stores/providersStore';
-import { useThemeStore, type ThemePreference } from '../stores/themeStore';
+import {
+  useThemeStore,
+  type AvatarPaletteMode,
+  type MotionPreference,
+  type ThemePreference,
+} from '../stores/themeStore';
 import { cn } from '../ui';
 
 const THEME_OPTIONS: ReadonlyArray<{
@@ -26,6 +30,22 @@ const THEME_OPTIONS: ReadonlyArray<{
   { value: 'light', label: 'Light', Icon: Sun },
   { value: 'dark', label: 'Dark', Icon: Moon },
   { value: 'system', label: 'System', Icon: Monitor },
+];
+
+const AVATAR_PALETTE_OPTIONS: ReadonlyArray<{
+  value: AvatarPaletteMode;
+  label: string;
+}> = [
+  { value: 'color', label: 'Colour' },
+  { value: 'mono', label: 'Mono' },
+];
+
+const MOTION_OPTIONS: ReadonlyArray<{
+  value: MotionPreference;
+  label: string;
+}> = [
+  { value: 'standard', label: 'Standard' },
+  { value: 'static', label: 'Static' },
 ];
 
 export function ProfileMenuItems({
@@ -40,6 +60,12 @@ export function ProfileMenuItems({
 }: ProfileMenuProps & { close: () => void }) {
   const preference = useThemeStore((state) => state.preference);
   const setTheme = useThemeStore((state) => state.setTheme);
+  const avatarPalette = useThemeStore((state) => state.avatarPalette);
+  const setAvatarPalette = useThemeStore((state) => state.setAvatarPalette);
+  const motionPreference = useThemeStore((state) => state.motionPreference);
+  const setMotionPreference = useThemeStore((state) => state.setMotionPreference);
+  const systemReducedMotion = useThemeStore((state) => state.systemReducedMotion);
+
   const providers = useProvidersStore((state) => state.providers);
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const hasReadyProvider = providers.some((p) => p.ready);
@@ -53,6 +79,14 @@ export function ProfileMenuItems({
   useEffect(() => {
     menu.current?.querySelector('button')?.focus();
   }, []);
+
+  const segBtnClass = (active: boolean) =>
+    cn(
+      'flex items-center justify-center gap-1 rounded-sm px-2 py-1 text-[11px] font-medium transition-colors duration-fast ease-out',
+      active
+        ? 'bg-accent text-accent-fg shadow-xs'
+        : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+    );
 
   return (
     <div
@@ -70,11 +104,11 @@ export function ProfileMenuItems({
       }}
       aria-label="Profile and settings"
       className={cn(
-        'absolute left-full bottom-0 ml-2 z-50 w-52 max-h-[calc(100vh-1.5rem)] overflow-y-auto mbots-scroll',
+        'absolute left-full bottom-0 ml-2 z-50 w-56 max-h-[calc(100vh-1.5rem)] overflow-y-auto mbots-scroll',
         'rounded-lg border border-border-strong bg-surface p-1.5 shadow-lg transition-colors duration-fast ease-out',
       )}
     >
-      <div className="px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
+      <div className="px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
         Workspace
       </div>
       {onOpenBriefing ? (
@@ -208,37 +242,103 @@ export function ProfileMenuItems({
 
       <div className="my-1.5 border-t border-border-subtle" />
 
-      <div className="px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
+      <div className="px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
         Appearance
       </div>
-      {THEME_OPTIONS.map(({ value, label, Icon }) => {
-        const active = preference === value;
-        return (
-          <button
-            key={value}
-            type="button"
-            role="menuitemradio"
-            aria-checked={active}
-            onClick={() => {
-              void setTheme(value);
-              close();
-            }}
-            className={cn(
-              'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium',
-              'transition-colors duration-fast ease-out',
-              active
-                ? 'bg-accent text-accent-fg'
-                : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
-            )}
-          >
-            <span className="flex items-center gap-2">
-              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{label}</span>
-            </span>
-            {active ? <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> : null}
-          </button>
-        );
-      })}
+
+      {/* Theme selector */}
+      <div className="px-1.5 py-1">
+        <div
+          role="group"
+          aria-label="Theme"
+          className="grid grid-cols-3 gap-0.5 rounded-md border border-border-subtle bg-subtle p-0.5"
+        >
+          {THEME_OPTIONS.map(({ value, label, Icon }) => {
+            const active = preference === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                onClick={() => {
+                  void setTheme(value);
+                  close();
+                }}
+                className={segBtnClass(active)}
+              >
+                <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Bot faces selector */}
+      <div className="px-1.5 py-1 space-y-1">
+        <div className="px-1 flex items-center justify-between text-[11px] font-medium text-fg-secondary">
+          <span>Bot faces</span>
+        </div>
+        <div
+          role="group"
+          aria-label="Bot faces"
+          className="grid grid-cols-2 gap-0.5 rounded-md border border-border-subtle bg-subtle p-0.5"
+        >
+          {AVATAR_PALETTE_OPTIONS.map(({ value, label }) => {
+            const active = avatarPalette === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                onClick={() => {
+                  void setAvatarPalette(value);
+                  close();
+                }}
+                className={segBtnClass(active)}
+              >
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Motion selector */}
+      <div className="px-1.5 py-1 space-y-1">
+        <div className="px-1 flex items-center justify-between text-[11px] font-medium text-fg-secondary">
+          <span>Motion</span>
+          {systemReducedMotion ? (
+            <span className="text-[10px] text-fg-muted">OS reduced</span>
+          ) : null}
+        </div>
+        <div
+          role="group"
+          aria-label="Face motion"
+          className="grid grid-cols-2 gap-0.5 rounded-md border border-border-subtle bg-subtle p-0.5"
+        >
+          {MOTION_OPTIONS.map(({ value, label }) => {
+            const active = motionPreference === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                onClick={() => {
+                  void setMotionPreference(value);
+                  close();
+                }}
+                className={segBtnClass(active)}
+              >
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }

@@ -507,6 +507,8 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
               <Avatar
                 characterId={characterId}
                 paletteId={paletteId}
+                expression="idle"
+                staticFace
                 size="lg"
                 name={trimmedDisplayName}
               />
