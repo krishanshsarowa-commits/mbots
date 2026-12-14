@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.05 · Providers by computer and account
 
-**Proposed for owner approval · 14 December 2026** · [Section B](../SECTION-B.md) · [Approved B.04 Apps](V2-B04-CHECKPOINT.md) · [Builder checklist](../superpowers/plans/2026-12-14-providers-accounts.md)
+**Approved for implementation · 14 December 2026** · [Section B](../SECTION-B.md) · [Approved B.04 Apps](V2-B04-CHECKPOINT.md) · [Builder checklist](../superpowers/plans/2026-12-14-providers-accounts.md)
 
 **Owner decision** — Can you see which AI accounts are ready on this computer, add a second isolated account on a supported provider, assign it to a bot or schedule, and recover cleanly when an account or operation isn’t supported?
 
