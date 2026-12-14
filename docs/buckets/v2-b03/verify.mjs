@@ -27,23 +27,7 @@ async function captureView(p, name) {
 }
 
 async function start(p, count, pending) {
-  await seed(p, count, pending);
-  // Seed one disposable connector, with no real credentials or network.
-  await p.evaluate(key => {
-    const state = JSON.parse(localStorage.getItem(key));
-    state.connectedApps.push({
-      id: 'test-mail', kind: 'composio', slug: 'gmail', name: 'Gmail', iconKey: 'gmail',
-      category: 'email', status: 'connected', tools: [], configJson: '{}',
-      lastTestedAt: null, lastError: null, createdAt: Date.now(), updatedAt: Date.now()
-    });
-    state.minionAppPermissions.push({
-      minionId: 'bot-0', appId: 'test-mail', accessMode: 'ask_to_act', updatedAt: Date.now()
-    });
-    localStorage.setItem(key, JSON.stringify(state));
-  }, dbKey);
-  await p.reload();
-  await message(p).waitFor();
-  await paint(p);
+  await seed(p, count, pending, true);
   if (mono) {
     await chooseSetting(p, 'Mono');
     assert.equal(await p.locator('html').getAttribute('data-avatar-palette'), 'mono');

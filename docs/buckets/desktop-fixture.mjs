@@ -1,4 +1,4 @@
-// Offline desktop QA only. Both walkthroughs seed fresh, isolated browser contexts.
+// Offline desktop QA only. The walkthroughs seed fresh, isolated browser contexts.
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -76,7 +76,7 @@ async function closeBrowser() {
   if (temporaryBuild) rmSync(dist, { recursive:true, force:true });
 }
 
-async function openPage(width, height, colorScheme = 'light') {
+async function offlinePage(width, height, colorScheme, assets = dist) {
   const p = await browser.newPage({
     viewport: { width, height }, deviceScaleFactor: 1, colorScheme,
     reducedMotion: 'reduce', serviceWorkers: 'block', offline: true
@@ -87,22 +87,27 @@ async function openPage(width, height, colorScheme = 'light') {
   p.on('popup', child => { errors.push('Unexpected popup'); void child.close(); });
   await p.route('**/*', route => {
     const url = new URL(route.request().url());
-    const file = path.resolve(dist, url.pathname === '/' ? 'index.html' : '.' + url.pathname);
-    if (url.origin === origin && file.startsWith(dist + path.sep) && existsSync(file)) {
+    const file = path.resolve(assets, url.pathname === '/' ? 'index.html' : '.' + url.pathname);
+    if (url.origin === origin && file.startsWith(assets + path.sep) && existsSync(file)) {
       return route.fulfill({ path: file });
     }
     errors.push('Unexpected asset ' + url.href);
     return route.abort();
   });
   await p.goto(origin);
+  return p;
+}
+
+async function openPage(width, height, colorScheme = 'light') {
+  const p = await offlinePage(width, height, colorScheme);
   await p.waitForFunction(key => !!localStorage.getItem(key), dbKey);
   await p.evaluate(theme => localStorage.setItem('mbots:setting:theme', theme), colorScheme);
   return p;
 }
 
 // Seed the existing web adapter in its own disposable browser context.
-async function seed(p, count = 3, pending = false) {
-  await p.evaluate(({ count, pending, dbKey }) => {
+async function seed(p, count = 3, pending = false, withMail = pending) {
+  await p.evaluate(({ count, pending, withMail, dbKey }) => {
     const db = JSON.parse(localStorage.getItem(dbKey));
     const now = Date.now();
     const characters = [
@@ -131,6 +136,22 @@ async function seed(p, count = 3, pending = false) {
       createdAt: now, updatedAt: now
     }];
     db.messagesByChannelId.hq = [];
+    if (withMail) {
+      // A real permission relationship in the isolated adapter, even on the
+      // original B.02 approval walkthrough. No account or live endpoint.
+      db.connectedApps.push({
+        id: 'test-mail', kind: 'composio', slug: 'gmail', name: 'Gmail', iconKey: 'mail',
+        category: 'email', status: 'connected', configJson: '{}',
+        tools: [
+          { name: 'gmail_list_messages', title: 'List Messages', description: 'Read the inbox', riskLevel: 'read' },
+          { name: 'gmail_send_email', title: 'Send Email', description: 'Send a message', riskLevel: 'send' }
+        ],
+        lastTestedAt: now, lastError: null, createdAt: now, updatedAt: now
+      });
+      db.minionAppPermissions.push({
+        minionId: 'bot-0', appId: 'test-mail', accessMode: 'ask_to_act', updatedAt: now
+      });
+    }
     if (pending) {
       const title = 'Northstar Studio follow-up';
       db.threadsByMinionId['bot-0'].push({
@@ -164,10 +185,10 @@ async function seed(p, count = 3, pending = false) {
       }];
     }
     localStorage.setItem(dbKey, JSON.stringify(db));
-  }, { count, pending, dbKey });
+  }, { count, pending, withMail, dbKey });
   await p.reload();
   await textBox(p, 'Message Bramble').waitFor();
   await paint(p);
 }
 
-export { button, capture, closeBrowser, dbKey, errors, failedSend, fixture, openPage, paint, seed, textBox };
+export { button, capture, closeBrowser, dbKey, errors, failedSend, fixture, offlinePage, openPage, paint, seed, textBox };

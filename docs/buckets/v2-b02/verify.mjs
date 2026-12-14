@@ -218,10 +218,16 @@ async function work(p,tag) {
   await surface(p,'schedules-' + tag);
   const apps = button(p,/^(open )?(connected )?apps( — Open Connected Apps)?$/i).first();
   await apps.click();
-  await p.getByRole('dialog',{name:/connected apps/i}).waitFor();
+  // B.04 opens a primary workspace. Exercise the old dialog only when
+  // deliberately replaying an archived B.02 or B.03 build.
+  const legacy = process.argv.includes('--legacy-apps');
+  const view = p.getByRole(legacy ? 'dialog' : 'main',{name:/connected apps/i});
+  await view.waitFor();
+  if (!legacy) assert.equal(await apps.getAttribute('aria-current'),'page');
   await surface(p,'apps-' + tag);
   await p.keyboard.press('Escape');
-  await dialog.waitFor({state:'hidden'});
+  await view.waitFor({state:'hidden'});
+  await button(p,'Run now').first().waitFor();
   await focus(apps);
 }
 

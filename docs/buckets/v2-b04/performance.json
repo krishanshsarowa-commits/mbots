@@ -1,0 +1,154 @@
+{
+  "host": "Linux Mint x64 · Intel Core i5-7300U · 7.6 GiB RAM",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes. Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "For each build, seed an isolated 50-bot workspace before taking five cold launch readings. Read the app process tree at eight seconds, then use a fresh seeded workspace for a separate 24-second reading. Warm switching uses 20 samples after six warmups in offline Chromium and ends one frame after the composer is ready.",
+  "b03": {
+    "commit": "1791d44fb3b38dbfa32d92a63a5e7112a6d9b71c",
+    "sha256": "382a9cc546d4931807462b2ad86e3f151198e1fb8f8bc80ed784a603c829aaed",
+    "main_js_gzip_bytes": 102242,
+    "installers_mb": {
+      "appimage": 81.71,
+      "deb": 4.4
+    },
+    "timestamp": "2026-12-14T10:42:10.916Z",
+    "startup": {
+      "runs": [
+        1630,
+        1814,
+        2154,
+        1832,
+        1656
+      ],
+      "median_ms": 1814
+    },
+    "switch_ms": {
+      "median": 33.3,
+      "p95": 34.1
+    },
+    "idle_8s": {
+      "pss_mb": 727.58,
+      "rss_mb": 1004,
+      "private_dirty_mb": 442.09,
+      "processes": [
+        {
+          "name": "mbots",
+          "pss_mb": 74.25
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 16.68
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 155.16
+        },
+        {
+          "name": "agy",
+          "pss_mb": 160.21
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 55.72
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 265.55
+        }
+      ]
+    },
+    "idle_24s": {
+      "timestamp": "2026-12-14T10:43:00.069Z",
+      "pss_mb": 242.16,
+      "rss_mb": 406.25,
+      "private_dirty_mb": 104.5,
+      "processes": [
+        {
+          "name": "mbots",
+          "pss_mb": 73.71
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 16.67
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 151.77
+        }
+      ]
+    },
+    "passed": true
+  },
+  "b04": {
+    "commit": "362ddba8be145fc465cbff1e1cf8a0650e50261c",
+    "sha256": "c7960991f4720d9cc7a30bba98f29ffcd6b01982522bafb31c30f17a54446e1e",
+    "main_js_gzip_bytes": 103402,
+    "installers_mb": {
+      "appimage": 81.72,
+      "deb": 4.4
+    },
+    "timestamp": "2026-12-14T12:07:34.962Z",
+    "startup": {
+      "runs": [
+        1681,
+        1824,
+        2051,
+        1826,
+        1823
+      ],
+      "median_ms": 1824
+    },
+    "switch_ms": {
+      "median": 33.4,
+      "p95": 34.4
+    },
+    "idle_8s": {
+      "pss_mb": 511.47,
+      "rss_mb": 751.53,
+      "private_dirty_mb": 321.96,
+      "processes": [
+        {
+          "name": "mbots",
+          "pss_mb": 75.71
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 17.42
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 155.3
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 48.79
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 214.27
+        }
+      ]
+    },
+    "idle_24s": {
+      "timestamp": "2026-12-14T12:08:02.466Z",
+      "pss_mb": 245.66,
+      "rss_mb": 404.79,
+      "private_dirty_mb": 105.11,
+      "processes": [
+        {
+          "name": "mbots",
+          "pss_mb": 75.33
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 17.4
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 152.93
+        }
+      ]
+    },
+    "passed": true
+  }
+}

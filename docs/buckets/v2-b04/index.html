@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.04 Connected Apps review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:173px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:34px 1fr 61px;align-items:center;gap:6px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="apps" data-note="Find Gmail in Connected, then look for the app that needs another sign-in. Use the size control to compare the full and compact layouts.">01 · Connected Apps</option>
+<option value="icons" data-note="Compare eight built-in marks with four custom examples at 40, 26 and 14 pixels. A custom tool called Gmail has its own initials.">02 · App icons</option>
+<option value="permissions" data-note="Check Bramble’s role and access level. Can act still requires a decision from the owner before an email goes out.">03 · Gmail access</option>
+<option value="blocked" data-note="Bramble now has Read only access. The Northstar draft stays in chat, and sending is blocked. Decline remains available.">04 · Blocked request</option>
+<option value="profile" data-note="This view starts from a new Gmail connection. The Read only choice made in Apps also appears in Bramble’s profile.">05 · Bot profile</option>
+<option value="custom" data-note="The web endpoint and name here are fictional. Only the offline adapter handles this setup.">06 · Add custom</option>
+<option value="search" data-note="A search for “supplier inventory” finds the custom tool again after a restart. The result comes from its display name.">07 · Find a tool</option>
+<option value="disconnect" data-note="Before disconnecting Gmail, check who will lose access. A new connection starts with every bot Off.">08 · Disconnect</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="apps-dark-1100" width="1100" height="720" alt="Connected Apps, dark theme at 1100 pixels" src="captures/apps-dark-1100.png">
+<img hidden id="apps-dark-760" width="760" height="520" alt="Connected Apps, dark theme at 760 pixels" src="captures/apps-dark-760.png">
+<img hidden id="apps-light-1100" width="1100" height="720" alt="Connected Apps, light theme at 1100 pixels" src="captures/apps-light-1100.png">
+<img hidden id="apps-light-760" width="760" height="520" alt="Connected Apps, light theme at 760 pixels" src="captures/apps-light-760.png">
+<img hidden id="icons-dark-1100" width="1100" height="720" alt="App icons, dark theme at 1100 pixels" src="captures/icons-dark-1100.png">
+<img hidden id="icons-dark-760" width="760" height="520" alt="App icons, dark theme at 760 pixels" src="captures/icons-dark-760.png">
+<img hidden id="icons-light-1100" width="1100" height="720" alt="App icons, light theme at 1100 pixels" src="captures/icons-light-1100.png">
+<img hidden id="icons-light-760" width="760" height="520" alt="App icons, light theme at 760 pixels" src="captures/icons-light-760.png">
+<img hidden id="permissions-dark-1100" width="1100" height="720" alt="Gmail access, dark theme at 1100 pixels" src="captures/permissions-dark-1100.png">
+<img hidden id="permissions-dark-760" width="760" height="520" alt="Gmail access, dark theme at 760 pixels" src="captures/permissions-dark-760.png">
+<img hidden id="permissions-light-1100" width="1100" height="720" alt="Gmail access, light theme at 1100 pixels" src="captures/permissions-light-1100.png">
+<img hidden id="permissions-light-760" width="760" height="520" alt="Gmail access, light theme at 760 pixels" src="captures/permissions-light-760.png">
+<img hidden id="blocked-dark-1100" width="1100" height="720" alt="Blocked request, dark theme at 1100 pixels" src="captures/blocked-dark-1100.png">
+<img hidden id="blocked-dark-760" width="760" height="520" alt="Blocked request, dark theme at 760 pixels" src="captures/blocked-dark-760.png">
+<img hidden id="blocked-light-1100" width="1100" height="720" alt="Blocked request, light theme at 1100 pixels" src="captures/blocked-light-1100.png">
+<img hidden id="blocked-light-760" width="760" height="520" alt="Blocked request, light theme at 760 pixels" src="captures/blocked-light-760.png">
+<img hidden id="profile-dark-1100" width="1100" height="720" alt="Bot profile, dark theme at 1100 pixels" src="captures/profile-dark-1100.png">
+<img hidden id="profile-dark-760" width="760" height="520" alt="Bot profile, dark theme at 760 pixels" src="captures/profile-dark-760.png">
+<img hidden id="profile-light-1100" width="1100" height="720" alt="Bot profile, light theme at 1100 pixels" src="captures/profile-light-1100.png">
+<img hidden id="profile-light-760" width="760" height="520" alt="Bot profile, light theme at 760 pixels" src="captures/profile-light-760.png">
+<img hidden id="custom-dark-1100" width="1100" height="720" alt="Add custom, dark theme at 1100 pixels" src="captures/custom-dark-1100.png">
+<img hidden id="custom-dark-760" width="760" height="520" alt="Add custom, dark theme at 760 pixels" src="captures/custom-dark-760.png">
+<img hidden id="custom-light-1100" width="1100" height="720" alt="Add custom, light theme at 1100 pixels" src="captures/custom-light-1100.png">
+<img hidden id="custom-light-760" width="760" height="520" alt="Add custom, light theme at 760 pixels" src="captures/custom-light-760.png">
+<img hidden id="search-dark-1100" width="1100" height="720" alt="Find a tool, dark theme at 1100 pixels" src="captures/search-dark-1100.png">
+<img hidden id="search-dark-760" width="760" height="520" alt="Find a tool, dark theme at 760 pixels" src="captures/search-dark-760.png">
+<img hidden id="search-light-1100" width="1100" height="720" alt="Find a tool, light theme at 1100 pixels" src="captures/search-light-1100.png">
+<img hidden id="search-light-760" width="760" height="520" alt="Find a tool, light theme at 760 pixels" src="captures/search-light-760.png">
+<img hidden id="disconnect-dark-1100" width="1100" height="720" alt="Disconnect, dark theme at 1100 pixels" src="captures/disconnect-dark-1100.png">
+<img hidden id="disconnect-dark-760" width="760" height="520" alt="Disconnect, dark theme at 760 pixels" src="captures/disconnect-dark-760.png">
+<img hidden id="disconnect-light-1100" width="1100" height="720" alt="Disconnect, light theme at 1100 pixels" src="captures/disconnect-light-1100.png">
+<img hidden id="disconnect-light-760" width="760" height="520" alt="Disconnect, light theme at 760 pixels" src="captures/disconnect-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details><summary>What these screens show</summary><p>These are desktop frontend captures with reduced motion and 50 fictional bots. The icon sheet renders the same app component at three sizes. Connection changes, sign-in recovery and email decisions use isolated test data. The gallery controls change the view only.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>
