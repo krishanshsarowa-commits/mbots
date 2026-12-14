@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.03 avatar review
 
-**Ready for owner review · 14 December 2026** · [Explore 14 scenes](v2-b03/index.html) · [Approved plan](V2-B03-PLAN.md) · [Section B](../SECTION-B.md)
+**Approved · 14 December 2026** · [Explore 14 scenes](v2-b03/index.html) · [Approved plan](V2-B03-PLAN.md) · [Section B](../SECTION-B.md)
 
 **Can you tell who needs your approval, who is still working and whose task failed without opening a chat?** Try the compact views with motion off. Look first at Bramble, Cobalt and Mochi in the pinned row, then check their labels under Team.
 
@@ -61,4 +61,4 @@ Repeat the last three commands with `--mono`. The [shared fixture](desktop-fixtu
 
 **Limits** — The gallery shows Chromium captures of the desktop frontend. The native smoke tests exercised Linux services with isolated data. Windows installation, Windows startup and memory, and a hands-on cross-platform desktop walkthrough remain unverified. The macOS job checks compilation only. No real account delivery, customer data, public preview, release or merge was included.
 
-**Owner decision** — Review B.03 before planning B.04, the Connected Apps redesign.
+**Owner decision** — B.03 is approved. The [B.04 Connected Apps plan](V2-B04-PLAN.md) is ready for review. Implementation needs a separate decision.

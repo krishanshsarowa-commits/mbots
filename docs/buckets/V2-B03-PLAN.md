@@ -43,3 +43,5 @@ The `b-v2-03-avatars` branch starts from `98f88c4` on the approved B.02 line. Th
 - Present paired screenshots, a live activity walkthrough and a record of simulated cases and remaining gaps. Pause for owner review before B.04.
 
 This bucket keeps permissions, provider behaviour, scheduling, stored business data and the database schema unchanged. Marketplace icons belong to B.04. No merge, release or preview publication is included.
+
+**Outcome · 14 December 2026** — The owner approved the [B.03 checkpoint](V2-B03-CHECKPOINT.md) and authorised planning for [B.04](V2-B04-PLAN.md). Implementation of B.04 requires a separate decision.
