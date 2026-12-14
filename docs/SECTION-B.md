@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap and [B.01 design](buckets/V2-B01-CHECKPOINT.md) approved · 14 December 2026** · [B.02 ready for owner review](buckets/V2-B02-CHECKPOINT.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md) and [B.02 desktop](buckets/V2-B02-CHECKPOINT.md) approved · 14 December 2026** · [B.03 plan for review](buckets/V2-B03-PLAN.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -59,8 +59,8 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 | Bucket | Deliverable | Uses | Owner checkpoint |
 |---|---|---|---|
 | **B.01** | [Design preview and baseline](buckets/V2-B01-PLAN.md) | B7 references | [Approved](buckets/V2-B01-CHECKPOINT.md) after reviewing Team, Briefing, Connected Apps and the revised avatars. |
-| **B.02** | [Shared controls, navigation and app-wide theme](buckets/V2-B02-PLAN.md) | B.01 | Hire a bot, switch chats, open its profile, delegate, run Show Me and review a schedule. Check every existing screen for old colour styles, clipped actions and lost keyboard focus. |
-| **B.03** | Pixel avatars tied to live activity, with Colour and Mono modes | B.02 | Watch a task start, pause, finish, fail and stop. Identify each state in both palettes with motion disabled and with 50 bots loaded. |
+| **B.02** | [Shared controls, navigation and app-wide theme](buckets/V2-B02-PLAN.md) | B.01 | [Approved](buckets/V2-B02-CHECKPOINT.md) after review of the desktop layout, drafts, approval handoff and performance. |
+| **B.03** | [Pixel avatars tied to live activity, with Colour and Mono modes](buckets/V2-B03-PLAN.md) | B.02 | Watch a task start, wait for approval, finish, fail and stop. Identify each state in both modes with motion disabled and 50 bots loaded. |
 | **B.04** | Connected Apps redesign and distinct local icons | B.02–03 | Connect test Gmail. Verify Read only blocks sending. Switch Sales to Can act, decline a send request and disconnect. Check all eight apps and custom connections in both themes. |
 
 ### 2 · Know what runs and what it costs
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Review the [B.02 desktop checkpoint](buckets/V2-B02-CHECKPOINT.md) and [screen gallery](buckets/v2-b02/index.html) against the [approved plan](buckets/V2-B02-PLAN.md) before planning B.03. The B7 merge and private preview remain separate decisions.
+**Next decision** — Review the [B.03 plan](buckets/V2-B03-PLAN.md), including how an idle bot falls asleep and how saved colours are preserved. Implementation starts after owner approval. The B7 merge and private preview remain separate decisions.

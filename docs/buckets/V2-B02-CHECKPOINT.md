@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.02 desktop review
 
-**Ready for owner review · 14 December 2026** · [Compare all 14 screens](v2-b02/index.html) · [Approved plan](V2-B02-PLAN.md) · [Section B](../SECTION-B.md)
+**Approved · 14 December 2026** · [Compare all 14 screens](v2-b02/index.html) · [Approved plan](V2-B02-PLAN.md) · [Section B](../SECTION-B.md)
 
 **Decision for the owner** — Can you deal with two requests, find their original conversations and return to an unfinished message comfortably at the smallest desktop size?
 
@@ -13,7 +13,7 @@ Gemini 4 Neon built the desktop changes. GPT 6.3 Astra reviewed them, fixed comp
 3. **Check the failure case.** Try a long request whose source was removed. Its own controls stay together while the message scrolls. The owner stays in Briefing, sees why the conversation is unavailable and retains the pending request.
 4. **Check everyday tools.** Hire Sales, inspect a delegation, review a Show Me recording and save a schedule. Reopen the workspace to check the schedule and appearance. With no AI provider, hire a bot, type a note and escape from setup. The note stays in the composer.
 
-The linked gallery contains screenshots of the desktop frontend with isolated, fictional data. Its controls change screen, theme, size and zoom. The owner’s hands-on walkthrough is still pending.
+The linked gallery contains screenshots of the desktop frontend with isolated, fictional data. Its controls change screen, theme, size and zoom. The owner approved this checkpoint. A separate hands-on Windows and Linux walkthrough remains open.
 
 | View | 1100 × 720 | 760 × 520 |
 |---|---|---|
@@ -73,4 +73,4 @@ The [measurement record](v2-b02/performance.json) compares the original B7 and B
 
 **Limits** — The screenshot walkthrough used Chromium and the browser adapter. Linux startup and memory used the native desktop executable. Windows startup, memory and a hands-on Windows walkthrough remain unmeasured. macOS CI compiles desktop and test targets. No live third-party app account, real payment, customer delivery or release was part of this checkpoint.
 
-**Next decision** — Approve B.02 or request changes to this bucket. B.03 planning waits for approval. The B7 merge and private preview remain separate owner decisions.
+**Owner decision** — B.02 is approved. Review the [B.03 plan for expressive avatars](V2-B03-PLAN.md) before implementation. The B7 merge and private preview remain separate owner decisions.

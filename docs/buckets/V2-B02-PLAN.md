@@ -43,4 +43,4 @@ Use an isolated workspace and fictional records. Show the same walkthrough in bo
 
 Run frontend lint, typecheck, tests and build, Rust Clippy and tests, relevant native smoke tests and [platform CI](../../.github/workflows/ci.yml). Use the [isolated performance harness](../../scripts/perf/run.mjs) with 50 bots and five cold starts. Target a median under two seconds and each installer under 100 MB. Compare idle memory, entry bundle size and chat switching with B7 on the same machine. Record any missing measurements. [B7’s Linux reference](../../perf-results/linux.json) is 1,573 ms startup and 215.57 MB idle PSS.
 
-**Approval recorded** — The owner authorised B.02 only, starting from `9655da9`. Pause at the owner checkpoint before planning B.03.
+**Outcome · 14 December 2026** — The owner approved the [B.02 checkpoint](V2-B02-CHECKPOINT.md) and authorised planning for [B.03](V2-B03-PLAN.md). Implementation of B.03 requires a separate decision.
