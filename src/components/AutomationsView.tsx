@@ -103,7 +103,9 @@ export function AutomationsView({
 }: AutomationsViewProps) {
   const minions = useMinionsStore((s) => s.minions);
   const roles = useRolesStore((s) => s.roles);
+  const defaultAccountId = useProvidersStore((s) => s.defaultAccountId);
   const defaultProviderId = useProvidersStore((s) => s.defaultProviderId);
+  const backupAccountId = useProvidersStore((s) => s.backupAccountId);
   const backupProviderId = useProvidersStore((s) => s.backupProviderId);
   const workflowsByMinionId = useBrowserStore((s) => s.workflowsByMinionId);
   const templates = useAutomationsStore((s) => s.templates);
@@ -150,7 +152,7 @@ export function AutomationsView({
   const handleRunNow = async (auto: Automation) => {
     setBusyId(auto.id);
     try {
-      await triggerRunNow(auto.id, defaultProviderId);
+      await triggerRunNow(auto.id, defaultAccountId ?? defaultProviderId);
       showToast(`Started "${auto.name}" now.`);
     } catch (err) {
       showToast(formatApiError(err));
@@ -300,7 +302,12 @@ export function AutomationsView({
                       const activeRun = runs.find(
                         (r) => r.automationId === auto.id && r.completedAt === null,
                       );
-                      const hasBackup = Boolean(minion?.backupProviderId || backupProviderId);
+                      const hasBackup = Boolean(
+                        minion?.backupProviderAccountId ||
+                          minion?.backupProviderId ||
+                          backupAccountId ||
+                          backupProviderId,
+                      );
                       const isConfirmDelete = confirmDeleteId === auto.id;
 
                       return (

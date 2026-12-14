@@ -30,13 +30,21 @@ use architect::{
 };
 
 use cli::{
-    detect_providers, ChatRuntime, CliProviderStatus, ParsedCliEvent,
+    detect_provider_accounts as probe_provider_accounts, detect_providers,
+    detect_single_account as probe_single_account, ensure_isolated_profile_dir,
+    list_provider_capabilities as read_provider_capabilities, remove_isolated_profile_dir,
+    sign_in_run_key, sign_out_account as run_sign_out_account,
+    start_account_sign_in as run_start_account_sign_in,
+    test_provider_account as run_test_provider_account, validate_live_binary_override,
+    AccountSignInResult, AccountTestResult, ChatRuntime, CliProviderId, CliProviderStatus,
+    ParsedCliEvent, ProviderAccountStatus, ProviderAccountsRoot, ProviderCapabilities,
 };
 use db::{
-    sanitize_app_slug, ActionApproval, Automation, AutomationRun, BrowserWorkflow,
-    BrowserWorkflowStep, Channel, ChannelMessage, ChannelMessagePage, ChatMessage, ConnectedApp,
-    Database, DelegationRecord, MessagePage, Minion, MinionAppPermission, MinionBrowserSettings,
-    SaveAutomationInput, Thread, ToolEvent,
+    sanitize_app_slug, system_account_id, ActionApproval, Automation, AutomationRun,
+    BrowserWorkflow, BrowserWorkflowStep, Channel, ChannelMessage, ChannelMessagePage, ChatMessage,
+    ConnectedApp, Database, DelegationRecord, MessagePage, Minion, MinionAppPermission,
+    MinionBrowserSettings, ProviderAccount, SaveAutomationInput, Thread, ToolEvent,
+    LOCAL_COMPUTER_ID,
 };
 use mcp_gateway::{ActionApprovalEvent, ApprovalBroker, ACTIONS_EVENT_NAME};
 use scheduler::{
@@ -48,9 +56,9 @@ use scheduler::{
 use secrets::SecretStore;
 use std::collections::BTreeMap;
 use team::{
-    pick_initial_channel_responders, resolve_minion_provider_and_model, run_channel_turn,
-    run_manager_turn_with_delegation, ActionRuntimeHooks, CHANNEL_EVENT_NAME,
-    TEAM_DELEGATION_EVENT_NAME,
+    pick_initial_channel_responders, resolve_minion_account, run_channel_turn,
+    run_manager_turn_with_delegation, should_resume_thread_session, ActionRuntimeHooks,
+    CHANNEL_EVENT_NAME, TEAM_DELEGATION_EVENT_NAME,
 };
 use roles::Role;
 use serde::{Deserialize, Serialize};
@@ -260,11 +268,59 @@ fn set_setting(
     value: String,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<(), String> {
-    if key.starts_with("default_model:") || key.starts_with("backup_model:") {
+    if key.starts_with("default_model:")
+        || key.starts_with("backup_model:")
+        || key.starts_with("backup_model_account:")
+    {
         db::validate_optional_model(Some(&value))?;
     }
     if key == "backup_provider" {
-        db::validate_optional_provider(Some(&value))?;
+        let valid = db::validate_optional_provider(Some(&value))?;
+        db.set_setting(&key, &value)?;
+        let acct_val = valid.as_deref().map(system_account_id).unwrap_or_default();
+        return db.set_setting("backup_provider_account_id", &acct_val);
+    }
+    if key == "default_provider" {
+        let valid = db::validate_optional_provider(Some(&value))?;
+        db.set_setting(&key, &value)?;
+        if let Some(ref p) = valid {
+            let sys_id = system_account_id(p);
+            if db.get_provider_account(&sys_id).is_ok() {
+                db.set_setting("default_provider_account_id", &sys_id)?;
+            }
+        }
+        return Ok(());
+    }
+    if key == "default_provider_account_id" && !value.trim().is_empty() {
+        db.set_default_provider_account(value.trim())?;
+        return Ok(());
+    }
+    if key == "backup_provider_account_id" {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            db.set_backup_provider_account(None, None)?;
+        } else {
+            let existing_model = db
+                .get_setting(&format!("backup_model_account:{trimmed}"))
+                .ok()
+                .flatten();
+            db.set_backup_provider_account(Some(trimmed), existing_model.as_deref())?;
+        }
+        return Ok(());
+    }
+    if let Some(provider_id) = key.strip_prefix("default_model:") {
+        let clean_model = db::validate_optional_model(Some(&value))?;
+        db.set_setting(&key, clean_model.as_deref().unwrap_or(""))?;
+        let sys_id = system_account_id(provider_id);
+        if let Ok(acct) = db.get_provider_account(&sys_id) {
+            let _ = db.update_provider_account(
+                &acct.id,
+                &acct.name,
+                clean_model.as_deref(),
+                acct.binary_override.as_deref(),
+            );
+        }
+        return Ok(());
     }
     db.set_setting(&key, &value)
 }
@@ -370,6 +426,16 @@ fn set_minion_provider(
 }
 
 #[tauri::command]
+fn set_minion_provider_account(
+    id: String,
+    account_id: Option<String>,
+    model_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Minion, String> {
+    db.set_minion_provider_account(&id, account_id.as_deref(), model_id.as_deref())
+}
+
+#[tauri::command]
 fn set_minion_backup_provider(
     id: String,
     backup_provider_id: Option<String>,
@@ -379,6 +445,20 @@ fn set_minion_backup_provider(
     db.set_minion_backup_provider(
         &id,
         backup_provider_id.as_deref(),
+        backup_model_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn set_minion_backup_provider_account(
+    id: String,
+    backup_account_id: Option<String>,
+    backup_model_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Minion, String> {
+    db.set_minion_backup_provider_account(
+        &id,
+        backup_account_id.as_deref(),
         backup_model_id.as_deref(),
     )
 }
@@ -453,9 +533,16 @@ fn team_error(message: String) -> String {
         "Keep at least",
         "Open AI Providers",
         "Choose a connected",
+        "Custom CLI path",
+        "Choose a direct executable",
+        "Select an account on this computer",
+        "Check the account profile",
+        "Refused to use a linked",
+        "Codex isolated account",
     ]
     .iter()
     .any(|prefix| message.starts_with(prefix))
+        || message.contains("is disabled. Re-enable it")
     {
         message
     } else {
@@ -579,6 +666,7 @@ fn send_channel_message(
     app: tauri::AppHandle,
     db: tauri::State<'_, Arc<Database>>,
     workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
     secrets: tauri::State<'_, Arc<SecretStore>>,
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
@@ -614,6 +702,7 @@ fn send_channel_message(
 
     let db_arc = Arc::clone(db.inner());
     let ws_arc = Arc::clone(workspace.inner());
+    let accounts_arc = Arc::clone(accounts_root.inner());
     let secrets_arc = Arc::clone(secrets.inner());
     let broker_arc = Arc::clone(broker.inner());
     let browser_arc = Arc::clone(browser.inner());
@@ -633,6 +722,7 @@ fn send_channel_message(
         run_channel_turn(
             &db_arc,
             &ws_arc,
+            Some(&accounts_arc),
             &reservation,
             &channel,
             &user_msg_clone,
@@ -699,6 +789,312 @@ fn open_minion_folder(
 }
 
 // ---- Providers & Chat Commands ----
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateProviderAccountInput {
+    computer_id: Option<String>,
+    provider_id: String,
+    name: String,
+    default_model: Option<String>,
+    binary_override: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProviderAccountInput {
+    id: String,
+    name: String,
+    default_model: Option<String>,
+    binary_override: Option<String>,
+}
+
+fn build_affected_minion_counts(db: &Database) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    if let Ok(minions) = db.list_minions() {
+        for m in minions {
+            let mut seen = std::collections::HashSet::new();
+            if let Some(ref aid) = m.provider_account_id {
+                if seen.insert(aid.clone()) {
+                    *counts.entry(aid.clone()).or_insert(0) += 1;
+                }
+            }
+            if let Some(ref baid) = m.backup_provider_account_id {
+                if seen.insert(baid.clone()) {
+                    *counts.entry(baid.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+#[tauri::command]
+fn list_provider_capabilities() -> Vec<ProviderCapabilities> {
+    read_provider_capabilities()
+}
+
+#[tauri::command]
+async fn detect_provider_accounts(
+    computer_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    scheduler: tauri::State<'_, Arc<SchedulerRuntime>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<Vec<ProviderAccountStatus>, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let scheduler = Arc::clone(scheduler.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let comp = computer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(LOCAL_COMPUTER_ID);
+        let accounts = db.list_provider_accounts(Some(comp))?;
+        let counts = build_affected_minion_counts(&db);
+        let statuses = probe_provider_accounts(&accounts, &counts, &root, &runtime);
+        scheduler.set_detected_provider(
+            statuses
+                .iter()
+                .find(|s| s.enabled && s.ready)
+                .map(|s| s.id.clone()),
+        );
+        Ok(statuses)
+    })
+    .await
+    .map_err(|e| format!("Failed to check AI provider accounts: {e}"))?
+}
+
+#[tauri::command]
+async fn create_provider_account(
+    input: CreateProviderAccountInput,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<ProviderAccountStatus, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let provider = CliProviderId::from_str_id(&input.provider_id)?;
+        if !provider.supports_isolated_accounts() {
+            return Err(format!(
+                "{} {}",
+                provider
+                    .unsupported_isolation_reason()
+                    .unwrap_or("This provider does not support multiple isolated accounts here."),
+                provider.recovery_hint()
+            ));
+        }
+        let validated_bin = validate_live_binary_override(input.binary_override.as_deref())?;
+        let computer = input
+            .computer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(LOCAL_COMPUTER_ID);
+        if computer != LOCAL_COMPUTER_ID {
+            return Err("Select This computer to add an account.".to_string());
+        }
+        let created = db.create_provider_account(
+            computer,
+            provider.as_str(),
+            &input.name,
+            input.default_model.as_deref(),
+            validated_bin.as_deref(),
+        )?;
+        let slug = created
+            .profile_slug
+            .as_deref()
+            .ok_or_else(|| "Missing isolated profile identifier.".to_string())?;
+        if let Err(dir_err) = ensure_isolated_profile_dir(&root, provider, slug) {
+            let _ = db.delete_provider_account(&created.id);
+            return Err(dir_err);
+        }
+        Ok(probe_single_account(&created, 0, &root, &runtime))
+    })
+    .await
+    .map_err(|e| format!("Failed to create AI account: {e}"))?
+}
+
+#[tauri::command]
+async fn update_provider_account(
+    input: UpdateProviderAccountInput,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<ProviderAccountStatus, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let validated_bin = validate_live_binary_override(input.binary_override.as_deref())?;
+        let updated = db.update_provider_account(
+            &input.id,
+            &input.name,
+            input.default_model.as_deref(),
+            validated_bin.as_deref(),
+        )?;
+        let count = db
+            .list_minions_using_account(&updated.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        Ok(probe_single_account(&updated, count, &root, &runtime))
+    })
+    .await
+    .map_err(|e| format!("Failed to update AI account: {e}"))?
+}
+
+#[tauri::command]
+async fn set_provider_account_enabled(
+    id: String,
+    enabled: bool,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<ProviderAccountStatus, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        if !enabled {
+            runtime.cancel_thread(&sign_in_run_key(&id));
+        }
+        let updated = db.set_provider_account_enabled(&id, enabled)?;
+        let count = db
+            .list_minions_using_account(&updated.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        Ok(probe_single_account(&updated, count, &root, &runtime))
+    })
+    .await
+    .map_err(|e| format!("Failed to update account state: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_provider_account(
+    id: String,
+    remove_profile_data: Option<bool>,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<(), String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.cancel_thread(&sign_in_run_key(&id));
+        db.delete_provider_account_with_cleanup(&id, |account| {
+            if !remove_profile_data.unwrap_or(true) {
+                return Ok(());
+            }
+            let provider = CliProviderId::from_str_id(&account.provider_id)?;
+            let slug = account
+                .profile_slug
+                .as_deref()
+                .ok_or_else(|| "Missing isolated profile identifier.".to_string())?;
+            remove_isolated_profile_dir(&root, provider, slug)
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Failed to remove AI account: {e}"))?
+}
+
+#[tauri::command]
+fn set_default_provider_account(
+    account_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<ProviderAccount, String> {
+    db.set_default_provider_account(&account_id)
+}
+
+#[tauri::command]
+fn set_backup_provider_account(
+    account_id: Option<String>,
+    backup_model: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Option<ProviderAccount>, String> {
+    db.set_backup_provider_account(account_id.as_deref(), backup_model.as_deref())
+}
+
+#[tauri::command]
+async fn test_provider_account(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<AccountTestResult, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let acct = db.get_provider_account(&id)?;
+        let count = db
+            .list_minions_using_account(&acct.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        Ok(run_test_provider_account(&acct, count, &root, &runtime))
+    })
+    .await
+    .map_err(|e| format!("Failed to test AI account: {e}"))?
+}
+
+#[tauri::command]
+async fn start_account_sign_in(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<AccountSignInResult, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let acct = db.get_provider_account(&id)?;
+        let count = db
+            .list_minions_using_account(&acct.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        Ok(run_start_account_sign_in(&acct, count, &root, &runtime))
+    })
+    .await
+    .map_err(|e| format!("Failed to start sign-in: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_account_sign_in(
+    id: String,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<bool, String> {
+    Ok(runtime.cancel_thread(&sign_in_run_key(&id)))
+}
+
+#[tauri::command]
+async fn sign_out_account(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<ProviderAccountStatus, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.cancel_thread(&sign_in_run_key(&id));
+        let acct = db.get_provider_account(&id)?;
+        db.clear_threads_for_account(&acct.id)?;
+        let count = db
+            .list_minions_using_account(&acct.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        run_sign_out_account(&acct, count, &root, &runtime)
+    })
+    .await
+    .map_err(|e| format!("Failed to sign out account: {e}"))?
+}
 
 #[tauri::command]
 async fn detect_cli_providers(
@@ -780,14 +1176,16 @@ fn stop_generation(
 async fn propose_architect_team(
     input: ArchitectProposalInput,
     db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
 ) -> Result<ArchitectProposal, String> {
     let db_arc = Arc::clone(db.inner());
+    let accounts_arc = Arc::clone(accounts_root.inner());
     // Register before scheduling any blocking work so Cancel also covers a queued task.
     let reservation = runtime.inner().reserve(ARCHITECT_RUN_KEY)
         .map_err(|_| "The Architect is still finishing up. Please try again.")?;
     tauri::async_runtime::spawn_blocking(move || {
-        architect::propose_architect_team_impl(&db_arc, &reservation, &input)
+        architect::propose_architect_team_impl(&db_arc, Some(&accounts_arc), &reservation, &input)
     })
     .await
     .map_err(|_| "Could not prepare your team. Please try again.")?
@@ -821,6 +1219,7 @@ fn send_message(
     app: tauri::AppHandle,
     db: tauri::State<'_, Arc<Database>>,
     workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
     runtime: tauri::State<'_, Arc<ChatRuntime>>,
     secrets: tauri::State<'_, Arc<SecretStore>>,
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
@@ -838,18 +1237,23 @@ fn send_message(
     let minion = db
         .get_minion(&thread_record.minion_id)
         .map_err(team_error)?;
-    let (provider, model) =
-        resolve_minion_provider_and_model(&db, &minion, detected_default.as_deref())
-            .map_err(team_error)?;
+    let resolved = resolve_minion_account(
+        &db,
+        Some(accounts_root.inner()),
+        &minion,
+        detected_default.as_deref(),
+    )
+    .map_err(team_error)?;
+    let provider = resolved.provider;
+    let model = resolved.model;
+    let account_id = resolved.account_id;
+    let exec_env = resolved.exec_env;
     let (workspace_dir, agents_md, memory_md) =
         service::read_minion_grounding_impl(&db, &workspace, &minion.id)
             .map_err(|_| "Could not open this teammate’s work. Please try again.")?;
 
-    let resume_session_id = if thread_record.cli_provider.as_deref() == Some(provider.as_str()) {
-        thread_record.cli_session_id.clone()
-    } else {
-        None
-    };
+    let resume_session_id =
+        should_resume_thread_session(&thread_record, provider, account_id.as_deref());
 
     let (user_message, assistant_message) = db
         .begin_turn(&thread_id, trimmed, provider.as_str(), model.as_deref())
@@ -857,6 +1261,7 @@ fn send_message(
 
     let db_arc = Arc::clone(db.inner());
     let ws_arc = Arc::clone(workspace.inner());
+    let accounts_arc = Arc::clone(accounts_root.inner());
     let secrets_arc = Arc::clone(secrets.inner());
     let broker_arc = Arc::clone(broker.inner());
     let browser_arc = Arc::clone(browser.inner());
@@ -868,6 +1273,7 @@ fn send_message(
     let assistant_id = assistant_message.id.clone();
     let prompt_text = trimmed.to_string();
     let model_clone = model.clone();
+    let account_id_for_ev = account_id.clone();
 
     thread::spawn(move || {
         let hooks = ActionRuntimeHooks {
@@ -881,12 +1287,14 @@ fn send_message(
         let outcome_res = run_manager_turn_with_delegation(
             &db_arc,
             &ws_arc,
+            Some(&accounts_arc),
             &reservation,
             &thread_id,
             &assistant_id,
             &minion,
             provider,
             model_clone.as_deref(),
+            exec_env,
             detected_default.as_deref(),
             workspace_dir,
             agents_md,
@@ -896,8 +1304,12 @@ fn send_message(
             Some(&hooks),
             &|ev| match ev {
                 ParsedCliEvent::SessionId(sid) => {
-                    let _ =
-                        db_arc.update_thread_session(&thread_id, Some(provider.as_str()), Some(&sid));
+                    let _ = db_arc.update_thread_account_session(
+                        &thread_id,
+                        Some(provider.as_str()),
+                        account_id_for_ev.as_deref(),
+                        Some(&sid),
+                    );
                 }
                 ParsedCliEvent::TextDelta(delta) => {
                     let _ = app_handle.emit(
@@ -969,9 +1381,10 @@ fn send_message(
         match outcome_res {
             Ok(outcome) => {
                 if let Some(ref sid) = outcome.session_id {
-                    let _ = db_arc.update_thread_session(
+                    let _ = db_arc.update_thread_account_session(
                         &thread_id,
                         Some(provider.as_str()),
+                        account_id.as_deref(),
                         Some(sid),
                     );
                 }
@@ -1788,6 +2201,7 @@ async fn run_browser_workflow(
 fn build_scheduler_ctx(app: &tauri::AppHandle) -> Result<SchedulerContext, String> {
     let db = Arc::clone(app.state::<Arc<Database>>().inner());
     let workspace = Arc::clone(app.state::<Arc<WorkspaceRoot>>().inner());
+    let accounts_root = Arc::clone(app.state::<Arc<ProviderAccountsRoot>>().inner());
     let runtime = Arc::clone(app.state::<Arc<ChatRuntime>>().inner());
     let secrets = Arc::clone(app.state::<Arc<SecretStore>>().inner());
     let broker = Arc::clone(app.state::<Arc<ApprovalBroker>>().inner());
@@ -1797,6 +2211,7 @@ fn build_scheduler_ctx(app: &tauri::AppHandle) -> Result<SchedulerContext, Strin
     Ok(SchedulerContext {
         db,
         workspace,
+        accounts_root,
         runtime,
         secrets,
         broker,
@@ -1974,6 +2389,7 @@ pub fn run(started_at: Instant) {
 
             let db_arc = Arc::new(database);
             let ws_arc = Arc::new(workspace_root);
+            let accounts_root_arc = Arc::new(ProviderAccountsRoot::new(app_data_dir.clone()));
             let runtime_arc = Arc::new(ChatRuntime::new());
             let browser_arc = Arc::new(BrowserManager::new(app_data_dir.clone()));
             let secrets_arc = Arc::new(SecretStore::new(app_data_dir));
@@ -1985,6 +2401,7 @@ pub fn run(started_at: Instant) {
             scheduler_arc.start_background_loop(SchedulerContext {
                 db: Arc::clone(&db_arc),
                 workspace: Arc::clone(&ws_arc),
+                accounts_root: Arc::clone(&accounts_root_arc),
                 runtime: Arc::clone(&runtime_arc),
                 secrets: Arc::clone(&secrets_arc),
                 broker: Arc::clone(&broker_arc),
@@ -1999,6 +2416,7 @@ pub fn run(started_at: Instant) {
 
             app.manage(db_arc);
             app.manage(ws_arc);
+            app.manage(accounts_root_arc);
             app.manage(runtime_arc);
             app.manage(browser_arc);
             app.manage(secrets_arc);
@@ -2021,7 +2439,9 @@ pub fn run(started_at: Instant) {
             update_minion,
             set_minion_permission,
             set_minion_provider,
+            set_minion_provider_account,
             set_minion_backup_provider,
+            set_minion_backup_provider_account,
             get_minion_instructions,
             set_minion_instructions,
             get_minion_memory,
@@ -2033,6 +2453,18 @@ pub fn run(started_at: Instant) {
             let_go_minion,
             open_minion_folder,
             detect_cli_providers,
+            list_provider_capabilities,
+            detect_provider_accounts,
+            create_provider_account,
+            update_provider_account,
+            set_provider_account_enabled,
+            delete_provider_account,
+            set_default_provider_account,
+            set_backup_provider_account,
+            test_provider_account,
+            start_account_sign_in,
+            cancel_account_sign_in,
+            sign_out_account,
             list_threads,
             create_thread,
             rename_thread,

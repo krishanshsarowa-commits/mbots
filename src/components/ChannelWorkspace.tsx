@@ -278,7 +278,7 @@ interface MentionCandidate {
 export interface ChannelWorkspaceProps {
   channel: Channel;
   onEditChannel: (channel: Channel) => void;
-  onOpenProviders: () => void;
+  onOpenProviders: (accountId?: string | null) => void;
   onManageApprovalPermissions?: (approval: ActionApproval) => void;
 }
 
@@ -291,8 +291,15 @@ export function ChannelWorkspace({
   const allMinions = useMinionsStore((state) => state.minions);
   const roles = useRolesStore((state) => state.roles);
   const providers = useProvidersStore((state) => state.providers);
+  const accounts = useProvidersStore((state) => state.accounts);
   const providersLoaded = useProvidersStore((state) => state.loaded);
-  const hasReadyProvider = useMemo(() => providers.some((p) => p.ready), [providers]);
+  const hasReadyProvider = useMemo(
+    () =>
+      accounts.length > 0
+        ? accounts.some((a) => a.enabled && a.ready)
+        : providers.some((p) => p.ready),
+    [accounts, providers],
+  );
   const showToast = useToastStore((state) => state.showToast);
 
   const messages = useChannelsStore(
@@ -495,7 +502,7 @@ export function ChannelWorkspace({
       if (!trimmed || sending || isActive) return;
       if (!pageReady || !providersLoaded) return;
       if (!hasReadyProvider) {
-        onOpenProviders();
+        onOpenProviders(null);
         return;
       }
       setSending(true);
@@ -678,7 +685,7 @@ export function ChannelWorkspace({
                       message={msg}
                       roleToneMap={roleByNameLower}
                       hasPendingApproval={msgApprovals.some((a) => a.status === 'pending')}
-                      onOpenProviders={onOpenProviders}
+                      onOpenProviders={() => onOpenProviders(null)}
                     />
                     {msgApprovals.length > 0 ? (
                       <div className="lg:pl-11 space-y-2">

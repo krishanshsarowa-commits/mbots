@@ -8,6 +8,7 @@ import type {
   CliProviderId,
   CliProviderStatus,
   Minion,
+  ProviderAccountStatus,
   TeamDelegationEvent,
 } from '../lib/api';
 import type { BotExpression } from '../minions';
@@ -52,10 +53,12 @@ interface BotRuntimeRecord {
 }
 
 interface EnvironmentSnapshot {
-  minions: Pick<Minion, 'id' | 'providerId' | 'modelId'>[];
+  minions: Pick<Minion, 'id' | 'providerId' | 'providerAccountId' | 'modelId'>[];
   providers: CliProviderStatus[];
+  accounts?: ProviderAccountStatus[];
   providersLoaded: boolean;
   defaultProviderId: CliProviderId | null;
+  defaultAccountId?: string | null;
   defaultModels: Partial<Record<CliProviderId, string>>;
   appsLoaded: boolean;
 }
@@ -330,8 +333,10 @@ export const useBotActivityStore = create<BotActivityState>(() => ({
   syncEnvironment: ({
     minions,
     providers,
+    accounts = [],
     providersLoaded,
     defaultProviderId,
+    defaultAccountId = null,
     defaultModels,
     appsLoaded,
   }) => {
@@ -345,6 +350,8 @@ export const useBotActivityStore = create<BotActivityState>(() => ({
         providers,
         defaultProviderId,
         defaultModels,
+        accounts,
+        defaultAccountId,
       );
       const ready = providersLoaded && effective.ready;
       rec.providerReady = ready;

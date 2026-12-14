@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 8;
+pub const LATEST_SCHEMA_VERSION: u32 = 9;
+pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
 pub const DEFAULT_PERMISSION_LEVEL: &str = "full";
@@ -31,6 +32,22 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProviderAccount {
+    pub id: String,
+    pub computer_id: String,
+    pub provider_id: String,
+    pub name: String,
+    pub profile_kind: String, // "system" | "isolated"
+    pub profile_slug: Option<String>,
+    pub binary_override: Option<String>,
+    pub default_model: Option<String>,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Minion {
     pub id: String,
     pub name: String,
@@ -41,8 +58,10 @@ pub struct Minion {
     pub pinned_at: Option<i64>,
     pub manager_id: Option<String>,
     pub provider_id: Option<String>,
+    pub provider_account_id: Option<String>,
     pub model_id: Option<String>,
     pub backup_provider_id: Option<String>,
+    pub backup_provider_account_id: Option<String>,
     pub backup_model_id: Option<String>,
     pub permission_level: String,
     pub last_message_preview: Option<String>,
@@ -59,6 +78,7 @@ pub struct Thread {
     pub title: String,
     pub is_main: bool,
     pub cli_provider: Option<String>,
+    pub cli_account_id: Option<String>,
     pub cli_session_id: Option<String>,
     pub message_count: i64,
     pub created_at: i64,
@@ -475,6 +495,135 @@ pub fn validate_permission_level(level: &str) -> Result<String, String> {
     }
 }
 
+pub fn system_account_id(provider_id: &str) -> String {
+    format!("sys-{}", provider_id.trim())
+}
+
+pub fn system_account_default_name(provider_id: &str) -> &'static str {
+    match provider_id {
+        "codex" => "Codex (System)",
+        "claude" => "Claude Code (System)",
+        "opencode" => "OpenCode (System)",
+        "antigravity" => "Antigravity (System)",
+        _ => "System account",
+    }
+}
+
+pub fn validate_provider_id(provider: &str) -> Result<String, String> {
+    let clean = provider.trim();
+    if VALID_PROVIDER_IDS.contains(&clean) {
+        Ok(clean.to_string())
+    } else {
+        Err(format!("Unsupported AI provider '{clean}'."))
+    }
+}
+
+pub fn validate_computer_id(computer_id: &str) -> Result<String, String> {
+    let clean = computer_id.trim();
+    if clean.is_empty() || clean.len() > 64 {
+        return Err("Enter a valid computer identifier.".to_string());
+    }
+    if !clean
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Enter a valid computer identifier.".to_string());
+    }
+    Ok(clean.to_string())
+}
+
+pub fn validate_account_name(name: &str) -> Result<String, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("Account name is required.".to_string());
+    }
+    if clean.chars().any(char::is_control) {
+        return Err("Keep the account name on one line.".to_string());
+    }
+    if clean.chars().count() > 48 {
+        return Err("Account name must be 48 characters or fewer.".to_string());
+    }
+    Ok(clean.to_string())
+}
+
+pub fn validate_profile_slug(slug: &str) -> Result<String, String> {
+    let clean = slug.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 48 {
+        return Err("Invalid account profile identifier.".to_string());
+    }
+    if !clean
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        || !clean
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !clean
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return Err("Invalid account profile identifier.".to_string());
+    }
+    Ok(clean)
+}
+
+fn slugify_account_name(name: &str, unique_id: &str) -> String {
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !base.is_empty() {
+            base.push('-');
+            prev_dash = true;
+        }
+        if base.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = base.trim_matches('-');
+    let short_id = &unique_id[..unique_id.len().min(8)];
+    if trimmed.is_empty() {
+        format!("acct-{short_id}")
+    } else {
+        format!("{trimmed}-{short_id}")
+    }
+}
+
+pub fn validate_optional_binary_override(path: Option<&str>) -> Result<Option<String>, String> {
+    match path.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => {
+            if raw.len() > 512 {
+                return Err("Custom program path is too long.".to_string());
+            }
+            if raw.chars().any(char::is_control)
+                || raw.starts_with('-')
+                || raw
+                    .chars()
+                    .any(|c| matches!(c, ';' | '|' | '&' | '`' | '$' | '<' | '>' | '"' | '\''))
+            {
+                return Err(
+                    "Enter an absolute path to the CLI binary without shell characters."
+                        .to_string(),
+                );
+            }
+            let p = Path::new(raw);
+            if !p.is_absolute() {
+                return Err("Custom CLI path must be an absolute file path.".to_string());
+            }
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err("Custom CLI path cannot contain '..' segments.".to_string());
+            }
+            Ok(Some(raw.to_string()))
+        }
+    }
+}
+
 pub fn validate_optional_provider(provider: Option<&str>) -> Result<Option<String>, String> {
     match provider.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
@@ -637,7 +786,8 @@ impl HireTransaction<'_> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                        manager_id, provider_id, model_id, backup_provider_id, backup_model_id,
+                        manager_id, provider_id, provider_account_id, model_id,
+                        backup_provider_id, backup_provider_account_id, backup_model_id,
                         permission_level, last_message_preview, last_message_at, created_at, updated_at
                  FROM minions
                  ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
@@ -711,11 +861,12 @@ impl HireTransaction<'_> {
 
         let id = generate_id();
         let main_thread_id = generate_id();
+        let clean_provider_account = clean_provider.as_deref().map(system_account_id);
         conn.execute(
             "INSERT INTO minions (id, name, role_id, character_id, palette_id, folder, pinned_at,
-                                  manager_id, provider_id, model_id, permission_level, last_message_preview,
-                                  last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, NULL, NULL, ?10, ?10)",
+                                  manager_id, provider_id, provider_account_id, model_id, permission_level,
+                                  last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?11)",
             params![
                 id,
                 name,
@@ -724,6 +875,7 @@ impl HireTransaction<'_> {
                 palette_id,
                 folder,
                 clean_provider,
+                clean_provider_account,
                 clean_model,
                 clean_permission,
                 created_at
@@ -732,8 +884,8 @@ impl HireTransaction<'_> {
         .map_err(|e| format!("Failed to save minion: {e}"))?;
 
         conn.execute(
-            "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
-             VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, ?3, ?3)",
+            "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_account_id, cli_session_id, created_at, updated_at)
+             VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, NULL, ?3, ?3)",
             params![main_thread_id, id, created_at],
         )
         .map_err(|e| format!("Failed to create main chat thread: {e}"))?;
@@ -748,8 +900,10 @@ impl HireTransaction<'_> {
             pinned_at: None,
             manager_id: None,
             provider_id: clean_provider,
+            provider_account_id: clean_provider_account,
             model_id: clean_model,
             backup_provider_id: None,
+            backup_provider_account_id: None,
             backup_model_id: None,
             permission_level: clean_permission,
             last_message_preview: None,
@@ -974,6 +1128,550 @@ impl Database {
         Ok(())
     }
 
+    // ---- Provider Accounts ----
+
+    pub fn list_provider_accounts(
+        &self,
+        computer_id: Option<&str>,
+    ) -> Result<Vec<ProviderAccount>, String> {
+        let conn = self.lock_conn()?;
+        let filter_computer = match computer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => Some(validate_computer_id(c)?),
+            None => None,
+        };
+        let mut accounts = Vec::new();
+        if let Some(comp) = filter_computer {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, computer_id, provider_id, name, profile_kind, profile_slug,
+                            binary_override, default_model, enabled, created_at, updated_at
+                     FROM provider_accounts
+                     WHERE computer_id = ?1
+                     ORDER BY CASE provider_id
+                                WHEN 'codex' THEN 0
+                                WHEN 'claude' THEN 1
+                                WHEN 'opencode' THEN 2
+                                WHEN 'antigravity' THEN 3
+                                ELSE 4
+                              END ASC,
+                              CASE profile_kind WHEN 'system' THEN 0 ELSE 1 END ASC,
+                              created_at ASC, rowid ASC",
+                )
+                .map_err(|e| format!("Failed to prepare provider accounts query: {e}"))?;
+            let rows = stmt
+                .query_map(params![comp], map_provider_account_row)
+                .map_err(|e| format!("Failed to load provider accounts: {e}"))?;
+            for row in rows {
+                accounts.push(row.map_err(|e| format!("Failed to read provider account: {e}"))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, computer_id, provider_id, name, profile_kind, profile_slug,
+                            binary_override, default_model, enabled, created_at, updated_at
+                     FROM provider_accounts
+                     ORDER BY computer_id ASC,
+                              CASE provider_id
+                                WHEN 'codex' THEN 0
+                                WHEN 'claude' THEN 1
+                                WHEN 'opencode' THEN 2
+                                WHEN 'antigravity' THEN 3
+                                ELSE 4
+                              END ASC,
+                              CASE profile_kind WHEN 'system' THEN 0 ELSE 1 END ASC,
+                              created_at ASC, rowid ASC",
+                )
+                .map_err(|e| format!("Failed to prepare provider accounts query: {e}"))?;
+            let rows = stmt
+                .query_map([], map_provider_account_row)
+                .map_err(|e| format!("Failed to load provider accounts: {e}"))?;
+            for row in rows {
+                accounts.push(row.map_err(|e| format!("Failed to read provider account: {e}"))?);
+            }
+        }
+        Ok(accounts)
+    }
+
+    pub fn get_provider_account(&self, id: &str) -> Result<ProviderAccount, String> {
+        let conn = self.lock_conn()?;
+        get_provider_account_with_conn(&conn, id)
+    }
+
+    pub fn create_provider_account(
+        &self,
+        computer_id: &str,
+        provider_id: &str,
+        name: &str,
+        default_model: Option<&str>,
+        binary_override: Option<&str>,
+    ) -> Result<ProviderAccount, String> {
+        let clean_computer = validate_computer_id(computer_id)?;
+        let clean_provider = validate_provider_id(provider_id)?;
+        let clean_name = validate_account_name(name)?;
+        let clean_model = validate_optional_model(default_model)?;
+        let clean_binary = validate_optional_binary_override(binary_override)?;
+
+        let conn = self.lock_conn()?;
+        let dup_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM provider_accounts
+                 WHERE computer_id = ?1 AND lower(name) = lower(?2)",
+                params![clean_computer, clean_name],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to check account name uniqueness: {e}"))?;
+        if dup_count > 0 {
+            return Err(format!(
+                "An account named '{}' already exists on this computer.",
+                clean_name
+            ));
+        }
+
+        let id = format!("acct-{}", generate_id());
+        let slug = validate_profile_slug(&slugify_account_name(&clean_name, &id[5..]))?;
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO provider_accounts
+             (id, computer_id, provider_id, name, profile_kind, profile_slug,
+              binary_override, default_model, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'isolated', ?5, ?6, ?7, 1, ?8, ?8)",
+            params![
+                id,
+                clean_computer,
+                clean_provider,
+                clean_name,
+                slug,
+                clean_binary,
+                clean_model,
+                now
+            ],
+        )
+        .map_err(|e| format!("Failed to create provider account: {e}"))?;
+
+        Ok(ProviderAccount {
+            id,
+            computer_id: clean_computer,
+            provider_id: clean_provider,
+            name: clean_name,
+            profile_kind: "isolated".to_string(),
+            profile_slug: Some(slug),
+            binary_override: clean_binary,
+            default_model: clean_model,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_provider_account(
+        &self,
+        id: &str,
+        name: &str,
+        default_model: Option<&str>,
+        binary_override: Option<&str>,
+    ) -> Result<ProviderAccount, String> {
+        let clean_name = validate_account_name(name)?;
+        let clean_model = validate_optional_model(default_model)?;
+        let clean_binary = validate_optional_binary_override(binary_override)?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin account update: {e}"))?;
+        let existing = get_provider_account_with_conn(&tx, id)?;
+
+        let dup_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM provider_accounts
+                 WHERE computer_id = ?1 AND id <> ?2 AND lower(name) = lower(?3)",
+                params![existing.computer_id, existing.id, clean_name],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to check account name uniqueness: {e}"))?;
+        if dup_count > 0 {
+            return Err(format!(
+                "An account named '{}' already exists on this computer.",
+                clean_name
+            ));
+        }
+
+        let now = now_unix_ms();
+        tx.execute(
+            "UPDATE provider_accounts
+             SET name = ?1, default_model = ?2, binary_override = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![clean_name, clean_model, clean_binary, now, id],
+        )
+        .map_err(|e| format!("Failed to update provider account: {e}"))?;
+
+        if existing.profile_kind == "system" && existing.computer_id == LOCAL_COMPUTER_ID {
+            let key = format!("default_model:{}", existing.provider_id);
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, clean_model.as_deref().unwrap_or("")],
+            )
+            .map_err(|e| format!("Failed to sync system default model setting: {e}"))?;
+        }
+
+        if existing.binary_override != clean_binary {
+            tx.execute(
+                "UPDATE threads SET cli_provider = NULL, cli_account_id = NULL, cli_session_id = NULL
+                 WHERE cli_account_id = ?1", [id],
+            ).map_err(|e| format!("Could not reset the account session: {e}"))?;
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Failed to save provider account update: {e}"))?;
+
+        Ok(ProviderAccount {
+            name: clean_name,
+            default_model: clean_model,
+            binary_override: clean_binary,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn set_provider_account_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<ProviderAccount, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin account status update: {e}"))?;
+        let existing = get_provider_account_with_conn(&tx, id)?;
+        let now = now_unix_ms();
+        tx.execute(
+            "UPDATE provider_accounts SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if enabled { 1 } else { 0 }, now, id],
+        )
+        .map_err(|e| format!("Failed to update account enabled status: {e}"))?;
+
+        // Clear global backup pointer if the global backup account is disabled so
+        // schedules do not silently try a disabled backup account.
+        if !enabled {
+            let current_backup: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'backup_provider_account_id'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to inspect backup account setting: {e}"))?;
+            if current_backup.as_deref() == Some(id) {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('backup_provider_account_id', '')
+                     ON CONFLICT(key) DO UPDATE SET value = ''",
+                    [],
+                )
+                .map_err(|e| format!("Failed to clear disabled backup account: {e}"))?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('backup_provider', '')
+                     ON CONFLICT(key) DO UPDATE SET value = ''",
+                    [],
+                )
+                .map_err(|e| format!("Failed to clear disabled backup provider: {e}"))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Failed to save account status update: {e}"))?;
+
+        Ok(ProviderAccount {
+            enabled,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn list_minions_using_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name FROM minions
+                 WHERE provider_account_id = ?1 OR backup_provider_account_id = ?1
+                 ORDER BY name ASC",
+            )
+            .map_err(|e| format!("Failed to check bots using account: {e}"))?;
+        let rows = stmt
+            .query_map(params![account_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("Failed to read bots using account: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Failed to read bot reference: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_provider_account(&self, id: &str) -> Result<ProviderAccount, String> {
+        self.delete_provider_account_with_cleanup(id, |_| Ok(()))
+    }
+
+    pub fn delete_provider_account_with_cleanup(
+        &self,
+        id: &str,
+        cleanup: impl FnOnce(&ProviderAccount) -> Result<(), String>,
+    ) -> Result<ProviderAccount, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin account removal: {e}"))?;
+        let existing = get_provider_account_with_conn(&tx, id)?;
+        if existing.profile_kind == "system" {
+            return Err(
+                "Built-in system accounts cannot be removed. Disable the account instead."
+                    .to_string(),
+            );
+        }
+        let now = now_unix_ms();
+
+        tx.execute(
+            "UPDATE minions
+             SET provider_account_id = NULL, provider_id = NULL, model_id = NULL, updated_at = ?1
+             WHERE provider_account_id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| format!("Failed to unlink primary bots from removed account: {e}"))?;
+
+        tx.execute(
+            "UPDATE minions
+             SET backup_provider_account_id = NULL, backup_provider_id = NULL, backup_model_id = NULL, updated_at = ?1
+             WHERE backup_provider_account_id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| format!("Failed to unlink backup bots from removed account: {e}"))?;
+
+        tx.execute(
+            "UPDATE threads
+             SET cli_account_id = NULL, cli_provider = NULL, cli_session_id = NULL, updated_at = ?1
+             WHERE cli_account_id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| format!("Failed to clear sessions for removed account: {e}"))?;
+
+        let current_default: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'default_provider_account_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read default account setting: {e}"))?;
+
+        if current_default.as_deref() == Some(id) {
+            let fallback: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT id, provider_id FROM provider_accounts
+                     WHERE id <> ?1 AND enabled = 1 AND computer_id = ?2
+                     ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END ASC,
+                              CASE profile_kind WHEN 'system' THEN 0 ELSE 1 END ASC,
+                              created_at ASC
+                     LIMIT 1",
+                    params![
+                        id,
+                        existing.computer_id,
+                        system_account_id(&existing.provider_id)
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to find replacement default account: {e}"))?;
+            if let Some((fb_id, fb_provider)) = fallback {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('default_provider_account_id', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![fb_id],
+                )
+                .map_err(|e| format!("Failed to update default account fallback: {e}"))?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('default_provider', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![fb_provider],
+                )
+                .map_err(|e| format!("Failed to update default provider fallback: {e}"))?;
+            } else {
+                tx.execute(
+                    "DELETE FROM settings WHERE key IN ('default_provider_account_id', 'default_provider')",
+                    [],
+                )
+                .map_err(|e| format!("Failed to clear default account setting: {e}"))?;
+            }
+        }
+
+        let current_backup: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'backup_provider_account_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read backup account setting: {e}"))?;
+        if current_backup.as_deref() == Some(id) {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('backup_provider_account_id', '')
+                 ON CONFLICT(key) DO UPDATE SET value = ''",
+                [],
+            )
+            .map_err(|e| format!("Failed to clear backup account setting: {e}"))?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('backup_provider', '')
+                 ON CONFLICT(key) DO UPDATE SET value = ''",
+                [],
+            )
+            .map_err(|e| format!("Failed to clear backup provider setting: {e}"))?;
+        }
+
+        let backup_model_key = format!("backup_model_account:{id}");
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![backup_model_key],
+        )
+        .map_err(|e| format!("Failed to clear account backup model setting: {e}"))?;
+
+        tx.execute("DELETE FROM provider_accounts WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed to delete provider account: {e}"))?;
+
+        // Keep the account and its assignments available for retry if a profile
+        // cannot be removed. Never report success with credentials left on disk.
+        cleanup(&existing)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit account removal: {e}"))?;
+        Ok(existing)
+    }
+
+    pub fn set_default_provider_account(
+        &self,
+        account_id: &str,
+    ) -> Result<ProviderAccount, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin default account update: {e}"))?;
+        let account = get_provider_account_with_conn(&tx, account_id)?;
+        if !account.enabled {
+            return Err(format!(
+                "'{}' is disabled. Re-enable it before making it the default account.",
+                account.name
+            ));
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('default_provider_account_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![account.id],
+        )
+        .map_err(|e| format!("Failed to save default provider account: {e}"))?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('default_provider', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![account.provider_id],
+        )
+        .map_err(|e| format!("Failed to sync default provider: {e}"))?;
+        tx.execute(
+            "UPDATE threads SET cli_provider = NULL, cli_account_id = NULL, cli_session_id = NULL
+             WHERE cli_account_id IS NOT ?1 AND cli_session_id IS NOT NULL AND minion_id IN
+                 (SELECT id FROM minions WHERE provider_account_id IS NULL AND provider_id IS NULL)",
+            [&account.id],
+        ).map_err(|e| format!("Could not clear previous default sessions: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit default provider account: {e}"))?;
+        Ok(account)
+    }
+
+    pub fn set_backup_provider_account(
+        &self,
+        account_id: Option<&str>,
+        backup_model: Option<&str>,
+    ) -> Result<Option<ProviderAccount>, String> {
+        let clean_model = validate_optional_model(backup_model)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin backup account update: {e}"))?;
+
+        let clean_id = account_id.map(str::trim).filter(|s| !s.is_empty());
+        let account = match clean_id {
+            Some(aid) => {
+                let acct = get_provider_account_with_conn(&tx, aid)?;
+                if !acct.enabled {
+                    return Err(format!(
+                        "'{}' is disabled. Re-enable it before using it as a backup account.",
+                        acct.name
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('backup_provider_account_id', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![acct.id],
+                )
+                .map_err(|e| format!("Failed to save backup account: {e}"))?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('backup_provider', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![acct.provider_id],
+                )
+                .map_err(|e| format!("Failed to sync backup provider: {e}"))?;
+                let acct_model_key = format!("backup_model_account:{}", acct.id);
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![acct_model_key, clean_model.as_deref().unwrap_or("")],
+                )
+                .map_err(|e| format!("Failed to save backup account model: {e}"))?;
+                if acct.profile_kind == "system" {
+                    let legacy_key = format!("backup_model:{}", acct.provider_id);
+                    tx.execute(
+                        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![legacy_key, clean_model.as_deref().unwrap_or("")],
+                    )
+                    .map_err(|e| format!("Failed to sync backup model: {e}"))?;
+                }
+                Some(acct)
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('backup_provider_account_id', '')
+                     ON CONFLICT(key) DO UPDATE SET value = ''",
+                    [],
+                )
+                .map_err(|e| format!("Failed to clear backup account: {e}"))?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('backup_provider', '')
+                     ON CONFLICT(key) DO UPDATE SET value = ''",
+                    [],
+                )
+                .map_err(|e| format!("Failed to clear backup provider: {e}"))?;
+                None
+            }
+        };
+
+        tx.commit()
+            .map_err(|e| format!("Failed to commit backup account update: {e}"))?;
+        Ok(account)
+    }
+
+    pub fn clear_threads_for_account(&self, account_id: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let now = now_unix_ms();
+        conn.execute(
+            "UPDATE threads
+             SET cli_account_id = NULL, cli_provider = NULL, cli_session_id = NULL, updated_at = ?1
+             WHERE cli_account_id = ?2",
+            params![now, account_id],
+        )
+        .map_err(|e| format!("Failed to reset account thread sessions: {e}"))?;
+        Ok(())
+    }
+
     // ---- Roles ----
 
     pub fn list_roles(&self) -> Result<Vec<Role>, String> {
@@ -1161,8 +1859,10 @@ impl Database {
             pinned_at: existing.pinned_at,
             manager_id: existing.manager_id,
             provider_id: existing.provider_id,
+            provider_account_id: existing.provider_account_id,
             model_id: existing.model_id,
             backup_provider_id: existing.backup_provider_id,
+            backup_provider_account_id: existing.backup_provider_account_id,
             backup_model_id: existing.backup_model_id,
             permission_level: existing.permission_level,
             last_message_preview: existing.last_message_preview,
@@ -1198,19 +1898,55 @@ impl Database {
         model_id: Option<&str>,
     ) -> Result<Minion, String> {
         let clean_provider = validate_optional_provider(provider_id)?;
+        let clean_account_id = clean_provider.as_deref().map(system_account_id);
+        self.set_minion_provider_account(id, clean_account_id.as_deref(), model_id)
+    }
+
+    pub fn set_minion_provider_account(
+        &self,
+        id: &str,
+        account_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<Minion, String> {
         let clean_model = validate_optional_model(model_id)?;
-        let conn = self.lock_conn()?;
-        let existing = get_minion_with_conn(&conn, id)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing = get_minion_with_conn(&tx, id)?;
+        let (clean_account_id, clean_provider_id) =
+            match account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(aid) => {
+                    let acct = get_provider_account_with_conn(&tx, aid)?;
+                    if !acct.enabled {
+                        return Err(format!(
+                            "'{}' is disabled. Re-enable it in AI Providers before assigning it.",
+                            acct.name
+                        ));
+                    }
+                    (Some(acct.id), Some(acct.provider_id))
+                }
+                None => (None, None),
+            };
         let now = now_unix_ms();
 
-        conn.execute(
-            "UPDATE minions SET provider_id = ?1, model_id = ?2, updated_at = ?3 WHERE id = ?4",
-            params![clean_provider, clean_model, now, id],
+        tx.execute(
+            "UPDATE minions
+             SET provider_id = ?1, provider_account_id = ?2, model_id = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![clean_provider_id, clean_account_id, clean_model, now, id],
         )
-        .map_err(|e| format!("Failed to update minion AI provider: {e}"))?;
+        .map_err(|e| format!("Failed to update minion AI account: {e}"))?;
 
+        if existing.provider_account_id != clean_account_id {
+            tx.execute(
+                "UPDATE threads SET cli_provider = NULL, cli_account_id = NULL, cli_session_id = NULL
+                 WHERE minion_id = ?1",
+                [id],
+            ).map_err(|e| format!("Could not clear the previous account session: {e}"))?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(Minion {
-            provider_id: clean_provider,
+            provider_id: clean_provider_id,
+            provider_account_id: clean_account_id,
             model_id: clean_model,
             updated_at: now,
             ..existing
@@ -1224,6 +1960,7 @@ impl Database {
         backup_model_id: Option<&str>,
     ) -> Result<Minion, String> {
         let clean_provider = validate_optional_provider(backup_provider_id)?;
+        let clean_account_id = clean_provider.as_deref().map(system_account_id);
         let clean_model = if clean_provider.is_some() {
             validate_optional_model(backup_model_id)?
         } else {
@@ -1234,13 +1971,60 @@ impl Database {
         let now = now_unix_ms();
 
         conn.execute(
-            "UPDATE minions SET backup_provider_id = ?1, backup_model_id = ?2, updated_at = ?3 WHERE id = ?4",
-            params![clean_provider, clean_model, now, id],
+            "UPDATE minions
+             SET backup_provider_id = ?1, backup_provider_account_id = ?2, backup_model_id = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![clean_provider, clean_account_id, clean_model, now, id],
         )
         .map_err(|e| format!("Failed to update minion backup provider: {e}"))?;
 
         Ok(Minion {
             backup_provider_id: clean_provider,
+            backup_provider_account_id: clean_account_id,
+            backup_model_id: clean_model,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn set_minion_backup_provider_account(
+        &self,
+        id: &str,
+        backup_account_id: Option<&str>,
+        backup_model_id: Option<&str>,
+    ) -> Result<Minion, String> {
+        let conn = self.lock_conn()?;
+        let existing = get_minion_with_conn(&conn, id)?;
+        let (clean_account_id, clean_provider_id, clean_model) = match backup_account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(aid) => {
+                let acct = get_provider_account_with_conn(&conn, aid)?;
+                if !acct.enabled {
+                    return Err(format!(
+                        "'{}' is disabled. Re-enable it in AI Providers before assigning it as a backup.",
+                        acct.name
+                    ));
+                }
+                let model = validate_optional_model(backup_model_id)?;
+                (Some(acct.id), Some(acct.provider_id), model)
+            }
+            None => (None, None, None),
+        };
+        let now = now_unix_ms();
+
+        conn.execute(
+            "UPDATE minions
+             SET backup_provider_id = ?1, backup_provider_account_id = ?2, backup_model_id = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![clean_provider_id, clean_account_id, clean_model, now, id],
+        )
+        .map_err(|e| format!("Failed to update minion backup account: {e}"))?;
+
+        Ok(Minion {
+            backup_provider_id: clean_provider_id,
+            backup_provider_account_id: clean_account_id,
             backup_model_id: clean_model,
             updated_at: now,
             ..existing
@@ -1264,7 +2048,8 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                        manager_id, provider_id, model_id, backup_provider_id, backup_model_id,
+                        manager_id, provider_id, provider_account_id, model_id,
+                        backup_provider_id, backup_provider_account_id, backup_model_id,
                         permission_level, last_message_preview, last_message_at, created_at, updated_at
                  FROM minions
                  WHERE manager_id = ?1
@@ -1329,8 +2114,8 @@ impl Database {
             let now = now_unix_ms();
             let id = generate_id();
             conn.execute(
-                "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
-                 VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, ?3, ?3)",
+                "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_account_id, cli_session_id, created_at, updated_at)
+                 VALUES (?1, ?2, 'Main chat', 1, NULL, NULL, NULL, ?3, ?3)",
                 params![id, minion_id, now],
             )
             .map_err(|e| format!("Failed to initialize main chat thread: {e}"))?;
@@ -1338,7 +2123,8 @@ impl Database {
 
         let mut stmt = conn
             .prepare(
-                "SELECT t.id, t.minion_id, t.title, t.is_main, t.cli_provider, t.cli_session_id,
+                "SELECT t.id, t.minion_id, t.title, t.is_main, t.cli_provider, t.cli_account_id,
+                        t.cli_session_id,
                         (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id) AS message_count,
                         t.created_at, t.updated_at
                  FROM threads t
@@ -1371,8 +2157,8 @@ impl Database {
         let now = now_unix_ms();
 
         conn.execute(
-            "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_session_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, NULL, NULL, ?4, ?4)",
+            "INSERT INTO threads (id, minion_id, title, is_main, cli_provider, cli_account_id, cli_session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 0, NULL, NULL, NULL, ?4, ?4)",
             params![id, minion_id, clean_title, now],
         )
         .map_err(|e| format!("Failed to create thread: {e}"))?;
@@ -1383,6 +2169,7 @@ impl Database {
             title: clean_title,
             is_main: false,
             cli_provider: None,
+            cli_account_id: None,
             cli_session_id: None,
             message_count: 0,
             created_at: now,
@@ -1446,17 +2233,31 @@ impl Database {
         Ok(updated)
     }
 
+    #[cfg(test)]
     pub fn update_thread_session(
         &self,
         thread_id: &str,
         cli_provider: Option<&str>,
         cli_session_id: Option<&str>,
     ) -> Result<(), String> {
+        let acct = cli_provider.map(system_account_id);
+        self.update_thread_account_session(thread_id, cli_provider, acct.as_deref(), cli_session_id)
+    }
+
+    pub fn update_thread_account_session(
+        &self,
+        thread_id: &str,
+        cli_provider: Option<&str>,
+        cli_account_id: Option<&str>,
+        cli_session_id: Option<&str>,
+    ) -> Result<(), String> {
         let conn = self.lock_conn()?;
         let now = now_unix_ms();
         conn.execute(
-            "UPDATE threads SET cli_provider = ?1, cli_session_id = ?2, updated_at = ?3 WHERE id = ?4",
-            params![cli_provider, cli_session_id, now, thread_id],
+            "UPDATE threads
+             SET cli_provider = ?1, cli_account_id = ?2, cli_session_id = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![cli_provider, cli_account_id, cli_session_id, now, thread_id],
         )
         .map_err(|e| format!("Failed to update thread session: {e}"))?;
         Ok(())
@@ -4034,6 +4835,23 @@ fn map_role_row(row: &rusqlite::Row<'_>) -> Result<Role, rusqlite::Error> {
     })
 }
 
+fn map_provider_account_row(row: &rusqlite::Row<'_>) -> Result<ProviderAccount, rusqlite::Error> {
+    let enabled_int: i64 = row.get(8)?;
+    Ok(ProviderAccount {
+        id: row.get(0)?,
+        computer_id: row.get(1)?,
+        provider_id: row.get(2)?,
+        name: row.get(3)?,
+        profile_kind: row.get(4)?,
+        profile_slug: row.get(5)?,
+        binary_override: row.get(6)?,
+        default_model: row.get(7)?,
+        enabled: enabled_int != 0,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
 fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
     Ok(Minion {
         id: row.get(0)?,
@@ -4045,14 +4863,16 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
         pinned_at: row.get(6)?,
         manager_id: row.get(7)?,
         provider_id: row.get(8)?,
-        model_id: row.get(9)?,
-        backup_provider_id: row.get(10)?,
-        backup_model_id: row.get(11)?,
-        permission_level: row.get(12)?,
-        last_message_preview: row.get(13)?,
-        last_message_at: row.get(14)?,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
+        provider_account_id: row.get(9)?,
+        model_id: row.get(10)?,
+        backup_provider_id: row.get(11)?,
+        backup_provider_account_id: row.get(12)?,
+        backup_model_id: row.get(13)?,
+        permission_level: row.get(14)?,
+        last_message_preview: row.get(15)?,
+        last_message_at: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
     })
 }
 
@@ -4117,10 +4937,11 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> Result<Thread, rusqlite::Error> {
         title: row.get(2)?,
         is_main: is_main_int != 0,
         cli_provider: row.get(4)?,
-        cli_session_id: row.get(5)?,
-        message_count: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
+        cli_account_id: row.get(5)?,
+        cli_session_id: row.get(6)?,
+        message_count: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -4159,10 +4980,25 @@ fn get_role_with_conn(conn: &Connection, id: &str) -> Result<Role, String> {
     .ok_or_else(|| format!("Role '{id}' was not found."))
 }
 
+fn get_provider_account_with_conn(conn: &Connection, id: &str) -> Result<ProviderAccount, String> {
+    conn.query_row(
+        "SELECT id, computer_id, provider_id, name, profile_kind, profile_slug,
+                binary_override, default_model, enabled, created_at, updated_at
+         FROM provider_accounts
+         WHERE id = ?1",
+        params![id],
+        map_provider_account_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load provider account '{id}': {e}"))?
+    .ok_or_else(|| format!("AI provider account '{id}' was not found."))
+}
+
 fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
     conn.query_row(
         "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
-                manager_id, provider_id, model_id, backup_provider_id, backup_model_id,
+                manager_id, provider_id, provider_account_id, model_id,
+                backup_provider_id, backup_provider_account_id, backup_model_id,
                 permission_level, last_message_preview, last_message_at, created_at, updated_at
          FROM minions
          WHERE id = ?1",
@@ -4244,7 +5080,8 @@ fn get_channel_message_with_conn(conn: &Connection, id: &str) -> Result<ChannelM
 
 fn get_thread_with_conn(conn: &Connection, id: &str) -> Result<Thread, String> {
     conn.query_row(
-        "SELECT t.id, t.minion_id, t.title, t.is_main, t.cli_provider, t.cli_session_id,
+        "SELECT t.id, t.minion_id, t.title, t.is_main, t.cli_provider, t.cli_account_id,
+                t.cli_session_id,
                 (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id) AS message_count,
                 t.created_at, t.updated_at
          FROM threads t
@@ -4772,6 +5609,181 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
         }
         tx.commit()
             .map_err(|e| format!("failed to commit migration 8: {e}"))?;
+    }
+
+    if version < 9 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 9: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 9: {e}"))?;
+        if version < 9 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS provider_accounts (
+                     id TEXT PRIMARY KEY,
+                     computer_id TEXT NOT NULL DEFAULT 'local',
+                     provider_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     profile_kind TEXT NOT NULL DEFAULT 'system',
+                     profile_slug TEXT,
+                     binary_override TEXT,
+                     default_model TEXT,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_provider_accounts_computer
+                     ON provider_accounts(computer_id, provider_id, created_at ASC);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_accounts_slug
+                     ON provider_accounts(computer_id, provider_id, profile_slug)
+                     WHERE profile_slug IS NOT NULL;",
+            )
+            .map_err(|e| format!("failed to create provider_accounts in migration 9: {e}"))?;
+
+            let minion_cols: HashSet<String> = {
+                let mut stmt = tx.prepare("PRAGMA table_info(minions)").map_err(|e| {
+                    format!("failed to inspect minions columns in migration 9: {e}")
+                })?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(|e| format!("failed to map minions columns in migration 9: {e}"))?;
+                let mut cols = HashSet::new();
+                for r in rows {
+                    cols.insert(r.map_err(|e| format!("failed to read column name: {e}"))?);
+                }
+                cols
+            };
+            if !minion_cols.contains("provider_account_id") {
+                tx.execute_batch(
+                    "ALTER TABLE minions ADD COLUMN provider_account_id TEXT REFERENCES provider_accounts(id) ON DELETE SET NULL;",
+                )
+                .map_err(|e| format!("failed to add provider_account_id in migration 9: {e}"))?;
+            }
+            if !minion_cols.contains("backup_provider_account_id") {
+                tx.execute_batch(
+                    "ALTER TABLE minions ADD COLUMN backup_provider_account_id TEXT REFERENCES provider_accounts(id) ON DELETE SET NULL;",
+                )
+                .map_err(|e| {
+                    format!("failed to add backup_provider_account_id in migration 9: {e}")
+                })?;
+            }
+
+            let thread_cols: HashSet<String> = {
+                let mut stmt = tx.prepare("PRAGMA table_info(threads)").map_err(|e| {
+                    format!("failed to inspect threads columns in migration 9: {e}")
+                })?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(|e| format!("failed to map threads columns in migration 9: {e}"))?;
+                let mut cols = HashSet::new();
+                for r in rows {
+                    cols.insert(r.map_err(|e| format!("failed to read column name: {e}"))?);
+                }
+                cols
+            };
+            if !thread_cols.contains("cli_account_id") {
+                tx.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN cli_account_id TEXT REFERENCES provider_accounts(id) ON DELETE SET NULL;",
+                )
+                .map_err(|e| format!("failed to add cli_account_id in migration 9: {e}"))?;
+            }
+
+            let now = now_unix_ms();
+            for (idx, provider_id) in ["codex", "claude", "opencode", "antigravity"]
+                .iter()
+                .enumerate()
+            {
+                let key = format!("default_model:{provider_id}");
+                let existing_model: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = ?1",
+                        params![key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("failed to read default_model in migration 9: {e}"))?
+                    .and_then(|raw| validate_optional_model(Some(&raw)).ok().flatten());
+
+                let ts = now + idx as i64;
+                tx.execute(
+                    "INSERT OR IGNORE INTO provider_accounts
+                     (id, computer_id, provider_id, name, profile_kind, profile_slug,
+                      binary_override, default_model, enabled, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'system', NULL, NULL, ?5, 1, ?6, ?6)",
+                    params![
+                        system_account_id(provider_id),
+                        LOCAL_COMPUTER_ID,
+                        provider_id,
+                        system_account_default_name(provider_id),
+                        existing_model,
+                        ts
+                    ],
+                )
+                .map_err(|e| format!("failed to seed system account '{provider_id}': {e}"))?;
+            }
+
+            let default_provider: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'default_provider'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| format!("failed to read default_provider in migration 9: {e}"))?;
+            if let Some(ref p) = default_provider {
+                if VALID_PROVIDER_IDS.contains(&p.trim()) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO settings (key, value)
+                         VALUES ('default_provider_account_id', ?1)",
+                        params![system_account_id(p)],
+                    )
+                    .map_err(|e| format!("failed to migrate default_provider_account_id: {e}"))?;
+                }
+            }
+
+            let backup_provider: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'backup_provider'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| format!("failed to read backup_provider in migration 9: {e}"))?;
+            if let Some(ref p) = backup_provider {
+                if VALID_PROVIDER_IDS.contains(&p.trim()) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO settings (key, value)
+                         VALUES ('backup_provider_account_id', ?1)",
+                        params![system_account_id(p)],
+                    )
+                    .map_err(|e| format!("failed to migrate backup_provider_account_id: {e}"))?;
+                }
+            }
+
+            tx.execute_batch(
+                "UPDATE minions
+                 SET provider_account_id = 'sys-' || provider_id
+                 WHERE provider_account_id IS NULL
+                   AND provider_id IN ('opencode', 'claude', 'codex', 'antigravity');
+                 UPDATE minions
+                 SET backup_provider_account_id = 'sys-' || backup_provider_id
+                 WHERE backup_provider_account_id IS NULL
+                   AND backup_provider_id IN ('opencode', 'claude', 'codex', 'antigravity');
+                 UPDATE threads
+                 SET cli_account_id = 'sys-' || cli_provider
+                 WHERE cli_account_id IS NULL
+                   AND cli_provider IN ('opencode', 'claude', 'codex', 'antigravity');
+                 CREATE INDEX IF NOT EXISTS idx_minions_provider_account
+                     ON minions(provider_account_id);
+                 CREATE INDEX IF NOT EXISTS idx_minions_backup_provider_account
+                     ON minions(backup_provider_account_id);
+                 PRAGMA user_version = 9;",
+            )
+            .map_err(|e| format!("failed to finalize migration 9: {e}"))?;
+            version = 9;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 9: {e}"))?;
     }
 
     if version > LATEST_SCHEMA_VERSION {
@@ -5557,7 +6569,7 @@ mod tests {
              PRAGMA user_version = 7;").unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(db.list_threads(&minion.id).unwrap()[0].id, main.id);
         assert!(db.browser_access_active(&minion.id, false).unwrap());
         let updated = db
@@ -5648,5 +6660,224 @@ mod tests {
         assert!(db.begin_automation_run(&due, "manual").is_err());
         db.delete_automation(&auto.id).unwrap();
         assert!(db.list_automation_runs(Some(&auto.id), 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_8_to_9_preserves_data_and_supports_multi_account_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots-v8-upgrade.db");
+        let backup_path = dir.path().join("mbots-v8-backup.db");
+
+        // Build a populated schema-8 database, take a recoverable backup copy, then upgrade to schema 9.
+        let db = Database::open(&path).unwrap();
+        db.set_setting("default_provider", "codex").unwrap();
+        db.set_setting("default_model:codex", "gpt-5.4").unwrap();
+        db.set_setting("backup_provider", "opencode").unwrap();
+        db.set_setting("backup_model:opencode", "opencode/big-pickle")
+            .unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion(
+                    "Vesper",
+                    "cfo",
+                    "vesper",
+                    "slate",
+                    "vesper",
+                    500,
+                    Some("claude"),
+                    Some("sonnet"),
+                    Some("ask"),
+                )
+            })
+            .unwrap();
+        db.set_minion_backup_provider(&minion.id, Some("opencode"), Some("opencode/big-pickle"))
+            .unwrap();
+        let thread = db.list_threads(&minion.id).unwrap().remove(0);
+        db.begin_turn(&thread.id, "Check cash runway", "claude", Some("sonnet"))
+            .unwrap();
+        db.update_thread_session(&thread.id, Some("claude"), Some("sess-legacy-1"))
+            .unwrap();
+
+        // Downgrade DB explicitly to clean schema 8 state (simulating real B7 production DB).
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DROP INDEX IF EXISTS idx_minions_provider_account;
+                 DROP INDEX IF EXISTS idx_minions_backup_provider_account;
+                 ALTER TABLE threads DROP COLUMN cli_account_id;
+                 ALTER TABLE minions DROP COLUMN backup_provider_account_id;
+                 ALTER TABLE minions DROP COLUMN provider_account_id;
+                 DROP TABLE provider_accounts;
+                 DELETE FROM settings WHERE key IN ('default_provider_account_id', 'backup_provider_account_id');
+                 PRAGMA user_version = 8;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Create recoverable backup before running Migration 9.
+        std::fs::copy(&path, &backup_path).unwrap();
+        assert!(backup_path.exists());
+
+        // Reopen -> runs Migration 9 automatically.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 9);
+
+        let accounts = db.list_provider_accounts(Some(LOCAL_COMPUTER_ID)).unwrap();
+        assert_eq!(accounts.len(), 4);
+        assert!(accounts
+            .iter()
+            .all(|a| a.profile_kind == "system" && a.enabled));
+        let sys_codex = db.get_provider_account("sys-codex").unwrap();
+        assert_eq!(sys_codex.default_model.as_deref(), Some("gpt-5.4"));
+
+        // Existing settings, minion provider/backup, threads, and messages migrated losslessly.
+        assert_eq!(
+            db.get_setting("default_provider_account_id")
+                .unwrap()
+                .as_deref(),
+            Some("sys-codex")
+        );
+        assert_eq!(
+            db.get_setting("backup_provider_account_id")
+                .unwrap()
+                .as_deref(),
+            Some("sys-opencode")
+        );
+        let migrated_minion = db.get_minion(&minion.id).unwrap();
+        assert_eq!(migrated_minion.provider_id.as_deref(), Some("claude"));
+        assert_eq!(
+            migrated_minion.provider_account_id.as_deref(),
+            Some("sys-claude")
+        );
+        assert_eq!(migrated_minion.model_id.as_deref(), Some("sonnet"));
+        assert_eq!(
+            migrated_minion.backup_provider_account_id.as_deref(),
+            Some("sys-opencode")
+        );
+        let migrated_thread = db.get_thread(&thread.id).unwrap();
+        assert_eq!(
+            migrated_thread.cli_account_id.as_deref(),
+            Some("sys-claude")
+        );
+        assert_eq!(
+            migrated_thread.cli_session_id.as_deref(),
+            Some("sess-legacy-1")
+        );
+        let page = db.list_messages(&thread.id, 10, None).unwrap();
+        assert_eq!(page.messages.len(), 2);
+
+        // Multi-account CRUD: create isolated account, rename, configure, disable, delete.
+        let work = db
+            .create_provider_account(
+                LOCAL_COMPUTER_ID,
+                "codex",
+                "Codex · Work",
+                Some("gpt-5.4-mini"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(work.profile_kind, "isolated");
+        assert!(work
+            .profile_slug
+            .as_deref()
+            .unwrap()
+            .starts_with("codex-work-"));
+
+        // Duplicate name rejected (case-insensitive).
+        assert!(db
+            .create_provider_account(LOCAL_COMPUTER_ID, "codex", "codex · work", None, None)
+            .is_err());
+
+        // Unsafe binary overrides rejected.
+        assert!(validate_optional_binary_override(Some("relative/codex")).is_err());
+        assert!(validate_optional_binary_override(Some("/usr/bin/../bin/codex")).is_err());
+        assert!(validate_optional_binary_override(Some("/usr/bin/codex;rm -rf /")).is_err());
+
+        // Assign isolated account to minion and bind thread session to it.
+        let assigned = db
+            .set_minion_provider_account(&minion.id, Some(&work.id), Some("gpt-5.4-mini"))
+            .unwrap();
+        let switched = db.get_thread(&thread.id).unwrap();
+        assert!(switched.cli_session_id.is_none());
+        assert!(switched.cli_account_id.is_none());
+        assert_eq!(
+            db.list_messages(&thread.id, 10, None)
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+        assert_eq!(assigned.provider_id.as_deref(), Some("codex"));
+        assert_eq!(
+            assigned.provider_account_id.as_deref(),
+            Some(work.id.as_str())
+        );
+        db.update_thread_account_session(
+            &thread.id,
+            Some("codex"),
+            Some(&work.id),
+            Some("sess-work-99"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_minions_using_account(&work.id).unwrap(),
+            vec![(minion.id.clone(), "Vesper".to_string())]
+        );
+
+        // Set as global default & backup.
+        db.set_default_provider_account(&work.id).unwrap();
+        assert_eq!(
+            db.get_setting("default_provider_account_id")
+                .unwrap()
+                .as_deref(),
+            Some(work.id.as_str())
+        );
+
+        // Built-in system account cannot be deleted.
+        assert!(db.delete_provider_account("sys-codex").is_err());
+
+        // Disable prevents assigning to a bot.
+        let disabled = db.set_provider_account_enabled(&work.id, false).unwrap();
+        assert!(!disabled.enabled);
+        assert!(db
+            .set_minion_provider_account(&minion.id, Some(&work.id), None)
+            .is_err());
+
+        // A failed filesystem cleanup must not unlink the account or its bots.
+        let before_cleanup = db.get_minion(&minion.id).unwrap().provider_account_id;
+        let blocked = db.delete_provider_account_with_cleanup(&work.id, |_| {
+            Err("Profile is locked".to_string())
+        });
+        assert_eq!(blocked.unwrap_err(), "Profile is locked");
+        assert_eq!(
+            db.get_minion(&minion.id).unwrap().provider_account_id,
+            before_cleanup
+        );
+        assert_eq!(db.get_provider_account(&work.id).unwrap().id, work.id);
+
+        // Deleting isolated account unlinks minions, clears its thread sessions, and falls back default.
+        let deleted = db.delete_provider_account(&work.id).unwrap();
+        assert_eq!(deleted.id, work.id);
+        let after_del = db.get_minion(&minion.id).unwrap();
+        assert_eq!(after_del.provider_account_id, None);
+        assert_eq!(after_del.provider_id, None);
+        assert_eq!(after_del.model_id, None);
+        let thread_after = db.get_thread(&thread.id).unwrap();
+        assert_eq!(thread_after.cli_account_id, None);
+        assert_eq!(thread_after.cli_session_id, None);
+        assert_eq!(
+            db.get_setting("default_provider_account_id")
+                .unwrap()
+                .as_deref(),
+            Some("sys-codex")
+        );
+
+        // Verify backup copy opens & upgrades cleanly as well (recoverable backup check).
+        let backup_db = Database::open(&backup_path).unwrap();
+        assert_eq!(backup_db.schema_version().unwrap(), 9);
+        assert_eq!(backup_db.get_minion(&minion.id).unwrap().name, "Vesper");
     }
 }

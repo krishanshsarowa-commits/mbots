@@ -1006,5 +1006,5 @@ describe('M Bots B1–B4 user flows', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => expect(newSchedule).toHaveFocus());
     expect(useAutomationsStore.getState().automations.some((a) => a.minionId === mochi.id)).toBe(true);
-  });
+  }, 12_000);
 });

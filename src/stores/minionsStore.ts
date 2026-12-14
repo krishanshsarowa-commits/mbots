@@ -10,7 +10,9 @@ import {
   setMinionPermission as apiSetMinionPermission,
   setMinionPinned as apiSetMinionPinned,
   setMinionProvider as apiSetMinionProvider,
+  setMinionProviderAccount as apiSetMinionProviderAccount,
   setMinionBackupProvider as apiSetMinionBackupProvider,
+  setMinionBackupProviderAccount as apiSetMinionBackupProviderAccount,
   updateMinion as apiUpdateMinion,
   type CliProviderId,
   type CreateMinionInput,
@@ -36,9 +38,19 @@ export interface MinionsState {
     providerId: CliProviderId | null,
     modelId: string | null,
   ) => Promise<Minion>;
+  setProviderAccount: (
+    id: string,
+    accountId: string | null,
+    modelId: string | null,
+  ) => Promise<Minion>;
   setBackupProvider: (
     id: string,
     backupProviderId: CliProviderId | null,
+    backupModelId: string | null,
+  ) => Promise<Minion>;
+  setBackupProviderAccount: (
+    id: string,
+    backupAccountId: string | null,
     backupModelId: string | null,
   ) => Promise<Minion>;
   updateMinionPreview: (id: string, preview: string, timestamp: number) => void;
@@ -113,8 +125,24 @@ export const useMinionsStore = create<MinionsState>((set) => ({
     return updated;
   },
 
+  setProviderAccount: async (id, accountId, modelId) => {
+    const updated = await apiSetMinionProviderAccount(id, accountId, modelId);
+    set((state) => ({
+      minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
+    }));
+    return updated;
+  },
+
   setBackupProvider: async (id, backupProviderId, backupModelId) => {
     const updated = await apiSetMinionBackupProvider(id, backupProviderId, backupModelId);
+    set((state) => ({
+      minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
+    }));
+    return updated;
+  },
+
+  setBackupProviderAccount: async (id, backupAccountId, backupModelId) => {
+    const updated = await apiSetMinionBackupProviderAccount(id, backupAccountId, backupModelId);
     set((state) => ({
       minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
     }));

@@ -287,10 +287,11 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
     try {
       await ensureChannelEventSubscription();
       if (pendingChannelSends.get(channelId) !== early) return;
+      const provState = useProvidersStore.getState();
       ack = await apiSendChannelMessage(
         channelId,
         content,
-        useProvidersStore.getState().defaultProviderId,
+        provState.defaultAccountId ?? provState.defaultProviderId,
       );
       if (pendingChannelSends.get(channelId) !== early) return;
     } finally {

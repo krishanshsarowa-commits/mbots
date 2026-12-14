@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { MINION_CHARACTERS, MINION_PALETTE_IDS, type MinionCharacterId, type MinionPaletteId } from '../minions';
 import type { RoleTone } from '../ui';
 import { isTauriEnvironment } from './tauri';
+import type { BrowserProviderAccountRecord } from './browserProviders';
 
 export type PermissionLevel = 'full' | 'auto_edits' | 'ask';
 export type CliProviderId = 'codex' | 'claude' | 'opencode' | 'antigravity';
@@ -32,8 +33,10 @@ export interface Minion {
   pinnedAt: number | null;
   managerId: string | null;
   providerId: CliProviderId | null;
+  providerAccountId?: string | null;
   modelId: string | null;
   backupProviderId: CliProviderId | null;
+  backupProviderAccountId?: string | null;
   backupModelId: string | null;
   permissionLevel: PermissionLevel;
   lastMessagePreview: string | null;
@@ -45,6 +48,103 @@ export interface Minion {
 export interface MinionInstructions {
   content: string;
   recreated: boolean;
+}
+
+export type ProviderAccountProfileKind = 'system' | 'isolated';
+export type ProviderAccountState =
+  | 'ready'
+  | 'needs_sign_in'
+  | 'not_installed'
+  | 'disabled'
+  | 'needs_attention';
+
+export interface ProviderAccount {
+  id: string;
+  computerId: string;
+  providerId: CliProviderId;
+  name: string;
+  profileKind: ProviderAccountProfileKind;
+  profileSlug: string | null;
+  binaryOverride: string | null;
+  defaultModel: string | null;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProviderCapabilities {
+  providerId: CliProviderId;
+  name: string;
+  supportsIsolatedAccounts: boolean;
+  isolationMechanism: string | null;
+  unsupportedReason: string | null;
+  recoveryHint: string;
+  installHint: string;
+  loginCommand: string;
+  logoutCommand: string;
+}
+
+export interface ProviderAccountStatus {
+  id: string;
+  computerId: string;
+  providerId: CliProviderId;
+  providerName: string;
+  name: string;
+  profileKind: ProviderAccountProfileKind;
+  profileDir: string | null;
+  binaryOverride: string | null;
+  defaultModel: string | null;
+  enabled: boolean;
+  binaryPath: string | null;
+  installed: boolean;
+  signedIn: boolean;
+  ready: boolean;
+  state: ProviderAccountState;
+  version: string | null;
+  statusNote: string;
+  models: string[];
+  installHint: string;
+  loginCommand: string;
+  manualLoginCommand: string;
+  supportsIsolatedAccounts: boolean;
+  affectedMinionCount: number;
+}
+
+export interface AccountTestResult {
+  accountId: string;
+  ok: boolean;
+  state: ProviderAccountState;
+  summary: string;
+  diagnostics: string[];
+  recoverySteps: string[];
+  status: ProviderAccountStatus;
+}
+
+export interface AccountSignInResult {
+  accountId: string;
+  started: boolean;
+  completed: boolean;
+  requiresTerminal: boolean;
+  unsupported: boolean;
+  message: string;
+  manualCommand: string;
+  recoverySteps: string[];
+  status: ProviderAccountStatus;
+}
+
+export interface CreateProviderAccountInput {
+  computerId?: string;
+  providerId: CliProviderId;
+  name: string;
+  defaultModel?: string | null;
+  binaryOverride?: string | null;
+}
+
+export interface UpdateProviderAccountInput {
+  id: string;
+  name: string;
+  defaultModel?: string | null;
+  binaryOverride?: string | null;
 }
 
 export interface CliProviderStatus {
@@ -67,6 +167,7 @@ export interface Thread {
   title: string;
   isMain: boolean;
   cliProvider: CliProviderId | null;
+  cliAccountId?: string | null;
   cliSessionId: string | null;
   messageCount: number;
   createdAt: number;
@@ -221,6 +322,7 @@ export interface ArchitectProposalInput {
   businessDescription: string;
   teamSize?: number;
   providerId?: CliProviderId | null;
+  accountId?: string | null;
   detectedDefault?: CliProviderId | null;
   useStarterBlueprint?: boolean;
 }
@@ -886,6 +988,7 @@ interface BrowserDbState {
   automations: Automation[];
   automationRuns: AutomationRun[];
   autostartEnabled: boolean;
+  providerAccounts?: BrowserProviderAccountRecord[];
 }
 
 const STORAGE_KEY = 'mbots:browser-db:v2';
@@ -1157,8 +1260,12 @@ function readBrowserDb(): BrowserDbState {
               ...m,
               managerId: m.managerId ?? null,
               providerId: m.providerId ?? null,
+              providerAccountId: m.providerAccountId ?? (m.providerId ? `sys-${m.providerId}` : null),
               modelId: m.modelId ?? null,
               backupProviderId: m.backupProviderId ?? null,
+              backupProviderAccountId:
+                m.backupProviderAccountId ??
+                (m.backupProviderId ? `sys-${m.backupProviderId}` : null),
               backupModelId: m.backupModelId ?? null,
               permissionLevel: m.permissionLevel ?? 'full',
               lastMessagePreview: m.lastMessagePreview ?? null,
@@ -1181,6 +1288,7 @@ function readBrowserDb(): BrowserDbState {
             automations: parsed.automations ?? [],
             automationRuns: parsed.automationRuns ?? [],
             autostartEnabled: parsed.autostartEnabled ?? false,
+            providerAccounts: parsed.providerAccounts,
           };
           return memoryFallback;
         }
@@ -1414,8 +1522,10 @@ function createMinionInDraft(db: BrowserDbState, input: CreateMinionInput): Mini
     pinnedAt: null,
     managerId: null,
     providerId: null,
+    providerAccountId: null,
     modelId: null,
     backupProviderId: null,
+    backupProviderAccountId: null,
     backupModelId: null,
     permissionLevel: 'full',
     lastMessagePreview: null,
@@ -1715,6 +1825,7 @@ export async function setMinionProvider(
   const updated: Minion = {
     ...existing,
     providerId,
+    providerAccountId: providerId ? `sys-${providerId}` : null,
     modelId: modelId?.trim() ? modelId.trim() : null,
     updatedAt: Date.now(),
   };
@@ -1723,6 +1834,18 @@ export async function setMinionProvider(
     minions: db.minions.map((m) => (m.id === id ? updated : m)),
   });
   return updated;
+}
+
+export async function setMinionProviderAccount(
+  id: string,
+  accountId: string | null,
+  modelId: string | null,
+): Promise<Minion> {
+  if (isTauriEnvironment()) {
+    return invoke<Minion>('set_minion_provider_account', { id, accountId, modelId });
+  }
+  const { browserSetMinionProviderAccount } = await import('./browserProviders');
+  return browserSetMinionProviderAccount(browserRuntime, id, accountId, modelId);
 }
 
 export async function setMinionBackupProvider(
@@ -1743,6 +1866,7 @@ export async function setMinionBackupProvider(
   const updated: Minion = {
     ...existing,
     backupProviderId,
+    backupProviderAccountId: backupProviderId ? `sys-${backupProviderId}` : null,
     backupModelId: backupProviderId && backupModelId?.trim() ? backupModelId.trim() : null,
     updatedAt: Date.now(),
   };
@@ -1751,6 +1875,22 @@ export async function setMinionBackupProvider(
     minions: db.minions.map((m) => (m.id === id ? updated : m)),
   });
   return updated;
+}
+
+export async function setMinionBackupProviderAccount(
+  id: string,
+  backupAccountId: string | null,
+  backupModelId: string | null,
+): Promise<Minion> {
+  if (isTauriEnvironment()) {
+    return invoke<Minion>('set_minion_backup_provider_account', {
+      id,
+      backupAccountId,
+      backupModelId,
+    });
+  }
+  const { browserSetMinionBackupProviderAccount } = await import('./browserProviders');
+  return browserSetMinionBackupProviderAccount(browserRuntime, id, backupAccountId, backupModelId);
 }
 
 export async function getMinionMemory(id: string): Promise<string> {
@@ -1797,6 +1937,131 @@ export async function detectCliProviders(): Promise<CliProviderStatus[]> {
     return invoke<CliProviderStatus[]>('detect_cli_providers');
   }
   return browserMockProviders ?? defaultBrowserProviders();
+}
+
+export async function listProviderCapabilities(): Promise<ProviderCapabilities[]> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderCapabilities[]>('list_provider_capabilities');
+  }
+  const { browserListProviderCapabilities } = await import('./browserProviders');
+  return browserListProviderCapabilities();
+}
+
+export async function detectProviderAccounts(
+  computerId = 'local',
+): Promise<ProviderAccountStatus[]> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderAccountStatus[]>('detect_provider_accounts', { computerId });
+  }
+  const { browserDetectProviderAccounts } = await import('./browserProviders');
+  return browserDetectProviderAccounts(browserRuntime, computerId);
+}
+
+export async function createProviderAccount(
+  input: CreateProviderAccountInput,
+): Promise<ProviderAccountStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderAccountStatus>('create_provider_account', { input });
+  }
+  const { browserCreateProviderAccount } = await import('./browserProviders');
+  return browserCreateProviderAccount(browserRuntime, input);
+}
+
+export async function updateProviderAccount(
+  input: UpdateProviderAccountInput,
+): Promise<ProviderAccountStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderAccountStatus>('update_provider_account', { input });
+  }
+  const { browserUpdateProviderAccount } = await import('./browserProviders');
+  return browserUpdateProviderAccount(browserRuntime, input);
+}
+
+export async function setProviderAccountEnabled(
+  id: string,
+  enabled: boolean,
+): Promise<ProviderAccountStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderAccountStatus>('set_provider_account_enabled', { id, enabled });
+  }
+  const { browserSetProviderAccountEnabled } = await import('./browserProviders');
+  return browserSetProviderAccountEnabled(browserRuntime, id, enabled);
+}
+
+export async function deleteProviderAccount(
+  id: string,
+  removeProfileData = true,
+): Promise<void> {
+  if (isTauriEnvironment()) {
+    await invoke<void>('delete_provider_account', { id, removeProfileData });
+    return;
+  }
+  const { browserDeleteProviderAccount } = await import('./browserProviders');
+  await browserDeleteProviderAccount(browserRuntime, id);
+}
+
+export async function setDefaultProviderAccount(
+  accountId: string,
+): Promise<ProviderAccount> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderAccount>('set_default_provider_account', { accountId });
+  }
+  const { browserSetDefaultProviderAccount } = await import('./browserProviders');
+  return browserSetDefaultProviderAccount(browserRuntime, accountId);
+}
+
+export async function setBackupProviderAccount(
+  accountId: string | null,
+  backupModel: string | null = null,
+): Promise<ProviderAccount | null> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderAccount | null>('set_backup_provider_account', {
+      accountId,
+      backupModel,
+    });
+  }
+  const { browserSetBackupProviderAccount } = await import('./browserProviders');
+  return browserSetBackupProviderAccount(browserRuntime, accountId, backupModel);
+}
+
+export async function testProviderAccount(id: string): Promise<AccountTestResult> {
+  if (isTauriEnvironment()) {
+    return invoke<AccountTestResult>('test_provider_account', { id });
+  }
+  const { browserTestProviderAccount } = await import('./browserProviders');
+  return browserTestProviderAccount(browserRuntime, id);
+}
+
+export async function startAccountSignIn(id: string): Promise<AccountSignInResult> {
+  if (isTauriEnvironment()) {
+    return invoke<AccountSignInResult>('start_account_sign_in', { id });
+  }
+  const { browserStartAccountSignIn } = await import('./browserProviders');
+  return browserStartAccountSignIn(browserRuntime, id);
+}
+
+export async function cancelAccountSignIn(id: string): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    return invoke<boolean>('cancel_account_sign_in', { id });
+  }
+  return false;
+}
+
+export async function signOutAccount(id: string): Promise<ProviderAccountStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderAccountStatus>('sign_out_account', { id });
+  }
+  const { browserSignOutAccount } = await import('./browserProviders');
+  return browserSignOutAccount(browserRuntime, id);
+}
+
+export async function setBrowserSimulatedAccountIssue(
+  id: string,
+  issue: 'expired' | 'broken_binary' | null,
+): Promise<void> {
+  if (isTauriEnvironment()) return;
+  const { browserSetSimulatedAccountIssue } = await import('./browserProviders');
+  browserSetSimulatedAccountIssue(browserRuntime, id, issue);
 }
 
 export async function listThreads(minionId: string): Promise<Thread[]> {
@@ -1976,7 +2241,7 @@ export type BrowserRuntime = typeof browserRuntime;
 export async function sendMessage(
   threadId: string,
   content: string,
-  detectedDefault: CliProviderId | null = null,
+  detectedDefault: string | null = null,
 ): Promise<SendMessageAck> {
   if (isTauriEnvironment()) {
     return invoke<SendMessageAck>('send_message', { threadId, content, detectedDefault });
@@ -2088,13 +2353,16 @@ export async function proposeArchitectTeam(
     if (input.useStarterBlueprint) {
       return buildBrowserBlueprint(readBrowserDb(), desc, size, 'blueprint', null, 'Starter blueprint');
     }
-    const providers = await detectCliProviders();
-    const chosenId = input.providerId ?? input.detectedDefault ?? providers.find((p) => p.ready)?.id;
-    const chosen = providers.find((p) => p.id === chosenId && p.ready);
-    if (!chosen) throw new Error('Connect an AI tool or use the starter blueprint.');
+    const { browserResolveArchitectAccount } = await import('./browserProviders');
+    const chosen = await browserResolveArchitectAccount(
+      browserRuntime,
+      input.accountId ?? null,
+      input.providerId ?? null,
+      input.detectedDefault ?? null,
+    );
     await new Promise((resolve) => setTimeout(resolve, 120));
     if (browserProposal !== key) throw new Error('Team design cancelled.');
-    return buildBrowserBlueprint(readBrowserDb(), desc, size, 'ai', chosen.id, chosen.name);
+    return buildBrowserBlueprint(readBrowserDb(), desc, size, 'ai', chosen.providerId, chosen.accountName);
   } finally {
     if (browserProposal === key) browserProposal = null;
   }
@@ -2420,7 +2688,7 @@ export async function listChannelMessages(
 export async function sendChannelMessage(
   channelId: string,
   content: string,
-  detectedDefault: CliProviderId | null = null,
+  detectedDefault: string | null = null,
 ): Promise<SendChannelMessageAck> {
   if (isTauriEnvironment()) {
     return invoke<SendChannelMessageAck>('send_channel_message', {

@@ -1,8 +1,9 @@
 // Browser-only simulated replies. Desktop sends go directly to the native runtime.
 import type {
-  ActionApproval, BrowserRuntime, ChannelMessage, ChatMessage, CliProviderId, ConnectedApp,
+  ActionApproval, BrowserRuntime, ChannelMessage, ChatMessage, ConnectedApp,
   DelegationRecord, Minion, SendChannelMessageAck, SendMessageAck, Thread,
 } from './api';
+import { browserResolveAccountForMinion } from './browserProviders';
 import { plainText, wordPreview } from './ownerText';
 
 function resolveBrowserChannelResponders(text: string, members: Minion[]): Minion[] {
@@ -191,40 +192,46 @@ export async function browserSendMessage(
   runtime: BrowserRuntime,
   threadId: string,
   content: string,
-  detectedDefault: CliProviderId | null = null,
+  detectedDefault: string | null = null,
 ): Promise<SendMessageAck> {
   const {
-    browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders,
+    browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId,
     makePreviewSnippet, emitBrowserDelegationEvent, emitBrowserChatEvent,
     emitBrowserApprovalEvent, browserPendingApprovalResolvers,
   } = runtime;
   const trimmed = content.trim();
   if (!trimmed) throw new Error('Please write a message first.');
 
-  const providers = await detectCliProviders();
   if (browserActiveTimers.has(threadId)) throw new Error('A reply is already in progress.');
-  const db = readBrowserDb();
+  const initialDb = readBrowserDb();
   let ownerMinion: Minion | undefined;
   let ownerThread: Thread | undefined;
-  for (const [minionId, threads] of Object.entries(db.threadsByMinionId)) {
+  for (const [minionId, threads] of Object.entries(initialDb.threadsByMinionId)) {
     const t = threads.find((x) => x.id === threadId);
     if (t) {
       ownerThread = t;
-      ownerMinion = db.minions.find((m) => m.id === minionId);
+      ownerMinion = initialDb.minions.find((m) => m.id === minionId);
       break;
     }
   }
   if (!ownerMinion || !ownerThread) throw new Error('Thread was not found.');
 
-  const readyProvider =
-    ((ownerMinion.providerId ?? detectedDefault)
-      ? providers.find((p) => p.id === (ownerMinion.providerId ?? detectedDefault))
-      : undefined) ?? providers.find((p) => p.ready);
-  if (!readyProvider || !readyProvider.ready) {
-    throw new Error(
-      'No AI provider is connected yet. Open AI Providers from the top-left menu to finish setup.',
-    );
-  }
+  const resolvedAccount = await browserResolveAccountForMinion(
+    runtime,
+    ownerMinion,
+    detectedDefault,
+  );
+  const db = readBrowserDb();
+  const readyProvider = {
+    id: resolvedAccount.providerId,
+    name: resolvedAccount.accountName,
+  };
+  const nextSessionId =
+    ownerThread.cliAccountId === resolvedAccount.accountId &&
+    ownerThread.cliProvider === resolvedAccount.providerId &&
+    ownerThread.cliSessionId
+      ? ownerThread.cliSessionId
+      : `sess-${resolvedAccount.accountId}-${randomHexId().slice(0, 8)}`;
 
   const now = Date.now();
   const userMessage: ChatMessage = {
@@ -250,7 +257,7 @@ export async function browserSendMessage(
     toolEvents: [],
     status: 'streaming',
     providerId: readyProvider.id,
-    modelId: ownerMinion.modelId,
+    modelId: resolvedAccount.modelId,
     errorText: null,
     createdAt: now + 1,
     completedAt: null,
@@ -267,9 +274,24 @@ export async function browserSendMessage(
         }
       : m,
   );
+  const ownerThreads = (db.threadsByMinionId[ownerMinion.id] ?? []).map((t) =>
+    t.id === threadId
+      ? {
+          ...t,
+          cliProvider: resolvedAccount.providerId,
+          cliAccountId: resolvedAccount.accountId,
+          cliSessionId: nextSessionId,
+          updatedAt: now,
+        }
+      : t,
+  );
   writeBrowserDb({
     ...db,
     minions: nextMinions,
+    threadsByMinionId: {
+      ...db.threadsByMinionId,
+      [ownerMinion.id]: ownerThreads,
+    },
     messagesByThreadId: {
       ...db.messagesByThreadId,
       [threadId]: [...existingMsgs, userMessage, assistantMessage],
@@ -361,7 +383,7 @@ export async function browserSendMessage(
       userMessage,
       assistantMessage,
       providerId: readyProvider.id,
-      modelId: ownerMinion.modelId,
+      modelId: resolvedAccount.modelId,
     };
   }
 
@@ -575,30 +597,34 @@ export async function browserSendChannelMessage(
   runtime: BrowserRuntime,
   channelId: string,
   content: string,
-  detectedDefault: CliProviderId | null = null,
+  detectedDefault: string | null = null,
 ): Promise<SendChannelMessageAck> {
   const {
-    browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders,
+    browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId,
     makePreviewSnippet, emitBrowserChannelEvent,
   } = runtime;
   const trimmed = content.trim();
   if (!trimmed) throw new Error('Please write a message first.');
-  const providers = await detectCliProviders();
   if (browserActiveTimers.has(`channel:${channelId}`)) throw new Error('A reply is already in progress.');
-  const db = readBrowserDb();
-  const channel = db.channels.find((c) => c.id === channelId);
+  const initialDb = readBrowserDb();
+  const channel = initialDb.channels.find((c) => c.id === channelId);
   if (!channel) throw new Error('Channel was not found.');
   const members = channel.memberIds
-    .map((id) => db.minions.find((m) => m.id === id))
+    .map((id) => initialDb.minions.find((m) => m.id === id))
     .filter((m): m is Minion => Boolean(m));
   if (members.length === 0) throw new Error('Add at least one teammate to this channel first.');
 
-  const readyProvider =
-    (detectedDefault ? providers.find((p) => p.id === detectedDefault) : undefined) ??
-    providers.find((p) => p.ready);
-  if (!readyProvider || !readyProvider.ready) {
-    throw new Error('Open AI Providers to connect an AI tool.');
+  const initial = resolveBrowserChannelResponders(trimmed, members);
+  const resolvedByMinionId = new Map<string, Awaited<ReturnType<typeof browserResolveAccountForMinion>>>();
+  for (const responder of initial) {
+    resolvedByMinionId.set(
+      responder.id,
+      await browserResolveAccountForMinion(runtime, responder, detectedDefault),
+    );
   }
+  const primaryResolved = resolvedByMinionId.get(initial[0]?.id ?? '') ??
+    await browserResolveAccountForMinion(runtime, members[0]!, detectedDefault);
+  const db = readBrowserDb();
 
   const now = Date.now();
   const userMessage: ChannelMessage = {
@@ -623,7 +649,6 @@ export async function browserSendChannelMessage(
     completedAt: now,
   };
 
-  const initial = resolveBrowserChannelResponders(trimmed, members);
   writeBrowserDb({
     ...db,
     channels: db.channels.map((c) =>
@@ -679,8 +704,8 @@ export async function browserSendChannelMessage(
           thinking: null,
           toolEvents: [],
           status: 'streaming',
-          providerId: readyProvider.id,
-          modelId: minion.modelId,
+          providerId: resolvedByMinionId.get(minion.id)?.providerId ?? primaryResolved.providerId,
+          modelId: resolvedByMinionId.get(minion.id)?.modelId ?? minion.modelId,
           errorText: null,
           createdAt: Date.now(),
           completedAt: null,

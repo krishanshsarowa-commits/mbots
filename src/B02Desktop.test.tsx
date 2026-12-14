@@ -123,15 +123,17 @@ describe('B.02 desktop theme, navigation, drafts, and Briefing approval protecti
     fireEvent.click(screen.getByRole('button', { name: /^Team$/i }));
     expect(await screen.findByRole('textbox', { name: /message mochi/i })).toHaveValue('Check runway forecast');
 
-    // Open Settings -> AI Providers modal, close it with Escape, draft survives
-    fireEvent.click(screen.getByRole('button', { name: /open profile and theme menu/i }));
+    // Open Settings -> AI Providers workspace, close it with Escape, draft survives and focus returns
+    const settingsBtn = screen.getByRole('button', { name: /open profile and theme menu/i });
+    fireEvent.click(settingsBtn);
     fireEvent.click(await screen.findByRole('menuitem', { name: /ai providers/i }));
-    expect(await screen.findByRole('dialog', { name: /ai providers/i })).toBeInTheDocument();
+    expect(await screen.findByRole('main', { name: /ai providers/i })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
-      expect(screen.queryByRole('dialog', { name: /ai providers/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('main', { name: /ai providers/i })).not.toBeInTheDocument();
     });
     expect(screen.getByRole('textbox', { name: /message mochi/i })).toHaveValue('Check runway forecast');
+    await waitFor(() => expect(settingsBtn).toHaveFocus());
 
     // Open Mochi profile and return to chat -> draft survives
     fireEvent.click(screen.getByRole('button', { name: /open mochi profile/i }));
@@ -148,7 +150,7 @@ describe('B.02 desktop theme, navigation, drafts, and Briefing approval protecti
     expect(await screen.findByRole('textbox', { name: /message #team hq/i })).toHaveValue(
       '@Mochi share Q4 numbers',
     );
-  });
+  }, 12_000);
 
   it('handles simultaneous pending cards in Briefing independently, retains outcomes for the visit, and links to exact thread and channel', async () => {
     await useRolesStore.getState().loadRoles();

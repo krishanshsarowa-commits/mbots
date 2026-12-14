@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   browserAutomationListeners, browserRuntime, type Automation, type AutomationRun,
-  type AutomationUiEvent, type AutostartStatus, type CliProviderId,
+  type AutomationUiEvent, type AutostartStatus,
   type MorningBriefingSnapshot, type SaveAutomationInput, type StarterAutomationTemplate,
 } from './api';
 import { isTauriEnvironment } from './tauri';
@@ -45,7 +45,7 @@ export async function deleteAutomation(id: string): Promise<void> {
 
 export async function runAutomationNow(
   id: string,
-  detectedDefault: CliProviderId | null = null,
+  detectedDefault: string | null = null,
 ): Promise<AutomationRun> {
   if (isTauriEnvironment()) {
     return invoke<AutomationRun>('run_automation_now', { id, detectedDefault });
@@ -96,7 +96,7 @@ export async function acknowledgeBriefingRuns(runIds?: string[] | null): Promise
 }
 
 export async function generateMorningBriefing(
-  detectedDefault: CliProviderId | null = null,
+  detectedDefault: string | null = null,
 ): Promise<AutomationRun> {
   if (isTauriEnvironment()) {
     return invoke<AutomationRun>('generate_morning_briefing', { detectedDefault });

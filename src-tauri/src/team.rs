@@ -1,9 +1,12 @@
 use crate::architect::sanitize_owner_text;
 use crate::cli::{
-    stream_cli_turn, CliProviderId, CliTurnOutcome, CliTurnRequest, ParsedCliEvent, Reservation,
-    MAX_CONCURRENT_TEAM_RUNS,
+    resolve_account_exec_env, stream_cli_turn, AccountExecEnv, CliProviderId, CliTurnOutcome,
+    CliTurnRequest, ParsedCliEvent, ProviderAccountsRoot, Reservation, MAX_CONCURRENT_TEAM_RUNS,
 };
-use crate::db::{Channel, ChannelMessage, Database, DelegationRecord, Minion, ToolEvent};
+use crate::db::{
+    system_account_id, Channel, ChannelMessage, Database, DelegationRecord, Minion,
+    ProviderAccount, Thread, ToolEvent,
+};
 use crate::roles::Role;
 use crate::service;
 use crate::workspace::{RunLogEntry, WorkspaceRoot};
@@ -57,28 +60,162 @@ pub struct ChannelMentions {
     pub target_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedAccount {
+    pub account_id: Option<String>,
+    pub account_name: String,
+    pub provider: CliProviderId,
+    pub model: Option<String>,
+    pub exec_env: Option<AccountExecEnv>,
+}
+
+pub fn should_resume_thread_session(
+    thread: &Thread,
+    provider: CliProviderId,
+    account_id: Option<&str>,
+) -> Option<String> {
+    if thread.cli_provider.as_deref() == Some(provider.as_str())
+        && thread.cli_account_id.as_deref() == account_id
+    {
+        thread.cli_session_id.clone()
+    } else {
+        None
+    }
+}
+
+fn finalize_resolved_account(
+    db: &Database,
+    accounts_root: Option<&ProviderAccountsRoot>,
+    account: ProviderAccount,
+    minion_model_override: Option<&str>,
+) -> Result<ResolvedAccount, String> {
+    if !account.enabled {
+        return Err(format!(
+            "'{}' is disabled. Re-enable it or pick another account in AI Providers.",
+            account.name
+        ));
+    }
+    let provider = CliProviderId::from_str_id(&account.provider_id)
+        .map_err(|_| "Choose a connected AI provider.".to_string())?;
+    let model = if let Some(m) = minion_model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(m.to_string())
+    } else if let Some(m) = account
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(m.to_string())
+    } else if account.profile_kind == "system" {
+        let key = format!("default_model:{}", provider.as_str());
+        db.get_setting(&key)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let exec_env = match accounts_root {
+        Some(root) => Some(resolve_account_exec_env(root, &account)?),
+        None => None,
+    };
+    Ok(ResolvedAccount {
+        account_id: Some(account.id),
+        account_name: account.name,
+        provider,
+        model,
+        exec_env,
+    })
+}
+
+pub fn resolve_minion_account(
+    db: &Database,
+    accounts_root: Option<&ProviderAccountsRoot>,
+    minion: &Minion,
+    detected_default: Option<&str>,
+) -> Result<ResolvedAccount, String> {
+    if let Some(acct_id) = minion
+        .provider_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let acct = db.get_provider_account(acct_id)?;
+        return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+    }
+
+    if let Some(legacy_provider) = minion
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sys_id = system_account_id(legacy_provider);
+        if let Ok(acct) = db.get_provider_account(&sys_id) {
+            return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+        }
+    }
+
+    if let Some(default_acct_id) = db
+        .get_setting("default_provider_account_id")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let acct = db.get_provider_account(&default_acct_id).map_err(|_| {
+            "Open AI Providers and select an available default account.".to_string()
+        })?;
+        return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+    }
+
+    if let Some(default_prov) = db
+        .get_setting("default_provider")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let sys_id = system_account_id(&default_prov);
+        if let Ok(acct) = db.get_provider_account(&sys_id) {
+            return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+        }
+    }
+
+    if let Some(raw_detected) = detected_default.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(acct) = db.get_provider_account(raw_detected) {
+            return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+        }
+        let sys_id = system_account_id(raw_detected);
+        if let Ok(acct) = db.get_provider_account(&sys_id) {
+            return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+        }
+        let chosen_provider = CliProviderId::from_str_id(raw_detected)
+            .map_err(|_| "Choose a connected AI provider.".to_string())?;
+        let chosen_model = if minion.model_id.is_some() {
+            minion.model_id.clone()
+        } else {
+            let key = format!("default_model:{}", chosen_provider.as_str());
+            db.get_setting(&key)?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        return Ok(ResolvedAccount {
+            account_id: None,
+            account_name: chosen_provider.display_name().to_string(),
+            provider: chosen_provider,
+            model: chosen_model,
+            exec_env: None,
+        });
+    }
+
+    Err("Open AI Providers to connect an AI tool.".to_string())
+}
+
 pub fn resolve_minion_provider_and_model(
     db: &Database,
     minion: &Minion,
     detected_default: Option<&str>,
 ) -> Result<(CliProviderId, Option<String>), String> {
-    let id = minion
-        .provider_id
-        .clone()
-        .or(db.get_setting("default_provider")?)
-        .or_else(|| detected_default.map(str::to_string))
-        .ok_or_else(|| "Open AI Providers to connect an AI tool.".to_string())?;
-    let chosen_provider =
-        CliProviderId::from_str_id(&id).map_err(|_| "Choose a connected AI provider.")?;
-    let chosen_model = if minion.model_id.is_some() {
-        minion.model_id.clone()
-    } else {
-        let key = format!("default_model:{}", chosen_provider.as_str());
-        db.get_setting(&key)?
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    Ok((chosen_provider, chosen_model))
+    resolve_minion_account(db, None, minion, detected_default).map(|r| (r.provider, r.model))
 }
 
 pub fn build_delegation_guidance(direct_reports: &[(Minion, Option<Role>)]) -> String {
@@ -471,12 +608,14 @@ pub struct ActionRuntimeHooks {
 pub fn run_manager_turn_with_delegation(
     db: &Arc<Database>,
     workspace: &Arc<WorkspaceRoot>,
+    accounts_root: Option<&ProviderAccountsRoot>,
     reservation: &Reservation,
     thread_id: &str,
     parent_message_id: &str,
     minion: &Minion,
     provider: CliProviderId,
     model: Option<&str>,
+    exec_env: Option<AccountExecEnv>,
     detected_default: Option<&str>,
     workspace_dir: std::path::PathBuf,
     agents_md: String,
@@ -493,6 +632,7 @@ pub fn run_manager_turn_with_delegation(
     execute_delegating_minion(
         db,
         workspace,
+        accounts_root,
         reservation,
         None,
         thread_id,
@@ -500,6 +640,7 @@ pub fn run_manager_turn_with_delegation(
         minion,
         provider,
         model,
+        exec_env,
         detected_default,
         workspace_dir,
         agents_md,
@@ -540,6 +681,7 @@ fn unsaved_delegation(mut record: DelegationRecord) -> DelegationRecord {
 fn execute_delegating_minion(
     db: &Arc<Database>,
     workspace: &Arc<WorkspaceRoot>,
+    accounts_root: Option<&ProviderAccountsRoot>,
     reservation: &Reservation,
     initial_permit: Option<crate::cli::TeamSlotPermit>,
     thread_id: &str,
@@ -547,6 +689,7 @@ fn execute_delegating_minion(
     minion: &Minion,
     provider: CliProviderId,
     model: Option<&str>,
+    exec_env: Option<AccountExecEnv>,
     detected_default: Option<&str>,
     workspace_dir: std::path::PathBuf,
     agents_md: String,
@@ -627,6 +770,7 @@ fn execute_delegating_minion(
         user_message: user_message.to_string(),
         resume_session_id,
         mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
+        exec_env: exec_env.clone(),
     };
 
     // A permit covers only a provider call. Holding it while joining
@@ -758,14 +902,19 @@ fn execute_delegating_minion(
                     return stopped;
                 };
 
-                let (child_provider, child_model) = match resolve_minion_provider_and_model(
+                let child_resolved = match resolve_minion_account(
                     &db_ref,
+                    accounts_root,
                     &target,
                     detected_default,
                 ) {
-                    Ok(pair) => pair,
-                    Err(_) => {
-                        let err = "Check this teammate’s AI provider and try again.".to_string();
+                    Ok(resolved) => resolved,
+                    Err(reason) => {
+                        let err = if reason.contains("disabled") {
+                            reason
+                        } else {
+                            "Check this teammate’s AI provider and try again.".to_string()
+                        };
                         let failed = db_ref
                             .update_delegation(
                                 &record.id,
@@ -786,6 +935,9 @@ fn execute_delegating_minion(
                         return failed;
                     }
                 };
+                let child_provider = child_resolved.provider;
+                let child_model = child_resolved.model;
+                let child_exec_env = child_resolved.exec_env;
 
                 let running = db_ref
                     .update_delegation(
@@ -840,6 +992,7 @@ fn execute_delegating_minion(
                 let child_outcome = execute_delegating_minion(
                     &db_ref,
                     &ws_ref,
+                    accounts_root,
                     &child_res,
                     Some(permit),
                     &thread_id_owned,
@@ -847,6 +1000,7 @@ fn execute_delegating_minion(
                     &target,
                     child_provider,
                     child_model.as_deref(),
+                    child_exec_env,
                     detected_default,
                     child_dir,
                     child_agents,
@@ -982,6 +1136,7 @@ fn execute_delegating_minion(
         user_message: synthesis_prompt,
         resume_session_id: outcome1.session_id.clone(),
         mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
+        exec_env,
     };
 
     let _synthesis_slot = reservation.acquire_team_slot()?;
@@ -1059,6 +1214,7 @@ fn build_channel_prompt(
 pub fn run_channel_turn<FEvent>(
     db: &Arc<Database>,
     workspace: &Arc<WorkspaceRoot>,
+    accounts_root: Option<&ProviderAccountsRoot>,
     reservation: &Reservation,
     channel: &Channel,
     user_message: &ChannelMessage,
@@ -1119,10 +1275,10 @@ pub fn run_channel_turn<FEvent>(
             let role = roles_by_id
                 .get(&minion.role_id)
                 .map_or("Teammate", |r| r.name.as_str());
-            let resolved = resolve_minion_provider_and_model(db, minion, detected_default);
-            let (provider, model) = resolved
-                .as_ref()
-                .map_or((None, None), |(p, m)| (Some(p.as_str()), m.as_deref()));
+            let resolved = resolve_minion_account(db, accounts_root, minion, detected_default);
+            let (provider, model) = resolved.as_ref().map_or((None, None), |r| {
+                (Some(r.provider.as_str()), r.model.as_deref())
+            });
             let Ok(msg) = db.begin_channel_minion_message(
                 &channel.id,
                 minion,
@@ -1146,18 +1302,27 @@ pub fn run_channel_turn<FEvent>(
                 message: Some(msg.clone()),
                 ..event.clone()
             });
-            let run = || -> Result<CliTurnOutcome, &'static str> {
+            let run = || -> Result<CliTurnOutcome, String> {
                 let child = reservation
                     .reserve_child(&minion.id, &msg.id)
-                    .map_err(|_| "Stopped")?;
-                let _permit = child.acquire_team_slot().map_err(|_| "Stopped")?;
-                let (provider, model) = resolved
-                    .as_ref()
-                    .map_err(|_| "Open AI Providers to connect an AI tool.")?;
-                let current = db.get_minion(&minion.id).map_err(|_| "Stopped")?;
+                    .map_err(|_| "Stopped".to_string())?;
+                let _permit = child
+                    .acquire_team_slot()
+                    .map_err(|_| "Stopped".to_string())?;
+                let resolved_acct = resolved.as_ref().map_err(|err| {
+                    if err.contains("disabled") {
+                        err.clone()
+                    } else {
+                        "Open AI Providers to connect an AI tool.".to_string()
+                    }
+                })?;
+                let current = db
+                    .get_minion(&minion.id)
+                    .map_err(|_| "Stopped".to_string())?;
                 let (workspace_dir, mut agents_md, memory_md) =
-                    service::read_minion_grounding_impl(db, workspace, &minion.id)
-                        .map_err(|_| "Could not open this teammate’s work. Try again.")?;
+                    service::read_minion_grounding_impl(db, workspace, &minion.id).map_err(
+                        |_| "Could not open this teammate’s work. Try again.".to_string(),
+                    )?;
                 let mcp_session = match actions {
                     Some(hooks) => crate::mcp_gateway::McpGatewaySession::start_for_minion(
                         db,
@@ -1176,15 +1341,17 @@ pub fn run_channel_turn<FEvent>(
                         },
                         Arc::clone(&hooks.on_approval),
                     )
-                    .map_err(|_| "Could not prepare Connected Apps for this teammate.")?,
+                    .map_err(|_| {
+                        "Could not prepare Connected Apps for this teammate.".to_string()
+                    })?,
                     None => None,
                 };
                 if let Some(ref gw) = mcp_session {
                     agents_md.push_str(gw.grounding_note());
                 }
                 let req = CliTurnRequest {
-                    provider: *provider,
-                    model: model.clone(),
+                    provider: resolved_acct.provider,
+                    model: resolved_acct.model.clone(),
                     permission_level: current.permission_level,
                     workspace_dir,
                     agents_md,
@@ -1199,6 +1366,7 @@ pub fn run_channel_turn<FEvent>(
                     ),
                     resume_session_id: None,
                     mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
+                    exec_env: resolved_acct.exec_env.clone(),
                 };
                 stream_team_reply(&child, &req, |ev| {
                     let (kind, delta, tool_event) = match ev {
@@ -1216,7 +1384,9 @@ pub fn run_channel_turn<FEvent>(
                     });
                 })
                 .map(finish_reply)
-                .map_err(|_| "Could not start this reply. Check AI Providers and try again.")
+                .map_err(|_| {
+                    "Could not start this reply. Check AI Providers and try again.".to_string()
+                })
             };
             let out = run().unwrap_or_else(|error| {
                 let stopped = reservation.is_cancelled() || error == "Stopped";
@@ -1226,7 +1396,7 @@ pub fn run_channel_turn<FEvent>(
                     tool_events: vec![],
                     session_id: None,
                     status: if stopped { "stopped" } else { "error" }.into(),
-                    error_text: (!stopped).then(|| error.into()),
+                    error_text: (!stopped).then_some(error),
                 }
             });
             let _ = service::append_minion_run_log_impl(
@@ -1237,7 +1407,7 @@ pub fn run_channel_turn<FEvent>(
                     thread_title: format!("#{}", channel.name),
                     provider_label: resolved
                         .as_ref()
-                        .map_or("AI provider", |(p, _)| p.display_name())
+                        .map_or("AI provider", |r| r.account_name.as_str())
                         .into(),
                     model: model.map(str::to_owned),
                     status: out.status.clone(),
@@ -1520,11 +1690,13 @@ esac
                 let outcome = run_manager_turn_with_delegation(
                     &db,
                     &ws,
+                    None,
                     &res,
                     &thread.id,
                     &msg.id,
                     &ceo,
                     CliProviderId::Antigravity,
+                    None,
                     None,
                     Some("antigravity"),
                     dir,
@@ -1612,11 +1784,13 @@ esac
         let outcome = run_manager_turn_with_delegation(
             &db,
             &ws,
+            None,
             &res,
             &ceo_thread.id,
             &assistant_msg.id,
             &ceo,
             CliProviderId::Antigravity,
+            None,
             None,
             Some("antigravity"),
             dir,
@@ -1692,6 +1866,7 @@ wait
         run_channel_turn(
             &db,
             &ws,
+            None,
             &res,
             &channel,
             &message,
@@ -1763,6 +1938,7 @@ esac
         run_channel_turn(
             &db,
             &ws,
+            None,
             &res,
             &channel,
             &user_msg,
@@ -1822,11 +1998,13 @@ esac
         let outcome = run_manager_turn_with_delegation(
             &db,
             &ws,
+            None,
             &del_res,
             &ceo_thread.id,
             &assistant_msg.id,
             &ceo,
             prov,
+            None,
             None,
             Some(prov.as_str()),
             dir,
@@ -1880,6 +2058,7 @@ esac
         run_channel_turn(
             &db,
             &ws,
+            None,
             &res,
             &channel,
             &user_msg,
@@ -1917,5 +2096,62 @@ esac
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn account_switch_isolates_sessions_and_blocks_disabled_accounts() {
+        let db = Database::open_in_memory().unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion(
+                    "Cobalt",
+                    "ceo",
+                    "cobalt",
+                    "indigo",
+                    "cobalt",
+                    100,
+                    Some("codex"),
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+        let thread = db.list_threads(&minion.id).unwrap().remove(0);
+
+        // Turn 1 binds session to sys-codex.
+        db.update_thread_account_session(
+            &thread.id,
+            Some("codex"),
+            Some("sys-codex"),
+            Some("sess-sys-1"),
+        )
+        .unwrap();
+        let t1 = db.get_thread(&thread.id).unwrap();
+        assert_eq!(
+            should_resume_thread_session(&t1, CliProviderId::Codex, Some("sys-codex")).as_deref(),
+            Some("sess-sys-1")
+        );
+
+        // Switching the bot to an isolated Codex account must NOT resume Account A's session!
+        let work = db
+            .create_provider_account("local", "codex", "Codex · Work", Some("gpt-5.4-mini"), None)
+            .unwrap();
+        let minion_work = db
+            .set_minion_provider_account(&minion.id, Some(&work.id), None)
+            .unwrap();
+        let resolved = resolve_minion_account(&db, None, &minion_work, None).unwrap();
+        assert_eq!(resolved.account_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(resolved.model.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(
+            should_resume_thread_session(&t1, resolved.provider, resolved.account_id.as_deref()),
+            None
+        );
+
+        // Disabling the assigned account blocks runs with a clear actionable error.
+        db.set_provider_account_enabled(&work.id, false).unwrap();
+        let err = resolve_minion_account(&db, None, &minion_work, None)
+            .expect_err("disabled account must block runs");
+        assert!(err.contains("disabled"));
+        assert!(err.contains("Codex · Work"));
     }
 }

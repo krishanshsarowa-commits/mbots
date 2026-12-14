@@ -1,5 +1,10 @@
-use crate::cli::{stream_cli_turn, CliProviderId, CliTurnRequest, Reservation};
-use crate::db::{validate_minion_fields, Channel, Database, Minion, MAX_PINNED_MINIONS};
+use crate::cli::{
+    resolve_account_exec_env, stream_cli_turn, CliProviderId, CliTurnRequest, ProviderAccountsRoot,
+    Reservation,
+};
+use crate::db::{
+    system_account_id, validate_minion_fields, Channel, Database, Minion, MAX_PINNED_MINIONS,
+};
 use crate::roles::{validate_role_fields, Role, VALID_ROLE_TONES};
 use crate::service;
 use crate::workspace::WorkspaceRoot;
@@ -39,6 +44,8 @@ pub struct ArchitectProposalInput {
     pub business_description: String,
     pub team_size: Option<usize>,
     pub provider_id: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
     pub detected_default: Option<String>,
     #[serde(default)]
     pub use_starter_blueprint: bool,
@@ -835,6 +842,7 @@ pub fn generate_starter_blueprint(
 
 pub fn propose_architect_team_impl(
     db: &Database,
+    accounts_root: Option<&ProviderAccountsRoot>,
     reservation: &Reservation,
     input: &ArchitectProposalInput,
 ) -> Result<ArchitectProposal, String> {
@@ -864,32 +872,102 @@ pub fn propose_architect_team_impl(
         ));
     }
 
-    // Resolve provider (explicit -> global default -> detected ready default)
-    let chosen_id = input
+    // Resolve account / provider (explicit account -> explicit provider -> global default account -> legacy default -> detected)
+    let target_account = if let Some(aid) = input
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(db.get_provider_account(aid)?)
+    } else if let Some(pid) = input
         .provider_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(db.get_setting("default_provider")?)
-        .or_else(|| {
-            input
-                .detected_default
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .ok_or_else(|| {
-            "No AI tool is connected yet. Connect one in AI Providers or use the instant starter blueprint."
-                .to_string()
-        })?;
-
-    let provider = CliProviderId::from_str_id(&chosen_id)?;
-    let model = db
-        .get_setting(&format!("default_model:{}", provider.as_str()))?
+    {
+        db.get_provider_account(&system_account_id(pid)).ok()
+    } else if let Some(default_aid) = db
+        .get_setting("default_provider_account_id")?
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+    {
+        db.get_provider_account(&default_aid).ok()
+    } else if let Some(default_pid) = db
+        .get_setting("default_provider")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        db.get_provider_account(&system_account_id(&default_pid))
+            .ok()
+    } else if let Some(det) = input
+        .detected_default
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        db.get_provider_account(det)
+            .ok()
+            .or_else(|| db.get_provider_account(&system_account_id(det)).ok())
+    } else {
+        None
+    };
+
+    let (provider, provider_label, model, exec_env) = if let Some(acct) = target_account {
+        if !acct.enabled {
+            return Err(format!(
+                "'{}' is disabled. Re-enable it in AI Providers or use the instant starter blueprint.",
+                acct.name
+            ));
+        }
+        let prov = CliProviderId::from_str_id(&acct.provider_id)?;
+        let mdl = acct
+            .default_model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if acct.profile_kind == "system" {
+                    db.get_setting(&format!("default_model:{}", prov.as_str()))
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            });
+        let env = match accounts_root {
+            Some(root) => Some(resolve_account_exec_env(root, &acct)?),
+            None => None,
+        };
+        (prov, acct.name, mdl, env)
+    } else {
+        let chosen_id = input
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(db.get_setting("default_provider")?)
+            .or_else(|| {
+                input
+                    .detected_default
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .ok_or_else(|| {
+                "No AI tool is connected yet. Connect one in AI Providers or use the instant starter blueprint."
+                    .to_string()
+            })?;
+        let prov = CliProviderId::from_str_id(&chosen_id)?;
+        let mdl = db
+            .get_setting(&format!("default_model:{}", prov.as_str()))?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        (prov, prov.display_name().to_string(), mdl, None)
+    };
 
     let scratch = scratch_dir()?;
     let prompt = build_architect_prompt(
@@ -909,6 +987,7 @@ pub fn propose_architect_team_impl(
         user_message: prompt,
         resume_session_id: None,
         mcp_gateway: None,
+        exec_env,
     };
 
     let outcome = stream_cli_turn(reservation, &req, |_| {})
@@ -930,7 +1009,7 @@ pub fn propose_architect_team_impl(
         &existing_roles,
         &existing_minions,
         Some(provider.as_str().to_string()),
-        Some(provider.display_name().to_string()),
+        Some(provider_label),
     )
 }
 
@@ -1608,12 +1687,14 @@ printf '{"type":"text_delta","text":"{\\"summary\\":\\"Focused 3-person bakery t
         let runtime = Arc::new(ChatRuntime::new());
         let proposal = propose_architect_team_impl(
             &db,
+            None,
             &runtime.reserve(ARCHITECT_RUN_KEY).unwrap(),
             &ArchitectProposalInput {
                 business_description: "Neighborhood sourdough bakery supplying 8 local cafes"
                     .into(),
                 team_size: Some(3),
                 provider_id: Some("antigravity".into()),
+                account_id: None,
                 detected_default: None,
                 use_starter_blueprint: false,
             },
@@ -1690,12 +1771,14 @@ printf '{"type":"text_delta","text":"{\\"summary\\":\\"Focused 3-person bakery t
 
         let proposal = propose_architect_team_impl(
             &db,
+            None,
             &runtime.reserve(ARCHITECT_RUN_KEY).unwrap(),
             &ArchitectProposalInput {
                 business_description:
                     "2-person boutique web design agency serving local restaurants".into(),
                 team_size: Some(3),
                 provider_id: Some(ready.id.clone()),
+                account_id: None,
                 detected_default: None,
                 use_starter_blueprint: false,
             },

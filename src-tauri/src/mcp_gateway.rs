@@ -2518,11 +2518,13 @@ done
         let outcome = run_manager_turn_with_delegation(
             &db,
             &ws,
+            None,
             &res,
             &thread.id,
             &assistant_msg.id,
             &sales,
             prov,
+            None,
             None,
             Some(prov.as_str()),
             ws_dir,

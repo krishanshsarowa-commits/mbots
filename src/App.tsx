@@ -37,6 +37,9 @@ const MinionProfile = lazy(() =>
 const ProvidersModal = lazy(() =>
   import('./components/ProvidersModal').then((m) => ({ default: m.ProvidersModal })),
 );
+const ProvidersView = lazy(() =>
+  import('./components/ProvidersView').then((m) => ({ default: m.ProvidersView })),
+);
 const RolesModal = lazy(() =>
   import('./components/RolesModal').then((m) => ({ default: m.RolesModal })),
 );
@@ -142,8 +145,10 @@ export function App() {
   const [browserReady, setBrowserReady] = useState(false);
   const hydrateProviders = useProvidersStore((state) => state.hydrateProviders);
   const providers = useProvidersStore((state) => state.providers);
+  const accounts = useProvidersStore((state) => state.accounts);
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const defaultAccountId = useProvidersStore((state) => state.defaultAccountId);
   const defaultModels = useProvidersStore((state) => state.defaultModels);
   const showToast = useToastStore((state) => state.showToast);
 
@@ -157,9 +162,12 @@ export function App() {
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
-  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'apps' | null>(null);
-  const appsReturnView = useRef<'briefing' | 'automations' | null>(null);
+  const [providersModalInitialAccountId, setProvidersModalInitialAccountId] = useState<string | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'apps' | 'providers' | null>(null);
+  const appsReturnView = useRef<'briefing' | 'automations' | 'providers' | null>(null);
   const appsReturnFocusRef = useRef<HTMLElement | null>(null);
+  const providersReturnView = useRef<'briefing' | 'automations' | 'apps' | null>(null);
+  const providersReturnFocusRef = useRef<HTMLElement | null>(null);
   const [profileId, setProfileId] = useState<string | null>(null);
   const [profileTab, setProfileTab] = useState<'instructions' | 'apps' | 'browser' | 'automations'>('instructions');
   const closeProfile = useCallback(() => {
@@ -181,6 +189,30 @@ export function App() {
         target.focus();
       }
     });
+  }, []);
+  const openProvidersWorkspace = useCallback(() => {
+    if (workspaceView === 'providers') return;
+    providersReturnView.current = workspaceView;
+    providersReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setWorkspaceView('providers');
+  }, [workspaceView]);
+  const closeProvidersWorkspace = useCallback(() => {
+    setWorkspaceView(providersReturnView.current);
+    requestAnimationFrame(() => {
+      const target = providersReturnFocusRef.current;
+      if (target && document.contains(target)) {
+        target.focus();
+      }
+    });
+  }, []);
+  const openContextualProvidersModal = useCallback((accountId?: string | null) => {
+    setProvidersModalInitialAccountId(accountId ?? null);
+    setProvidersModalOpen(true);
+  }, []);
+  const closeContextualProvidersModal = useCallback(() => {
+    setProvidersModalOpen(false);
+    setProvidersModalInitialAccountId(null);
   }, []);
   const openContextualAppsModal = useCallback((appId?: string | null) => {
     setAppsModalInitialAppId(appId ?? null);
@@ -373,12 +405,14 @@ export function App() {
     useBotActivityStore.getState().syncEnvironment({
       minions,
       providers,
+      accounts,
       providersLoaded,
       defaultProviderId,
+      defaultAccountId,
       defaultModels,
       appsLoaded,
     });
-  }, [appsLoaded, defaultModels, defaultProviderId, minions, providers, providersLoaded]);
+  }, [accounts, appsLoaded, defaultAccountId, defaultModels, defaultProviderId, minions, providers, providersLoaded]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) ?? null,
@@ -420,7 +454,7 @@ export function App() {
           setChannelModalOpen(true);
         }}
         onOpenRoles={() => setRolesModalOpen(true)}
-        onOpenProviders={() => setProvidersModalOpen(true)}
+        onOpenProviders={openProvidersWorkspace}
         onSelectMinion={handleSelectConversation}
         onSelectChannel={handleSelectConversation}
       />
@@ -446,6 +480,10 @@ export function App() {
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
           <ConnectedAppsView onClose={closeAppsWorkspace} />
         </Suspense>
+      ) : workspaceView === 'providers' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <ProvidersView onClose={closeProvidersWorkspace} />
+        </Suspense>
       ) : selectedChannel ? (
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
           <ChannelWorkspace
@@ -455,7 +493,7 @@ export function App() {
               setEditingChannel(ch);
               setChannelModalOpen(true);
             }}
-            onOpenProviders={() => setProvidersModalOpen(true)}
+            onOpenProviders={(accountId) => openContextualProvidersModal(accountId)}
             onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />
         </Suspense>
@@ -468,7 +506,7 @@ export function App() {
               role={selectedRole}
               initialTab={profileTab}
               onBackToChat={closeProfile}
-              onOpenProviders={() => setProvidersModalOpen(true)}
+              onOpenProviders={(accountId) => openContextualProvidersModal(accountId)}
               onOpenApps={() => openContextualAppsModal(null)}
               onOpenAutomations={() => {
                 closeProfile();
@@ -507,7 +545,7 @@ export function App() {
                   }
                 : undefined
             }
-            onOpenProviders={() => setProvidersModalOpen(true)}
+            onOpenProviders={(accountId) => openContextualProvidersModal(accountId)}
             onOpenOrgChart={() => setOrgChartModalOpen(true)}
             onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />
@@ -516,7 +554,7 @@ export function App() {
         <EmptyState
           onHire={() => setHireModalOpen(true)}
           onOpenArchitect={() => setArchitectModalOpen(true)}
-          onOpenProviders={() => setProvidersModalOpen(true)}
+          onOpenProviders={() => openContextualProvidersModal(null)}
         />
       )}
 
@@ -525,7 +563,7 @@ export function App() {
           <TeamArchitectModal
             open={architectModalOpen}
             onClose={() => setArchitectModalOpen(false)}
-            onOpenProviders={() => setProvidersModalOpen(true)}
+            onOpenProviders={() => openContextualProvidersModal(null)}
             onTeamHired={() => {
               setWorkspaceView(null);
               setProfileId(null);
@@ -583,7 +621,8 @@ export function App() {
         <Suspense fallback={null}>
           <ProvidersModal
             open={providersModalOpen}
-            onClose={() => setProvidersModalOpen(false)}
+            initialAccountId={providersModalInitialAccountId}
+            onClose={closeContextualProvidersModal}
           />
         </Suspense>
       ) : null}

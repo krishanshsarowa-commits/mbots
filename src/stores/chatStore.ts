@@ -443,7 +443,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await ensureChatEventSubscription();
       if (pendingSends.get(threadId) !== early) return;
-      ack = await apiSendMessage(threadId, content, useProvidersStore.getState().defaultProviderId);
+      const provState = useProvidersStore.getState();
+      ack = await apiSendMessage(
+        threadId,
+        content,
+        provState.defaultAccountId ?? provState.defaultProviderId,
+      );
       if (pendingSends.get(threadId) !== early) return;
     } finally {
       if (pendingSends.get(threadId) === early) pendingSends.delete(threadId);

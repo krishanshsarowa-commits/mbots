@@ -42,7 +42,7 @@ import {
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
-  activeWorkspace?: 'briefing' | 'automations' | 'apps' | null;
+  activeWorkspace?: 'briefing' | 'automations' | 'apps' | 'providers' | null;
   listCollapsed?: boolean;
   onToggleListCollapsed?: () => void;
   onOpenTeam?: () => void;
@@ -271,7 +271,11 @@ export function Sidebar({
   const connectedApps = useAppsStore((state) => state.apps);
   const pendingApprovals = useAppsStore((state) => state.pendingApprovals);
   const providersLoaded = useProvidersStore((state) => state.loaded);
-  const hasReadyProvider = useProvidersStore((state) => state.providers.some((p) => p.ready));
+  const hasReadyProvider = useProvidersStore((state) =>
+    state.accounts.length > 0
+      ? state.accounts.some((a) => a.enabled && a.ready)
+      : state.providers.some((p) => p.ready),
+  );
   const { active: activeAutomationsCount, unread: briefingUnreadRuns } = useScheduleCounts();
   const briefingUnreadCount = briefingUnreadRuns + pendingApprovals.length;
   const appNeedsAttention = useMemo(
@@ -479,7 +483,7 @@ export function Sidebar({
         className="w-rail shrink-0 h-full flex flex-col items-center px-0.5 min-[900px]:px-1 py-2.5 min-[900px]:py-3 gap-1.5 bg-rail border-r border-border-subtle"
       >
         {/* Expand button when team list is collapsed */}
-        {isCollapsed && activeWorkspace !== 'apps' ? (
+        {isCollapsed && activeWorkspace !== 'apps' && activeWorkspace !== 'providers' ? (
           <IconButton
             ref={expandBtnRef}
             aria-label="Expand team list"
@@ -634,7 +638,7 @@ export function Sidebar({
       </nav>
 
       {/* Collapsible Contextual Team List — 240px desktop / 186px compact */}
-      {!isCollapsed && activeWorkspace !== 'apps' ? (
+      {!isCollapsed && activeWorkspace !== 'apps' && activeWorkspace !== 'providers' ? (
         <div
           aria-label="Team list panel"
           className="w-sidebar shrink-0 h-full flex flex-col border-r border-border-subtle bg-sidebar min-h-0 overflow-hidden"

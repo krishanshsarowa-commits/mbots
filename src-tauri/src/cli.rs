@@ -1,4 +1,4 @@
-use crate::db::ToolEvent;
+use crate::db::{ProviderAccount, ToolEvent};
 use command_group::{CommandGroup, GroupChild};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -97,10 +97,73 @@ impl CliProviderId {
 
     pub fn login_command(self) -> &'static str {
         match self {
-            Self::Opencode => "opencode auth login",
+            Self::Opencode => "opencode auth login --standalone",
             Self::Claude => "claude auth login",
             Self::Codex => "codex login",
             Self::Antigravity => "agy login",
+        }
+    }
+
+    pub fn logout_command(self) -> &'static str {
+        match self {
+            Self::Opencode => "opencode auth logout --standalone",
+            Self::Claude => "claude auth logout",
+            Self::Codex => "codex logout",
+            Self::Antigravity => "agy logout",
+        }
+    }
+
+    pub fn supports_isolated_accounts(self) -> bool {
+        match self {
+            Self::Codex | Self::Claude => true,
+            Self::Opencode => cfg!(unix),
+            Self::Antigravity => false,
+        }
+    }
+
+    pub fn isolation_mechanism(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("CODEX_HOME"),
+            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Self::Opencode if cfg!(unix) => {
+                Some("XDG_DATA_HOME / XDG_CONFIG_HOME / XDG_STATE_HOME + --standalone")
+            }
+            Self::Opencode | Self::Antigravity => None,
+        }
+    }
+
+    pub fn unsupported_isolation_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some(
+                "Antigravity CLI stores a single active login on this computer and does not provide an isolated profile directory setting.",
+            ),
+            Self::Opencode if !cfg!(unix) => Some(
+                "OpenCode isolated account folders rely on Linux and macOS XDG directory overrides.",
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn recovery_hint(self) -> &'static str {
+        match self {
+            Self::Codex => "Sign in with `codex login` (or `codex logout` then `codex login` to switch), then click Re-check.",
+            Self::Claude => "Sign in with `claude auth login` (or `claude auth logout` then `claude auth login`), then click Re-check.",
+            Self::Opencode => "Connect or switch credentials with `opencode auth logout` then `opencode auth login`, then click Re-check.",
+            Self::Antigravity => "Switch accounts on this computer with `agy logout` followed by `agy login`, then click Re-check.",
+        }
+    }
+
+    pub fn capabilities(self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            provider_id: self.as_str().to_string(),
+            name: self.display_name().to_string(),
+            supports_isolated_accounts: self.supports_isolated_accounts(),
+            isolation_mechanism: self.isolation_mechanism().map(str::to_string),
+            unsupported_reason: self.unsupported_isolation_reason().map(str::to_string),
+            recovery_hint: self.recovery_hint().to_string(),
+            install_hint: self.install_hint().to_string(),
+            login_command: self.login_command().to_string(),
+            logout_command: self.logout_command().to_string(),
         }
     }
 
@@ -116,6 +179,101 @@ impl CliProviderId {
             Self::Antigravity => vec![],
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderAccountsRoot(PathBuf);
+
+impl ProviderAccountsRoot {
+    pub fn new(app_data_dir: PathBuf) -> Self {
+        Self(app_data_dir.join("provider-accounts"))
+    }
+
+    pub fn root_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountExecEnv {
+    pub binary_override: Option<PathBuf>,
+    pub env_vars: Vec<(String, String)>,
+    pub profile_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCapabilities {
+    pub provider_id: String,
+    pub name: String,
+    pub supports_isolated_accounts: bool,
+    pub isolation_mechanism: Option<String>,
+    pub unsupported_reason: Option<String>,
+    pub recovery_hint: String,
+    pub install_hint: String,
+    pub login_command: String,
+    pub logout_command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountStatus {
+    pub id: String,
+    pub computer_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub name: String,
+    pub profile_kind: String, // "system" | "isolated"
+    pub profile_dir: Option<String>,
+    pub binary_override: Option<String>,
+    pub default_model: Option<String>,
+    pub enabled: bool,
+    pub binary_path: Option<String>,
+    pub installed: bool,
+    pub signed_in: bool,
+    pub ready: bool,
+    pub state: String, // "ready" | "needs_sign_in" | "not_installed" | "disabled" | "needs_attention"
+    pub version: Option<String>,
+    pub status_note: String,
+    pub models: Vec<String>,
+    pub install_hint: String,
+    pub login_command: String,
+    pub manual_login_command: String,
+    pub supports_isolated_accounts: bool,
+    pub affected_minion_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountTestResult {
+    pub account_id: String,
+    pub ok: bool,
+    pub state: String,
+    pub summary: String,
+    pub diagnostics: Vec<String>,
+    pub recovery_steps: Vec<String>,
+    pub status: ProviderAccountStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignInResult {
+    pub account_id: String,
+    pub started: bool,
+    pub completed: bool,
+    pub requires_terminal: bool,
+    pub unsupported: bool,
+    pub message: String,
+    pub manual_command: String,
+    pub recovery_steps: Vec<String>,
+    pub status: ProviderAccountStatus,
+}
+
+pub fn list_provider_capabilities() -> Vec<ProviderCapabilities> {
+    CliProviderId::ALL
+        .into_iter()
+        .map(CliProviderId::capabilities)
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +303,7 @@ pub struct CliTurnRequest {
     pub user_message: String,
     pub resume_session_id: Option<String>,
     pub mcp_gateway: Option<crate::mcp_gateway::McpGatewayEndpoint>,
+    pub exec_env: Option<AccountExecEnv>,
 }
 
 #[derive(Debug, Clone)]
@@ -511,6 +670,1007 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+pub fn validate_live_binary_override(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(clean) = crate::db::validate_optional_binary_override(raw)? else {
+        return Ok(None);
+    };
+    let path = Path::new(&clean);
+    for part in path.ancestors() {
+        let meta = std::fs::symlink_metadata(part)
+            .map_err(|_| "Custom CLI path does not exist on this computer.".to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err("Choose a direct executable path without symbolic links.".to_string());
+        }
+    }
+    if !is_executable_file(path) {
+        return Err("Custom CLI path must point to an executable file.".to_string());
+    }
+    Ok(Some(clean))
+}
+
+fn ensure_dir_secure(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(
+                "Refused to use a linked account folder. Choose a standard local profile."
+                    .to_string(),
+            );
+        }
+        if !meta.is_dir() {
+            return Err("Account profile path is not a directory.".to_string());
+        }
+    } else {
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("Could not prepare account profile folder: {e}"))?;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("Could not verify account profile folder: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(
+                "Refused to use a linked account folder. Choose a standard local profile."
+                    .to_string(),
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Could not protect account profile folder: {e}"))?;
+    }
+    Ok(())
+}
+
+fn is_under_tmp(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s == "/tmp" || s.starts_with("/tmp/") || s == "/private/tmp" || s.starts_with("/private/tmp/")
+}
+
+pub fn ensure_isolated_profile_dir(
+    root: &ProviderAccountsRoot,
+    provider: CliProviderId,
+    slug: &str,
+) -> Result<PathBuf, String> {
+    if !provider.supports_isolated_accounts() {
+        return Err(provider
+            .unsupported_isolation_reason()
+            .unwrap_or("This provider does not support isolated accounts on this computer.")
+            .to_string());
+    }
+    let clean_slug = crate::db::validate_profile_slug(slug)?;
+    let root_path = root.root_path();
+    ensure_dir_secure(root_path)?;
+    let provider_dir = root_path.join(provider.as_str());
+    ensure_dir_secure(&provider_dir)?;
+    let leaf = provider_dir.join(&clean_slug);
+    ensure_dir_secure(&leaf)?;
+
+    let root_canon = std::fs::canonicalize(root_path)
+        .map_err(|e| format!("Could not verify account storage root: {e}"))?;
+    let leaf_canon = std::fs::canonicalize(&leaf)
+        .map_err(|e| format!("Could not verify account profile folder: {e}"))?;
+    if !leaf_canon.starts_with(&root_canon) {
+        return Err("Account profile folder escaped the managed storage root.".to_string());
+    }
+    if provider == CliProviderId::Codex && is_under_tmp(&leaf_canon) {
+        return Err(
+            "Codex isolated account folders cannot live under /tmp. Use M Bots' standard app data directory."
+                .to_string(),
+        );
+    }
+
+    if provider == CliProviderId::Opencode {
+        for sub in ["data", "config", "state", "cache"] {
+            let sub_path = leaf.join(sub);
+            ensure_dir_secure(&sub_path)?;
+            let sub_canon = std::fs::canonicalize(&sub_path)
+                .map_err(|e| format!("Could not verify OpenCode account folder: {e}"))?;
+            if !sub_canon.starts_with(&leaf_canon) {
+                return Err("OpenCode account subfolder escaped profile root.".to_string());
+            }
+        }
+    }
+
+    Ok(leaf_canon)
+}
+
+pub fn remove_isolated_profile_dir(
+    root: &ProviderAccountsRoot,
+    provider: CliProviderId,
+    slug: &str,
+) -> Result<(), String> {
+    let clean_slug = crate::db::validate_profile_slug(slug)?;
+    let root_path = root.root_path();
+    let provider_dir = root_path.join(provider.as_str());
+    let leaf = provider_dir.join(&clean_slug);
+    for path in [root_path, &provider_dir, &leaf] {
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => {
+                return Err(
+                    "Could not inspect account files. Check folder permissions and retry.".into(),
+                )
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err("Refused to delete a linked or invalid profile folder.".into());
+            }
+            Ok(_) => {}
+        }
+    }
+    let root_canon = std::fs::canonicalize(root_path)
+        .map_err(|e| format!("Could not verify account root: {e}"))?;
+    let leaf_canon = std::fs::canonicalize(&leaf)
+        .map_err(|e| format!("Could not verify account folder: {e}"))?;
+    if !leaf_canon.starts_with(&root_canon) || leaf_canon == root_canon {
+        return Err("Refused to remove a folder outside managed account storage.".to_string());
+    }
+    std::fs::remove_dir_all(&leaf_canon)
+        .map_err(|e| format!("Could not remove isolated account files: {e}"))
+}
+
+pub fn resolve_account_exec_env(
+    root: &ProviderAccountsRoot,
+    account: &ProviderAccount,
+) -> Result<AccountExecEnv, String> {
+    let provider = CliProviderId::from_str_id(&account.provider_id)?;
+    let binary_override = if let Some(ref raw) = account.binary_override {
+        let valid = validate_live_binary_override(Some(raw))?;
+        valid.map(PathBuf::from)
+    } else {
+        None
+    };
+
+    if account.computer_id != crate::db::LOCAL_COMPUTER_ID {
+        return Err("Select an account on this computer.".into());
+    }
+    if account.profile_kind == "isolated" {
+        let slug = account.profile_slug.as_deref().ok_or_else(|| {
+            "Isolated account is missing its profile folder identifier.".to_string()
+        })?;
+        let leaf = ensure_isolated_profile_dir(root, provider, slug)?;
+        let env_vars = match provider {
+            CliProviderId::Codex => vec![(
+                "CODEX_HOME".to_string(),
+                leaf.to_string_lossy().into_owned(),
+            )],
+            CliProviderId::Claude => vec![(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                leaf.to_string_lossy().into_owned(),
+            )],
+            CliProviderId::Opencode => vec![
+                (
+                    "XDG_DATA_HOME".to_string(),
+                    leaf.join("data").to_string_lossy().into_owned(),
+                ),
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    leaf.join("config").to_string_lossy().into_owned(),
+                ),
+                (
+                    "XDG_CACHE_HOME".to_string(),
+                    leaf.join("cache").to_string_lossy().into_owned(),
+                ),
+                (
+                    "XDG_STATE_HOME".to_string(),
+                    leaf.join("state").to_string_lossy().into_owned(),
+                ),
+            ],
+            CliProviderId::Antigravity => {
+                return Err(provider
+                    .unsupported_isolation_reason()
+                    .unwrap_or("Antigravity does not support isolated accounts.")
+                    .to_string());
+            }
+        };
+        Ok(AccountExecEnv {
+            binary_override,
+            env_vars,
+            profile_dir: Some(leaf),
+        })
+    } else if account.profile_kind == "system"
+        && account.id == crate::db::system_account_id(provider.as_str())
+    {
+        Ok(AccountExecEnv {
+            binary_override,
+            env_vars: Vec::new(),
+            profile_dir: None,
+        })
+    } else {
+        Err("Check the account profile in AI Providers.".to_string())
+    }
+}
+
+// Keep the system CLI unchanged. For a managed login, use the same clean
+// environment for status, authentication, diagnostics and every actual turn.
+// Inherited API keys and provider-specific auth/config overrides must not win.
+const HOST_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "BROWSER",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "SystemRoot",
+    "SystemDrive",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramFiles",
+    "PATHEXT",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+];
+
+fn apply_account_env(cmd: &mut Command, overrides: &[(String, String)]) {
+    if overrides.is_empty() {
+        return;
+    }
+    cmd.env_clear();
+    for &key in HOST_VARS {
+        if let Some(value) = env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for (key, value) in overrides {
+        cmd.env(key, value);
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(windows)]
+fn shell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn manual_auth_command(provider: CliProviderId, exec: &AccountExecEnv, logout: bool) -> String {
+    let command = if logout {
+        provider.logout_command()
+    } else {
+        provider.login_command()
+    };
+    let (program, args) = command.split_once(' ').expect("provider auth subcommand");
+    let program = exec
+        .binary_override
+        .as_ref()
+        .map(|p| shell_literal(&p.to_string_lossy()))
+        .unwrap_or_else(|| program.to_string());
+    #[cfg(not(windows))]
+    {
+        let mut parts = Vec::new();
+        if !exec.env_vars.is_empty() {
+            parts.push("env -i".to_string());
+            // Expand only the host variables needed for a terminal login. The command
+            // displayed by M Bots never contains the actual values of host variables.
+            for key in [
+                "HOME",
+                "PATH",
+                "USER",
+                "LANG",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ] {
+                parts.push(format!(r#"{key}="${key}""#));
+            }
+            for (k, v) in &exec.env_vars {
+                parts.push(format!("{k}={}", shell_literal(v)));
+            }
+        }
+        parts.push(format!("{program} {args}"));
+        parts.join(" ")
+    }
+    #[cfg(windows)]
+    {
+        // Run in a child PowerShell so an isolated login cannot change the parent shell.
+        if exec.env_vars.is_empty() {
+            return if exec.binary_override.is_some() {
+                format!("& {program} {args}")
+            } else {
+                command.into()
+            };
+        }
+        let allowed = HOST_VARS
+            .iter()
+            .map(|s| shell_literal(s))
+            .collect::<Vec<_>>()
+            .join(",");
+        let overrides = exec
+            .env_vars
+            .iter()
+            .map(|(k, v)| format!("$env:{k}={}", shell_literal(v)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("powershell.exe -NoProfile -Command {{ Get-ChildItem Env: | Where-Object {{ $_.Name -notin @({allowed}) }} | Remove-Item; {overrides}; & {program} {args} }}")
+    }
+}
+
+fn cli_version(raw: &str) -> Option<String> {
+    strip_ansi(raw).split_whitespace().find_map(|word| {
+        let number = word.trim_start_matches('v').split(['-', '+']).next()?;
+        let mut parts = number.split('.');
+        let valid = |value: &str| {
+            !value.is_empty() && value.len() <= 6 && value.bytes().all(|c| c.is_ascii_digit())
+        };
+        if valid(parts.next()?)
+            && valid(parts.next()?)
+            && valid(parts.next()?)
+            && parts.next().is_none()
+        {
+            Some(number.to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+pub fn detect_provider_accounts(
+    accounts: &[ProviderAccount],
+    affected_counts: &HashMap<String, usize>,
+    root: &ProviderAccountsRoot,
+    runtime: &Arc<ChatRuntime>,
+) -> Vec<ProviderAccountStatus> {
+    // Each probe launches an external CLI. Limit simultaneous processes on
+    // computers with several named accounts, while preserving display order.
+    accounts
+        .chunks(MAX_CONCURRENT_TEAM_RUNS)
+        .flat_map(|batch| probe_account_batch(batch, affected_counts, root, runtime))
+        .collect()
+}
+
+fn probe_account_batch(
+    accounts: &[ProviderAccount],
+    affected_counts: &HashMap<String, usize>,
+    root: &ProviderAccountsRoot,
+    runtime: &Arc<ChatRuntime>,
+) -> Vec<ProviderAccountStatus> {
+    let handles: Vec<_> = accounts
+        .iter()
+        .cloned()
+        .map(|account| {
+            let count = affected_counts.get(&account.id).copied().unwrap_or(0);
+            let root = root.clone();
+            let runtime = runtime.clone();
+            thread::spawn(move || detect_single_account(&account, count, &root, &runtime))
+        })
+        .collect();
+
+    handles
+        .into_iter()
+        .zip(accounts.iter())
+        .map(|(handle, fallback_acct)| match handle.join() {
+            Ok(status) => status,
+            Err(_) => {
+                let prov = CliProviderId::from_str_id(&fallback_acct.provider_id)
+                    .unwrap_or(CliProviderId::Codex);
+                ProviderAccountStatus {
+                    id: fallback_acct.id.clone(),
+                    computer_id: fallback_acct.computer_id.clone(),
+                    provider_id: fallback_acct.provider_id.clone(),
+                    provider_name: prov.display_name().to_string(),
+                    name: fallback_acct.name.clone(),
+                    profile_kind: fallback_acct.profile_kind.clone(),
+                    profile_dir: None,
+                    binary_override: fallback_acct.binary_override.clone(),
+                    default_model: fallback_acct.default_model.clone(),
+                    enabled: fallback_acct.enabled,
+                    binary_path: None,
+                    installed: false,
+                    signed_in: false,
+                    ready: false,
+                    state: if fallback_acct.enabled {
+                        "needs_attention".to_string()
+                    } else {
+                        "disabled".to_string()
+                    },
+                    version: None,
+                    status_note: "Unable to check status right now.".to_string(),
+                    models: prov.fallback_models(),
+                    install_hint: prov.install_hint().to_string(),
+                    login_command: prov.login_command().to_string(),
+                    manual_login_command: String::new(),
+                    supports_isolated_accounts: prov.supports_isolated_accounts(),
+                    affected_minion_count: affected_counts
+                        .get(&fallback_acct.id)
+                        .copied()
+                        .unwrap_or(0),
+                }
+            }
+        })
+        .collect()
+}
+
+pub fn detect_single_account(
+    account: &ProviderAccount,
+    affected_minion_count: usize,
+    root: &ProviderAccountsRoot,
+    runtime: &Arc<ChatRuntime>,
+) -> ProviderAccountStatus {
+    let provider = CliProviderId::from_str_id(&account.provider_id).unwrap_or(CliProviderId::Codex);
+    let base_manual = if account.profile_kind == "isolated" {
+        String::new()
+    } else {
+        provider.login_command().to_string()
+    };
+
+    if !account.enabled {
+        let profile_dir = if account.profile_kind == "isolated" {
+            account.profile_slug.as_deref().map(|slug| {
+                root.root_path()
+                    .join(provider.as_str())
+                    .join(slug)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        } else {
+            None
+        };
+        return ProviderAccountStatus {
+            id: account.id.clone(),
+            computer_id: account.computer_id.clone(),
+            provider_id: provider.as_str().to_string(),
+            provider_name: provider.display_name().to_string(),
+            name: account.name.clone(),
+            profile_kind: account.profile_kind.clone(),
+            profile_dir,
+            binary_override: account.binary_override.clone(),
+            default_model: account.default_model.clone(),
+            enabled: false,
+            binary_path: None,
+            installed: false,
+            signed_in: false,
+            ready: false,
+            state: "disabled".to_string(),
+            version: None,
+            status_note: "Disabled — enable to use with bots or schedules.".to_string(),
+            models: provider.fallback_models(),
+            install_hint: provider.install_hint().to_string(),
+            login_command: base_manual.clone(),
+            manual_login_command: base_manual,
+            supports_isolated_accounts: provider.supports_isolated_accounts(),
+            affected_minion_count,
+        };
+    }
+
+    let exec_env = match resolve_account_exec_env(root, account) {
+        Ok(env) => env,
+        Err(reason) => {
+            return ProviderAccountStatus {
+                id: account.id.clone(),
+                computer_id: account.computer_id.clone(),
+                provider_id: provider.as_str().to_string(),
+                provider_name: provider.display_name().to_string(),
+                name: account.name.clone(),
+                profile_kind: account.profile_kind.clone(),
+                profile_dir: None,
+                binary_override: account.binary_override.clone(),
+                default_model: account.default_model.clone(),
+                enabled: true,
+                binary_path: None,
+                installed: false,
+                signed_in: false,
+                ready: false,
+                state: "needs_attention".to_string(),
+                version: None,
+                status_note: reason,
+                models: provider.fallback_models(),
+                install_hint: provider.install_hint().to_string(),
+                login_command: base_manual.clone(),
+                manual_login_command: base_manual,
+                supports_isolated_accounts: provider.supports_isolated_accounts(),
+                affected_minion_count,
+            };
+        }
+    };
+
+    let manual_login_command = manual_auth_command(provider, &exec_env, false);
+    let profile_dir_str = exec_env
+        .profile_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let bin_path = match exec_env.binary_override.clone() {
+        Some(custom) => Some(custom),
+        None => find_cli_binary(provider),
+    };
+
+    let Some(bin_path) = bin_path else {
+        return ProviderAccountStatus {
+            id: account.id.clone(),
+            computer_id: account.computer_id.clone(),
+            provider_id: provider.as_str().to_string(),
+            provider_name: provider.display_name().to_string(),
+            name: account.name.clone(),
+            profile_kind: account.profile_kind.clone(),
+            profile_dir: profile_dir_str,
+            binary_override: account.binary_override.clone(),
+            default_model: account.default_model.clone(),
+            enabled: true,
+            binary_path: None,
+            installed: false,
+            signed_in: false,
+            ready: false,
+            state: "not_installed".to_string(),
+            version: None,
+            status_note: "Not installed on this computer.".to_string(),
+            models: provider.fallback_models(),
+            install_hint: provider.install_hint().to_string(),
+            login_command: manual_login_command.clone(),
+            manual_login_command,
+            supports_isolated_accounts: provider.supports_isolated_accounts(),
+            affected_minion_count,
+        };
+    };
+
+    let Ok(reservation) = runtime.reserve(&crate::db::generate_id()) else {
+        return ProviderAccountStatus {
+            id: account.id.clone(),
+            computer_id: account.computer_id.clone(),
+            provider_id: provider.as_str().to_string(),
+            provider_name: provider.display_name().to_string(),
+            name: account.name.clone(),
+            profile_kind: account.profile_kind.clone(),
+            profile_dir: profile_dir_str,
+            binary_override: account.binary_override.clone(),
+            default_model: account.default_model.clone(),
+            enabled: true,
+            binary_path: Some(bin_path.to_string_lossy().into_owned()),
+            installed: true,
+            signed_in: false,
+            ready: false,
+            state: "needs_attention".to_string(),
+            version: None,
+            status_note: "Check stopped.".to_string(),
+            models: provider.fallback_models(),
+            install_hint: provider.install_hint().to_string(),
+            login_command: manual_login_command.clone(),
+            manual_login_command,
+            supports_isolated_accounts: provider.supports_isolated_accounts(),
+            affected_minion_count,
+        };
+    };
+
+    let run = &reservation.run;
+    let version = run_probe_with_env(
+        run,
+        &bin_path,
+        &["--version"],
+        &exec_env.env_vars,
+        PROBE_TIMEOUT,
+    )
+    .ok()
+    .and_then(|(ok, out, _)| if ok { cli_version(&out) } else { None });
+
+    let (login, models) = probe_login(provider, run, &bin_path, &exec_env.env_vars);
+    let (signed_in, ready, state, status_note) = login.status(models.len());
+    let state = state.to_string();
+
+    ProviderAccountStatus {
+        id: account.id.clone(),
+        computer_id: account.computer_id.clone(),
+        provider_id: provider.as_str().to_string(),
+        provider_name: provider.display_name().to_string(),
+        name: account.name.clone(),
+        profile_kind: account.profile_kind.clone(),
+        profile_dir: profile_dir_str,
+        binary_override: account.binary_override.clone(),
+        default_model: account.default_model.clone(),
+        enabled: true,
+        binary_path: Some(bin_path.to_string_lossy().into_owned()),
+        installed: true,
+        signed_in,
+        ready,
+        state,
+        version,
+        status_note,
+        models,
+        install_hint: provider.install_hint().to_string(),
+        login_command: manual_login_command.clone(),
+        manual_login_command,
+        supports_isolated_accounts: provider.supports_isolated_accounts(),
+        affected_minion_count,
+    }
+}
+
+pub fn test_provider_account(
+    account: &ProviderAccount,
+    affected_minion_count: usize,
+    root: &ProviderAccountsRoot,
+    runtime: &Arc<ChatRuntime>,
+) -> AccountTestResult {
+    let provider = CliProviderId::from_str_id(&account.provider_id).unwrap_or(CliProviderId::Codex);
+    let status = detect_single_account(account, affected_minion_count, root, runtime);
+    let mut diagnostics = Vec::new();
+    let mut recovery_steps = Vec::new();
+
+    if status.state == "disabled" {
+        return AccountTestResult {
+            account_id: account.id.clone(),
+            ok: false,
+            state: status.state.clone(),
+            summary: format!("{} is currently disabled.", account.name),
+            diagnostics: vec!["Account is turned off in M Bots.".to_string()],
+            recovery_steps: vec![
+                "Enable this account to run live checks and assign bots.".to_string()
+            ],
+            status,
+        };
+    }
+
+    if status.state == "needs_attention" {
+        if status.installed {
+            recovery_steps.push("Select Re-check to retry the account status check.".into());
+        } else {
+            recovery_steps.push("Open Configure → Advanced setup to check the program path.".into());
+        }
+        return AccountTestResult {
+            account_id: account.id.clone(),
+            ok: false,
+            state: status.state.clone(),
+            summary: status.status_note.clone(),
+            diagnostics: vec![status.status_note.clone()],
+            recovery_steps,
+            status,
+        };
+    }
+
+    if !status.installed {
+        recovery_steps.push(provider.install_hint().to_string());
+        recovery_steps.push("After installing, click Re-check or Test.".to_string());
+        return AccountTestResult {
+            account_id: account.id.clone(),
+            ok: false,
+            state: status.state.clone(),
+            summary: format!(
+                "{} CLI is not installed on this computer.",
+                provider.display_name()
+            ),
+            diagnostics: vec![format!(
+                "Could not locate `{}` on PATH or default install folders.",
+                provider.binary_name()
+            )],
+            recovery_steps,
+            status,
+        };
+    }
+
+    if let Some(ref v) = status.version {
+        diagnostics.push(format!("CLI version: {v}"));
+    }
+    if let Some(ref pdir) = status.profile_dir {
+        diagnostics.push(format!("Isolated profile: {pdir}"));
+    }
+
+    // Expose bounded, structured outcomes only. The raw login and doctor
+    // streams may contain device codes, tokens, account names or headers.
+    diagnostics.push(if status.signed_in {
+        "Sign-in verified.".to_string()
+    } else {
+        "Sign-in not verified.".to_string()
+    });
+    if !status.models.is_empty() {
+        diagnostics.push(format!("Available models: {}", status.models.len()));
+    }
+    if provider == CliProviderId::Codex {
+        if let (Ok(exec), Some(bin), Ok(reservation)) = (
+            resolve_account_exec_env(root, account),
+            status.binary_path.as_deref(),
+            runtime.reserve(&crate::db::generate_id()),
+        ) {
+            let result = run_probe_with_env(
+                &reservation.run,
+                Path::new(bin),
+                &["doctor"],
+                &exec.env_vars,
+                PROBE_TIMEOUT,
+            );
+            diagnostics.push(
+                match result {
+                    Ok((true, _, _)) => "Doctor completed successfully.",
+                    Ok((false, _, _)) => "Doctor reported a problem. Check your CLI installation.",
+                    Err(_) => "Doctor could not complete. Try again in your terminal.",
+                }
+                .to_string(),
+            );
+        }
+    }
+
+    let ok = status.ready;
+    let summary = if ok {
+        format!("{} is connected and ready.", account.name)
+    } else {
+        status.status_note.clone()
+    };
+
+    if !ok {
+        recovery_steps.push(format!(
+            "Click Sign in or run this command in your terminal: {}",
+            status.manual_login_command
+        ));
+        recovery_steps.push("After signing in, click Test again to confirm.".to_string());
+        if !provider.supports_isolated_accounts() {
+            recovery_steps.push(provider.recovery_hint().to_string());
+        }
+    }
+
+    AccountTestResult {
+        account_id: account.id.clone(),
+        ok,
+        state: status.state.clone(),
+        summary,
+        diagnostics,
+        recovery_steps,
+        status,
+    }
+}
+
+pub fn sign_in_run_key(account_id: &str) -> String {
+    format!("__mbots_signin__::{account_id}")
+}
+
+pub fn start_account_sign_in(
+    account: &ProviderAccount,
+    affected_minion_count: usize,
+    root: &ProviderAccountsRoot,
+    runtime: &Arc<ChatRuntime>,
+) -> AccountSignInResult {
+    let provider = CliProviderId::from_str_id(&account.provider_id).unwrap_or(CliProviderId::Codex);
+    // Register before the initial status check. Cancelling during detection
+    // must also prevent the browser sign-in process from being launched.
+    let reserved = runtime.reserve(&sign_in_run_key(&account.id));
+    let current = detect_single_account(account, affected_minion_count, root, runtime);
+
+    if !account.enabled {
+        return AccountSignInResult {
+            account_id: account.id.clone(),
+            started: false,
+            completed: false,
+            requires_terminal: false,
+            unsupported: false,
+            message: format!("Enable {} before signing in.", account.name),
+            manual_command: current.manual_login_command.clone(),
+            recovery_steps: vec!["Enable the account, then click Sign in.".to_string()],
+            status: current,
+        };
+    }
+
+    if current.state == "needs_attention" {
+        return AccountSignInResult {
+            account_id: account.id.clone(),
+            started: false,
+            completed: false,
+            requires_terminal: false,
+            unsupported: false,
+            message: current.status_note.clone(),
+            manual_command: current.manual_login_command.clone(),
+            recovery_steps: vec![
+                "Fix or clear the custom binary path in Advanced setup, then try Sign in again."
+                    .to_string(),
+            ],
+            status: current,
+        };
+    }
+
+    if !current.installed {
+        return AccountSignInResult {
+            account_id: account.id.clone(),
+            started: false,
+            completed: false,
+            requires_terminal: true,
+            unsupported: false,
+            message: format!(
+                "{} is not installed yet on this computer.",
+                provider.display_name()
+            ),
+            manual_command: current.manual_login_command.clone(),
+            recovery_steps: vec![
+                provider.install_hint().to_string(),
+                "After installing, click Re-check.".to_string(),
+            ],
+            status: current,
+        };
+    }
+
+    let exec_env = match resolve_account_exec_env(root, account) {
+        Ok(env) => env,
+        Err(msg) => {
+            return AccountSignInResult {
+                account_id: account.id.clone(),
+                started: false,
+                completed: false,
+                requires_terminal: false,
+                unsupported: true,
+                message: msg,
+                manual_command: current.manual_login_command.clone(),
+                recovery_steps: vec![provider.recovery_hint().to_string()],
+                status: current,
+            };
+        }
+    };
+
+    let manual_command = manual_auth_command(provider, &exec_env, false);
+    let Some(bin_str) = current.binary_path.as_deref() else {
+        return AccountSignInResult {
+            account_id: account.id.clone(),
+            started: false,
+            completed: false,
+            requires_terminal: true,
+            unsupported: false,
+            message: format!("Could not locate {} binary.", provider.display_name()),
+            manual_command,
+            recovery_steps: vec![provider.install_hint().to_string()],
+            status: current,
+        };
+    };
+
+    // OpenCode `auth login` requires an interactive TTY menu to pick provider & credentials.
+    if provider == CliProviderId::Opencode {
+        return AccountSignInResult {
+            account_id: account.id.clone(),
+            started: false,
+            completed: false,
+            requires_terminal: true,
+            unsupported: false,
+            message: "OpenCode sign-in asks you to choose a provider in your terminal. Run the command below, then click Re-check.".to_string(),
+            manual_command,
+            recovery_steps: vec![
+                "Copy and run the command in your terminal to complete OpenCode sign-in."
+                    .to_string(),
+                "Return here and click Test or Re-check to confirm.".to_string(),
+            ],
+            status: current,
+        };
+    }
+
+    let login_args: &[&str] = match provider {
+        CliProviderId::Codex => &["login"],
+        CliProviderId::Claude => &["auth", "login"],
+        CliProviderId::Opencode => &["auth", "login", "--standalone"],
+        CliProviderId::Antigravity => &["login"],
+    };
+
+    let Ok(reservation) = reserved else {
+        return AccountSignInResult {
+            account_id: account.id.clone(),
+            started: false,
+            completed: false,
+            requires_terminal: false,
+            unsupported: false,
+            message: "Sign-in is already in progress for this account.".to_string(),
+            manual_command,
+            recovery_steps: vec![
+                "Finish signing in in your browser or cancel to retry.".to_string()
+            ],
+            status: current,
+        };
+    };
+
+    let run = &reservation.run;
+    let _ = run_probe_with_env(
+        run,
+        Path::new(bin_str),
+        login_args,
+        &exec_env.env_vars,
+        Duration::from_secs(20),
+    );
+    if run.cancelled.load(Ordering::Acquire) {
+        return AccountSignInResult {
+            account_id: account.id.clone(),
+            started: true,
+            completed: false,
+            requires_terminal: false,
+            unsupported: false,
+            message: "Sign-in was cancelled.".to_string(),
+            manual_command,
+            recovery_steps: vec!["Click Sign in again whenever you are ready.".to_string()],
+            status: current,
+        };
+    }
+    let refreshed = detect_single_account(account, affected_minion_count, root, runtime);
+
+    // Never trust exit code 0 blindly: confirm with live status re-probe!
+    if refreshed.signed_in {
+        return AccountSignInResult {
+            account_id: account.id.clone(),
+            started: true,
+            completed: true,
+            requires_terminal: false,
+            unsupported: false,
+            message: format!("{} is signed in and ready.", account.name),
+            manual_command,
+            recovery_steps: vec![],
+            status: refreshed,
+        };
+    }
+
+    let message = format!(
+        "Finish signing in to {} in your terminal, then click Re-check.",
+        account.name
+    );
+
+    AccountSignInResult {
+        account_id: account.id.clone(),
+        started: true,
+        completed: false,
+        requires_terminal: true,
+        unsupported: false,
+        message,
+        manual_command,
+        recovery_steps: vec![
+            "Copy and run the sign-in command in your terminal.".to_string(),
+            "Return to M Bots and click Test or Re-check to confirm.".to_string(),
+        ],
+        status: refreshed,
+    }
+}
+
+pub fn sign_out_account(
+    account: &ProviderAccount,
+    affected_minion_count: usize,
+    root: &ProviderAccountsRoot,
+    runtime: &Arc<ChatRuntime>,
+) -> Result<ProviderAccountStatus, String> {
+    let provider = CliProviderId::from_str_id(&account.provider_id)?;
+    let exec_env = resolve_account_exec_env(root, account)?;
+    let bin = match exec_env.binary_override.clone() {
+        Some(custom) => Some(custom),
+        None => find_cli_binary(provider),
+    };
+    let bin_path = bin.ok_or("Install the provider CLI before signing out.")?;
+    let logout_args: &[&str] = match provider {
+        CliProviderId::Codex | CliProviderId::Antigravity => &["logout"],
+        CliProviderId::Claude => &["auth", "logout"],
+        CliProviderId::Opencode => &["auth", "logout", "--standalone"],
+    };
+    let reservation = runtime.reserve(&crate::db::generate_id())?;
+    let result = run_probe_with_env(
+        &reservation.run,
+        &bin_path,
+        logout_args,
+        &exec_env.env_vars,
+        Duration::from_secs(8),
+    );
+    drop(reservation);
+    let status = detect_single_account(account, affected_minion_count, root, runtime);
+    if !matches!(result, Ok((true, _, _))) || status.signed_in || status.state == "needs_attention"
+    {
+        return Err(format!(
+            "Sign-out could not be verified. In your terminal run {} and then re-check the account.",
+            manual_auth_command(provider, &exec_env, true)
+        ));
+    }
+    Ok(status)
+}
+
 pub fn detect_providers(runtime: &Arc<ChatRuntime>) -> Vec<CliProviderStatus> {
     let handles: Vec<_> = CliProviderId::ALL
         .into_iter()
@@ -595,12 +1755,8 @@ fn detect_single_provider(
             }
         });
 
-    let (signed_in, ready, status_note, models) = match provider {
-        CliProviderId::Codex => probe_codex(run, &bin_path),
-        CliProviderId::Claude => probe_claude(run, &bin_path),
-        CliProviderId::Opencode => probe_opencode(run, &bin_path),
-        CliProviderId::Antigravity => probe_antigravity(run, &bin_path),
-    };
+    let (login, models) = probe_login(provider, run, &bin_path, &[]);
+    let (signed_in, ready, _, status_note) = login.status(models.len());
 
     CliProviderStatus {
         id: provider.as_str().to_string(),
@@ -617,116 +1773,174 @@ fn detect_single_provider(
     }
 }
 
-fn probe_codex(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<String>) {
-    match run_probe(run, bin, &["login", "status"], PROBE_TIMEOUT) {
-        Ok((ok, out, err)) => {
-            let combined = format!("{out}\n{err}");
-            let lower = combined.to_lowercase();
-            let logged_in = ok && lower.contains("logged in") && !lower.contains("not logged in");
-            if logged_in {
-                (true, true, "Signed in and ready".to_string(), vec![])
-            } else {
-                (
-                    false,
-                    false,
-                    "Installed — run `codex login` to sign in".to_string(),
-                    vec![],
-                )
-            }
+// A failed probe says nothing about whether credentials are present.
+// In particular, it cannot be used as confirmation of sign-out.
+#[derive(Debug, PartialEq, Eq)]
+enum LoginCheck {
+    SignedIn,
+    SignedOut,
+    PublicModels,
+    Unknown,
+}
+
+impl LoginCheck {
+    fn status(self, count: usize) -> (bool, bool, &'static str, String) {
+        match self {
+            Self::SignedIn => (true, true, "ready", "Signed in and ready".into()),
+            Self::SignedOut => (
+                false,
+                false,
+                "needs_sign_in",
+                "Sign in to use this account".into(),
+            ),
+            Self::PublicModels => (
+                false,
+                true,
+                "ready",
+                format!("{count} models available without signing in"),
+            ),
+            Self::Unknown => (
+                false,
+                false,
+                "needs_attention",
+                "Could not verify sign-in. Select Test to retry.".into(),
+            ),
         }
-        Err(_) => (
-            false,
-            false,
-            "Installed — sign in with `codex login`".to_string(),
-            vec![],
-        ),
     }
 }
 
-fn probe_claude(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<String>) {
-    let models = CliProviderId::Claude.fallback_models();
-    match run_probe(run, bin, &["auth", "status"], PROBE_TIMEOUT) {
-        Ok((ok, out, _err)) => {
-            if let Ok(json) = serde_json::from_str::<Value>(out.trim()) {
-                let logged_in = json
-                    .get("loggedIn")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if ok && logged_in {
-                    return (true, true, "Signed in and ready".to_string(), models);
+fn probe_login(
+    provider: CliProviderId,
+    run: &ActiveRun,
+    bin: &Path,
+    env_vars: &[(String, String)],
+) -> (LoginCheck, Vec<String>) {
+    let login = match provider {
+        CliProviderId::Codex => {
+            match run_probe_with_env(run, bin, &["login", "status"], env_vars, PROBE_TIMEOUT) {
+                Ok((ok, out, err)) => {
+                    let lower = format!("{out}\n{err}").to_lowercase();
+                    if lower.contains("not logged in") || lower.contains("not signed in") {
+                        LoginCheck::SignedOut
+                    } else if ok && lower.contains("logged in") {
+                        LoginCheck::SignedIn
+                    } else {
+                        LoginCheck::Unknown
+                    }
                 }
+                Err(_) => LoginCheck::Unknown,
             }
-            (
-                false,
-                false,
-                "Installed — run `claude auth login` to sign in".to_string(),
-                models,
-            )
         }
-        Err(_) => (
-            false,
-            false,
-            "Installed — sign in with `claude auth login`".to_string(),
-            models,
-        ),
-    }
+        CliProviderId::Claude => {
+            match run_probe_with_env(run, bin, &["auth", "status"], env_vars, PROBE_TIMEOUT) {
+                Ok((ok, out, _)) => match serde_json::from_str::<Value>(out.trim())
+                    .ok()
+                    .and_then(|json| json.get("loggedIn")?.as_bool())
+                {
+                    Some(true) if ok => LoginCheck::SignedIn,
+                    Some(false) => LoginCheck::SignedOut,
+                    _ => LoginCheck::Unknown,
+                },
+                Err(_) => LoginCheck::Unknown,
+            }
+        }
+        CliProviderId::Opencode => return probe_opencode_with_env(run, bin, env_vars),
+        CliProviderId::Antigravity => return probe_antigravity_with_env(run, bin, env_vars),
+    };
+    (login, provider.fallback_models())
 }
 
-fn probe_opencode(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<String>) {
-    let models: Vec<String> = run_probe(run, bin, &["models", "--standalone"], PROBE_TIMEOUT)
-        .ok()
-        .filter(|(ok, _, _)| *ok)
-        .map(|(_, out, _)| {
-            out.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && l.contains('/') && !l.contains(' '))
-                .take(30)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+fn probe_opencode_with_env(
+    run: &ActiveRun,
+    bin: &Path,
+    env_vars: &[(String, String)],
+) -> (LoginCheck, Vec<String>) {
+    let discovered: Option<Vec<String>> = run_probe_with_env(
+        run,
+        bin,
+        &["models", "--standalone"],
+        env_vars,
+        PROBE_TIMEOUT,
+    )
+    .ok()
+    .filter(|(ok, _, _)| *ok)
+    .map(|(_, out, _)| {
+        out.lines()
+            .map(str::trim)
+            .filter(|l| {
+                l.contains('/')
+                    && !l.starts_with('/')
+                    && !l.contains("://")
+                    && crate::db::validate_optional_model(Some(l)).is_ok()
+            })
+            .take(30)
+            .map(str::to_string)
+            .collect()
+    });
 
-    let signed_in = run_probe(run, bin, &["auth", "list", "--standalone"], PROBE_TIMEOUT)
-        .ok()
-        .map(|(ok, out, _)| {
+    let found_models = discovered.is_some();
+    let models = discovered.unwrap_or_default();
+    let login = match run_probe_with_env(
+        run,
+        bin,
+        &["auth", "list", "--standalone"],
+        env_vars,
+        PROBE_TIMEOUT,
+    ) {
+        Ok((true, out, _)) if !out.trim().is_empty() => {
             let lower = out.to_lowercase();
-            ok && !lower.contains("0 credentials")
-                && !lower.contains("no authenticated")
-                && !out.trim().is_empty()
-        })
-        .unwrap_or(false);
-
-    if signed_in {
-        (true, true, "Signed in and ready".to_string(), models)
-    } else if !models.is_empty() {
-        (
-            false,
-            true,
-            format!("Ready ({} models available)", models.len()),
-            models,
-        )
-    } else {
-        (
-            false,
-            false,
-            "Installed — run `opencode auth login` to connect a provider".to_string(),
-            models,
-        )
-    }
+            if lower.contains("no authenticated")
+                || lower
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| w == ["0", "credentials"])
+            {
+                if !models.is_empty() {
+                    LoginCheck::PublicModels
+                } else if found_models {
+                    LoginCheck::SignedOut
+                } else {
+                    LoginCheck::Unknown
+                }
+            } else if lower.contains("authenticated") || lower.contains("credential") {
+                LoginCheck::SignedIn
+            } else {
+                LoginCheck::Unknown
+            }
+        }
+        _ => LoginCheck::Unknown,
+    };
+    (login, models)
 }
 
-fn probe_antigravity(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<String>) {
-    match run_probe(run, bin, &["models"], PROBE_TIMEOUT) {
+fn probe_antigravity_with_env(
+    run: &ActiveRun,
+    bin: &Path,
+    env_vars: &[(String, String)],
+) -> (LoginCheck, Vec<String>) {
+    let login_status =
+        run_probe_with_env(run, bin, &["login", "--status"], env_vars, PROBE_TIMEOUT);
+    let Ok((ok, out, err)) = login_status else {
+        return (LoginCheck::Unknown, vec![]);
+    };
+    let combined = format!("{out}\n{err}").to_lowercase();
+    let unsupported = combined.contains("unknown")
+        || combined.contains("unrecognized")
+        || combined.contains("unexpected argument");
+    if unsupported {
+        return (LoginCheck::Unknown, vec![]);
+    }
+    if !ok || combined.contains("not signed in") || combined.contains("not logged in") {
+        return (LoginCheck::SignedOut, vec![]);
+    }
+
+    match run_probe_with_env(run, bin, &["models"], env_vars, PROBE_TIMEOUT) {
         Ok((ok, out, err)) => {
             let combined = format!("{out}\n{err}");
             let lower = combined.to_lowercase();
             if lower.contains("please sign in") || lower.contains("not signed in") {
-                return (
-                    false,
-                    false,
-                    "Installed — run `agy login` to sign in".to_string(),
-                    vec![],
-                );
+                return (LoginCheck::SignedOut, vec![]);
             }
             if ok && !out.trim().is_empty() {
                 let models: Vec<String> = out
@@ -748,22 +1962,12 @@ fn probe_antigravity(run: &ActiveRun, bin: &Path) -> (bool, bool, String, Vec<St
                     .take(25)
                     .map(str::to_string)
                     .collect();
-                (true, true, "Signed in and ready".to_string(), models)
+                (LoginCheck::SignedIn, models)
             } else {
-                (
-                    false,
-                    false,
-                    "Installed — run `agy login` to sign in".to_string(),
-                    vec![],
-                )
+                (LoginCheck::SignedIn, vec![])
             }
         }
-        Err(_) => (
-            false,
-            false,
-            "Installed — sign in with `agy login`".to_string(),
-            vec![],
-        ),
+        Err(_) => (LoginCheck::SignedIn, vec![]),
     }
 }
 
@@ -782,8 +1986,19 @@ fn run_probe(
     args: &[&str],
     timeout: Duration,
 ) -> Result<(bool, String, String), String> {
+    run_probe_with_env(run, bin, args, &[], timeout)
+}
+
+fn run_probe_with_env(
+    run: &ActiveRun,
+    bin: &Path,
+    args: &[&str],
+    env_vars: &[(String, String)],
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
     let mut cmd = Command::new(bin);
     cmd.args(args).stdin(Stdio::null());
+    apply_account_env(&mut cmd, env_vars);
     let (_, out, err) = run.start(&mut cmd)?;
     let out_handle = thread::spawn(move || drain_prefix(out, 64 * 1024));
     let err_handle = thread::spawn(move || drain_prefix(err, MAX_STDERR_BYTES));
@@ -1626,13 +2841,22 @@ pub fn stream_cli_turn<F>(
 where
     F: FnMut(&ParsedCliEvent),
 {
-    let bin_path = find_cli_binary(req.provider).ok_or_else(|| {
-        format!(
-            "{} CLI is not installed. {}",
-            req.provider.display_name(),
-            req.provider.install_hint()
-        )
-    })?;
+    let bin_path = if let Some(custom) = req
+        .exec_env
+        .as_ref()
+        .and_then(|e| e.binary_override.as_ref())
+    {
+        let valid = validate_live_binary_override(Some(&custom.to_string_lossy()))?;
+        PathBuf::from(valid.expect("non-empty custom path"))
+    } else {
+        find_cli_binary(req.provider).ok_or_else(|| {
+            format!(
+                "{} CLI is not installed. {}",
+                req.provider.display_name(),
+                req.provider.install_hint()
+            )
+        })?
+    };
 
     let (mut args, stdin_prompt) = build_cli_invocation(&bin_path, req);
 
@@ -1674,6 +2898,9 @@ where
     cmd.args(&args)
         .current_dir(&req.workspace_dir)
         .stdin(Stdio::piped());
+    if let Some(ref env_cfg) = req.exec_env {
+        apply_account_env(&mut cmd, &env_cfg.env_vars);
+    }
     if req.provider == CliProviderId::Codex {
         if let Some(ref gw) = req.mcp_gateway {
             cmd.env("MBOTS_MCP_TOKEN", &gw.bearer_token);
@@ -2157,6 +3384,7 @@ mod tests {
             user_message: "Hi".to_string(),
             resume_session_id: None,
             mcp_gateway: None,
+            exec_env: None,
         };
 
         // Codex full vs ask + resume
@@ -2272,6 +3500,7 @@ printf '{"type":"text_delta","text":"reply"}\n'
             user_message: "Test".to_string(),
             resume_session_id: None,
             mcp_gateway: None,
+            exec_env: None,
         };
         let mut deltas = Vec::new();
         let outcome = stream_cli_turn(&runtime.reserve("t-mock").unwrap(), &req, |ev| {
@@ -2415,6 +3644,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 user_message: "Remember the code word BANANA. Reply only with: STORED".to_string(),
                 resume_session_id: None,
                 mcp_gateway: None,
+                exec_env: None,
             };
             let out1 = stream_cli_turn(&runtime.reserve("live-codex").unwrap(), &req1, |_| {})
                 .expect("codex turn 1");
@@ -2456,6 +3686,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 user_message: "Reply with only the word: READY".to_string(),
                 resume_session_id: None,
                 mcp_gateway: None,
+                exec_env: None,
             };
             let out = stream_cli_turn(&runtime.reserve("live-opencode").unwrap(), &req, |_| {})
                 .expect("opencode turn");
@@ -2465,5 +3696,351 @@ printf '{"type":"text_delta","text":"never reached"}\n'
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "Reads installed CLI status and probes disposable unsigned profiles"]
+    fn installed_provider_account_detection() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let root = ProviderAccountsRoot::new(dir.path().to_owned());
+        let runtime = Arc::new(ChatRuntime::new());
+        let accounts = db.list_provider_accounts(Some("local")).unwrap();
+        let detected = detect_provider_accounts(&accounts, &HashMap::new(), &root, &runtime);
+        assert_eq!(detected.len(), 4);
+        for status in detected {
+            println!(
+                "System {} installed={} state={}",
+                status.provider_id, status.installed, status.state
+            );
+            if !status.installed || !status.supports_isolated_accounts {
+                continue;
+            }
+            let account = db
+                .create_provider_account("local", &status.provider_id, "Disposable", None, None)
+                .unwrap();
+            let fresh = detect_single_account(&account, 0, &root, &runtime);
+            println!(
+                "Disposable {} state={} signed_in={}",
+                status.provider_id, fresh.state, fresh.signed_in
+            );
+            assert!(fresh.installed && !fresh.signed_in);
+            assert!(Path::new(fresh.profile_dir.as_ref().unwrap()).starts_with(dir.path()));
+            db.delete_provider_account(&account.id).unwrap();
+        }
+    }
+
+    #[test]
+    fn isolated_processes_discard_inherited_login_overrides() {
+        let mut cmd = Command::new("test-only");
+        let keys = [
+            "OPENAI_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "OPENCODE_AUTH_CONTENT",
+            "OPENCODE_DB",
+        ];
+        for key in keys {
+            cmd.env(key, "fictional-credential");
+        }
+        let overrides = vec![("CODEX_HOME".to_string(), "/profiles/one".to_string())];
+        apply_account_env(&mut cmd, &overrides);
+        for key in keys {
+            assert!(!cmd.get_envs().any(|(k, v)| k == key && v.is_some()));
+        }
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "CODEX_HOME" && v.is_some()));
+        assert_eq!(
+            cli_version("codex-cli 1.2.3 private info").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(cli_version("untrusted output"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_accounts_enforce_distinct_env_permissions_and_antigravity_recovery() {
+        let _lock = MOCK_ENV.lock().unwrap();
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        // Keep Codex test root outside /tmp (real Codex CLI refuses /tmp).
+        let non_tmp_base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test-provider-accounts-{unique}"));
+        std::fs::create_dir_all(&non_tmp_base).expect("create non-tmp base");
+        let root = ProviderAccountsRoot::new(non_tmp_base.clone());
+
+        // 1. Codex explicitly rejects /tmp roots.
+        let tmp_root =
+            ProviderAccountsRoot::new(PathBuf::from("/tmp").join(format!("mbots-tmp-{unique}")));
+        let tmp_err = ensure_isolated_profile_dir(&tmp_root, CliProviderId::Codex, "work-1")
+            .expect_err("Codex must reject /tmp");
+        assert!(tmp_err.contains("/tmp"));
+        let _ = std::fs::remove_dir_all(tmp_root.root_path().parent().unwrap());
+
+        // 2. Antigravity honestly rejects isolated account creation.
+        assert!(!CliProviderId::Antigravity.supports_isolated_accounts());
+        let agy_err = ensure_isolated_profile_dir(&root, CliProviderId::Antigravity, "second-1")
+            .expect_err("Antigravity must reject isolated accounts");
+        assert!(agy_err.to_lowercase().contains("single active login"));
+
+        // 3. Symlinked profile folders are refused.
+        let outside_dir = non_tmp_base.join("outside-target");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(root.root_path().join("claude")).unwrap();
+        symlink(
+            &outside_dir,
+            root.root_path().join("claude").join("linked-1"),
+        )
+        .unwrap();
+        assert!(ensure_isolated_profile_dir(&root, CliProviderId::Claude, "linked-1").is_err());
+
+        // 4. Mock CLI proves Account A vs Account B receive distinct isolated envs for Codex, Claude, OpenCode
+        //    and never inherit or leak host paths, and custom binary symlinks are refused.
+        let mock_bin = non_tmp_base.join("mock-provider.sh");
+        let mock_script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "mock-cli 2.0.0"
+  exit 0
+fi
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  if [ -n "${CODEX_HOME:-}" ] && [ -f "$CODEX_HOME/auth.ok" ]; then
+    echo "Logged in using ChatGPT"
+    exit 0
+  fi
+  echo "Not logged in (token=sk-secret1234567890abcd)" >&2
+  exit 1
+fi
+if [ "$1" = "doctor" ]; then
+  echo 'Authorization: Bearer test-credential-do-not-display'
+  echo '{"refresh_token":"test-credential-do-not-display"}'
+  echo "Doctor OK Bearer supersecrettoken99"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ -f "$CLAUDE_CONFIG_DIR/auth.ok" ]; then
+    echo '{"loggedIn":true,"authMethod":"claudeai"}'
+    exit 0
+  fi
+  echo '{"loggedIn":false,"authMethod":"none"}'
+  exit 1
+fi
+if [ "$1" = "models" ] && [ "$2" = "--standalone" ]; then
+  if [ -n "${XDG_CONFIG_HOME:-}" ] && [ -f "$XDG_CONFIG_HOME/auth.ok" ]; then
+    echo "opencode/big-pickle"
+    exit 0
+  fi
+  exit 1
+fi
+if [ "$1" = "auth" ] && [ "$2" = "list" ] && [ "$3" = "--standalone" ]; then
+  if [ -n "${XDG_DATA_HOME:-}" ] && [ -f "$XDG_DATA_HOME/auth.ok" ]; then
+    echo "openai authenticated"
+    exit 0
+  fi
+  echo "0 credentials"
+  exit 0
+fi
+if [ "$1" = "login" ] && [ "$#" -eq 1 ]; then
+  # Simulated sign-in that writes auth marker only into isolated CODEX_HOME
+  if [ -n "${CODEX_HOME:-}" ]; then
+    touch "$CODEX_HOME/auth.ok"
+    exit 0
+  fi
+  exit 1
+fi
+if [ "$1" = "logout" ]; then
+  if [ -n "${CODEX_HOME:-}" ]; then
+    rm -f "$CODEX_HOME/auth.ok"
+  fi
+  exit 0
+fi
+cat >/dev/null
+if [ "$1" = "exec" ]; then
+  printf '{"type":"thread.started","thread_id":"thr-%s"}\n' "$(basename "${CODEX_HOME:-sys}")"
+  printf '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ENV=%s"}}\n' "${CODEX_HOME:-sys}"
+  exit 0
+fi
+if [ "$1" = "-p" ]; then
+  printf '{"type":"assistant","session_id":"cl-%s","message":{"id":"m1","content":[{"type":"text","text":"ENV=%s"}]}}\n' "$(basename "${CLAUDE_CONFIG_DIR:-sys}")" "${CLAUDE_CONFIG_DIR:-sys}"
+  exit 0
+fi
+if [ "$1" = "run" ]; then
+  case " $* " in *" --standalone "*) ;; *) exit 42 ;; esac
+  printf '{"type":"text","sessionID":"oc-%s","part":{"id":"m1","text":"ENV=%s"}}\n' "$(basename "${XDG_CONFIG_HOME:-sys}")" "${XDG_CONFIG_HOME:-sys}"
+  exit 0
+fi
+exit 1
+"#;
+        std::fs::write(&mock_bin, mock_script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let linked_bin = non_tmp_base.join("linked-bin.sh");
+        symlink(&mock_bin, &linked_bin).unwrap();
+        assert!(validate_live_binary_override(Some(linked_bin.to_str().unwrap())).is_err());
+        assert!(validate_live_binary_override(Some(mock_bin.to_str().unwrap())).is_ok());
+        let link_dir = non_tmp_base.join("linked-dir");
+        symlink(&non_tmp_base, &link_dir).unwrap();
+        assert!(validate_live_binary_override(link_dir.join("mock-provider.sh").to_str()).is_err());
+
+        let mk_acct = |id: &str, provider: &str, slug: &str| ProviderAccount {
+            id: id.into(),
+            computer_id: "local".into(),
+            provider_id: provider.into(),
+            name: format!("{provider}-{slug}"),
+            profile_kind: "isolated".into(),
+            profile_slug: Some(slug.into()),
+            binary_override: Some(mock_bin.to_string_lossy().into_owned()),
+            default_model: None,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let runtime = Arc::new(ChatRuntime::new());
+        let codex_a = mk_acct("acct-ca", "codex", "work-a");
+        let codex_b = mk_acct("acct-cb", "codex", "client-b");
+        // Even an executable that exits 0 cannot verify sign-out without a known status.
+        let mut unverified = mk_acct("acct-invalid", "codex", "unknown");
+        let silent = non_tmp_base.join("silent");
+        std::fs::write(&silent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        unverified.binary_override = Some(silent.to_string_lossy().into_owned());
+        assert_eq!(
+            detect_single_account(&unverified, 0, &root, &runtime).state,
+            "needs_attention"
+        );
+        assert!(sign_out_account(&unverified, 0, &root, &runtime).is_err());
+        let env_a = resolve_account_exec_env(&root, &codex_a).unwrap();
+        let env_b = resolve_account_exec_env(&root, &codex_b).unwrap();
+        assert_ne!(env_a.profile_dir, env_b.profile_dir);
+        assert_eq!(
+            std::fs::metadata(env_a.profile_dir.as_ref().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Before sign-in, test_provider_account reports needs_sign_in and redacts secrets!
+        let test_before = test_provider_account(&codex_a, 0, &root, &runtime);
+        assert!(!test_before.ok);
+        assert_eq!(test_before.state, "needs_sign_in");
+        let joined_diag = test_before.diagnostics.join("\n");
+        assert!(!joined_diag.contains("sk-secret1234567890abcd"));
+        assert!(!joined_diag.contains("supersecrettoken99"));
+        assert!(!joined_diag.contains("test-credential-do-not-display"));
+        assert!(joined_diag.contains("Doctor"));
+
+        // Official sign-in updates only Account A's isolated CODEX_HOME; Account B remains signed out!
+        let sign_in_a = start_account_sign_in(&codex_a, 0, &root, &runtime);
+        assert!(sign_in_a.completed && sign_in_a.status.ready);
+        let status_b = detect_single_account(&codex_b, 0, &root, &runtime);
+        assert!(!status_b.signed_in && status_b.state == "needs_sign_in");
+
+        // Exercise the copyable fallback with a disposable mock, including a path
+        // with shell characters. Never invoke real sign-in during the test.
+        let special = ProviderAccountsRoot::new(non_tmp_base.join("owner's work $data"));
+        let scoped = resolve_account_exec_env(&special, &codex_b).unwrap();
+        let login = manual_auth_command(CliProviderId::Codex, &scoped, false);
+        let finished = Command::new("sh").args(["-c", &login]).status().unwrap();
+        assert!(finished.success());
+        assert!(scoped.profile_dir.unwrap().join("auth.ok").exists());
+        assert!(!env_b.profile_dir.as_ref().unwrap().join("auth.ok").exists());
+
+        // A failed logout is actionable. Never report success while still signed in.
+        let stale_logout = non_tmp_base.join("no-logout");
+        std::fs::write(&stale_logout, "#!/bin/sh\necho 'Logged in using ChatGPT'\n").unwrap();
+        std::fs::set_permissions(&stale_logout, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stale = ProviderAccount {
+            binary_override: Some(stale_logout.to_string_lossy().into_owned()),
+            ..codex_a.clone()
+        };
+        assert!(sign_out_account(&stale, 0, &root, &runtime).is_err());
+
+        // Stream turns on Account A vs Account B receive separate CODEX_HOME values.
+        let req_a = CliTurnRequest {
+            provider: CliProviderId::Codex,
+            model: None,
+            permission_level: "ask".into(),
+            workspace_dir: non_tmp_base.clone(),
+            agents_md: "# A".into(),
+            memory_md: "".into(),
+            user_message: "Ping".into(),
+            resume_session_id: None,
+            mcp_gateway: None,
+            exec_env: Some(env_a.clone()),
+        };
+        let req_b = CliTurnRequest {
+            exec_env: Some(env_b.clone()),
+            ..req_a.clone()
+        };
+        let out_a = stream_cli_turn(&runtime.reserve("iso-a").unwrap(), &req_a, |_| {}).unwrap();
+        let out_b = stream_cli_turn(&runtime.reserve("iso-b").unwrap(), &req_b, |_| {}).unwrap();
+        assert_eq!(out_a.status, "completed");
+        assert_eq!(out_b.status, "completed");
+        assert!(out_a.content.contains("work-a") && !out_a.content.contains("client-b"));
+        assert!(out_b.content.contains("client-b") && !out_b.content.contains("work-a"));
+
+        // Sign out Account A leaves it clean again.
+        let after_out = sign_out_account(&codex_a, 0, &root, &runtime).unwrap();
+        assert!(!after_out.signed_in);
+
+        // Claude & OpenCode isolated accounts also pass CLAUDE_CONFIG_DIR / XDG_* + --standalone.
+        let claude_a = mk_acct("acct-cla", "claude", "team-a");
+        let claude_env = resolve_account_exec_env(&root, &claude_a).unwrap();
+        std::fs::write(
+            claude_env.profile_dir.as_ref().unwrap().join("auth.ok"),
+            "1",
+        )
+        .unwrap();
+        assert!(detect_single_account(&claude_a, 0, &root, &runtime).ready);
+        let claude_out = stream_cli_turn(
+            &runtime.reserve("iso-cl").unwrap(),
+            &CliTurnRequest {
+                provider: CliProviderId::Claude,
+                exec_env: Some(claude_env),
+                ..req_a.clone()
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(claude_out.content.contains("team-a"));
+
+        let oc_a = mk_acct("acct-oca", "opencode", "studio-a");
+        let oc_env = resolve_account_exec_env(&root, &oc_a).unwrap();
+        std::fs::write(
+            oc_env.profile_dir.as_ref().unwrap().join("config/auth.ok"),
+            "1",
+        )
+        .unwrap();
+        std::fs::write(
+            oc_env.profile_dir.as_ref().unwrap().join("data/auth.ok"),
+            "1",
+        )
+        .unwrap();
+        assert!(detect_single_account(&oc_a, 0, &root, &runtime).ready);
+        let oc_out = stream_cli_turn(
+            &runtime.reserve("iso-oc").unwrap(),
+            &CliTurnRequest {
+                provider: CliProviderId::Opencode,
+                exec_env: Some(oc_env),
+                ..req_a
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(oc_out.status, "completed");
+        assert!(oc_out.content.contains("studio-a"));
+
+        // Safe cleanup removes isolated dir only inside root.
+        remove_isolated_profile_dir(&root, CliProviderId::Codex, "work-a").unwrap();
+        assert!(!env_a.profile_dir.as_ref().unwrap().exists());
+        let _ = std::fs::remove_dir_all(&non_tmp_base);
     }
 }

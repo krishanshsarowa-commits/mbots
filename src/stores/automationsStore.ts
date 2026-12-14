@@ -23,7 +23,6 @@ import {
   type AutomationRun,
   type AutomationUiEvent,
   type AutostartStatus,
-  type CliProviderId,
   type MorningBriefingSnapshot,
   type SaveAutomationInput,
   type StarterAutomationTemplate,
@@ -42,10 +41,10 @@ interface AutomationsState {
   saveAutomationItem: (input: SaveAutomationInput) => Promise<Automation>;
   toggleAutomation: (id: string, enabled: boolean) => Promise<Automation>;
   removeAutomation: (id: string) => Promise<void>;
-  triggerRunNow: (id: string, detectedDefault?: CliProviderId | null) => Promise<AutomationRun>;
+  triggerRunNow: (id: string, detectedDefault?: string | null) => Promise<AutomationRun>;
   stopRun: (runId: string) => Promise<boolean>;
   markBriefingRead: (runIds?: string[] | null) => Promise<void>;
-  generateDigest: (detectedDefault?: CliProviderId | null) => Promise<AutomationRun>;
+  generateDigest: (detectedDefault?: string | null) => Promise<AutomationRun>;
   toggleAutostart: (enabled: boolean) => Promise<AutostartStatus>;
   applyAutomationEvent: (event: AutomationUiEvent) => void;
   reset: () => void;

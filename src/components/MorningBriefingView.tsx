@@ -71,6 +71,7 @@ export function MorningBriefingView({
   onManageApprovalPermissions,
 }: MorningBriefingViewProps) {
   const minions = useMinionsStore((s) => s.minions);
+  const defaultAccountId = useProvidersStore((s) => s.defaultAccountId);
   const defaultProviderId = useProvidersStore((s) => s.defaultProviderId);
   const appsLoaded = useAppsStore((s) => s.loaded);
   const livePendingApprovals = useAppsStore((s) => s.pendingApprovals);
@@ -243,7 +244,7 @@ export function MorningBriefingView({
   const handleGenerateDigest = async () => {
     setGenerating(true);
     try {
-      const run = await generateDigest(defaultProviderId);
+      const run = await generateDigest(defaultAccountId ?? defaultProviderId);
       if (run.status === 'completed') showToast('Executive digest updated.');
     } catch (err) {
       showToast(formatApiError(err));
@@ -276,7 +277,7 @@ export function MorningBriefingView({
     if (!run.automationId) return;
     setRerunningId(run.id);
     try {
-      await triggerRunNow(run.automationId, defaultProviderId);
+      await triggerRunNow(run.automationId, defaultAccountId ?? defaultProviderId);
       showToast(`Running "${run.automationName}" again.`);
     } catch (err) {
       showToast(formatApiError(err));

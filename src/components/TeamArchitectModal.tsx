@@ -120,7 +120,9 @@ export function TeamArchitectModal({
   const existingChannels = useChannelsStore((state) => state.channels);
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const providers = useProvidersStore((state) => state.providers);
+  const accounts = useProvidersStore((state) => state.accounts);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const defaultAccountId = useProvidersStore((state) => state.defaultAccountId);
   const showToast = useToastStore((state) => state.showToast);
 
   const descId = useId();
@@ -131,7 +133,7 @@ export function TeamArchitectModal({
   const hirePending = useRef(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [designTool, setDesignTool] = useState('');
-  const [providerChoice, setProviderChoice] = useState<CliProviderId | ''>('');
+  const [providerChoice, setProviderChoice] = useState<string>('');
 
   const [step, setStep] = useState<ArchitectStep>(1);
   const [businessDescription, setBusinessDescription] = useState('');
@@ -145,12 +147,54 @@ export function TeamArchitectModal({
   const [createTeamChannel, setCreateTeamChannel] = useState(true);
   const [hiring, setHiring] = useState(false);
 
-  const readyProviders = useMemo(
-    () => providers.filter((p) => p.ready),
-    [providers],
-  );
-  const selectedProvider = [providerChoice, defaultProviderId, readyProviders[0]?.id]
-    .find((id) => id && readyProviders.some((p) => p.id === id)) || '';
+  const readyDesignOptions = useMemo<
+    Array<{
+      value: string;
+      label: string;
+      providerId: CliProviderId;
+      accountId: string | null;
+    }>
+  >(() => {
+    if (accounts.length > 0) {
+      return accounts
+        .filter((a) => a.enabled && a.ready)
+        .map((a) => ({
+          value: a.profileKind === 'system' ? a.providerId : a.id,
+          label: a.name,
+          providerId: a.providerId,
+          accountId: a.id,
+        }));
+    }
+    return providers
+      .filter((p) => p.ready)
+      .map((p) => ({
+        value: p.id,
+        label: p.name,
+        providerId: p.id,
+        accountId: null,
+      }));
+  }, [accounts, providers]);
+
+  const defaultOptionValue = useMemo(() => {
+    const defAcct = defaultAccountId
+      ? accounts.find((a) => a.id === defaultAccountId && a.enabled && a.ready)
+      : undefined;
+    if (defAcct && (!defaultProviderId || defAcct.providerId === defaultProviderId)) {
+      return defAcct.profileKind === 'system' ? defAcct.providerId : defAcct.id;
+    }
+    return defaultProviderId ?? '';
+  }, [accounts, defaultAccountId, defaultProviderId]);
+
+  const selectedDesignOption = useMemo(() => {
+    const candidates = [providerChoice, defaultOptionValue, readyDesignOptions[0]?.value];
+    for (const val of candidates) {
+      if (!val) continue;
+      const found = readyDesignOptions.find((opt) => opt.value === val);
+      if (found) return found;
+    }
+    return null;
+  }, [defaultOptionValue, providerChoice, readyDesignOptions]);
+  const selectedProvider = selectedDesignOption?.value ?? '';
   const existingPinnedCount = useMemo(
     () => existingMinions.filter((m) => m.pinnedAt !== null).length,
     [existingMinions],
@@ -208,8 +252,9 @@ export function TeamArchitectModal({
 
     const requestSeq = ++proposalSeqRef.current;
     setError(null);
-    setDesignTool(useStarterBlueprint ? 'Starter blueprint' :
-      readyProviders.find((p) => p.id === selectedProvider)?.name ?? 'Architect');
+    setDesignTool(
+      useStarterBlueprint ? 'Starter blueprint' : selectedDesignOption?.label ?? 'Architect',
+    );
     setStep(2);
 
     try {
@@ -218,8 +263,9 @@ export function TeamArchitectModal({
       running.current = proposeArchitectTeam({
         businessDescription: trimmed,
         teamSize,
-        providerId: useStarterBlueprint ? null : selectedProvider || null,
-        detectedDefault: readyProviders[0]?.id ?? null,
+        providerId: useStarterBlueprint ? null : selectedDesignOption?.providerId ?? null,
+        accountId: useStarterBlueprint ? null : selectedDesignOption?.accountId ?? null,
+        detectedDefault: readyDesignOptions[0]?.providerId ?? null,
         useStarterBlueprint,
       });
       const result = await running.current;
@@ -358,7 +404,7 @@ export function TeamArchitectModal({
           Cancel
         </Button>
         <div className="flex items-center gap-2">
-          {readyProviders.length > 0 ? (
+          {readyDesignOptions.length > 0 ? (
             <>
               <Button
                 variant="secondary"
@@ -631,19 +677,17 @@ export function TeamArchitectModal({
                 >
                   Design with
                 </label>
-                {readyProviders.length > 0 ? (
+                {readyDesignOptions.length > 0 ? (
                   <>
                     <select
                       id={providerSelectId}
                       value={selectedProvider}
-                      onChange={(e) =>
-                        setProviderChoice(e.target.value as CliProviderId)
-                      }
+                      onChange={(e) => setProviderChoice(e.target.value)}
                       className="w-full h-9 rounded-lg border border-border-subtle bg-canvas px-3 text-sm text-fg-primary focus:border-accent focus:outline-none"
                     >
-                      {readyProviders.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
+                      {readyDesignOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
                         </option>
                       ))}
                     </select>

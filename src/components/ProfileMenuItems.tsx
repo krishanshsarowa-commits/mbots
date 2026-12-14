@@ -67,8 +67,13 @@ export function ProfileMenuItems({
   const systemReducedMotion = useThemeStore((state) => state.systemReducedMotion);
 
   const providers = useProvidersStore((state) => state.providers);
+  const accounts = useProvidersStore((state) => state.accounts);
   const providersLoaded = useProvidersStore((state) => state.loaded);
-  const hasReadyProvider = providers.some((p) => p.ready);
+  const readyAccountCount =
+    accounts.length > 0
+      ? accounts.filter((a) => a.enabled && a.ready).length
+      : providers.filter((p) => p.ready).length;
+  const hasReadyProvider = readyAccountCount > 0;
   const connectedAppCount = useAppsStore(
     (state) => state.apps.filter((a) => a.status === 'connected').length,
   );

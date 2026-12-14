@@ -1,5 +1,11 @@
 // Browser preview fallback for Scheduled Automations, Backup Models & Morning Briefing (B7).
 // Desktop scheduling, failover, finish checks, and autostart live in Rust (`src-tauri/src/scheduler.rs`).
+import {
+  browserDetectProviderAccounts,
+  browserResolveAccountForMinion,
+  LOCAL_COMPUTER_ID,
+  systemAccountId,
+} from './browserProviders';
 import { getSetting } from './tauri';
 import type {
   ActionApproval,
@@ -253,37 +259,78 @@ function deliverSummary(db: ReturnType<BrowserRuntime['readBrowserDb']>, run: Au
 }
 
 export async function runAutomationNow(
-  {
+  runtime: BrowserRuntime,
+  id: string,
+  detectedDefault: string | null = null,
+): Promise<AutomationRun> {
+  const {
     readBrowserDb,
     writeBrowserDb,
     randomHexId,
     emitBrowserAutomationEvent,
     emitBrowserApprovalEvent,
     browserPendingApprovalResolvers,
-  }: BrowserRuntime,
-  id: string,
-  detectedDefault: CliProviderId | null = null,
-): Promise<AutomationRun> {
-  const globalId = await getSetting('backup_provider');
-  const globalBackup = globalId && Object.hasOwn(PREVIEW_PROVIDER_NAMES, globalId)
-    ? globalId as CliProviderId : null;
-  const globalModel = globalBackup ? await getSetting(`backup_model:${globalBackup}`) : null;
-  const db = readBrowserDb();
-  const auto = db.automations.find((a) => a.id === id);
+  } = runtime;
+  const initialDb = readBrowserDb();
+  const auto = initialDb.automations.find((a) => a.id === id);
   if (!auto) throw new Error('Automation was not found.');
-  const minion = db.minions.find((m) => m.id === auto.minionId);
+  const minion = initialDb.minions.find((m) => m.id === auto.minionId);
   if (!minion) throw new Error('Teammate was not found.');
-  const role = db.roles.find((r) => r.id === minion.roleId);
+  const role = initialDb.roles.find((r) => r.id === minion.roleId);
+  if (initialDb.automationRuns.some((r) => r.automationId === id && r.completedAt === null)) {
+    throw new Error('This automation is already running.');
+  }
+
+  const allAccounts = await browserDetectProviderAccounts(runtime, LOCAL_COMPUTER_ID);
+  let primaryResolved: Awaited<ReturnType<typeof browserResolveAccountForMinion>> | null = null;
+  let primaryError: string | null = null;
+  try {
+    primaryResolved = await browserResolveAccountForMinion(runtime, minion, detectedDefault);
+  } catch (err) {
+    primaryError = err instanceof Error ? err.message : String(err);
+  }
+
+  const savedGlobalBackupAcctId = (await getSetting('backup_provider_account_id'))?.trim() || null;
+  const savedGlobalBackupProv = (await getSetting('backup_provider'))?.trim() || null;
+  const backupCandidateId =
+    minion.backupProviderAccountId?.trim() ||
+    (minion.backupProviderId ? systemAccountId(minion.backupProviderId) : null) ||
+    savedGlobalBackupAcctId ||
+    (savedGlobalBackupProv && Object.hasOwn(PREVIEW_PROVIDER_NAMES, savedGlobalBackupProv)
+      ? systemAccountId(savedGlobalBackupProv as CliProviderId)
+      : null);
+  const backupAcct = backupCandidateId
+    ? allAccounts.find((a) => a.id === backupCandidateId && a.enabled && a.ready) ?? null
+    : null;
+  const hasMinionBackup = Boolean(minion.backupProviderAccountId || minion.backupProviderId);
+  const backupModel = backupAcct
+    ? hasMinionBackup
+      ? minion.backupModelId?.trim() || backupAcct.defaultModel || null
+      : (await getSetting(`backup_model_account:${backupAcct.id}`))?.trim() ||
+        (backupAcct.profileKind === 'system'
+          ? (await getSetting(`backup_model:${backupAcct.providerId}`))?.trim()
+          : null) ||
+        backupAcct.defaultModel ||
+        null
+    : null;
+
+  if (!primaryResolved && !backupAcct) {
+    throw new Error(primaryError ?? 'No AI account is ready for this schedule.');
+  }
+
+  // Re-read after async provider/setting lookups so concurrent runs never clobber each other.
+  const db = readBrowserDb();
   if (db.automationRuns.some((r) => r.automationId === id && r.completedAt === null)) {
     throw new Error('This automation is already running.');
   }
+
   const threads = db.threadsByMinionId[minion.id] ?? [];
   let target = auto.deliveryMode === 'briefing_only' ? null : threads.find((t) => t.isMain);
   if (auto.deliveryMode === 'dedicated_thread' && target) {
     const title = `Schedule: ${auto.name.slice(0, 70)}`;
     target = threads.find((t) => t.title === title) ?? {
       ...target, id: randomHexId(), title, isMain: false, messageCount: 0,
-      cliProvider: null, cliSessionId: null, createdAt: Date.now(), updatedAt: Date.now(),
+      cliProvider: null, cliAccountId: null, cliSessionId: null, createdAt: Date.now(), updatedAt: Date.now(),
     };
     if (!db.messagesByThreadId[target.id]) {
       db.messagesByThreadId[target.id] = [];
@@ -292,12 +339,26 @@ export async function runAutomationNow(
   }
 
   const now = Date.now();
-  const primaryProvider = minion.providerId ?? detectedDefault ?? 'codex';
-  const backup = minion.backupProviderId ?? globalBackup;
-  const model = minion.backupProviderId ? minion.backupModelId : globalModel || null;
-  const useBackupPreview = Boolean(backup && (backup !== primaryProvider || model !== minion.modelId)) && /\b(backup|failover|cash)\b/i.test(auto.name + ' ' + auto.prompt);
-  const finalProvider = useBackupPreview ? (backup ?? primaryProvider) : primaryProvider;
-  const finalModel = useBackupPreview ? model : minion.modelId;
+  const primaryProvider: CliProviderId = primaryResolved?.providerId ?? minion.providerId ?? 'codex';
+  const primaryName =
+    primaryResolved?.accountName ??
+    (minion.providerAccountId
+      ? allAccounts.find((a) => a.id === minion.providerAccountId)?.name
+      : undefined) ??
+    PREVIEW_PROVIDER_NAMES[primaryProvider];
+  const backupDiffers = Boolean(
+    backupAcct &&
+      (!primaryResolved ||
+        backupAcct.id !== primaryResolved.accountId ||
+        (backupModel ?? null) !== (primaryResolved.modelId ?? null)),
+  );
+  const useBackupPreview =
+    Boolean(backupAcct) &&
+    (!primaryResolved ||
+      (backupDiffers && /\b(backup|failover|cash)\b/i.test(auto.name + ' ' + auto.prompt)));
+  const finalProvider: CliProviderId = useBackupPreview && backupAcct ? backupAcct.providerId : primaryProvider;
+  const finalAccountName = useBackupPreview && backupAcct ? backupAcct.name : primaryName;
+  const finalModel = useBackupPreview ? backupModel : (primaryResolved?.modelId ?? minion.modelId);
 
   const runId = randomHexId();
   const started: AutomationRun = {
@@ -467,7 +528,7 @@ export async function runAutomationNow(
       errorText: missingAccess ? accessError : null,
       usedBackupModel: useBackupPreview,
       backupReason: useBackupPreview
-        ? `Primary ${PREVIEW_PROVIDER_NAMES[primaryProvider]} was busy — finished cleanly with backup ${PREVIEW_PROVIDER_NAMES[finalProvider]}.`
+        ? `Primary ${primaryName} was unavailable — finished cleanly with backup ${finalAccountName}.`
         : null,
       finishCheckPassed: createdApproval ? null : !missingAccess,
       finishCheckSummary: missingAccess ? accessError : createdApproval ? null :
@@ -589,16 +650,29 @@ export async function acknowledgeBriefingRuns(
 }
 
 export async function generateMorningBriefing(
-  { readBrowserDb, writeBrowserDb, randomHexId, emitBrowserAutomationEvent }: BrowserRuntime,
-  detectedDefault: CliProviderId | null = null,
+  runtime: BrowserRuntime,
+  detectedDefault: string | null = null,
 ): Promise<AutomationRun> {
-  const db = readBrowserDb();
+  const { readBrowserDb, writeBrowserDb, randomHexId, emitBrowserAutomationEvent } = runtime;
+  const initialDb = readBrowserDb();
   const lead =
-    db.minions.find((m) => m.roleId === 'ceo') ??
-    db.minions.find((m) => m.pinnedAt !== null) ??
-    db.minions[0];
+    initialDb.minions.find((m) => m.roleId === 'ceo') ??
+    initialDb.minions.find((m) => m.pinnedAt !== null) ??
+    initialDb.minions[0];
   if (!lead) throw new Error('Hire at least one teammate before generating a Morning Briefing.');
-  const role = db.roles.find((r) => r.id === lead.roleId);
+  const role = initialDb.roles.find((r) => r.id === lead.roleId);
+  let resolvedProvider: CliProviderId = lead.providerId ?? 'codex';
+  let resolvedModel: string | null = lead.modelId;
+  try {
+    const resolved = await browserResolveAccountForMinion(runtime, lead, detectedDefault);
+    resolvedProvider = resolved.providerId;
+    resolvedModel = resolved.modelId;
+  } catch {
+    if (detectedDefault && Object.hasOwn(PREVIEW_PROVIDER_NAMES, detectedDefault)) {
+      resolvedProvider = detectedDefault as CliProviderId;
+    }
+  }
+  const db = readBrowserDb();
   const now = Date.now();
   const digest: AutomationRun = {
     id: randomHexId(),
@@ -611,8 +685,8 @@ export async function generateMorningBriefing(
     automationName: 'Morning Executive Digest',
     triggerKind: 'briefing',
     status: 'completed',
-    providerId: lead.providerId ?? detectedDefault ?? 'codex',
-    modelId: lead.modelId,
+    providerId: resolvedProvider,
+    modelId: resolvedModel,
     usedBackupModel: false,
     backupReason: null,
     finishCheckPassed: true,

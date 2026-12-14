@@ -15,7 +15,9 @@ export function EmptyState({
 }: EmptyStateProps) {
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const hasReadyProvider = useProvidersStore((state) =>
-    state.providers.some((p) => p.ready),
+    state.accounts.length > 0
+      ? state.accounts.some((a) => a.enabled && a.ready)
+      : state.providers.some((p) => p.ready),
   );
 
   return (

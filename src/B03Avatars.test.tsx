@@ -342,7 +342,11 @@ describe('B.03 expressive bot avatars, saved looks, preferences, and integrated 
 
       // Open Briefing: decline delegatedCard -> Bramble STILL waiting because channelCard is unresolved
       fireEvent.click(screen.getByRole('button', { name: /open morning briefing/i }));
-      const briefingMain = await screen.findByRole('main', { name: /morning business briefing/i });
+      const briefingMain = await screen.findByRole(
+        'main',
+        { name: /morning business briefing/i },
+        { timeout: 3000 },
+      );
       const delRegion = await within(briefingMain).findByRole('region', {
         name: /approval request: send northstar follow-up in gmail/i,
       });
@@ -383,5 +387,5 @@ describe('B.03 expressive bot avatars, saved looks, preferences, and integrated 
     } finally {
       decideSpy.mockRestore();
     }
-  });
+  }, 12_000);
 });

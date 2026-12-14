@@ -45,7 +45,12 @@ import { useBrowserStore } from '../stores/browserStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
-import { PROVIDER_IDS, PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
+import {
+  PROVIDER_IDS,
+  PROVIDER_LABELS,
+  resolveEffectiveAccount,
+  useProvidersStore,
+} from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, BotStatusBadge, Button, Modal, RoleBadge, cn } from '../ui';
 import { AppAccessControl } from './AppAccessControl';
@@ -68,7 +73,7 @@ export interface MinionProfileProps {
   role: Role | undefined;
   initialTab?: ProfileTab;
   onBackToChat?: () => void;
-  onOpenProviders?: () => void;
+  onOpenProviders?: (accountId?: string | null) => void;
   onOpenApps?: () => void;
   onOpenAutomations?: () => void;
   onAskInChat?: (prompt: string) => void;
@@ -95,12 +100,19 @@ export function MinionProfile({
   const setPinned = useMinionsStore((state) => state.setPinned);
   const setPermission = useMinionsStore((state) => state.setPermission);
   const setProvider = useMinionsStore((state) => state.setProvider);
+  const setProviderAccount = useMinionsStore((state) => state.setProviderAccount);
   const setBackupProvider = useMinionsStore((state) => state.setBackupProvider);
+  const setBackupProviderAccount = useMinionsStore((state) => state.setBackupProviderAccount);
   const letGoMinion = useMinionsStore((state) => state.letGoMinion);
   const clearMinionState = useChatStore((state) => state.clearMinionState);
   const providers = useProvidersStore((state) => state.providers);
+  const accounts = useProvidersStore((state) => state.accounts);
+  const providersLoaded = useProvidersStore((state) => state.loaded);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const defaultAccountId = useProvidersStore((state) => state.defaultAccountId);
+  const defaultModels = useProvidersStore((state) => state.defaultModels);
   const globalBackupProviderId = useProvidersStore((state) => state.backupProviderId);
+  const globalBackupAccountId = useProvidersStore((state) => state.backupAccountId);
   const connectedApps = useAppsStore((state) => state.apps);
   const minionAppPerms = useAppsStore(
     (state) => state.permissionsByMinionId[minion.id],
@@ -146,6 +158,14 @@ export function MinionProfile({
   const [modelDraft, setModelDraft] = useState<string>(minion.modelId ?? '');
   const [backupModelDraft, setBackupModelDraft] = useState<string>(minion.backupModelId ?? '');
 
+  useEffect(() => {
+    setModelDraft(minion.modelId ?? '');
+  }, [minion.modelId]);
+
+  useEffect(() => {
+    setBackupModelDraft(minion.backupModelId ?? '');
+  }, [minion.backupModelId]);
+
   const [pinBusy, setPinBusy] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [letGoOpen, setLetGoOpen] = useState(false);
@@ -158,15 +178,84 @@ export function MinionProfile({
   const isModelDirty = modelDraft.trim() !== (minion.modelId ?? '').trim();
   const isBackupModelDirty = backupModelDraft.trim() !== (minion.backupModelId ?? '').trim();
 
+  const effectivePrimary = useMemo(
+    () =>
+      resolveEffectiveAccount(
+        minion,
+        accounts,
+        defaultAccountId,
+        providers,
+        defaultProviderId,
+        defaultModels,
+      ),
+    [accounts, defaultAccountId, defaultModels, defaultProviderId, minion, providers],
+  );
+
+  const selectedAccountStatus = useMemo(() => {
+    if (accounts.length > 0 && effectivePrimary.accountId) {
+      return accounts.find((a) => a.id === effectivePrimary.accountId);
+    }
+    return undefined;
+  }, [accounts, effectivePrimary.accountId]);
+
   const selectedProviderStatus = useMemo(() => {
     const pid = minion.providerId ?? defaultProviderId;
     return pid ? providers.find((p) => p.id === pid) : undefined;
   }, [minion.providerId, defaultProviderId, providers]);
 
+  const activePrimaryModels = selectedAccountStatus?.models ?? selectedProviderStatus?.models ?? [];
+
+  const assignedPrimaryAccountId =
+    minion.providerAccountId ?? (minion.providerId ? `sys-${minion.providerId}` : null);
+  const assignedBackupAccountId =
+    minion.backupProviderAccountId ??
+    (minion.backupProviderId ? `sys-${minion.backupProviderId}` : null);
+
+  const accountOptionValue = (acct: { id: string; providerId: CliProviderId; profileKind: 'system' | 'isolated' }) =>
+    acct.profileKind === 'system' ? acct.providerId : acct.id;
+
+  const selectedPrimaryOptionValue = useMemo(() => {
+    if (!assignedPrimaryAccountId) return '';
+    const acct = accounts.find((a) => a.id === assignedPrimaryAccountId);
+    if (acct) return accountOptionValue(acct);
+    return minion.providerId ?? assignedPrimaryAccountId;
+  }, [accounts, assignedPrimaryAccountId, minion.providerId]);
+
+  const selectedBackupOptionValue = useMemo(() => {
+    if (!assignedBackupAccountId) return '';
+    const acct = accounts.find((a) => a.id === assignedBackupAccountId);
+    if (acct) return accountOptionValue(acct);
+    return minion.backupProviderId ?? assignedBackupAccountId;
+  }, [accounts, assignedBackupAccountId, minion.backupProviderId]);
+
+  const primaryAccountOptions = useMemo(() => {
+    return accounts.filter((a) => a.enabled || a.id === assignedPrimaryAccountId);
+  }, [accounts, assignedPrimaryAccountId]);
+
+  const backupAccountOptions = useMemo(() => {
+    return accounts.filter((a) => a.enabled || a.id === assignedBackupAccountId);
+  }, [accounts, assignedBackupAccountId]);
+
+  const selectedBackupAccount = useMemo(
+    () => (assignedBackupAccountId ? accounts.find((a) => a.id === assignedBackupAccountId) : undefined),
+    [accounts, assignedBackupAccountId],
+  );
+
   const selectedBackupStatus = useMemo(() => {
     const pid = minion.backupProviderId;
     return pid ? providers.find((p) => p.id === pid) : undefined;
   }, [minion.backupProviderId, providers]);
+
+  const activeBackupModels = selectedBackupAccount?.models ?? selectedBackupStatus?.models ?? [];
+
+  const globalBackupAccount = useMemo(
+    () => (globalBackupAccountId ? accounts.find((a) => a.id === globalBackupAccountId) : undefined),
+    [accounts, globalBackupAccountId],
+  );
+  const defaultAccount = useMemo(
+    () => (defaultAccountId ? accounts.find((a) => a.id === defaultAccountId) : undefined),
+    [accounts, defaultAccountId],
+  );
 
   const minionAutomations = useMemo(
     () => allAutomations.filter((a) => a.minionId === minion.id),
@@ -351,15 +440,30 @@ export function MinionProfile({
   };
 
   const handleProviderChange = async (value: string) => {
-    const nextProvider = value ? (value as CliProviderId) : null;
     try {
-      await setProvider(minion.id, nextProvider, null);
-      setModelDraft('');
-      showToast(
-        nextProvider
-          ? `${minion.name} now uses ${PROVIDER_LABELS[nextProvider]}`
-          : `${minion.name} now uses the default AI provider`,
+      if (!value) {
+        if (accounts.length > 0) {
+          await setProviderAccount(minion.id, null, null);
+        } else {
+          await setProvider(minion.id, null, null);
+        }
+        setModelDraft('');
+        showToast(`${minion.name} now uses the default AI account`);
+        return;
+      }
+      const matched = accounts.find(
+        (a) => a.id === value || (a.profileKind === 'system' && a.providerId === value),
       );
+      if (matched) {
+        await setProviderAccount(minion.id, matched.id, null);
+        setModelDraft('');
+        showToast(`${minion.name} now uses ${matched.name}`);
+      } else {
+        const nextProvider = value as CliProviderId;
+        await setProvider(minion.id, nextProvider, null);
+        setModelDraft('');
+        showToast(`${minion.name} now uses ${PROVIDER_LABELS[nextProvider]}`);
+      }
     } catch (err) {
       showToast(formatApiError(err));
     }
@@ -368,7 +472,11 @@ export function MinionProfile({
   const handleModelSave = async (nextModel: string) => {
     const clean = nextModel.trim() || null;
     try {
-      await setProvider(minion.id, minion.providerId, clean);
+      if (accounts.length > 0) {
+        await setProviderAccount(minion.id, assignedPrimaryAccountId, clean);
+      } else {
+        await setProvider(minion.id, minion.providerId, clean);
+      }
       setModelDraft(clean ?? '');
       showToast(clean ? `Model set to ${clean}` : 'Reset to automatic model');
     } catch (err) {
@@ -377,15 +485,30 @@ export function MinionProfile({
   };
 
   const handleBackupProviderChange = async (value: string) => {
-    const nextBackup = value ? (value as CliProviderId) : null;
     try {
-      await setBackupProvider(minion.id, nextBackup, null);
-      setBackupModelDraft('');
-      showToast(
-        nextBackup
-          ? `${minion.name}'s backup AI provider set to ${PROVIDER_LABELS[nextBackup]}`
-          : `${minion.name} now uses the app backup setting`,
+      if (!value) {
+        if (accounts.length > 0) {
+          await setBackupProviderAccount(minion.id, null, null);
+        } else {
+          await setBackupProvider(minion.id, null, null);
+        }
+        setBackupModelDraft('');
+        showToast(`${minion.name} now uses the app backup setting`);
+        return;
+      }
+      const matched = accounts.find(
+        (a) => a.id === value || (a.profileKind === 'system' && a.providerId === value),
       );
+      if (matched) {
+        await setBackupProviderAccount(minion.id, matched.id, null);
+        setBackupModelDraft('');
+        showToast(`${minion.name}'s backup AI provider set to ${matched.name}`);
+      } else {
+        const nextBackup = value as CliProviderId;
+        await setBackupProvider(minion.id, nextBackup, null);
+        setBackupModelDraft('');
+        showToast(`${minion.name}'s backup AI provider set to ${PROVIDER_LABELS[nextBackup]}`);
+      }
     } catch (err) {
       showToast(formatApiError(err));
     }
@@ -394,7 +517,11 @@ export function MinionProfile({
   const handleBackupModelSave = async (nextModel: string) => {
     const clean = nextModel.trim() || null;
     try {
-      await setBackupProvider(minion.id, minion.backupProviderId, clean);
+      if (accounts.length > 0) {
+        await setBackupProviderAccount(minion.id, assignedBackupAccountId, clean);
+      } else {
+        await setBackupProvider(minion.id, minion.backupProviderId, clean);
+      }
       setBackupModelDraft(clean ?? '');
       showToast(clean ? `Backup model set to ${clean}` : 'Backup model reset to automatic');
     } catch (err) {
@@ -441,9 +568,11 @@ export function MinionProfile({
     }
   };
 
-  const defaultProviderLabel = defaultProviderId
-    ? `Default (${PROVIDER_LABELS[defaultProviderId]})`
-    : 'Default AI provider';
+  const defaultProviderLabel = defaultAccount
+    ? `Default (${defaultAccount.name})`
+    : defaultProviderId
+      ? `Default (${PROVIDER_LABELS[defaultProviderId]})`
+      : 'Default AI provider';
 
   return (
     <main
@@ -460,7 +589,7 @@ export function MinionProfile({
                 <span>Back to chat</span>
               </Button>
               {onOpenProviders ? (
-                <Button variant="ghost" size="sm" onClick={onOpenProviders}>
+                <Button variant="ghost" size="sm" onClick={() => onOpenProviders(null)}>
                   <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>AI Providers</span>
                 </Button>
@@ -557,16 +686,31 @@ export function MinionProfile({
               </label>
               <select
                 id={providerSelectId}
-                value={minion.providerId ?? ''}
+                value={selectedPrimaryOptionValue}
                 onChange={(e) => void handleProviderChange(e.target.value)}
                 className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
               >
                 <option value="">{defaultProviderLabel}</option>
-                {PROVIDER_IDS.map((pid) => (
-                  <option key={pid} value={pid}>
-                    {PROVIDER_LABELS[pid]}
-                  </option>
-                ))}
+                {primaryAccountOptions.length > 0
+                  ? primaryAccountOptions.map((acct) => (
+                      <option
+                        key={acct.id}
+                        value={accountOptionValue(acct)}
+                        disabled={!acct.enabled}
+                      >
+                        {acct.name}
+                        {!acct.enabled
+                          ? ' (Disabled)'
+                          : !acct.ready
+                            ? ' (Needs setup)'
+                            : ''}
+                      </option>
+                    ))
+                  : PROVIDER_IDS.map((pid) => (
+                      <option key={pid} value={pid}>
+                        {PROVIDER_LABELS[pid]}
+                      </option>
+                    ))}
               </select>
             </div>
 
@@ -577,7 +721,7 @@ export function MinionProfile({
               >
                 Model
               </label>
-              {selectedProviderStatus && selectedProviderStatus.models.length > 0 ? (
+              {activePrimaryModels.length > 0 ? (
                 <select
                   id={modelInputId}
                   value={modelDraft}
@@ -588,7 +732,10 @@ export function MinionProfile({
                   className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
                 >
                   <option value="">Automatic</option>
-                  {selectedProviderStatus.models.map((m) => (
+                  {modelDraft && !activePrimaryModels.includes(modelDraft) ? (
+                    <option value={modelDraft}>{modelDraft}</option>
+                  ) : null}
+                  {activePrimaryModels.map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
@@ -667,6 +814,33 @@ export function MinionProfile({
             </div>
           </div>
 
+          {/* Primary account disabled / needs-setup inline warning with direct jump to repair */}
+          {providersLoaded && !effectivePrimary.ready ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger-border bg-danger-subtle px-3 py-2 text-xs text-fg-primary"
+            >
+              <span className="text-danger-ink font-medium">
+                {effectivePrimary.disabled
+                  ? `${effectivePrimary.accountName} is disabled. Re-enable it or pick another account so ${minion.name} can reply.`
+                  : effectivePrimary.state === 'needs_attention'
+                    ? `${effectivePrimary.accountName} needs attention before ${minion.name} can reply.`
+                    : effectivePrimary.accountId
+                      ? `${effectivePrimary.accountName} needs sign-in before ${minion.name} can reply.`
+                      : `Connect an AI account so ${minion.name} can reply.`}
+              </span>
+              {onOpenProviders ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => onOpenProviders(effectivePrimary.accountId)}
+                >
+                  <span>Repair in AI Providers</span>
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
           {/* Automatic Backup AI Provider & Model */}
           <div className="rounded-lg border border-border-strong bg-surface-2 px-3 py-2.5">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 items-end">
@@ -680,20 +854,37 @@ export function MinionProfile({
                 </label>
                 <select
                   id={backupProviderSelectId}
-                  value={minion.backupProviderId ?? ''}
+                  value={selectedBackupOptionValue}
                   onChange={(e) => void handleBackupProviderChange(e.target.value)}
                   className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
                 >
                   <option value="">
-                    {globalBackupProviderId
-                      ? `App backup (${PROVIDER_LABELS[globalBackupProviderId]})`
-                      : 'None (no automatic backup)'}
+                    {globalBackupAccount
+                      ? `App backup (${globalBackupAccount.name})`
+                      : globalBackupProviderId
+                        ? `App backup (${PROVIDER_LABELS[globalBackupProviderId]})`
+                        : 'None (no automatic backup)'}
                   </option>
-                  {PROVIDER_IDS.map((pid) => (
-                    <option key={pid} value={pid}>
-                      {PROVIDER_LABELS[pid]}
-                    </option>
-                  ))}
+                  {backupAccountOptions.length > 0
+                    ? backupAccountOptions.map((acct) => (
+                        <option
+                          key={acct.id}
+                          value={accountOptionValue(acct)}
+                          disabled={!acct.enabled}
+                        >
+                          {acct.name}
+                          {!acct.enabled
+                            ? ' (Disabled)'
+                            : !acct.ready
+                              ? ' (Needs setup)'
+                              : ''}
+                        </option>
+                      ))
+                    : PROVIDER_IDS.map((pid) => (
+                        <option key={pid} value={pid}>
+                          {PROVIDER_LABELS[pid]}
+                        </option>
+                      ))}
                 </select>
               </div>
 
@@ -704,8 +895,8 @@ export function MinionProfile({
                 >
                   Backup Model
                 </label>
-                {minion.backupProviderId ? (
-                  selectedBackupStatus && selectedBackupStatus.models.length > 0 ? (
+                {assignedBackupAccountId ? (
+                  activeBackupModels.length > 0 ? (
                     <select
                       id={backupModelInputId}
                       value={minion.backupModelId ?? ''}
@@ -713,10 +904,10 @@ export function MinionProfile({
                       className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
                     >
                       <option value="">Automatic</option>
-                      {minion.backupModelId && !selectedBackupStatus.models.includes(minion.backupModelId) ? (
+                      {minion.backupModelId && !activeBackupModels.includes(minion.backupModelId) ? (
                         <option value={minion.backupModelId}>{minion.backupModelId}</option>
                       ) : null}
-                      {selectedBackupStatus.models.map((m) => (
+                      {activeBackupModels.map((m) => (
                         <option key={m} value={m}>
                           {m}
                         </option>
@@ -749,7 +940,7 @@ export function MinionProfile({
                     id={backupModelInputId}
                     className="flex h-8 items-center rounded-md border border-border-subtle/70 bg-canvas/60 px-2.5 text-2xs text-fg-muted"
                   >
-                    {globalBackupProviderId
+                    {globalBackupAccount || globalBackupProviderId
                       ? 'Uses app backup model'
                       : 'No backup selected'}
                   </div>
@@ -757,9 +948,12 @@ export function MinionProfile({
               </div>
 
               <p className="text-2xs leading-snug text-fg-secondary sm:col-span-2 lg:col-span-1">
-                {selectedBackupStatus && !selectedBackupStatus.ready
-                  ? 'Sign in to this provider in AI Providers before using it as a backup.'
-                  : 'If the first provider is unavailable, scheduled work can switch to a different provider or model.'}
+                {selectedBackupAccount && !selectedBackupAccount.enabled
+                  ? `${selectedBackupAccount.name} is disabled. Enable it or pick another backup account.`
+                  : (selectedBackupAccount && !selectedBackupAccount.ready) ||
+                      (!selectedBackupAccount && selectedBackupStatus && !selectedBackupStatus.ready)
+                    ? 'Sign in to this account in AI Providers before using it as a backup.'
+                    : 'If the primary account is unavailable, scheduled work can switch to this backup account or model.'}
               </p>
             </div>
           </div>

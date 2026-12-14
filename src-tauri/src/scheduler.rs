@@ -1,13 +1,17 @@
 use crate::browser::BrowserManager;
-use crate::cli::{ChatRuntime, CliProviderId, CliTurnOutcome};
+use crate::cli::{
+    resolve_account_exec_env, AccountExecEnv, ChatRuntime, CliProviderId, CliTurnOutcome,
+    ProviderAccountsRoot,
+};
 use crate::db::{
-    now_unix_ms, ActionApproval, Automation, AutomationRun, Database, FinishCheckConfig, Minion,
+    now_unix_ms, system_account_id, ActionApproval, Automation, AutomationRun, Database,
+    FinishCheckConfig, Minion,
 };
 use crate::mcp_gateway::{ActionApprovalEvent, ApprovalBroker};
 use crate::secrets::SecretStore;
 use crate::service;
 use crate::team::{
-    resolve_minion_provider_and_model, run_manager_turn_with_delegation, ActionRuntimeHooks,
+    resolve_minion_account, run_manager_turn_with_delegation, ActionRuntimeHooks, ResolvedAccount,
 };
 use crate::workspace::{RunLogEntry, WorkspaceRoot};
 use chrono::{
@@ -249,6 +253,7 @@ pub fn compute_next_for_automation(auto: &Automation, from_ms: i64) -> Option<i6
 }
 
 /// Resolves an optional backup `(CliProviderId, Option<String>)` distinct from the primary pair.
+#[cfg(test)]
 pub fn resolve_backup_provider_and_model(
     db: &Database,
     minion: &Minion,
@@ -263,24 +268,113 @@ pub fn resolve_backup_provider_and_model(
     Some((backup_provider, backup_model))
 }
 
+#[cfg(test)]
 fn configured_backup(db: &Database, minion: &Minion) -> Option<(CliProviderId, Option<String>)> {
-    let local = minion
-        .backup_provider_id
+    let resolved = configured_backup_account(db, None, minion)?;
+    Some((resolved.provider, resolved.model))
+}
+
+/// Resolves an optional backup `ResolvedAccount` distinct from the primary account/model.
+pub fn resolve_backup_account(
+    db: &Database,
+    accounts_root: Option<&ProviderAccountsRoot>,
+    minion: &Minion,
+    primary: &ResolvedAccount,
+) -> Option<ResolvedAccount> {
+    let backup = configured_backup_account(db, accounts_root, minion)?;
+    let primary_model = primary
+        .model
         .as_deref()
-        .and_then(|s| CliProviderId::from_str_id(s.trim()).ok());
-    let backup_provider = local.or_else(|| {
-        let global = db.get_setting("backup_provider").ok()??;
-        CliProviderId::from_str_id(global.trim()).ok()
-    })?;
-    let model = if local.is_some() {
-        minion.backup_model_id.clone()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let backup_model = backup
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if backup.account_id == primary.account_id
+        && backup.provider == primary.provider
+        && backup_model == primary_model
+    {
+        return None;
+    }
+    Some(backup)
+}
+
+fn configured_backup_account(
+    db: &Database,
+    accounts_root: Option<&ProviderAccountsRoot>,
+    minion: &Minion,
+) -> Option<ResolvedAccount> {
+    let local_account = if let Some(id) = minion.backup_provider_account_id.as_deref() {
+        Some(db.get_provider_account(id).ok()?)
+    } else if let Some(pid) = minion.backup_provider_id.as_deref() {
+        Some(db.get_provider_account(&system_account_id(pid)).ok()?)
     } else {
-        db.get_setting(&format!("backup_model:{}", backup_provider.as_str()))
+        None
+    };
+    let has_local = local_account.is_some();
+    let account = local_account.or_else(|| {
+        let global_aid = db
+            .get_setting("backup_provider_account_id")
             .ok()
             .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(aid) = global_aid {
+            return db.get_provider_account(&aid).ok();
+        }
+        let global_pid = db
+            .get_setting("backup_provider")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        db.get_provider_account(&system_account_id(&global_pid))
+            .ok()
+    })?;
+
+    if !account.enabled {
+        return None;
+    }
+
+    let backup_provider = CliProviderId::from_str_id(&account.provider_id).ok()?;
+    let raw_model = if has_local {
+        minion
+            .backup_model_id
+            .clone()
+            .or_else(|| account.default_model.clone())
+    } else {
+        db.get_setting(&format!("backup_model_account:{}", account.id))
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if account.profile_kind == "system" {
+                    db.get_setting(&format!("backup_model:{}", backup_provider.as_str()))
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| account.default_model.clone())
     };
-    let backup_model = crate::db::validate_optional_model(model.as_deref()).ok()?;
-    Some((backup_provider, backup_model))
+    let backup_model = crate::db::validate_optional_model(raw_model.as_deref()).ok()?;
+    let exec_env = match accounts_root {
+        // If an isolated profile or a configured binary cannot be opened,
+        // do not retry using the CLI's system credentials.
+        Some(root) => Some(resolve_account_exec_env(root, &account).ok()?),
+        None => None,
+    };
+    Some(ResolvedAccount {
+        account_id: Some(account.id),
+        account_name: account.name,
+        provider: backup_provider,
+        model: backup_model,
+        exec_env,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +502,7 @@ pub fn build_morning_briefing(
 pub struct SchedulerContext {
     pub db: Arc<Database>,
     pub workspace: Arc<WorkspaceRoot>,
+    pub accounts_root: Arc<ProviderAccountsRoot>,
     pub runtime: Arc<ChatRuntime>,
     pub secrets: Arc<SecretStore>,
     pub broker: Arc<ApprovalBroker>,
@@ -757,21 +852,39 @@ impl SchedulerRuntime {
 
         // Scheduled ticks have no UI-supplied default on a fresh installation.
         let detected = if detected_default.is_none()
+            && minion.provider_account_id.is_none()
             && minion.provider_id.is_none()
+            && ctx
+                .db
+                .get_setting("default_provider_account_id")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .is_none()
             && ctx
                 .db
                 .get_setting("default_provider")
                 .ok()
                 .flatten()
+                .filter(|s| !s.trim().is_empty())
                 .is_none()
             && !reservation.is_cancelled()
         {
             let mut provider = self.detected_provider.lock().unwrap();
             if provider.is_none() && !reservation.is_cancelled() {
-                *provider = crate::cli::detect_providers(&ctx.runtime)
-                    .into_iter()
-                    .find(|p| p.ready)
-                    .map(|p| p.id);
+                let accounts = ctx
+                    .db
+                    .list_provider_accounts(Some(crate::db::LOCAL_COMPUTER_ID))
+                    .unwrap_or_default();
+                *provider = crate::cli::detect_provider_accounts(
+                    &accounts,
+                    &Default::default(),
+                    &ctx.accounts_root,
+                    &ctx.runtime,
+                )
+                .into_iter()
+                .find(|p| p.enabled && p.ready)
+                .map(|p| p.id);
             }
             provider.clone()
         } else {
@@ -781,13 +894,18 @@ impl SchedulerRuntime {
         if reservation.is_cancelled() {
             return fail_run("Stopped before starting.");
         }
-        let primary = resolve_minion_provider_and_model(&ctx.db, &minion, detected_default);
+        let primary =
+            resolve_minion_account(&ctx.db, Some(&ctx.accounts_root), &minion, detected_default);
         let backup_only = primary.is_err();
-        let (primary_provider, primary_model) = match primary {
-            Ok(pair) => pair,
-            Err(_) => {
-                if let Some((bp, bm)) = configured_backup(&ctx.db, &minion) {
-                    (bp, bm)
+        let primary_resolved = match primary {
+            Ok(resolved) => resolved,
+            Err(primary_err) => {
+                if let Some(backup_acct) =
+                    configured_backup_account(&ctx.db, Some(&ctx.accounts_root), &minion)
+                {
+                    backup_acct
+                } else if primary_err.contains("disabled") {
+                    return fail_run(&primary_err);
                 } else {
                     return fail_run(
                         "Connect an AI tool in AI Providers before running scheduled automations.",
@@ -795,14 +913,17 @@ impl SchedulerRuntime {
                 }
             }
         };
+        let primary_provider = primary_resolved.provider;
+        let primary_model = primary_resolved.model.clone();
 
         let backup_opt = if backup_only {
             None
         } else {
-            resolve_backup_provider_and_model(
+            resolve_backup_account(
                 &ctx.db,
+                Some(&ctx.accounts_root),
                 &minion,
-                (primary_provider, primary_model.as_deref()),
+                &primary_resolved,
             )
         };
 
@@ -919,12 +1040,13 @@ impl SchedulerRuntime {
         let exec_res = run_with_failover_and_finish_checks(
             &ctx.db,
             &ctx.workspace,
+            Some(&ctx.accounts_root),
             reservation,
             thread_id_for_run,
             &msg_id_for_run,
             &minion,
-            (primary_provider, primary_model.as_deref()),
-            backup_opt.as_ref().map(|(p, m)| (*p, m.as_deref())),
+            &primary_resolved,
+            backup_opt.as_ref(),
             detected_default,
             workspace_dir,
             agents_md,
@@ -1151,12 +1273,13 @@ pub struct FailoverRunOutput {
 pub fn run_with_failover_and_finish_checks(
     db: &Arc<Database>,
     workspace: &Arc<WorkspaceRoot>,
+    accounts_root: Option<&ProviderAccountsRoot>,
     reservation: &crate::cli::Reservation,
     thread_id: &str,
     parent_message_id: &str,
     minion: &Minion,
-    primary: (CliProviderId, Option<&str>),
-    backup: Option<(CliProviderId, Option<&str>)>,
+    primary: &ResolvedAccount,
+    backup: Option<&ResolvedAccount>,
     detected_default: Option<&str>,
     workspace_dir: PathBuf,
     agents_md: String,
@@ -1167,34 +1290,43 @@ pub fn run_with_failover_and_finish_checks(
     requested: &AtomicBool,
 ) -> Result<FailoverRunOutput, String> {
     let delegated = AtomicBool::new(false);
-    let run_once = |prov: CliProviderId, mdl: Option<&str>, msg: &str| {
-        run_manager_turn_with_delegation(
-            db,
-            workspace,
-            reservation,
-            thread_id,
-            parent_message_id,
-            minion,
-            prov,
-            mdl,
-            detected_default,
-            workspace_dir.clone(),
-            agents_md.clone(),
-            memory_md.clone(),
-            msg,
-            None,
-            actions,
-            &|_| {},
-            &|_| delegated.store(true, Ordering::Release),
-        )
-    };
+    let run_once =
+        |prov: CliProviderId, mdl: Option<&str>, exec_env: Option<AccountExecEnv>, msg: &str| {
+            run_manager_turn_with_delegation(
+                db,
+                workspace,
+                accounts_root,
+                reservation,
+                thread_id,
+                parent_message_id,
+                minion,
+                prov,
+                mdl,
+                exec_env,
+                detected_default,
+                workspace_dir.clone(),
+                agents_md.clone(),
+                memory_md.clone(),
+                msg,
+                None,
+                actions,
+                &|_| {},
+                &|_| delegated.store(true, Ordering::Release),
+            )
+        };
 
-    let mut active_provider = primary.0;
-    let mut active_model = primary.1.map(str::to_string);
+    let mut active_provider = primary.provider;
+    let mut active_model = primary.model.clone();
+    let mut active_exec_env = primary.exec_env.clone();
     let mut used_backup = false;
     let mut backup_reason: Option<String> = None;
 
-    let mut outcome = match run_once(primary.0, primary.1, prompt) {
+    let mut outcome = match run_once(
+        primary.provider,
+        primary.model.as_deref(),
+        primary.exec_env.clone(),
+        prompt,
+    ) {
         Ok(out) if out.status == "completed" && !out.content.trim().is_empty() => out,
         primary_res => {
             if reservation.is_cancelled() {
@@ -1207,8 +1339,8 @@ pub fn run_with_failover_and_finish_checks(
                         status: "stopped".into(),
                         error_text: None,
                     },
-                    provider: primary.0,
-                    model: primary.1.map(str::to_string),
+                    provider: primary.provider,
+                    model: primary.model.clone(),
                     used_backup: false,
                     backup_reason: None,
                     finish_check: FinishCheckEvaluation {
@@ -1228,16 +1360,22 @@ pub fn run_with_failover_and_finish_checks(
                         && out.tool_events.is_empty()
                         && out.content.trim().is_empty()
                 });
-            if let Some((backup_prov, backup_mdl)) = backup.filter(|_| safe_to_repeat) {
+            if let Some(backup_acct) = backup.filter(|_| safe_to_repeat) {
                 used_backup = true;
-                active_provider = backup_prov;
-                active_model = backup_mdl.map(str::to_string);
+                active_provider = backup_acct.provider;
+                active_model = backup_acct.model.clone();
+                active_exec_env = backup_acct.exec_env.clone();
                 backup_reason = Some(format!(
                     "Primary {} was unavailable — switched to backup {}.",
-                    primary.0.display_name(),
-                    backup_prov.display_name()
+                    primary.account_name, backup_acct.account_name
                 ));
-                run_once(backup_prov, backup_mdl, prompt).unwrap_or_else(|_| CliTurnOutcome {
+                run_once(
+                    backup_acct.provider,
+                    backup_acct.model.as_deref(),
+                    backup_acct.exec_env.clone(),
+                    prompt,
+                )
+                .unwrap_or_else(|_| CliTurnOutcome {
                     content: String::new(),
                     thinking: None,
                     tool_events: vec![],
@@ -1282,6 +1420,7 @@ pub fn run_with_failover_and_finish_checks(
                 outcome.content.chars().take(12_000).collect::<String>()),
             resume_session_id: None,
             mcp_gateway: None,
+            exec_env: active_exec_env,
         };
         let _permit = reservation.acquire_team_slot()?;
         if let Ok(retried) = crate::cli::stream_cli_turn(reservation, &req, |_| {}) {
@@ -1883,6 +2022,7 @@ fi
         let ctx = SchedulerContext {
             db: Arc::clone(&db),
             workspace: Arc::clone(&ws),
+            accounts_root: Arc::new(ProviderAccountsRoot::new(dir.path().to_path_buf())),
             runtime: Arc::clone(&runtime),
             secrets,
             broker,
@@ -2121,6 +2261,7 @@ exit 1
         let ctx = SchedulerContext {
             db: Arc::clone(&db),
             workspace: Arc::clone(&ws),
+            accounts_root: Arc::new(ProviderAccountsRoot::new(dir.path().to_path_buf())),
             runtime,
             secrets,
             broker,
@@ -2140,5 +2281,62 @@ exit 1
         assert_eq!(run.finish_check_passed, Some(true));
         let briefing = build_morning_briefing(&db, 24).unwrap();
         assert_eq!(briefing.completed_count, 1);
+    }
+
+    #[test]
+    fn backup_account_allows_second_account_on_same_provider_and_skips_disabled() {
+        let db = Database::open_in_memory().unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion(
+                    "Mochi",
+                    "cfo",
+                    "mochi",
+                    "mint",
+                    "mochi",
+                    100,
+                    Some("codex"),
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+        let work = db
+            .create_provider_account("local", "codex", "Codex · Work", None, None)
+            .unwrap();
+        let minion = db
+            .set_minion_backup_provider_account(&minion.id, Some(&work.id), None)
+            .unwrap();
+        let primary = resolve_minion_account(&db, None, &minion, None).unwrap();
+        assert_eq!(primary.account_id.as_deref(), Some("sys-codex"));
+
+        // Different account on same provider IS valid backup failover!
+        let backup = resolve_backup_account(&db, None, &minion, &primary)
+            .expect("second account on same provider should be valid backup");
+        assert_eq!(backup.account_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(backup.provider, CliProviderId::Codex);
+
+        // A bad override must never run the backup through the system login.
+        let temp = tempfile::tempdir().unwrap();
+        let root = ProviderAccountsRoot::new(temp.path().to_owned());
+        let missing = temp.path().join("missing-cli");
+        db.update_provider_account(&work.id, &work.name, None, missing.to_str())
+            .unwrap();
+        assert!(resolve_backup_account(&db, Some(&root), &minion, &primary).is_none());
+        db.update_provider_account(&work.id, &work.name, None, None)
+            .unwrap();
+
+        // Identical account + identical model is skipped.
+        let same_minion = db
+            .set_minion_backup_provider_account(&minion.id, Some("sys-codex"), None)
+            .unwrap();
+        assert!(resolve_backup_account(&db, None, &same_minion, &primary).is_none());
+
+        // Disabled backup account is skipped cleanly.
+        let minion_work_backup = db
+            .set_minion_backup_provider_account(&minion.id, Some(&work.id), None)
+            .unwrap();
+        db.set_provider_account_enabled(&work.id, false).unwrap();
+        assert!(resolve_backup_account(&db, None, &minion_work_backup, &primary).is_none());
     }
 }

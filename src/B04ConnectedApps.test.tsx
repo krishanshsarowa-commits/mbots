@@ -242,7 +242,7 @@ describe('B.04 Connected Apps workspace, grouping, and navigation', () => {
         expect(screen.queryByRole('dialog', { name: /connected apps/i })).not.toBeInTheDocument();
       });
       expect(screen.getByRole('textbox', { name: /message bramble/i })).toHaveValue('Northstar');
-      expect(settingsBtn).toHaveFocus();
+      await waitFor(() => expect(settingsBtn).toHaveFocus());
 
       // Contextual setup from MinionProfile opens a dialog and returns focus to invoking button on Escape
       fireEvent.click(screen.getByRole('button', { name: /open bramble profile/i }));

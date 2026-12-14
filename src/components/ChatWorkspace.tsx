@@ -58,7 +58,7 @@ import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
   PROVIDER_LABELS,
-  resolveEffectiveProvider,
+  resolveEffectiveAccount,
   useProvidersStore,
 } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
@@ -88,7 +88,7 @@ export interface ChatWorkspaceProps {
   onOpenProfile: () => void;
   onOpenMinionApps?: () => void;
   onOpenMinionBrowser?: () => void;
-  onOpenProviders: () => void;
+  onOpenProviders: (accountId?: string | null) => void;
   onOpenOrgChart?: () => void;
   onManageApprovalPermissions?: (approval: ActionApproval) => void;
 }
@@ -569,8 +569,10 @@ export function ChatWorkspace({
 
   const setPermission = useMinionsStore((state) => state.setPermission);
   const providers = useProvidersStore((state) => state.providers);
+  const accounts = useProvidersStore((state) => state.accounts);
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
+  const defaultAccountId = useProvidersStore((state) => state.defaultAccountId);
   const defaultModels = useProvidersStore((state) => state.defaultModels);
   const bannerDismissed = useProvidersStore((state) => state.bannerDismissed);
   const dismissBanner = useProvidersStore((state) => state.dismissBanner);
@@ -582,6 +584,23 @@ export function ChatWorkspace({
   const [loadError, setLoadError] = useState(false);
   const [showLatest, setShowLatest] = useState(false);
   const [sending, setSending] = useState(false);
+  const [changingAccount, setChangingAccount] = useState(false);
+  const assignedAccount = minion.providerAccountId ?? (minion.providerId ? `sys-${minion.providerId}` : '');
+  const switchAccount = async (id: string) => {
+    if (id === 'manage') return onOpenProviders(effectiveProvider.accountId);
+    if (id === 'profile') return onOpenProfile();
+    if (changingAccount || id === assignedAccount) return;
+    setChangingAccount(true);
+    try {
+      await useMinionsStore.getState().setProviderAccount(minion.id, id || null, null);
+      const name = accounts.find((a) => a.id === id)?.name ?? 'the app default';
+      showToast(`${minion.name} now uses ${name}`);
+    } catch (error) {
+      showToast(formatApiError(error));
+    } finally {
+      setChangingAccount(false);
+    }
+  };
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [permMenuOpen, setPermMenuOpen] = useState(false);
 
@@ -603,8 +622,15 @@ export function ChatWorkspace({
 
   const effectiveProvider = useMemo(
     () =>
-      resolveEffectiveProvider(minion, providers, defaultProviderId, defaultModels),
-    [minion, providers, defaultProviderId, defaultModels],
+      resolveEffectiveAccount(
+        minion,
+        accounts,
+        defaultAccountId,
+        providers,
+        defaultProviderId,
+        defaultModels,
+      ),
+    [accounts, defaultAccountId, defaultModels, defaultProviderId, minion, providers],
   );
 
   const permMeta = getPermissionMeta(minion.permissionLevel);
@@ -719,12 +745,12 @@ export function ChatWorkspace({
   const handleSendText = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || sending || isThreadStreaming) return;
+      if (!trimmed || sending || changingAccount || isThreadStreaming) return;
 
       const targetThreadId = activeThreadId;
       if (!targetThreadId || !pageReady || !providersLoaded) return;
       if (!effectiveProvider.ready) {
-        onOpenProviders();
+        onOpenProviders(effectiveProvider.accountId);
         return;
       }
       setSending(true);
@@ -738,7 +764,7 @@ export function ChatWorkspace({
         setSending(false);
       }
     },
-    [activeThreadId, effectiveProvider.ready, isThreadStreaming, minion.id, onOpenProviders, pageReady, providersLoaded, sendMessage, sending, setDraft, showToast],
+    [activeThreadId, changingAccount, effectiveProvider.accountId, effectiveProvider.ready, isThreadStreaming, minion.id, onOpenProviders, pageReady, providersLoaded, sendMessage, sending, setDraft, showToast],
   );
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -782,7 +808,7 @@ export function ChatWorkspace({
       >
         {/* Top chat header */}
         <header className="min-h-[48px] min-[900px]:min-h-[52px] shrink-0 px-3 min-[900px]:px-5 py-2 flex items-center justify-between gap-2 border-b border-border-subtle bg-surface">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex flex-1 items-center gap-2.5 min-w-0">
             <Avatar
               characterId={minion.characterId}
               paletteId={minion.paletteId}
@@ -790,7 +816,7 @@ export function ChatWorkspace({
               size="md"
               name={minion.name}
             />
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                 <h1 title={minion.name} className="max-w-full text-sm font-semibold tracking-tight text-fg-primary truncate">
                   {minion.name}
@@ -826,7 +852,7 @@ export function ChatWorkspace({
                   </Suspense>
                 ) : null}
               </div>
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
                 <BotStatusBadge
                   expression={botExpression}
                   label={
@@ -837,7 +863,7 @@ export function ChatWorkspace({
                   className="shrink-0"
                 />
                 {activeThread && !activeThread.isMain ? (
-                  <div className="flex items-center gap-1.5 min-w-0 text-2xs text-fg-muted">
+                  <div className="flex items-center gap-1.5 min-w-0 max-w-full text-2xs text-fg-muted">
                     <span className="truncate" title={plainText(activeThread.title)}>
                       · Thread: {plainText(activeThread.title)}
                     </span>
@@ -929,23 +955,36 @@ export function ChatWorkspace({
               ) : null}
             </div>
 
-            {/* Effective CLI provider pill (hidden when Threads drawer narrows the header) */}
             {!threadsOpen ? (
-              <button
-                type="button"
-                onClick={onOpenProviders}
-                title="Configure AI Providers"
-                className="hidden min-[1100px]:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full border border-border-strong bg-surface text-xs text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast"
+              <label
+                title={providersLoaded ? effectiveProvider.accountName : 'Checking accounts…'}
+                className="relative inline-flex h-8 items-center gap-1 rounded-full border border-border-strong bg-surface px-2 text-xs text-fg-secondary hover:bg-hover focus-within:ring-2 focus-within:ring-fg-primary"
               >
-                <span
-                  className={cn(
-                    'h-1.5 w-1.5 rounded-full',
-                    effectiveProvider.ready ? 'bg-fg-primary' : 'bg-danger',
-                  )}
-                />
-                <Cpu className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
-                <span className="max-w-[110px] truncate">{providersLoaded ? effectiveProvider.providerName : 'Checking…'}</span>
-              </button>
+                <Cpu className={cn('h-3.5 w-3.5', providersLoaded && !effectiveProvider.ready && 'text-danger-ink')} aria-hidden="true" />
+                <span aria-hidden="true" className="hidden max-w-[130px] truncate min-[1100px]:inline">
+                  {providersLoaded ? effectiveProvider.accountName : 'Checking…'}
+                </span>
+                <ChevronDown className="h-3 w-3 opacity-70" aria-hidden="true" />
+                <select
+                  aria-label={`AI account for ${minion.name}`}
+                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-wait"
+                  value={assignedAccount}
+                  disabled={!providersLoaded || changingAccount || sending || isThreadStreaming}
+                  onChange={(e) => void switchAccount(e.target.value)}
+                >
+                  <option value="">App default{defaultAccountId ? ` (${accounts.find((a) => a.id === defaultAccountId)?.name ?? 'Unavailable'})` : ''}</option>
+                  {accounts.filter((a) => a.enabled || a.id === assignedAccount).map((a) => (
+                    <option key={a.id} value={a.id} disabled={!a.enabled || !a.ready}>
+                      {a.name}{!a.enabled ? ' (Disabled)' : !a.ready ? ' (Needs setup)' : ''}
+                    </option>
+                  ))}
+                  {assignedAccount && !accounts.some((a) => a.id === assignedAccount) ? (
+                    <option value={assignedAccount} disabled>Account unavailable</option>
+                  ) : null}
+                  <option value="profile">Model and scheduled backup…</option>
+                  <option value="manage">Manage AI accounts…</option>
+                </select>
+              </label>
             ) : null}
 
             {/* Threads toggle */}
@@ -981,20 +1020,30 @@ export function ChatWorkspace({
           </div>
         </header>
 
-        {/* First-run no-CLI banner */}
+        {/* First-run / disabled / needs-attention banner */}
         {showSetupBanner ? (
           <div className="shrink-0 border-b border-danger-border bg-danger-subtle px-3 min-[900px]:px-5 py-2 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0 text-xs text-fg-primary">
               <AlertCircle className="h-4 w-4 shrink-0 text-danger-ink" />
               <span>
-                {effectiveProvider.providerId
-                  ? 'Connect ' + effectiveProvider.providerName + ' to chat with ' + minion.name + '.'
-                  : 'Connect an AI tool to start chatting.'}
+                {effectiveProvider.disabled
+                  ? `${effectiveProvider.accountName} is disabled. Re-enable it or switch accounts to chat with ${minion.name}.`
+                  : effectiveProvider.state === 'needs_attention'
+                    ? `${effectiveProvider.accountName} needs attention. Repair it in AI Providers to chat with ${minion.name}.`
+                    : effectiveProvider.providerId
+                      ? `Connect ${effectiveProvider.accountName} to chat with ${minion.name}.`
+                      : 'Connect an AI tool to start chatting.'}
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              <Button variant="primary" size="sm" onClick={onOpenProviders}>
-                Set up AI Providers
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onOpenProviders(effectiveProvider.accountId)}
+              >
+                {effectiveProvider.disabled || effectiveProvider.state === 'needs_attention'
+                  ? 'Fix in AI Providers'
+                  : 'Set up AI Providers'}
               </Button>
               <IconButton
                 aria-label="Dismiss setup banner"
@@ -1060,7 +1109,7 @@ export function ChatWorkspace({
                       key={prompt}
                       type="button"
                       onClick={() => void handleSendText(prompt)}
-                      disabled={!providersLoaded || sending || isThreadStreaming}
+                      disabled={!providersLoaded || sending || changingAccount || isThreadStreaming}
                       className="group flex items-center justify-between gap-3 rounded-lg border border-border-subtle bg-surface px-4 py-3 text-left text-sm text-fg-primary shadow-xs hover:border-accent hover:bg-accent-subtle transition-colors duration-fast"
                     >
                       {prompt}
@@ -1091,7 +1140,7 @@ export function ChatWorkspace({
                         hasPendingApproval={msgApprovals.some((a) => a.status === 'pending')}
                         pendingApprovalMinionIds={pendingApprovalMinionIds}
                         onRetry={retryHandler}
-                        onOpenProviders={onOpenProviders}
+                        onOpenProviders={() => onOpenProviders(effectiveProvider.accountId)}
                       />
                       {msgApprovals.length > 0 ? (
                         <div className="lg:pl-11 space-y-2">
@@ -1164,7 +1213,7 @@ export function ChatWorkspace({
                   variant="primary"
                   size="sm"
                   onClick={() => void handleSendText(draft)}
-                  disabled={!draft.trim() || sending || !pageReady || !providersLoaded}
+                  disabled={!draft.trim() || sending || changingAccount || !pageReady || !providersLoaded}
                   aria-label="Send message"
                   className="shrink-0"
                 >
@@ -1176,7 +1225,7 @@ export function ChatWorkspace({
             <div className="mt-1.5 flex items-center justify-between px-1 text-2xs text-fg-muted">
               <span className="shrink-0">Enter to send · Shift+Enter for a new line</span>
               <span className="ml-3 truncate">
-                {providersLoaded ? effectiveProvider.providerName : 'Checking AI tools…'}
+                {providersLoaded ? effectiveProvider.accountName : 'Checking AI tools…'}
                 {effectiveProvider.modelId ? ` · ${effectiveProvider.modelId}` : ''} ·{' '}
                 {permMeta.shortLabel}
               </span>
