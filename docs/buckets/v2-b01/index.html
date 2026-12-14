@@ -1,0 +1,4239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>M Bots 2.0 · B.01 Design Preview</title>
+<style>
+  /* =========================================================
+     M BOTS 2.0 · B.01 NOTHING OS DESIGN PREVIEW
+     Zero external imports · Transparent outer shell · No vh
+     ========================================================= */
+
+  :root {
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+    /* Radii — Nothing OS architectural curves */
+    --r-shell: 18px;
+    --r-panel: 16px;
+    --r-card: 14px;
+    --r-sm: 10px;
+    --r-pill: 999px;
+
+    /* Selective Red Accent (sparing, semantic only) */
+    --red: #D71921;
+    --red-hover: #B9141B;
+    --red-ink: #C4161D;
+    --red-soft: rgba(215, 25, 33, 0.10);
+    --red-border: rgba(215, 25, 33, 0.34);
+
+    /* Light Theme Defaults */
+    --bg-app: #F3F3F0;
+    --bg-rail: #E9E9E4;
+    --bg-sidebar: #EFEFEB;
+    --bg-surface: #FFFFFF;
+    --bg-surface-2: #F7F7F4;
+    --bg-well: #E7E7E2;
+    --bg-hover: rgba(17, 17, 17, 0.055);
+    --bg-active: #141414;
+
+    --ink-1: #111111;
+    --ink-2: #4A4A47;
+    --ink-3: #60605C;
+    --ink-inv: #F7F7F5;
+
+    --border: rgba(17, 17, 17, 0.10);
+    --border-strong: rgba(17, 17, 17, 0.22);
+    --border-focus: #111111;
+
+    /* Bot & App glyph contrast tokens */
+    --bot-body: #161616;
+    --bot-cutout: #F7F7F5;
+    --bot-well: #E5E5DF;
+    --app-disc: #E8E8E3;
+    --app-disc-active: #141414;
+    --app-glyph: #141414;
+    --app-glyph-active: #F7F7F5;
+
+    --dot-grid: rgba(17, 17, 17, 0.085);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --shadow-dialog: 0 14px 40px rgba(0, 0, 0, 0.18);
+    --backdrop: rgba(17, 17, 17, 0.42);
+  }
+
+  [data-resolved-theme="dark"] {
+    --red: #E0242C;
+    --red-hover: #F0323A;
+    --red-ink: #FF5B61;
+    --red-soft: rgba(224, 36, 44, 0.16);
+    --red-border: rgba(255, 91, 97, 0.38);
+
+    --bg-app: #0C0C0C;
+    --bg-rail: #121212;
+    --bg-sidebar: #141414;
+    --bg-surface: #1A1A1A;
+    --bg-surface-2: #141414;
+    --bg-well: #232323;
+    --bg-hover: rgba(255, 255, 255, 0.065);
+    --bg-active: #F2F2EE;
+
+    --ink-1: #F2F2EE;
+    --ink-2: #B0B0AA;
+    --ink-3: #A2A29D;
+    --ink-inv: #111111;
+
+    --border: rgba(255, 255, 255, 0.10);
+    --border-strong: rgba(255, 255, 255, 0.24);
+    --border-focus: #F2F2EE;
+
+    --bot-body: #ECECE7;
+    --bot-cutout: #141414;
+    --bot-well: #242424;
+    --app-disc: #252525;
+    --app-disc-active: #F2F2EE;
+    --app-glyph: #F2F2EE;
+    --app-glyph-active: #141414;
+
+    --dot-grid: rgba(255, 255, 255, 0.08);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-dialog: 0 18px 48px rgba(0, 0, 0, 0.62);
+    --backdrop: rgba(0, 0, 0, 0.64);
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  /* Inline chat renderer compliance: transparent, zero vh, zero height:100% */
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--ink-1);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button, input, textarea, select {
+    font: inherit;
+    color: inherit;
+  }
+
+  button {
+    cursor: pointer;
+    background: none;
+    border: none;
+    padding: 0;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.48;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  /* =========================================================
+     APP SHELL & RESPONSIVE GEOMETRY (NO VH UNITS)
+     ========================================================= */
+  .mbots-shell {
+    position: relative;
+    width: 100%;
+    max-width: 1100px;
+    height: 720px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-app);
+    color: var(--ink-1);
+    border-radius: var(--r-shell);
+    overflow: hidden;
+    isolation: isolate;
+  }
+
+  /* Compact desktop: fits 760x520 AND 712px inline wide mode cleanly */
+  @media (max-width: 899px) {
+    .mbots-shell {
+      height: 520px;
+      border-radius: 14px;
+    }
+  }
+
+  /* Narrow 360px mode */
+  @media (max-width: 559px) {
+    .mbots-shell {
+      height: 632px;
+      border-radius: 12px;
+    }
+  }
+
+  /* =========================================================
+     TOP UTILITY BAR
+     ========================================================= */
+  .topbar {
+    height: 52px;
+    flex: 0 0 52px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 16px;
+    background: var(--bg-rail);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .brand-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--red);
+    flex: 0 0 auto;
+  }
+
+  .brand-tag {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-2);
+    padding-left: 10px;
+    border-left: 1px solid var(--border-strong);
+    white-space: nowrap;
+  }
+
+  .topbar-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .seg-group {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--r-pill);
+    background: var(--bg-well);
+    border: 1px solid var(--border);
+    gap: 1px;
+  }
+
+  .seg-btn {
+    padding: 5px 10px;
+    border-radius: var(--r-pill);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-2);
+    line-height: 1.2;
+    transition: background-color 140ms ease, color 140ms ease;
+    white-space: nowrap;
+  }
+
+  .seg-btn:hover:not(:disabled) {
+    color: var(--ink-1);
+    background: var(--bg-hover);
+  }
+
+  .seg-btn[aria-pressed="true"],
+  .seg-btn.is-active {
+    background: var(--bg-active);
+    color: var(--ink-inv);
+  }
+
+  .util-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 7px 10px;
+    border-radius: var(--r-pill);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-2);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    line-height: 1.2;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .util-btn:hover:not(:disabled) {
+    color: var(--ink-1);
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+
+  .util-btn[aria-pressed="true"] {
+    background: var(--bg-active);
+    color: var(--ink-inv);
+    border-color: var(--bg-active);
+  }
+
+  /* =========================================================
+     WORKSPACE BODY (RAIL + CONTEXTUAL LIST + MAIN PANE)
+     ========================================================= */
+  .shell-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* Primary Section Rail */
+  .rail {
+    width: 72px;
+    flex: 0 0 72px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 15px 6px;
+    gap: 10px;
+    background: var(--bg-rail);
+    border-right: 1px solid var(--border);
+  }
+
+  .rail-spacer {
+    flex: 1 1 auto;
+  }
+
+  .rail-divider {
+    width: 30px;
+    height: 1px;
+    background: var(--border);
+    margin: 4px 0;
+  }
+
+  .rail-btn {
+    position: relative;
+    width: 100%;
+    padding: 8px 4px 7px;
+    border-radius: 13px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    color: var(--ink-2);
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .rail-btn:hover {
+    background: var(--bg-hover);
+    color: var(--ink-1);
+  }
+
+  .rail-btn[aria-current="page"] {
+    background: var(--bg-active);
+    color: var(--ink-inv);
+  }
+
+  .rail-label {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    line-height: 1.1;
+  }
+
+  .rail-badge {
+    position: absolute;
+    top: 5px;
+    right: 8px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: var(--r-pill);
+    background: var(--red);
+    color: #FFFFFF;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+  }
+
+  .rail-dot {
+    position: absolute;
+    top: 7px;
+    right: 13px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--red);
+  }
+
+  /* Contextual Secondary List */
+  .context-list {
+    width: 240px;
+    flex: 0 0 240px;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border);
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .mbots-shell.list-collapsed .context-list {
+    display: none;
+  }
+
+  .context-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+
+  .section-kicker {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    padding: 0 4px;
+    margin-bottom: 5px;
+  }
+
+  /* Pinned Bots Row */
+  .pinned-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .pinned-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 7px 4px 6px;
+    border-radius: 13px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    transition: border-color 140ms ease, background-color 140ms ease;
+    min-width: 0;
+  }
+
+  .pinned-tile:hover {
+    border-color: var(--border-strong);
+  }
+
+  .pinned-tile.is-selected {
+    border-color: var(--ink-1);
+    box-shadow: inset 0 0 0 1px var(--ink-1);
+  }
+
+  .pinned-name {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-1);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Team / Channel Rows */
+  .list-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .list-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 8px;
+    border-radius: 12px;
+    text-align: left;
+    border: 1px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
+    min-width: 0;
+  }
+
+  .list-item:hover {
+    background: var(--bg-hover);
+  }
+
+  .list-item.is-selected {
+    background: var(--bg-surface);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .list-item-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .list-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .list-item-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .list-item-sub {
+    font-size: 11px;
+    color: var(--ink-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .list-item-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .list-item-status.is-alert {
+    color: var(--red-ink);
+    font-weight: 600;
+  }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ink-3);
+    flex: 0 0 auto;
+  }
+
+  .status-dot.is-red {
+    background: var(--red);
+  }
+
+  .status-dot.is-ink {
+    background: var(--ink-1);
+  }
+
+  .draft-tag {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border-strong);
+    color: var(--ink-2);
+    flex: 0 0 auto;
+  }
+
+  .context-footer {
+    padding: 8px 10px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: var(--bg-sidebar);
+  }
+
+  /* =========================================================
+     MAIN WORKSPACE PANE
+     ========================================================= */
+  .main-pane {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-app);
+    position: relative;
+  }
+
+  .pane-header {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 11px 18px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+    min-height: 50px;
+  }
+
+  .pane-header-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .pane-header-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .pane-title-stack {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .pane-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .pane-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+    color: var(--ink-1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pane-sub {
+    font-size: 12px;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .role-pill {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: var(--r-pill);
+    background: var(--bg-well);
+    color: var(--ink-2);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  .state-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: var(--r-pill);
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface-2);
+    color: var(--ink-1);
+    white-space: nowrap;
+  }
+
+  .state-pill.is-alert {
+    border-color: var(--red-border);
+    background: var(--red-soft);
+    color: var(--red-ink);
+  }
+
+  .state-pill.is-solid-red {
+    border-color: var(--red);
+    background: var(--red);
+    color: #FFFFFF;
+  }
+
+  .pane-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* =========================================================
+     BUTTONS & CONTROLS
+     ========================================================= */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: var(--r-pill);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.2;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    color: var(--ink-1);
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--ink-1);
+  }
+
+  .btn-primary {
+    background: var(--bg-active);
+    color: var(--ink-inv);
+    border-color: var(--bg-active);
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    opacity: 0.88;
+    background: var(--bg-active);
+    border-color: var(--bg-active);
+  }
+
+  .btn-danger-outline {
+    border-color: var(--red-border);
+    color: var(--red-ink);
+    background: var(--bg-surface);
+  }
+
+  .btn-danger-outline:hover:not(:disabled) {
+    background: var(--red-soft);
+    border-color: var(--red);
+  }
+
+  .btn-red {
+    background: var(--red);
+    color: #FFFFFF;
+    border-color: var(--red);
+  }
+
+  .btn-red:hover:not(:disabled) {
+    background: var(--red-hover);
+    border-color: var(--red-hover);
+  }
+
+  .btn-sm {
+    padding: 7px 13px;
+    font-size: 12px;
+  }
+
+  .btn-ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--ink-2);
+  }
+
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border);
+    color: var(--ink-1);
+  }
+
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 8px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border);
+    background: var(--bg-surface-2);
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .icon-btn:hover:not(:disabled) {
+    color: var(--ink-1);
+    border-color: var(--border-strong);
+  }
+
+  /* =========================================================
+     CHAT MESSAGES & DRAFT APPROVAL CARD
+     ========================================================= */
+  .msg-row {
+    display: flex;
+    gap: 9px;
+    align-items: flex-start;
+  }
+
+  .msg-row.is-user {
+    justify-content: flex-end;
+  }
+
+  .msg-bubble {
+    max-width: 86%;
+    padding: 9px 12px;
+    border-radius: 14px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--ink-1);
+  }
+
+  .msg-row.is-user .msg-bubble {
+    background: var(--bg-active);
+    color: var(--ink-inv);
+    border-color: var(--bg-active);
+  }
+
+  .msg-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--ink-3);
+    margin-bottom: 4px;
+  }
+
+  .msg-meta strong {
+    color: var(--ink-1);
+    font-weight: 600;
+  }
+
+  .msg-text {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Draft Approval Card */
+  .draft-card {
+    border-radius: var(--r-panel);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .draft-card-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    background-color: var(--bg-surface-2);
+    background-image: radial-gradient(var(--dot-grid) 0.9px, transparent 1px);
+    background-size: 9px 9px;
+  }
+
+  .draft-summary {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .draft-summary strong { font-size: 14px; font-weight: 620; }
+  .draft-summary span, .draft-recipient { color: var(--ink-2); font-size: 12px; }
+  .draft-recipient { padding: 12px 16px 0; overflow-wrap: anywhere; color: var(--ink-1); }
+  .draft-recipient span { color: var(--ink-3); }
+  .draft-recipient span:first-child { margin-right: 6px; }
+  .draft-card .draft-tag { font-size: 11px; padding: 3px 8px; background: var(--bg-surface); }
+
+  .draft-body {
+    padding: 12px 16px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink-1);
+    white-space: pre-wrap;
+    background: var(--bg-surface);
+  }
+
+  .attachment-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-surface-2);
+  }
+
+  .attachment-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-1);
+    max-width: 100%;
+  }
+
+  .attachment-chip:hover {
+    border-color: var(--ink-1);
+  }
+
+  .mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--ink-2);
+  }
+
+  .notice-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--red-soft);
+    color: var(--red-ink);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .notice-bar.is-neutral {
+    background: var(--bg-well);
+    color: var(--ink-1);
+  }
+
+  .action-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  /* Sticky Reachable Approval Dock (keeps approval controls reachable while long content scrolls) */
+  .sticky-approval-bar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 20px;
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+  }
+
+  .sticky-approval-info {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    font-weight: 500;
+  }
+
+  /* Chat Composer */
+  .composer-bar {
+    flex: 0 0 auto;
+    padding: 4px 20px 14px;
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border);
+  }
+
+  .composer-form {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    padding: 6px 6px 6px 12px;
+    border-radius: 16px;
+    background: var(--bg-app);
+    border: 1px solid var(--border-strong);
+  }
+
+  .composer-form:focus-within {
+    border-color: var(--ink-1);
+  }
+
+  .composer-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    resize: none;
+    outline: none;
+    font-size: 13px;
+    line-height: 1.4;
+    max-height: 64px;
+    min-height: 22px;
+    padding: 3px 0;
+    color: var(--ink-1);
+  }
+
+  .composer-input::placeholder {
+    color: var(--ink-3);
+  }
+
+  /* =========================================================
+     MORNING BRIEFING VIEW
+     ========================================================= */
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .kpi-card {
+    padding: 10px 12px;
+    border-radius: var(--r-card);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    text-align: left;
+  }
+
+  .kpi-card.is-alert {
+    border-color: var(--red-border);
+  }
+
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--ink-3);
+  }
+
+  .brief-card {
+    padding: 11px 12px;
+    border-radius: var(--r-card);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .brief-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .brief-card-who {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .brief-list {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: var(--ink-2);
+    font-size: 12px;
+  }
+
+  .brief-list strong {
+    color: var(--ink-1);
+  }
+
+  /* =========================================================
+     CONNECTED APPS VIEW (OPENBOT GROUPING + NOTHING CIRCLES)
+     ========================================================= */
+  .apps-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .search-wrap {
+    flex: 1 1 180px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 11px;
+    border-radius: var(--r-pill);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+  }
+
+  .search-wrap:focus-within {
+    border-color: var(--ink-1);
+  }
+
+  .search-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    outline: none;
+    font-size: 12px;
+    color: var(--ink-1);
+  }
+
+  .apps-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 7px;
+  }
+
+  .apps-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 22px;
+    row-gap: 2px;
+  }
+
+  .app-card-top {
+    width: 100%;
+    display: flex;
+    gap: 11px;
+    align-items: center;
+    min-width: 0;
+    padding: 12px 7px;
+    border-radius: 14px;
+    text-align: left;
+    transition: background 140ms ease;
+  }
+
+  .app-card-top:hover, .app-card-top:focus-visible { background: var(--bg-hover); }
+  .app-card-info { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+  .app-card-name { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+  .app-card-desc { font-size: 12px; color: var(--ink-2); line-height: 1.35; }
+  .app-card.is-attention .app-card-desc { color: var(--red-ink); }
+  .app-card .btn { padding: 6px 10px; }
+  .apps-group-head { border-bottom: 1px solid var(--border); padding: 0 0 9px 0; margin: 5px 0 2px; }
+  .apps-group-head .section-kicker { color: var(--ink-2); }
+  .search-wrap { padding: 9px 14px; }
+  .search-input { font-size: 13px; }
+  .search-wrap svg { width: 17px; height: 17px; }
+
+  /* =========================================================
+     DESIGN SHEETS & 2.0 NAVIGATION MAP
+     ========================================================= */
+  .sheet-card {
+    padding: 12px;
+    border-radius: var(--r-panel);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sheet-table-wrap {
+    overflow-x: auto;
+  }
+
+  .expression-grid {
+    display: grid;
+    grid-template-columns: 100px repeat(7, minmax(0, 1fr));
+    gap: 6px;
+    align-items: center;
+    min-width: 0;
+  }
+
+  .expr-col-head {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ink-3);
+    text-align: center;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .expr-bot-label {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  [data-avatar-palette="mono"] .bot-avatar { filter: grayscale(1); }
+  .avatar-palette { flex: none; }
+
+  .expr-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 7px 4px;
+    border-radius: 12px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border);
+  }
+
+  .expr-cell.is-alert {
+    border-color: var(--red-border);
+  }
+
+  .expr-caption {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--ink-2);
+    text-align: center;
+    line-height: 1.15;
+  }
+
+  .sidebar-check-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 8px;
+  }
+
+  .sidebar-check-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    background: var(--bg-sidebar);
+    border: 1px solid var(--border-strong);
+  }
+
+  .icon-sheet-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px;
+  }
+
+  .icon-sheet-tile {
+    padding: 10px;
+    border-radius: 13px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .icon-sheet-pair {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+  }
+
+  .nav-map-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px;
+  }
+
+  .nav-map-card {
+    padding: 11px 12px;
+    border-radius: 13px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .nav-map-card.is-live {
+    border-color: var(--ink-1);
+  }
+
+  /* =========================================================
+     MODAL / DETAIL DRAWER (FOCUS TRAPPED + RESTORED)
+     ========================================================= */
+  .modal-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    background: var(--backdrop);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+  }
+
+  .modal-backdrop[hidden] {
+    display: none;
+  }
+
+  .modal-card {
+    width: 100%;
+    max-width: 480px;
+    max-height: 100%;
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--r-shell);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-dialog);
+    overflow: hidden;
+  }
+
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-surface-2);
+  }
+
+  .modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .modal-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-surface-2);
+  }
+
+  .perm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 12px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border);
+  }
+
+  .perm-bot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Toast Banner */
+  .toast {
+    position: absolute;
+    pointer-events: none;
+    left: 50%;
+    transform: translateX(-50%);
+    top: 8px;
+    z-index: 35;
+    max-width: calc(100% - 24px);
+    padding: 7px 12px;
+    border-radius: var(--r-pill);
+    background: var(--bg-active);
+    color: var(--ink-inv);
+    font-size: 12px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-shadow: var(--shadow-dialog);
+    border: 1px solid var(--border-strong);
+  }
+
+  .toast[hidden] {
+    display: none;
+  }
+
+  /* =========================================================
+     BOT AVATAR PALETTES & ACTIVITY MOTION
+     (ZERO IDLE MOTION + GLOBAL REDUCED MOTION)
+     ========================================================= */
+  .bot-avatar {
+    flex: 0 0 auto;
+    display: block;
+    transition: opacity 140ms ease;
+  }
+
+  .bot-avatar[data-bot="bramble"] {
+    --bot-outline: #14253D;
+    --bot-fill: #449FFF;
+    --bot-hi: #9BD9FF;
+    --bot-lo: #256FE0;
+    --bot-ink: #101A42;
+    --bot-glint: #FFFFFF;
+  }
+
+  .bot-avatar[data-bot="cobalt"] {
+    --bot-outline: #2B2009;
+    --bot-fill: #FFDA49;
+    --bot-hi: #FFF2A6;
+    --bot-lo: #D99514;
+    --bot-ink: #1D1508;
+    --bot-glint: #FFFFFF;
+  }
+
+  .bot-avatar[data-bot="mochi"] {
+    --bot-outline: #241736;
+    --bot-fill: #D4ACFF;
+    --bot-hi: #ECD9FF;
+    --bot-lo: #A571DD;
+    --bot-ink: #1B112B;
+    --bot-glint: #FFFFFF;
+  }
+
+  @keyframes botWorkBreath {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(0.45px); }
+  }
+
+  @keyframes botWorkEyes {
+    0%, 100% { transform: translateX(-0.6px); }
+    50% { transform: translateX(0.6px); }
+  }
+
+  @keyframes botThinkGaze {
+    0%, 36%, 100% { transform: translateX(0); }
+    46%, 82% { transform: translateX(-2px); }
+  }
+
+  .bot-anim-work {
+    animation: botWorkBreath 1.8s ease-in-out infinite;
+  }
+
+  .bot-anim-work.bot-work-eyes {
+    animation: botWorkEyes 1.8s steps(2, end) infinite;
+  }
+
+  .bot-anim-think {
+    animation: botThinkGaze 2.8s ease-in-out infinite;
+  }
+
+  [data-reduced-motion="true"] *,
+  [data-reduced-motion="true"] *::before,
+  [data-reduced-motion="true"] *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  /* =========================================================
+     COMPACT DESKTOP (712px - 899px, includes 760x520)
+     ========================================================= */
+  @media (max-width: 899px) {
+    .topbar {
+      height: 44px;
+      flex-basis: 44px;
+      padding: 0 9px;
+    }
+
+    .rail {
+      width: 60px;
+      flex-basis: 60px;
+      padding: 6px 4px;
+    }
+
+    .rail-btn {
+      padding: 7px 2px 6px;
+    }
+
+    .rail-label {
+      font-size: 10px;
+    }
+
+    .rail-badge {
+      top: 3px;
+      right: 5px;
+    }
+
+    .context-list {
+      width: 186px;
+      flex-basis: 186px;
+    }
+
+    .context-scroll {
+      padding: 8px 7px;
+      gap: 9px;
+    }
+
+    .pinned-grid {
+      gap: 4px;
+    }
+
+    .pinned-tile {
+      padding: 5px 2px;
+      border-radius: 10px;
+    }
+
+    .pinned-name {
+      font-size: 10px;
+    }
+
+    .list-item {
+      padding: 6px 6px;
+      gap: 7px;
+    }
+
+    .pane-header {
+      padding: 7px 10px;
+      min-height: 44px;
+    }
+
+    .pane-scroll {
+      padding: 9px 10px;
+      gap: 9px;
+    }
+
+    .draft-body {
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+
+    .attachment-row,
+    .draft-card-head {
+      padding: 7px 10px;
+    }
+
+    .composer-bar {
+      padding: 6px 10px 7px;
+    }
+
+    .sticky-approval-bar {
+      padding: 6px 10px;
+    }
+
+    .brand-tag {
+      display: none;
+    }
+
+
+  }
+
+  /* =========================================================
+     NARROW 360px MODE (< 560px)
+     ========================================================= */
+  @media (max-width: 559px) {
+    .topbar {
+      height: auto;
+      flex-basis: auto;
+      flex-wrap: wrap;
+      padding: 6px 8px;
+      gap: 5px;
+    }
+
+    .topbar-controls {
+      width: 100%;
+      justify-content: space-between;
+    }
+
+    .seg-btn {
+      padding: 3px 6px;
+      font-size: 11px;
+    }
+
+    .util-btn {
+      padding: 3px 7px;
+      font-size: 11px;
+    }
+
+    .shell-body {
+      flex-direction: column-reverse;
+    }
+
+    .rail {
+      width: 100%;
+      flex: 0 0 48px;
+      flex-direction: row;
+      justify-content: space-around;
+      padding: 4px 6px;
+      border-right: none;
+      border-top: 1px solid var(--border);
+    }
+
+    .rail-spacer,
+    .rail-divider {
+      display: none;
+    }
+
+    .rail-btn {
+      width: auto;
+      flex: 1 1 0;
+      padding: 4px 2px;
+      border-radius: 10px;
+      gap: 2px;
+    }
+
+    .rail-badge {
+      top: 2px;
+      right: calc(50% - 20px);
+    }
+
+    .rail-dot {
+      top: 4px;
+      right: calc(50% - 16px);
+    }
+
+    /* Drawer overlay for contextual list in narrow mode */
+    .context-list {
+      position: absolute;
+      top: 0;
+      bottom: 48px;
+      left: 0;
+      width: 248px;
+      max-width: 84%;
+      z-index: 25;
+      box-shadow: var(--shadow-dialog);
+      border-right: 1px solid var(--border-strong);
+    }
+
+    .drawer-scrim {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 48px;
+      z-index: 20;
+      background: var(--backdrop);
+    }
+
+    .kpi-strip {
+      grid-template-columns: 1fr;
+      gap: 6px;
+    }
+
+    .apps-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .pane-header {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .pane-header-right {
+      width: 100%;
+      justify-content: flex-end;
+    }
+
+
+  }
+
+  /* Custom form inputs inside modal */
+  .field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .field-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+
+  .field-input {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--r-sm);
+    background: var(--bg-app);
+    border: 1px solid var(--border-strong);
+    color: var(--ink-1);
+    font-size: 13px;
+  }
+
+  .field-input:focus {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 1px;
+  }
+
+  .price-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  .price-table th,
+  .price-table td {
+    text-align: left;
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .price-table th {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-3);
+  }
+
+  .dot-heading {
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+    vertical-align: middle;
+  }
+  /* Preserve the full content of each card. Only the containing pane scrolls. */
+  .pane-scroll > *, .modal-body > *, .context-scroll > * { flex-shrink: 0; min-width: 0; }
+  .main-pane { container: pane / inline-size; }
+  .pane-header [data-action="toggle-list"] { padding: 8px; border: 0; border-radius: 9px; background: transparent; }
+  .pane-header [data-action="toggle-list"]:hover { background: var(--bg-hover); }
+  .pane-header [data-action="toggle-list"] svg { width: 17px; height: 17px; }
+  .pane-header .role-pill { border: 0; background: transparent; color: var(--ink-2); font-size: 12px; padding: 0; }
+  .pane-header-left, .pane-header-right, .pane-title-stack, .pane-title { min-width: 0; }
+  .pane-title-row { gap: 9px; }
+  .role-pill { flex-shrink: 0; }
+  .pane-title-stack .pane-sub { white-space: normal; }
+  .pane-sub { line-height: 1.4; }
+  .state-switch { position: relative; padding: 6px 11px; }
+  .state-switch select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+  .state-switch select option { color: CanvasText; background: Canvas; }
+  .state-switch:focus-within { outline: 2px solid var(--ink-1); outline-offset: 2px; }
+  .state-switch:hover { border-color: currentColor; }
+  .msg-row:not(.is-user) .msg-bubble { border: 0; background: none; padding: 0; max-width: calc(100% - 38px); }
+  .msg-row:not(.is-user) .msg-meta strong { font-size: 13px; }
+  .msg-row:not(.is-user) .msg-meta { margin-bottom: 1px; }
+  .msg-row.is-user .msg-bubble { border-radius: 17px 17px 4px 17px; }
+  .msg-meta { flex-wrap: wrap; }
+  .msg-text { overflow-wrap: anywhere; }
+  #chat-scroll .draft-card { margin-left: 37px; }
+  .composer-bar { border-top: 0; }
+  .composer-form { align-items: center; border-radius: var(--r-pill); padding-left: 16px; }
+  .composer-input { min-height: 25px; }
+  .attachment-chip span { min-width: 0; overflow-wrap: anywhere; }
+  .attachment-chip svg { flex: 0 0 auto; }
+  .modal-head, .modal-foot { flex: none; }
+  .modal-card, .modal-head > div, .modal-head > div > div { min-width: 0; overflow-wrap: anywhere; }
+  .modal-card .pane-sub, .sheet-card .pane-sub, .brief-card .pane-sub { white-space: normal; overflow-wrap: anywhere; }
+  .modal-card form { display: flex; flex-direction: column; min-height: 0; }
+  .seg-btn, .btn, .util-btn { min-height: 24px; }
+  .toast { text-align: center; }
+  .rail-btn svg { width: 21px; height: 21px; }
+  .rail-btn { gap: 6px; }
+  .rail-label { font-size: 11px; }
+  .list-item { padding: 10px 8px; }
+  .list-item-title { font-size: 13px; }
+  .list-item-sub { font-size: 12px; }
+  .pinned-tile { background: transparent; border-color: transparent; }
+  .pinned-tile.is-selected { background: var(--bg-surface); box-shadow: var(--shadow-sm); border-color: var(--border); }
+  .pinned-tile:hover { background: var(--bg-hover); }
+  .list-item-status { white-space: normal; }
+  .dot-heading svg { max-width: 100%; }
+  .kpi-card { min-width: 0; }
+  .kpi-card:hover, .kpi-card[aria-pressed="true"] { border-color: var(--ink-1); }
+  .kpi-card .dot-heading { flex-shrink: 0; }
+  .kpi-label { font-size: 12px; }
+  .kpi-sub { font-size: 11px; }
+  .brief-card-who > div, .brief-card-top > div { min-width: 0; }
+  .sheet-card, .brief-card { overflow-wrap: anywhere; }
+  .sheet-card .pane-sub { overflow: visible; }
+  .expr-caption { font-size: 11px; }
+  .sidebar-check-item .list-item-title { font-size: 12px; }
+  @container pane (max-width: 665px) {
+    .sheet-card { padding: 10px; }
+    .expression-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px 2px; }
+    .expression-grid > div:first-child, .expr-col-head { display: none; }
+    .expr-bot-label { grid-column: 1/-1; flex-direction: row; align-items: center; gap: 8px; }
+    .expr-cell { padding: 4px 0; border: 0; align-self: stretch; }
+    .expr-caption { font-size: 10px; }
+    .icon-sheet-grid { grid-template-columns: repeat(auto-fit, minmax(124px,1fr)); }
+    .nav-map-grid { grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); }
+  }
+  @container pane (min-width: 1000px) {
+    .pane-scroll, .sticky-approval-bar, .composer-bar { padding-inline: calc((100cqi - 960px) / 2); }
+    .msg-text, .draft-body { font-size: 14px; }
+  }
+  @container pane (max-width: 490px) {
+    .expression-grid { grid-template-columns: repeat(4,minmax(0,1fr)); }
+    .sidebar-check-strip { grid-template-columns: minmax(0,1fr); }
+  }
+  @container pane (max-width: 665px) {
+    .apps-grid { grid-template-columns: minmax(0, 1fr); }
+    .app-card-top { padding: 8px 5px; }
+    .app-card-top svg { width: 36px; height: 36px; }
+    .app-card-desc { font-size: 11px; }
+    .apps-group-head { padding-bottom: 6px; margin-top: 2px; }
+  }
+  @container pane (max-width: 625px) {
+    .pane-title-row { gap: 5px; }
+    .pane-header { padding: 8px 10px; }
+    .pane-header-left { gap: 6px; }
+    .pane-header .role-pill { font-size: 11px; }
+    .pane-title { font-size: 14px; }
+    .pane-title-stack .pane-sub { font-size: 11px; }
+    .state-switch { padding: 4px 7px; }
+    .kpi-card { padding: 8px; gap: 4px; }
+    .kpi-sub { display: none; }
+    .kpi-card svg { height: 16px; width: 27px; }
+    .kpi-label { font-size: 11px; }
+    #chat-scroll .draft-card { margin-left: 0; }
+    .draft-recipient { padding: 9px 10px 0; }
+    .draft-summary strong { font-size: 13px; }
+    .btn-sm { padding: 6px 9px; font-size: 11px; }
+    .sticky-approval-bar { font-size: 11px; }
+    .sticky-approval-info { flex: 1 1 92px; }
+    .action-group { margin-left: auto; }
+    .mono-num { font-size: 10px; }
+    .modal-card .pane-sub { white-space: normal; }
+  }
+  @container pane (max-width: 435px) {
+    .pane-header { flex-wrap: wrap; gap: 6px; }
+    .pane-header-right { width: auto; margin-left: auto; }
+    .pane-header .pane-sub { display: none; }
+    .pane-header h1 .dot-heading svg { max-width: 154px; }
+    .pane-header .pane-title-row { flex-wrap: wrap; }
+    .app-card-top { gap: 7px; }
+    .main-pane[aria-label="Team chat workspace"] .pane-header .pane-sub { display: block; }
+    .kpi-strip { grid-template-columns: repeat(3, minmax(0,1fr)); }
+    .kpi-card { flex-direction: column-reverse; align-items: start; }
+    .sticky-approval-bar { gap: 4px; }
+    .sticky-approval-info { flex: 1 1 auto; }
+    .draft-summary span { font-size: 11px; }
+    .draft-card-head { gap: 5px; }
+    .draft-body { font-size: 12.5px; }
+    .attachment-row .mono-num { display: none; }
+  }
+  @media (max-width: 899px) {
+    .context-scroll { gap: 12px; }
+    .list-item { padding: 6px; }
+    .list-item-sub { font-size: 11px; }
+    .context-footer { padding: 6px; }
+    .composer-bar { padding-top: 0; }
+    .composer-form { padding: 4px 5px 4px 12px; }
+    .rail-btn { gap: 4px; }
+    .rail-label { font-size: 10px; }
+    .brand-tag { display: inline; }
+    .brand-group .dot-heading svg { width: 80px; }
+  }
+  @media (min-width: 560px) and (max-width: 899px) and (min-height: 610px) {
+    .mbots-shell { height: 610px; }
+  }
+  @media (max-width: 559px) {
+    .brand-group { width: 100%; justify-content: center; }
+    .topbar-controls { justify-content: center; }
+    .seg-btn { padding: 4px 6px; }
+    .rail-btn { gap: 2px; }
+    .rail-btn svg { width: 18px; height: 18px; }
+    .price-table th, .price-table td { padding: 5px 3px; font-size: 10px; }
+    .toast { width: max-content; }
+  }
+</style>
+</head>
+<body>
+<div id="app" class="mbots-shell" data-resolved-theme="light" data-reduced-motion="false">
+  <!-- Rendered dynamically by local state engine -->
+</div>
+
+<div id="live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* =========================================================
+     1. AUTHENTIC 5x7 NOTHING OS DOT-MATRIX RENDERER (NO FONTS)
+     ========================================================= */
+  const DOT_FONT = {
+    'A': ['01110','10001','10001','11111','10001','10001','10001'],
+    'B': ['11110','10001','10001','11110','10001','10001','11110'],
+    'C': ['01110','10001','10000','10000','10000','10001','01110'],
+    'D': ['11110','10001','10001','10001','10001','10001','11110'],
+    'E': ['11111','10000','10000','11110','10000','10000','11111'],
+    'F': ['11111','10000','10000','11110','10000','10000','10000'],
+    'G': ['01110','10001','10000','10111','10001','10001','01110'],
+    'H': ['10001','10001','10001','11111','10001','10001','10001'],
+    'I': ['01110','00100','00100','00100','00100','00100','01110'],
+    'J': ['00111','00010','00010','00010','10010','10010','01100'],
+    'K': ['10001','10010','10100','11000','10100','10010','10001'],
+    'L': ['10000','10000','10000','10000','10000','10000','11111'],
+    'M': ['10001','11011','10101','10101','10001','10001','10001'],
+    'N': ['10001','11001','10101','10011','10001','10001','10001'],
+    'O': ['01110','10001','10001','10001','10001','10001','01110'],
+    'P': ['11110','10001','10001','11110','10000','10000','10000'],
+    'Q': ['01110','10001','10001','10001','10101','10010','01101'],
+    'R': ['11110','10001','10001','11110','10100','10010','10001'],
+    'S': ['01111','10000','10000','01110','00001','00001','11110'],
+    'T': ['11111','00100','00100','00100','00100','00100','00100'],
+    'U': ['10001','10001','10001','10001','10001','10001','01110'],
+    'V': ['10001','10001','10001','10001','10001','01010','00100'],
+    'W': ['10001','10001','10001','10101','10101','11011','10001'],
+    'X': ['10001','10001','01010','00100','01010','10001','10001'],
+    'Y': ['10001','10001','01010','00100','00100','00100','00100'],
+    'Z': ['11111','00001','00010','00100','01000','10000','11111'],
+    '0': ['01110','10001','10011','10101','11001','10001','01110'],
+    '1': ['00100','01100','00100','00100','00100','00100','01110'],
+    '2': ['01110','10001','00001','00110','01000','10000','11111'],
+    '3': ['11110','00001','00001','01110','00001','00001','11110'],
+    '4': ['00010','00110','01010','10010','11111','00010','00010'],
+    '5': ['11111','10000','11110','00001','00001','10001','01110'],
+    '6': ['01110','10000','11110','10001','10001','10001','01110'],
+    '7': ['11111','00001','00010','00100','01000','01000','01000'],
+    '8': ['01110','10001','10001','01110','10001','10001','01110'],
+    '9': ['01110','10001','10001','01111','00001','00001','01110'],
+    '.': ['00000','00000','00000','00000','00000','01100','01100'],
+    ':': ['00000','00100','00100','00000','00100','00100','00000'],
+    '-': ['00000','00000','00000','11111','00000','00000','00000'],
+    ' ': ['000','000','000','000','000','000','000']
+  };
+
+  function dotTextSVG(text, heightPx, colorVar) {
+    const str = String(text).toUpperCase();
+    const pitch = 2.6;
+    const radius = 1.06;
+    let cursorX = 0;
+    let circles = '';
+
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      const glyph = DOT_FONT[ch] || DOT_FONT[' '];
+      const cols = glyph[0].length;
+      for (let r = 0; r < glyph.length; r++) {
+        for (let c = 0; c < cols; c++) {
+          if (glyph[r][c] === '1') {
+            const cx = (cursorX + c * pitch + radius).toFixed(2);
+            const cy = (r * pitch + radius).toFixed(2);
+            circles += `<circle cx="${cx}" cy="${cy}" r="${radius}"/>`;
+          }
+        }
+      }
+      cursorX += (cols + 1.15) * pitch;
+    }
+
+    const totalW = Math.max(cursorX - 1.15 * pitch, pitch);
+    const totalH = 6 * pitch + 2 * radius;
+    const widthPx = (totalW / totalH) * heightPx;
+    const fill = colorVar || 'currentColor';
+
+    return `<span class="dot-heading">` +
+      `<svg width="${widthPx.toFixed(1)}" height="${heightPx}" viewBox="0 0 ${totalW.toFixed(1)} ${totalH.toFixed(1)}" fill="${fill}" aria-hidden="true" focusable="false">${circles}</svg>` +
+      `<span class="sr-only">${escapeHTML(text)}</span>` +
+      `</span>`;
+  }
+
+  /* =========================================================
+     2. THREE ORIGINAL PIXEL-ART BOT AVATARS & 7 EXPRESSIONS
+     ========================================================= */
+  const STATE_LABELS = {
+    idle: 'Resting',
+    sleeping: 'Sleeping',
+    thinking: 'Thinking',
+    working: 'Working',
+    waiting: 'Waiting for approval',
+    success: 'Completed',
+    error: 'Delivery failed'
+  };
+
+  // Layered pixel contours, with the eyes and mouth kept clear at 26–42px.
+  const BOT_SHAPES = {
+    bramble: {
+      // A sky-blue cat with triangular ear tufts and one whisker pixel on each cheek.
+      outline: 'M2 13H3V3H5V4H6V5H7V6H18V5H19V4H20V3H22V13H23V15H22V19H21V20H20V21H19V22H6V21H5V20H4V19H3V15H2Z',
+      body: 'M3 13H4V4H5V5H6V6H7V7H18V6H19V5H20V4H21V13H22V14H21V18H20V19H19V20H18V21H7V20H6V19H5V18H4V14H3Z',
+      hi: 'M4 4H5V5H6V6H7V7H18V6H19V5H20V4H21V6H20V7H19V8H6V7H5V18H4V14H3V13H4Z',
+      lo: 'M5 18H6V19H5ZM6 19H7V20H6ZM7 20H18V19H19V18H20V7H21V13H22V14H21V18H20V19H19V20H18V21H7Z',
+      idleMouth: 'M11 15H14V16H13V17H12V16H11Z'
+    },
+    cobalt: {
+      // Twin antennae and a stepped, rounded shell.
+      outline: 'M4 8H5V7H6V6H7V2H10V5H15V2H18V6H19V7H20V8H21V19H20V20H19V21H18V22H7V21H6V20H5V19H4Z',
+      body: 'M5 8H6V7H7V6H8V3H9.5V6H15.5V3H17V6H18V7H19V8H20V19H19V20H18V21H7V20H6V19H5Z',
+      hi: 'M5 8H6V7H7V6H8V3H9.5V4H9V6H15.5V3H17V4H16.5V6H18V7H7V8H6V19H5Z',
+      lo: 'M6 19H7V20H6ZM7 20H18V19H19V9H20V19H19V20H18V21H7Z',
+      idleMouth: 'M11 16H14V17H11Z'
+    },
+    mochi: {
+      // A lilac dumpling with a curled top and a softly shaded base.
+      outline: 'M3 12H4V10H5V8H6V7H7V6H9V5H11V4H10V3H11V2H13V3H14V5H16V6H18V7H19V8H20V10H21V12H22V18H21V19H20V20H19V21H17V22H8V21H6V20H5V19H4V18H3Z',
+      body: 'M4 12H5V10H6V8H7V7H9V6H12V5H11V3H13V4H14V6H16V7H18V8H19V10H20V12H21V18H20V19H19V20H17V21H8V20H6V19H5V18H4Z',
+      hi: 'M4 12H5V10H6V8H7V7H9V6H12V5H11V3H13V4H12V5H13V6H16V7H9V8H7V10H6V12H5V17H4Z',
+      lo: 'M5 18H6V19H5ZM6 19H8V20H6ZM8 20H17V19H19V18H20V14H21V18H20V19H19V20H17V21H8Z',
+      idleMouth: 'M11 15H12V16H13V15H14V16.5H13V17H12V16.5H11Z'
+    }
+  };
+
+  function renderBotAvatar(botId, expr, sizePx) {
+    const s = sizePx || 36;
+    const botKey = (botId === 'bramble' || botId === 'cobalt' || botId === 'mochi') ? botId : 'mochi';
+    const state = STATE_LABELS[expr] ? expr : 'idle';
+    const shape = BOT_SHAPES[botKey];
+
+    const bodySVG =
+      `<path d="${shape.outline}" fill="var(--bot-outline)"/>` +
+      `<path d="${shape.body}" fill="var(--bot-fill)"/>` +
+      `<path d="${shape.hi}" fill="var(--bot-hi)"/>` +
+      `<path d="${shape.lo}" fill="var(--bot-lo)"/>`;
+
+    let faceSVG = '';
+    if (state === 'idle') {
+      faceSVG =
+        `<path d="M8 11H10.5V13.5H8ZM14.5 11H17V13.5H14.5Z" fill="var(--bot-ink)"/>` +
+        `<path d="${shape.idleMouth}" fill="var(--bot-ink)"/>`;
+    } else if (state === 'sleeping') {
+      // Sleepy curved eyelids + calm resting mouth
+      faceSVG =
+        `<path d="M7 12H8V13H10V12H11V13.5H10V14H8V13.5H7ZM14 12H15V13H17V12H18V13.5H17V14H15V13.5H14ZM11 16H14V17H11Z" fill="var(--bot-ink)"/>`;
+    } else if (state === 'thinking') {
+      // Upward contemplative gaze (subtle horizontal gaze drift only) + pensive mouth
+      faceSVG =
+        `<g class="bot-anim-think"><path d="M9 10H11.5V12.5H9ZM15.5 10H18V12.5H15.5Z" fill="var(--bot-ink)"/></g>` +
+        `<path d="M12 15H14V16H12ZM14 14H15V15H14Z" fill="var(--bot-ink)"/>`;
+    } else if (state === 'working') {
+      // Focused concentration brows + actively scanning eyes + compact focused mouth
+      faceSVG =
+        `<path d="M8 10H11V11H8ZM11 16H14V17H11ZM14 10H17V11H14Z" fill="var(--bot-ink)"/>` +
+        `<g class="bot-anim-work bot-work-eyes"><path d="M8 12H10V14H8ZM15 12H17V14H15Z" fill="var(--bot-ink)"/></g>`;
+    } else if (state === 'waiting') {
+      // Attentive eyes with small catchlights and an open mouth
+      faceSVG =
+        `<path d="M8 10.5H10.5V13.5H8ZM14.5 10.5H17V13.5H14.5ZM11 15H14V17H13V18H12V17H11Z" fill="var(--bot-ink)"/>` +
+        `<path d="M8 10.5H8.75V11.25H8ZM14.5 10.5H15.25V11.25H14.5Z" fill="var(--bot-glint)"/>`;
+    } else if (state === 'success') {
+      // Joyful upturned arched eyes + warm curved smile
+      faceSVG =
+        `<path d="M7 12H8V13H7ZM8 11H10V12H8ZM10 12H11V13H10ZM10 15H11V16H10ZM11 16H14V17H11ZM14 12H15V13H14ZM14 15H15V16H14ZM15 11H17V12H15ZM17 12H18V13H17Z" fill="var(--bot-ink)"/>`;
+    } else if (state === 'error') {
+      // Crisp pixel X eyes + downturned frown
+      faceSVG =
+        `<path d="M8 10H9V11H8ZM8 12H9V13H8ZM9 11H10V12H9ZM10 10H11V11H10ZM10 12H11V13H10ZM10 16H11V17H10ZM11 15H14V16H11ZM14 10H15V11H14ZM14 12H15V13H14ZM14 16H15V17H14ZM15 11H16V12H15ZM16 10H17V11H16ZM16 12H17V13H16Z" fill="var(--bot-ink)"/>`;
+    }
+
+    const characterSVG = state === 'working'
+      ? `<g class="bot-anim-work">${bodySVG}${faceSVG}</g>`
+      : `${bodySVG}${faceSVG}`;
+
+    return `<svg class="bot-avatar" data-bot="${botKey}" data-expression="${state}" width="${s}" height="${s}" viewBox="0 0 25 25" aria-hidden="true" focusable="false" style="flex:0 0 auto;display:block;">` +
+      `<circle cx="12.5" cy="12.5" r="12.1" fill="var(--bot-well)"/>` +
+      `${characterSVG}` +
+      `</svg>`;
+  }
+
+  /* =========================================================
+     3. EIGHT BUILT-IN MONOCHROME APP GLYPHS ON CIRCLES + CUSTOM
+     ========================================================= */
+  function renderAppIcon(app, sizePx, inverted) {
+    const s = sizePx || 36;
+    const disc = !inverted ? 'var(--app-disc-active)' : 'var(--app-disc)';
+    const ink = !inverted ? 'var(--app-glyph-active)' : 'var(--app-glyph)';
+    let glyph = '';
+
+    switch (app.id) {
+      case 'gmail':
+        glyph = `
+          <path d="M5 16V7.9Q5 6.15 6.6 7L12 11.1L17.4 7Q19 6.15 19 7.9V16Q19 17 18 17H16V11.6L12 14.6L8 11.6V17H6Q5 17 5 16Z" fill="${ink}"/>
+        `;
+        break;
+      case 'slack':
+        glyph = `
+          <rect x="10.2" y="5.8" width="1.9" height="5.2" rx="0.95" fill="${ink}"/>
+          <circle cx="8.3" cy="10.0" r="1.05" fill="${ink}"/>
+          <rect x="13.0" y="10.2" width="5.2" height="1.9" rx="0.95" fill="${ink}"/>
+          <circle cx="14.0" cy="8.3" r="1.05" fill="${ink}"/>
+          <rect x="11.9" y="13.0" width="1.9" height="5.2" rx="0.95" fill="${ink}"/>
+          <circle cx="15.7" cy="14.0" r="1.05" fill="${ink}"/>
+          <rect x="5.8" y="11.9" width="5.2" height="1.9" rx="0.95" fill="${ink}"/>
+          <circle cx="10.0" cy="15.7" r="1.05" fill="${ink}"/>
+        `;
+        break;
+      case 'gcal':
+        glyph = `
+          <rect x="6.2" y="6.8" width="11.6" height="11.0" rx="2.0" fill="none" stroke="${ink}" stroke-width="1.6"/>
+          <path d="M9.0 5.3 V7.8 M15.0 5.3 V7.8 M6.4 10.3 H17.6" stroke="${ink}" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="9.4" cy="13.0" r="0.95" fill="${ink}"/>
+          <circle cx="12.0" cy="13.0" r="0.95" fill="${ink}"/>
+          <circle cx="14.6" cy="13.0" r="0.95" fill="${ink}"/>
+          <circle cx="9.4" cy="15.4" r="0.95" fill="${ink}"/>
+          <circle cx="12.0" cy="15.4" r="0.95" fill="${ink}"/>
+        `;
+        break;
+      case 'notion':
+        glyph = `
+          <rect x="6.4" y="6.0" width="11.2" height="12.0" rx="1.8" fill="none" stroke="${ink}" stroke-width="1.6"/>
+          <path d="M9.4 15.0 V9.0 L14.6 15.0 V9.0" fill="none" stroke="${ink}" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+        `;
+        break;
+      case 'hubspot':
+        glyph = `
+          <circle cx="12.6" cy="12.2" r="2.7" fill="none" stroke="${ink}" stroke-width="1.65"/>
+          <path d="M12.6 9.5 V7.2 M10.3 13.5 L8.1 15.0 M14.8 10.8 L16.7 9.4" stroke="${ink}" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="12.6" cy="6.2" r="1.25" fill="${ink}"/>
+          <circle cx="7.2" cy="15.6" r="1.45" fill="${ink}"/>
+          <circle cx="17.5" cy="8.8" r="1.15" fill="${ink}"/>
+        `;
+        break;
+      case 'stripe':
+        glyph = `
+          <path d="M15.4 8.6 C14.6 7.9 13.4 7.5 11.9 7.5 C9.8 7.5 8.5 8.5 8.5 9.9 C8.5 11.4 9.9 11.9 12.1 12.4 C14.3 12.9 15.6 13.5 15.6 15.0 C15.6 16.5 14.1 17.5 11.8 17.5 C10.1 17.5 8.8 17.0 7.9 16.1" fill="none" stroke="${ink}" stroke-width="2.0" stroke-linecap="round"/>
+        `;
+        break;
+      case 'quickbooks':
+        glyph = `
+          <circle cx="9.6" cy="12.2" r="2.6" fill="none" stroke="${ink}" stroke-width="1.65"/>
+          <path d="M12.2 12.2 V17.4" stroke="${ink}" stroke-width="1.65" stroke-linecap="round"/>
+          <path d="M14.4 7.2 V14.8" stroke="${ink}" stroke-width="1.65" stroke-linecap="round"/>
+          <circle cx="16.4" cy="12.2" r="2.1" fill="none" stroke="${ink}" stroke-width="1.65"/>
+        `;
+        break;
+      case 'gsheets':
+        glyph = `
+          <path d="M7.2 5.8 H13.6 L16.8 9.0 V18.2 H7.2 Z" fill="none" stroke="${ink}" stroke-width="1.55" stroke-linejoin="round"/>
+          <path d="M13.4 5.9 V9.2 H16.7 M9.2 12.0 H14.8 M9.2 14.8 H14.8 M11.8 10.6 V16.4" stroke="${ink}" stroke-width="1.35" stroke-linecap="round"/>
+        `;
+        break;
+      default: {
+        // Custom MCP predictable fallback: dashed monochrome ring + deterministic monogram or local plug
+        if (app.symbol === 'plug') {
+          glyph = `
+            <path d="M9.6 7.4 V10.2 M14.4 7.4 V10.2 M8.2 10.2 H15.8 V12.3 C15.8 14.2 14.2 15.6 12 15.6 C9.8 15.6 8.2 14.2 8.2 12.3 Z M12 15.6 V18.0" fill="none" stroke="${ink}" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+          `;
+        } else {
+          const letters = escapeHTML(app.initials || makeInitials(app.name));
+          glyph = `<text x="12" y="15.2" text-anchor="middle" fill="${ink}" font-family="ui-monospace,monospace" font-size="8.2" font-weight="700" letter-spacing="0.04em">${letters}</text>`;
+        }
+        return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" aria-hidden="true" focusable="false" style="flex:0 0 auto;display:block;">
+          <circle cx="12" cy="12" r="10.8" fill="${disc}" stroke="var(--border-strong)" stroke-width="1.2" stroke-dasharray="2.4 2.0"/>
+          ${glyph}
+        </svg>`;
+      }
+    }
+
+    const alertBadge = app.status === 'attention'
+      ? `<circle cx="19.6" cy="4.8" r="3.4" fill="var(--red)" stroke="var(--bg-surface)" stroke-width="1.3"/>`
+      : '';
+
+    return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" aria-hidden="true" focusable="false" style="flex:0 0 auto;display:block;">
+      <circle cx="12" cy="12" r="11.2" fill="${disc}" stroke="var(--border)" stroke-width="0.9"/>
+      ${glyph}
+      ${alertBadge}
+    </svg>`;
+  }
+
+  /* =========================================================
+     4. INLINE UI ICONS (CRISP MONOCHROME SVG)
+     ========================================================= */
+  const UI_ICONS = {
+    team: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+    briefing: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
+    apps: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="7" r="3"/><circle cx="7" cy="17" r="3"/><circle cx="17" cy="17" r="3"/></svg>`,
+    sheets: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
+    sidebar: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`,
+    search: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>`,
+    paperclip: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`,
+    close: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+    reset: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>`,
+    hash: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/></svg>`,
+    arrowUp: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>`
+  };
+
+  /* =========================================================
+     5. INITIAL FICTIONAL DATA (CLEAN RESET FACTORY)
+     ========================================================= */
+  function createInitialState() {
+    return {
+      view: 'team', // 'team' | 'briefing' | 'apps' | 'sheets'
+      sheetTab: 'faces', // 'faces' | 'icons' | 'map'
+      briefingFilter: 'all', // 'all' | 'approval' | 'completed' | 'attention'
+      appsFilter: 'all', // 'all' | 'connected' | 'available' | 'custom'
+      appsSearch: '',
+      themePref: 'system', // 'system' | 'light' | 'dark'
+      reducedMotion: false,
+      avatarPalette: 'color',
+      listCollapsed: window.innerWidth < 560,
+
+      activeTarget: 'bramble', // 'bramble' | 'cobalt' | 'mochi' | 'team-hq'
+      activeThread: {
+        bramble: 'Northstar Studio follow-up',
+        cobalt: 'Main chat',
+        mochi: 'Main chat',
+        'team-hq': '#Team HQ'
+      },
+      composerDrafts: {
+        bramble: '',
+        cobalt: '',
+        mochi: '',
+        'team-hq': ''
+      },
+
+      bots: {
+        bramble: {
+          id: 'bramble',
+          name: 'Bramble',
+          role: 'Sales Executive',
+          status: 'waiting', // idle | sleeping | thinking | working | waiting | success | error
+          statusNote: 'Waiting on Northstar reply'
+        },
+        cobalt: {
+          id: 'cobalt',
+          name: 'Cobalt',
+          role: 'CEO',
+          status: 'idle',
+          statusNote: 'Executive brief delivered'
+        },
+        mochi: {
+          id: 'mochi',
+          name: 'Mochi',
+          role: 'CFO',
+          status: 'sleeping',
+          statusNote: 'Quiet hours · Next check 09:00'
+        }
+      },
+
+      // Single source of truth for the Northstar Studio pending email draft
+      proposal: {
+        id: 'prop-northstar-01',
+        botId: 'bramble',
+        appId: 'gmail',
+        account: 'Northstar Studio',
+        recipientName: 'Elena Vance',
+        recipientEmail: 'elena@northstar-studio.example',
+        subject: 'Studio Pro pricing for Northstar',
+        version: 'v1',
+        attachment: {
+          name: 'Q4-Northstar-Price-Sheet-v3.pdf',
+          version: 'v3',
+          summary: '$14,800/yr · Studio Pro tier · Published by Mochi'
+        },
+        body:
+          'Hi Elena,\n\n' +
+          'Studio Pro covers up to 15 people for $14,800 a year, including two weeks of guided onboarding. I’ve attached the price sheet we discussed.\n\n' +
+          'Would Thursday at 10 am work for a 20-minute call?\n\n' +
+          'Best,\nBramble',
+        status: 'waiting', // 'waiting' | 'working' | 'approved' | 'declined' | 'error'
+        busy: false,
+        decisionNote: '',
+        errorDetail: ''
+      },
+
+      messages: {
+        bramble: [
+          {
+            id: 'b1',
+            sender: 'user',
+            time: '08:34',
+            text: 'Draft a follow-up for Northstar Studio with our latest price sheet.'
+          },
+          {
+            id: 'b2',
+            sender: 'bot',
+            botId: 'bramble',
+            time: '08:36',
+            text: 'I’ve attached Mochi’s latest price sheet. Here’s my draft.'
+          }
+        ],
+        cobalt: [
+          {
+            id: 'c1',
+            sender: 'user',
+            time: '08:10',
+            text: 'Give me the top two priorities before the morning standup.'
+          },
+          {
+            id: 'c2',
+            sender: 'bot',
+            botId: 'cobalt',
+            time: '08:11',
+            text: '1. Review Bramble’s Northstar Studio pricing email ($14,800/yr target) so it goes out before noon.\n2. Reconnect Slack in Connected Apps so team channel updates resume.'
+          }
+        ],
+        mochi: [
+          {
+            id: 'm1',
+            sender: 'bot',
+            botId: 'mochi',
+            time: '07:45',
+            text: 'Overnight ledger check complete. Operating cash stands at $64,250 with two open invoices ($4,800 total). Published Q4-Northstar-Price-Sheet-v3.pdf for Bramble.'
+          }
+        ],
+        'team-hq': [
+          {
+            id: 't1',
+            sender: 'bot',
+            botId: 'mochi',
+            time: '07:46',
+            text: 'Updated Q4-Northstar-Price-Sheet-v3.pdf is live in Library (Studio Pro at $14,800/yr).'
+          },
+          {
+            id: 't2',
+            sender: 'bot',
+            botId: 'bramble',
+            time: '08:36',
+            text: 'Using v3 now — Northstar Studio follow-up draft is queued for owner approval.'
+          },
+          {
+            id: 't3',
+            sender: 'bot',
+            botId: 'cobalt',
+            time: '08:38',
+            text: 'Pinned to Morning Briefing so the owner can approve or decline in one step.'
+          }
+        ]
+      },
+
+      apps: [
+        {
+          id: 'gmail',
+          name: 'Gmail',
+          builtin: true,
+          status: 'connected', // connected | attention | available
+          account: 'owner@studio-foundry.example',
+          desc: 'Read inbox threads and send approved customer replies.',
+          perms: { bramble: 'can_act', cobalt: 'read_only', mochi: 'off' },
+          statusNote: 'Healthy · Local approval enforced'
+        },
+        {
+          id: 'slack',
+          name: 'Slack',
+          builtin: true,
+          status: 'attention',
+          account: 'studio-foundry.slack.com',
+          desc: 'Follow channel updates and post approved team notices.',
+          perms: { bramble: 'read_only', cobalt: 'can_act', mochi: 'off' },
+          statusNote: 'Sign-in expired · Reconnect required'
+        },
+        {
+          id: 'stripe',
+          name: 'Stripe',
+          builtin: true,
+          status: 'connected',
+          account: 'acct_test_foundry',
+          desc: 'Inspect balances, invoices and subscription status.',
+          perms: { bramble: 'off', cobalt: 'read_only', mochi: 'read_only' },
+          statusNote: 'Connected · Read-only ledger sync'
+        },
+        {
+          id: 'gcal',
+          name: 'Google Calendar',
+          builtin: true,
+          status: 'available',
+          account: '',
+          desc: 'Meetings and invitations',
+          perms: { bramble: 'off', cobalt: 'off', mochi: 'off' },
+          statusNote: 'Not connected'
+        },
+        {
+          id: 'notion',
+          name: 'Notion',
+          builtin: true,
+          status: 'available',
+          account: '',
+          desc: 'Company notes and briefs',
+          perms: { bramble: 'off', cobalt: 'off', mochi: 'off' },
+          statusNote: 'Not connected'
+        },
+        {
+          id: 'hubspot',
+          name: 'HubSpot',
+          builtin: true,
+          status: 'available',
+          account: '',
+          desc: 'Contacts and sales pipeline',
+          perms: { bramble: 'off', cobalt: 'off', mochi: 'off' },
+          statusNote: 'Not connected'
+        },
+        {
+          id: 'quickbooks',
+          name: 'QuickBooks',
+          builtin: true,
+          status: 'available',
+          account: '',
+          desc: 'Cash flow and invoices',
+          perms: { bramble: 'off', cobalt: 'off', mochi: 'off' },
+          statusNote: 'Not connected'
+        },
+        {
+          id: 'gsheets',
+          name: 'Google Sheets',
+          builtin: true,
+          status: 'available',
+          account: '',
+          desc: 'Shared tables and reports',
+          perms: { bramble: 'off', cobalt: 'off', mochi: 'off' },
+          statusNote: 'Not connected'
+        },
+        {
+          id: 'custom-sqlite',
+          name: 'Local SQLite',
+          builtin: false,
+          initials: 'LS',
+          status: 'connected',
+          account: 'mcp://localhost/foundry.db',
+          desc: 'Direct MCP server for read-only local warehouse queries.',
+          perms: { bramble: 'off', cobalt: 'read_only', mochi: 'read_only' },
+          statusNote: 'Direct MCP · Localhost only'
+        },
+        {
+          id: 'custom-erp',
+          name: 'Northstar ERP',
+          builtin: false,
+          initials: 'NE',
+          status: 'available',
+          account: 'mcp://local/erp-bridge',
+          desc: 'Supplier stock checks',
+          perms: { bramble: 'off', cobalt: 'off', mochi: 'off' },
+          statusNote: 'Direct MCP · Ready to enable'
+        }
+      ],
+
+      modal: null, // { type: 'app', appId } | { type: 'attachment' } | { type: 'add-custom' }
+      modalNotice: '',
+      toast: null,
+      slackRetryError: false
+    };
+  }
+
+  let state = createInitialState();
+  let lastTriggerSelector = null;
+  let toastTimer = null;
+  let busyTimer = null;
+
+  function buildControlSelector(el) {
+    if (!el || !el.getAttribute) return null;
+    if (el.id) return '#' + el.id;
+    const action = el.getAttribute('data-action');
+    if (!action) return null;
+    const attrs = ['data-action', 'data-view', 'data-theme', 'data-target', 'data-app', 'data-bot', 'data-perm', 'data-sheet', 'data-filter', 'data-mode'];
+    let sel = el.closest('main') ? 'main ' : el.closest('aside') ? 'aside ' : el.closest('nav') ? 'nav ' : el.closest('[role=dialog]') ? '[role=dialog] ' : '';
+    if (el.matches('.pinned-tile, .list-item, .kpi-card')) sel += '.' + el.classList[0];
+    for (let i = 0; i < attrs.length; i++) {
+      const val = el.getAttribute(attrs[i]);
+      if (val !== null) sel += `[${attrs[i]}="${val.replace(/"/g, '\\"')}"]`;
+    }
+    return sel || null;
+  }
+
+  const appRoot = document.getElementById('app');
+  const liveRegion = document.getElementById('live-region');
+  const mediaDark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  const mediaReduced = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+
+  if (mediaReduced) {
+    state.reducedMotion = mediaReduced.matches;
+    mediaReduced.addEventListener?.('change', event => {
+      state.reducedMotion = event.matches;
+      syncThemeAndMotion();
+      updateMotionLabel();
+    });
+  }
+
+  function updateMotionLabel() {
+    const control = appRoot.querySelector('.topbar [data-action="toggle-motion"]');
+    if (control) {
+      control.textContent = state.reducedMotion ? 'Motion off' : 'Motion on';
+      control.setAttribute('aria-pressed', String(!state.reducedMotion));
+    }
+    const switcher = appRoot.querySelector('.sheet-card [data-action="toggle-motion"]');
+    if (switcher) switcher.textContent = state.reducedMotion ? 'Turn motion on' : 'Turn motion off';
+  }
+
+  /* =========================================================
+     6. UTILITIES & ACCESSIBILITY HELPERS
+     ========================================================= */
+  function escapeHTML(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function makeInitials(name) {
+    const parts = String(name || 'MC').trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return String(name || 'MC').slice(0, 2).toUpperCase();
+  }
+
+  function announce(text) {
+    liveRegion.textContent = '';
+    setTimeout(function () {
+      liveRegion.textContent = text;
+    }, 30);
+  }
+
+  function syncToastDOM() {
+    const toastEl = appRoot.querySelector('.toast');
+    if (!toastEl) return;
+    if (state.toast) {
+      toastEl.removeAttribute('hidden');
+      toastEl.innerHTML = `<span>${escapeHTML(state.toast)}</span>`;
+    } else {
+      toastEl.setAttribute('hidden', '');
+      toastEl.innerHTML = '';
+    }
+  }
+
+  function showToast(text) {
+    state.toast = text;
+    announce(text);
+    if (toastTimer) clearTimeout(toastTimer);
+    syncToastDOM();
+    toastTimer = setTimeout(function () {
+      state.toast = null;
+      syncToastDOM();
+    }, 2100);
+  }
+
+  function getApp(appId) {
+    return state.apps.find(function (a) { return a.id === appId; });
+  }
+
+  function getGmailBramblePerm() {
+    const gmail = getApp('gmail');
+    if (!gmail || gmail.status !== 'connected') return 'disconnected';
+    return gmail.perms.bramble;
+  }
+
+  function canApproveProposal() {
+    const p = state.proposal;
+    if (p.busy) return { ok: false, reason: 'Processing simulated action…' };
+    if (p.status !== 'waiting' && p.status !== 'error') return { ok: false, reason: '' };
+    const perm = getGmailBramblePerm();
+    if (perm === 'disconnected') {
+      return { ok: false, reason: 'Reconnect Gmail to send this email.' };
+    }
+    if (perm === 'off') {
+      return { ok: false, reason: 'Bramble’s Gmail access is off.' };
+    }
+    if (perm === 'read_only') {
+      return { ok: false, reason: 'Bramble has read-only access to Gmail. Choose Can act to enable sending.' };
+    }
+    return { ok: true, reason: '' };
+  }
+
+  function countPendingApprovals() {
+    return (state.proposal.status === 'waiting' || state.proposal.status === 'error') ? 1 : 0;
+  }
+
+  function countAttentionApps() {
+    return state.apps.filter(function (a) { return a.status === 'attention'; }).length;
+  }
+
+  function permLabel(code) {
+    if (code === 'can_act') return 'Can act';
+    if (code === 'read_only') return 'Read only';
+    return 'Off';
+  }
+
+  function syncThemeAndMotion() {
+    let resolved = state.themePref;
+    if (resolved === 'system') {
+      resolved = (mediaDark && mediaDark.matches) ? 'dark' : 'light';
+    }
+    appRoot.setAttribute('data-resolved-theme', resolved);
+    appRoot.setAttribute('data-reduced-motion', state.reducedMotion ? 'true' : 'false');
+    appRoot.dataset.avatarPalette = state.avatarPalette;
+    appRoot.classList.toggle('list-collapsed', !!state.listCollapsed);
+  }
+
+  if (mediaDark && mediaDark.addEventListener) {
+    mediaDark.addEventListener('change', function () {
+      if (state.themePref === 'system') syncThemeAndMotion();
+    });
+  }
+
+  /* =========================================================
+     7. CORE SIMULATED ACTIONS (COORDINATED ACROSS ALL VIEWS)
+     ========================================================= */
+  function setBrambleMode(mode) {
+    if (state.proposal.busy) return;
+    state.proposal.errorDetail = '';
+    state.proposal.decisionNote = '';
+    if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; }
+    state.proposal.busy = false;
+    if (mode === 'working') {
+      state.bots.bramble.status = 'working';
+      state.bots.bramble.statusNote = 'Refining Northstar draft…';
+      state.proposal.status = 'working';
+      announce('Bramble is working');
+    } else {
+      state.bots.bramble.status = 'waiting';
+      state.bots.bramble.statusNote = 'Waiting on Northstar reply';
+      state.proposal.status = 'waiting';
+      state.proposal.errorDetail = '';
+      announce('Bramble is waiting for approval');
+    }
+    render();
+  }
+
+  function declineProposal() {
+    if (state.proposal.busy || !countPendingApprovals()) return;
+    state.briefingFilter = 'all';
+    if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; }
+    state.proposal.busy = false;
+    state.proposal.status = 'declined';
+    state.proposal.errorDetail = '';
+    state.proposal.decisionNote = 'Declined · Nothing was sent';
+    state.bots.bramble.status = 'idle';
+    state.bots.bramble.statusNote = 'Draft declined · Ready to revise';
+    showToast('Draft declined. Nothing was sent.');
+    render();
+  }
+
+  function reviseProposal() {
+    if (state.proposal.status !== 'declined' || state.proposal.busy) return;
+    state.proposal.decisionNote = '';
+    if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; }
+    state.proposal.busy = true;
+    state.proposal.status = 'working';
+    state.bots.bramble.status = 'working';
+    state.bots.bramble.statusNote = 'Revising Northstar draft…';
+    render();
+
+    const delay = state.reducedMotion ? 160 : 520;
+    busyTimer = setTimeout(function () {
+      const nextNum = parseInt(state.proposal.version.replace('v', ''), 10) + 1;
+      state.proposal.version = 'v' + nextNum;
+      state.proposal.busy = false;
+      state.proposal.status = 'waiting';
+      state.proposal.decisionNote = '';
+      state.proposal.errorDetail = '';
+      state.proposal.body =
+        'Hi Elena,\n\n' +
+        'I’ve attached our Studio Pro pricing for your team. The annual plan is $14,800 for up to 15 people, with two weeks of guided onboarding.\n\n' +
+        'Let me know if Thursday at 10:00 still fits for a quick review.\n\n' +
+        'Best,\nBramble';
+      state.bots.bramble.status = 'waiting';
+      state.bots.bramble.statusNote = 'Waiting on revised Northstar draft';
+      showToast('Revised Northstar draft (' + state.proposal.version + ') ready for approval');
+      render();
+    }, delay);
+  }
+
+  function approveProposal() {
+    const check = canApproveProposal();
+    if (!check.ok) {
+      showToast(check.reason || 'Approval blocked');
+      return;
+    }
+    if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; }
+    state.proposal.busy = true;
+    state.bots.bramble.status = 'working';
+    state.bots.bramble.statusNote = 'Delivering to local test inbox…';
+    render();
+
+    const delay = state.reducedMotion ? 180 : 560;
+    busyTimer = setTimeout(function () {
+      state.proposal.busy = false;
+      if (getGmailBramblePerm() !== 'can_act') {
+        state.proposal.status = 'waiting';
+        state.bots.bramble.status = 'waiting';
+        announce('Gmail access changed. The draft is still waiting for approval.');
+        render();
+        return;
+      }
+      state.briefingFilter = 'all';
+      state.proposal.status = 'approved';
+      state.proposal.errorDetail = '';
+      state.proposal.decisionNote = 'Approved · Delivered to the test inbox';
+      state.bots.bramble.status = 'success';
+      state.bots.bramble.statusNote = 'Sent to test inbox (simulated)';
+      showToast('Approved and delivered to local test inbox (simulated)');
+      render();
+    }, delay);
+  }
+
+  function simulateProposalFailure() {
+    if (state.proposal.busy) return;
+    if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; }
+    state.proposal.busy = false;
+    state.proposal.status = 'error';
+    state.proposal.errorDetail =
+      'Gmail timed out before sending. Nothing was delivered. Check Gmail or retry.';
+    state.bots.bramble.status = 'error';
+    state.bots.bramble.statusNote = 'Delivery failed · Recovery needed';
+    showToast('Delivery failed. Nothing was sent.');
+    render();
+  }
+
+  function openModal(modalObj, triggerEl) {
+    lastTriggerSelector = buildControlSelector(triggerEl || document.activeElement);
+    state.modal = modalObj;
+    state.modalNotice = '';
+    render();
+    requestAnimationFrame(function () {
+      const dialog = appRoot.querySelector('.modal-card');
+      if (dialog) {
+        const firstFocus = dialog.querySelector('input, button, [tabindex="0"]');
+        if (firstFocus) firstFocus.focus();
+      }
+    });
+  }
+
+  function closeModal() {
+    if (!state.modal) return;
+    const restoreSel = lastTriggerSelector;
+    lastTriggerSelector = null;
+    state.modal = null;
+    state.modalNotice = '';
+    render();
+    requestAnimationFrame(function () {
+      let target = restoreSel ? appRoot.querySelector(restoreSel) : null;
+      if (!target) {
+        target = appRoot.querySelector('.pane-header button, .rail-btn[aria-current="page"]');
+      }
+      if (!target || !target.getClientRects().length || target.disabled) {
+        target = appRoot.querySelector('.pane-header [data-action="toggle-list"]');
+      }
+      if (target) target.focus({ preventScroll: true });
+    });
+  }
+
+  function sendChatMessage(targetId) {
+    const raw = (state.composerDrafts[targetId] || '').trim();
+    if (!raw) return;
+
+    state.messages[targetId].push({
+      id: 'u-' + Date.now(),
+      sender: 'user',
+      time: '08:43',
+      text: raw
+    });
+    state.composerDrafts[targetId] = '';
+
+    if (targetId === 'bramble') {
+      // The composer is an internal conversation. It cannot change a customer
+      // email or reopen a decision. Only Revise creates a new version.
+      state.messages.bramble.push({
+        id: 'r-' + Date.now(), sender: 'bot', botId: 'bramble', time: '08:43',
+        text: 'I’ve kept that note in our chat. The customer email is unchanged.'
+      });
+      render();
+      scrollPaneToBottom();
+    } else if (targetId === 'cobalt') {
+      state.messages.cobalt.push({
+        id: 'r-' + Date.now(),
+        sender: 'bot',
+        botId: 'cobalt',
+        time: '08:43',
+        text: 'I’ve added that to this week’s priorities.'
+      });
+      render();
+      scrollPaneToBottom();
+    } else if (targetId === 'mochi') {
+      state.bots.mochi.status = 'idle';
+      state.bots.mochi.statusNote = 'Awake · Checked ledger';
+      state.messages.mochi.push({
+        id: 'r-' + Date.now(),
+        sender: 'bot',
+        botId: 'mochi',
+        time: '08:43',
+        text: 'Checked against Q4-Northstar-Price-Sheet-v3.pdf ($14,800/yr). Margins stay within target.'
+      });
+      render();
+      scrollPaneToBottom();
+    } else {
+      state.messages['team-hq'].push({
+        id: 'r-' + Date.now(),
+        sender: 'bot',
+        botId: 'cobalt',
+        time: '08:43',
+        text: 'Shared with Bramble and Mochi in #Team HQ.'
+      });
+      render();
+      scrollPaneToBottom();
+    }
+  }
+
+  function scrollPaneToBottom() {
+    requestAnimationFrame(function () {
+      const scroller = appRoot.querySelector('.pane-scroll');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    });
+  }
+
+  function resetAll() {
+    if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; }
+    clearTimeout(toastTimer);
+    lastRenderKey = '';
+    const keepTheme = state.themePref;
+    const keepMotion = state.reducedMotion;
+    const keepPalette = state.avatarPalette;
+    state = createInitialState();
+    state.themePref = keepTheme;
+    state.reducedMotion = keepMotion;
+    state.avatarPalette = keepPalette;
+    announce('Preview reset');
+    render();
+  }
+
+  /* =========================================================
+     8. RENDERERS FOR EACH PANEL & VIEW
+     ========================================================= */
+  function renderTopBar() {
+    const themeBtns = [
+      { id: 'system', label: 'System' },
+      { id: 'light', label: 'Light' },
+      { id: 'dark', label: 'Dark' }
+    ].map(function (t) {
+      return `<button type="button" class="seg-btn" data-action="set-theme" data-theme="${t.id}" aria-pressed="${state.themePref === t.id}">${t.label}</button>`;
+    }).join('');
+
+    return `
+      <header class="topbar" aria-label="Preview controls" ${state.modal ? 'inert' : ''}>
+        <div class="brand-group">
+          <span class="brand-dot" aria-hidden="true"></span>
+          ${dotTextSVG('M BOTS', 18, 'var(--ink-1)')}
+          <span class="brand-tag">Local preview</span>
+        </div>
+        <div class="topbar-controls">
+          <div class="seg-group" role="group" aria-label="Appearance theme">
+            ${themeBtns}
+          </div>
+          <button type="button" class="util-btn" data-action="toggle-motion" aria-label="Motion" aria-pressed="${!state.reducedMotion}">
+            ${state.reducedMotion ? 'Motion off' : 'Motion on'}
+          </button>
+          <button type="button" class="util-btn" data-action="reset-all" title="Reset preview to initial story">
+            ${UI_ICONS.reset}<span>Reset</span>
+          </button>
+        </div>
+      </header>
+    `;
+  }
+
+  function renderRail() {
+    const pendingCount = countPendingApprovals();
+    const attentionCount = countAttentionApps();
+
+    return `
+      <nav class="rail" aria-label="Primary sections">
+        <button type="button" class="rail-btn" data-action="nav" data-view="team" aria-current="${state.view === 'team' ? 'page' : 'false'}">
+          ${UI_ICONS.team}
+          <span class="rail-label">Team</span>
+        </button>
+
+        <button type="button" class="rail-btn" data-action="nav" data-view="briefing" aria-current="${state.view === 'briefing' ? 'page' : 'false'}">
+          ${UI_ICONS.briefing}
+          <span class="rail-label">Briefing</span>
+          ${pendingCount > 0 ? `<span class="rail-badge" aria-label="${pendingCount} waiting for approval">${pendingCount}</span>` : ''}
+        </button>
+
+        <button type="button" class="rail-btn" data-action="nav" data-view="apps" aria-current="${state.view === 'apps' ? 'page' : 'false'}">
+          ${UI_ICONS.apps}
+          <span class="rail-label">Apps</span>
+          ${attentionCount > 0 ? `<span class="rail-dot" aria-label="${attentionCount} app needs attention"></span>` : ''}
+        </button>
+
+        <div class="rail-spacer" aria-hidden="true"></div>
+        <div class="rail-divider" aria-hidden="true"></div>
+
+        <button type="button" class="rail-btn" data-action="nav" data-view="sheets" aria-current="${state.view === 'sheets' ? 'page' : 'false'}">
+          ${UI_ICONS.sheets}
+          <span class="rail-label">Design</span>
+        </button>
+      </nav>
+    `;
+  }
+
+  function renderContextList() {
+    if (state.view === 'team') {
+      const botOrder = ['bramble', 'cobalt', 'mochi'];
+      const pinnedHTML = botOrder.map(function (id) {
+        const b = state.bots[id];
+        const sel = state.activeTarget === id;
+        return `
+          <button type="button" class="pinned-tile ${sel ? 'is-selected' : ''}" data-action="select-target" data-target="${id}" aria-pressed="${sel}">
+            ${renderBotAvatar(id, b.status, 42)}
+            <span class="pinned-name">${b.name}</span>
+          </button>
+        `;
+      }).join('');
+
+      const teamRowsHTML = botOrder.map(function (id) {
+        const b = state.bots[id];
+        const sel = state.activeTarget === id;
+        const isAlert = b.status === 'waiting' || b.status === 'error';
+        const hasDraft = (state.composerDrafts[id] || '').trim().length > 0;
+        return `
+          <button type="button" class="list-item ${sel ? 'is-selected' : ''}" data-action="select-target" data-target="${id}" aria-pressed="${sel}">
+            ${renderBotAvatar(id, b.status, 34)}
+            <span class="list-item-body">
+              <span class="list-item-top">
+                <span class="list-item-title">${b.name}</span>
+                ${hasDraft ? '<span class="draft-tag">Draft</span>' : ''}
+              </span>
+              <span class="list-item-sub">${b.role}</span>
+              <span class="list-item-status ${isAlert ? 'is-alert' : ''}">
+                <span class="status-dot ${isAlert ? 'is-red' : (b.status === 'working' ? 'is-ink' : '')}"></span>
+                <span>${STATE_LABELS[b.status]}</span>
+              </span>
+            </span>
+          </button>
+        `;
+      }).join('');
+
+      const hqSel = state.activeTarget === 'team-hq';
+      return `
+        <aside class="context-list" aria-label="Team and channels">
+          <div class="context-scroll">
+            <div>
+              <div class="section-kicker"><span>Pinned</span><span>3</span></div>
+              <div class="pinned-grid">${pinnedHTML}</div>
+            </div>
+
+            <div>
+              <div class="section-kicker"><span>Channels</span><span>1</span></div>
+              <div class="list-stack">
+                <button type="button" class="list-item ${hqSel ? 'is-selected' : ''}" data-action="select-target" data-target="team-hq" aria-pressed="${hqSel}">
+                  <span style="width:28px;height:28px;border-radius:50%;background:var(--bg-well);border:1px solid var(--border);display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;">${UI_ICONS.hash}</span>
+                  <span class="list-item-body">
+                    <span class="list-item-title">#Team HQ</span>
+                    <span class="list-item-sub">Bramble, Cobalt, Mochi</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div class="section-kicker"><span>Team</span><span>3</span></div>
+              <div class="list-stack">${teamRowsHTML}</div>
+            </div>
+          </div>
+
+          <div class="context-footer">
+            <span class="mono-num">M Bots 2.0</span>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="nav" data-view="sheets" data-sheet="map">Map →</button>
+          </div>
+        </aside>
+      `;
+    }
+
+    if (state.view === 'briefing') {
+      const pending = countPendingApprovals();
+      const attention = countAttentionApps();
+      const items = [
+        { id: 'all', title: 'All items', sub: 'Full morning summary', count: 3 + (attention > 0 ? 1 : 0) },
+        { id: 'approval', title: 'Needs approval', sub: 'Northstar Studio reply', count: pending, alert: pending > 0 },
+        { id: 'completed', title: 'Completed', sub: 'Cobalt & Mochi updates', count: 2 },
+        { id: 'attention', title: 'Needs attention', sub: 'App connection alerts', count: attention, alert: attention > 0 }
+      ];
+      return `
+        <aside class="context-list" aria-label="Briefing sections">
+          <div class="context-scroll">
+            <div>
+              <div class="section-kicker"><span>Briefing</span><span>14 Dec</span></div>
+              <div class="list-stack">
+                ${items.map(function (it) {
+                  const sel = state.briefingFilter === it.id;
+                  return `
+                    <button type="button" class="list-item ${sel ? 'is-selected' : ''}" data-action="set-briefing-filter" data-filter="${it.id}" aria-pressed="${sel}">
+                      <span class="list-item-body">
+                        <span class="list-item-top">
+                          <span class="list-item-title">${it.title}</span>
+                          <span class="draft-tag" style="${it.alert ? 'border-color:var(--red-border);color:var(--red-ink);' : ''}">${it.count}</span>
+                        </span>
+                        <span class="list-item-sub">${it.sub}</span>
+                      </span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+            <div>
+              <div class="section-kicker"><span>Quick jump</span></div>
+              <div class="list-stack">
+                <button type="button" class="list-item" data-action="jump-bramble">
+                  ${renderBotAvatar('bramble', state.bots.bramble.status, 26)}
+                  <span class="list-item-body">
+                    <span class="list-item-title">Bramble</span>
+                    <span class="list-item-sub">${STATE_LABELS[state.bots.bramble.status]}</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      `;
+    }
+
+    if (state.view === 'apps') {
+      const connCount = state.apps.filter(function (a) { return a.builtin && a.status !== 'available'; }).length;
+      const availCount = state.apps.filter(function (a) { return a.builtin && a.status === 'available'; }).length;
+      const custCount = state.apps.filter(function (a) { return !a.builtin; }).length;
+      const cats = [
+        { id: 'all', title: 'All integrations', sub: '8 apps plus custom tools', count: state.apps.length },
+        { id: 'connected', title: 'Connected', sub: 'Manage access', count: connCount, alert: countAttentionApps() > 0 },
+        { id: 'available', title: 'Available', sub: 'Ready to connect', count: availCount },
+        { id: 'custom', title: 'Custom', sub: 'Direct connections', count: custCount }
+      ];
+      return `
+        <aside class="context-list" aria-label="App groups">
+          <div class="context-scroll">
+            <div>
+              <div class="section-kicker"><span>Groups</span></div>
+              <div class="list-stack">
+                ${cats.map(function (c) {
+                  const sel = state.appsFilter === c.id;
+                  return `
+                    <button type="button" class="list-item ${sel ? 'is-selected' : ''}" data-action="set-apps-filter" data-filter="${c.id}" aria-pressed="${sel}">
+                      <span class="list-item-body">
+                        <span class="list-item-top">
+                          <span class="list-item-title">${c.title}</span>
+                          <span class="draft-tag" style="${c.alert ? 'border-color:var(--red-border);color:var(--red-ink);' : ''}">${c.count}</span>
+                        </span>
+                        <span class="list-item-sub">${c.sub}</span>
+                      </span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+            <div>
+              <div class="section-kicker"><span>Quick access</span></div>
+              <div class="list-stack">
+                ${state.apps.filter(a => a.builtin && a.status !== 'available').map(a => `
+                  <button type="button" class="list-item" data-action="open-app-modal" data-app="${a.id}">
+                    ${renderAppIcon(a, 30, false)}
+                    <span class="list-item-body">
+                      <span class="list-item-title">${escapeHTML(a.name)}</span>
+                      <span class="list-item-sub">${a.status === 'attention' ? 'Needs attention' : 'Connected'}</span>
+                    </span>
+                  </button>`).join('')}
+              </div>
+            </div>
+          </div>
+        </aside>
+      `;
+    }
+
+    // Sheets contextual list
+    const sheetItems = [
+      { id: 'faces', title: 'Bot faces', sub: '3 silhouettes · 7 states' },
+      { id: 'icons', title: 'App icons', sub: '8 apps and custom tools' },
+      { id: 'map', title: '2.0 Nav map', sub: '8 destinations' }
+    ];
+    return `
+      <aside class="context-list" aria-label="Design sheets">
+        <div class="context-scroll">
+          <div>
+            <div class="section-kicker"><span>B.01 Reference</span></div>
+            <div class="list-stack">
+              ${sheetItems.map(function (s) {
+                const sel = state.sheetTab === s.id;
+                return `
+                  <button type="button" class="list-item ${sel ? 'is-selected' : ''}" data-action="set-sheet-tab" data-sheet="${s.id}" aria-pressed="${sel}">
+                    <span class="list-item-body">
+                      <span class="list-item-title">${s.title}</span>
+                      <span class="list-item-sub">${s.sub}</span>
+                    </span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </div>
+        <div class="context-footer">
+          <button type="button" class="btn btn-sm" style="width:100%;" data-action="jump-bramble">Return to main chat</button>
+        </div>
+      </aside>
+    `;
+  }
+
+  function renderProposalCard(context) {
+    const p = state.proposal;
+    const gmail = getApp('gmail');
+    const check = canApproveProposal();
+    const blocked = countPendingApprovals() && !p.busy && !check.ok;
+    const notice = blocked ? check.reason : p.status === 'error' ? p.errorDetail : '';
+    const hasAccess = gmail.status === 'connected';
+    const labels = { waiting: 'Draft', working: 'Editing', approved: 'Sent', declined: 'Declined', error: 'Failed' };
+    const origin = context === 'briefing' ? 'Bramble · ' : '';
+    return `
+      <section class="draft-card" data-status="${p.status}" aria-label="Northstar Studio email draft">
+        <div class="draft-card-head">
+          ${renderAppIcon(gmail, 32, false)}
+          <div class="draft-summary">
+            <strong>${escapeHTML(p.subject)}</strong>
+            <span>${origin}${escapeHTML(gmail.account)}</span>
+          </div>
+          <span class="draft-tag">${labels[p.status]} ${p.version}</span>
+        </div>
+        ${notice ? `
+          <div class="notice-bar" role="alert">
+            <span>${escapeHTML(notice)}</span>
+            <button type="button" class="btn btn-sm" data-action="${hasAccess ? 'open-app-modal' : 'connect-app'}" data-app="gmail">${!hasAccess ? 'Reconnect Gmail' : blocked ? 'Manage Gmail access' : 'Check Gmail'}</button>
+          </div>` : ''}
+        <div class="draft-recipient"><span>To</span> ${escapeHTML(p.recipientName)} <span>&lt;${escapeHTML(p.recipientEmail)}&gt;</span></div>
+        <div class="draft-body">${escapeHTML(p.body)}</div>
+        <div class="attachment-row">
+          <button type="button" class="attachment-chip" data-action="open-attachment">
+            ${UI_ICONS.paperclip}
+            <span>${escapeHTML(p.attachment.name)}</span>
+          </button>
+          <span class="mono-num">Library · ${p.attachment.version}</span>
+        </div>
+      </section>`;
+  }
+
+  // Keep the controls separate from the scrolling draft, with one decision per view.
+  function renderDecisionBar(inBriefing) {
+    const p = state.proposal;
+    const check = canApproveProposal();
+    const pending = countPendingApprovals() > 0;
+    const failed = p.status === 'error';
+    const status = p.busy ? (pending ? 'Sending to test inbox…' : 'Revising draft…')
+      : p.decisionNote || (failed ? 'Delivery failed' : p.status === 'working' ? 'Preparing draft…'
+      : !check.ok ? 'Gmail access required' : 'Approval required');
+    return `
+      <div class="sticky-approval-bar" aria-label="Northstar Studio decision">
+        <div class="sticky-approval-info" role="status">
+          <span class="status-dot ${pending ? 'is-red' : 'is-ink'}"></span>
+          <span>${escapeHTML(status)}</span>
+        </div>
+        <div class="action-group">
+          ${inBriefing ? '<button type="button" class="btn btn-sm" data-action="jump-bramble">Review in chat</button>' : ''}
+          ${pending ? `
+            <button type="button" class="btn btn-sm" data-action="decline-proposal" ${p.busy ? 'disabled' : ''}>Decline</button>
+            <button type="button" class="btn btn-sm btn-primary" data-action="approve-proposal" ${!check.ok ? 'disabled' : ''}>${p.busy ? 'Sending…' : failed ? 'Retry send' : 'Approve & send'}</button>
+          ` : ''}
+          ${p.status === 'declined' ? '<button type="button" class="btn btn-sm btn-primary" data-action="revise-proposal">Revise & resubmit</button>' : ''}
+          ${p.status === 'working' && !p.busy ? '<button type="button" class="btn btn-sm" data-action="bramble-mode" data-mode="waiting">Finish draft</button>' : ''}
+        </div>
+      </div>`;
+  }
+
+  function renderTeamPane() {
+    const targetId = state.activeTarget;
+    const isChannel = targetId === 'team-hq';
+    const bot = isChannel ? null : state.bots[targetId];
+    const msgs = state.messages[targetId] || [];
+    const draftText = state.composerDrafts[targetId] || '';
+
+    const headerAvatar = isChannel
+      ? `<span style="width:34px;height:34px;border-radius:50%;background:var(--bg-well);border:1px solid var(--border);display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;">${UI_ICONS.hash}</span>`
+      : renderBotAvatar(bot.id, bot.status, 34);
+
+    const headerTitle = isChannel ? '#Team HQ' : bot.name;
+    const headerRole = isChannel ? 'Shared channel · 3 bots' : bot.role;
+    const headerThread = state.activeThread[targetId];
+
+    let statusPill = '';
+    if (!isChannel) {
+      const isAlert = bot.status === 'waiting' || bot.status === 'error';
+      statusPill = `<span class="state-pill ${isAlert ? 'is-alert' : ''}"><span class="status-dot ${isAlert ? 'is-red' : ''}"></span>${STATE_LABELS[bot.status]}</span>`;
+      if (bot.id === 'bramble' && !state.proposal.busy && ['waiting', 'working', 'error'].includes(state.proposal.status)) {
+        const status = state.proposal.status;
+        const choices = ['working', 'waiting', 'error'].map(mode =>
+          `<option value="${mode}" ${mode === status ? 'selected' : ''}>${STATE_LABELS[mode]}</option>`
+        );
+        statusPill = `<label class="state-pill state-switch ${isAlert ? 'is-alert' : ''}" title="Simulate Bramble’s activity">
+          <span class="status-dot ${isAlert ? 'is-red' : ''}"></span>
+          ${STATE_LABELS[status]}
+          <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
+          <select id="bramble-mode" aria-label="Simulate Bramble’s activity">${choices.join('')}</select>
+        </label>`;
+      }
+    }
+
+    const msgsHTML = msgs.map(function (m, index) {
+      if (m.sender === 'user') {
+        return `
+          <div class="msg-row is-user">
+            <div class="msg-bubble">
+              <p class="msg-text">${escapeHTML(m.text)}</p>
+            </div>
+          </div>
+        `;
+      }
+      const mBot = state.bots[m.botId || 'bramble'];
+      return `
+        <div class="msg-row">
+          ${renderBotAvatar(mBot.id, mBot.status, 28)}
+          <div class="msg-bubble">
+            <div class="msg-meta">
+              <strong>${mBot.name}</strong>
+              <span>${mBot.role}</span>
+              <span class="mono-num">${m.time}</span>
+            </div>
+            <p class="msg-text">${escapeHTML(m.text)}</p>
+          </div>
+        </div>
+        ${targetId === 'bramble' && index === 1 ? renderProposalCard('chat') : ''}
+      `;
+    }).join('');
+
+    return `
+      <main class="main-pane" aria-label="Team chat workspace">
+        <div class="pane-header">
+          <div class="pane-header-left">
+            <button type="button" class="icon-btn" data-action="toggle-list" aria-expanded="${!state.listCollapsed}" aria-label="${state.listCollapsed ? 'Show team list' : 'Hide team list'}">
+              ${UI_ICONS.sidebar}
+              <span class="sr-only">${state.listCollapsed ? 'Show' : 'Hide'} list</span>
+            </button>
+            ${headerAvatar}
+            <div class="pane-title-stack">
+              <div class="pane-title-row">
+                <h1 class="pane-title">${escapeHTML(headerTitle)}</h1>
+                <span class="role-pill">${escapeHTML(headerRole)}</span>
+              </div>
+              <span class="pane-sub">${escapeHTML(headerThread)}</span>
+            </div>
+          </div>
+          <div class="pane-header-right">
+            ${statusPill}
+          </div>
+        </div>
+
+        <div class="pane-scroll" id="chat-scroll">
+          ${msgsHTML}
+        </div>
+
+        ${targetId === 'bramble' ? renderDecisionBar(false) : ''}
+
+        <div class="composer-bar">
+          <form class="composer-form" data-action="send-form" data-target="${targetId}">
+            <label class="sr-only" for="composer-input">Message ${escapeHTML(headerTitle)}</label>
+            <textarea
+              id="composer-input"
+              class="composer-input"
+              rows="1"
+              data-target="${targetId}"
+              placeholder="Message ${escapeHTML(headerTitle)}…"
+            >${escapeHTML(draftText)}</textarea>
+            <button type="submit" class="btn btn-sm btn-primary" ${!draftText.trim() ? 'disabled' : ''}>
+              ${UI_ICONS.arrowUp}<span>Send</span>
+            </button>
+          </form>
+        </div>
+      </main>
+    `;
+  }
+
+  function renderBriefingPane() {
+    const pending = countPendingApprovals();
+    const attention = countAttentionApps();
+    const f = state.briefingFilter;
+    const slack = getApp('slack');
+    const showProposal = f === 'all' || (f === 'approval' && pending > 0);
+    const showCompleted = (f === 'all' || f === 'completed');
+    const showAttention = (f === 'all' || f === 'attention') && attention > 0;
+
+    return `
+      <main class="main-pane" aria-label="Morning Briefing">
+        <div class="pane-header">
+          <div class="pane-header-left">
+            <button type="button" class="icon-btn" data-action="toggle-list" aria-expanded="${!state.listCollapsed}">
+              ${UI_ICONS.sidebar}
+              <span class="sr-only">${state.listCollapsed ? 'Show' : 'Hide'} queue</span>
+            </button>
+            <div class="pane-title-stack">
+              <div class="pane-title-row">
+                <h1 style="margin:0;display:flex;align-items:center;">${dotTextSVG('BRIEFING', 18, 'var(--ink-1)')}</h1>
+                <span class="role-pill">Mon 14 Dec</span>
+              </div>
+              <span class="pane-sub">Morning overview</span>
+            </div>
+          </div>
+          <div class="pane-header-right">
+            <button type="button" class="btn btn-sm" data-action="jump-bramble">Open Bramble</button>
+          </div>
+        </div>
+
+        <div class="pane-scroll">
+          <div class="kpi-strip">
+            <button type="button" class="kpi-card ${pending > 0 ? 'is-alert' : ''}" data-action="set-briefing-filter" data-filter="approval" aria-pressed="${f === 'approval'}">
+              <div>
+                <div class="kpi-label">Needs approval</div>
+                <div class="kpi-sub">${pending > 0 ? 'Northstar Studio' : 'No pending replies'}</div>
+              </div>
+              ${dotTextSVG('0' + pending, 20, pending > 0 ? 'var(--red-ink)' : 'var(--ink-1)')}
+            </button>
+
+            <button type="button" class="kpi-card" data-action="set-briefing-filter" data-filter="completed" aria-pressed="${f === 'completed'}">
+              <div>
+                <div class="kpi-label">Completed</div>
+                <div class="kpi-sub">Cobalt &amp; Mochi runs</div>
+              </div>
+              ${dotTextSVG('02', 20, 'var(--ink-1)')}
+            </button>
+
+            <button type="button" class="kpi-card ${attention > 0 ? 'is-alert' : ''}" data-action="set-briefing-filter" data-filter="attention" aria-pressed="${f === 'attention'}">
+              <div>
+                <div class="kpi-label">Needs attention</div>
+                <div class="kpi-sub">${attention > 0 ? 'Slack reconnect' : 'All apps healthy'}</div>
+              </div>
+              ${dotTextSVG('0' + attention, 20, attention > 0 ? 'var(--red-ink)' : 'var(--ink-1)')}
+            </button>
+          </div>
+
+          ${showProposal ? renderProposalCard('briefing') : ''}
+
+          ${showAttention ? `
+            <article class="brief-card" style="border-color:var(--red-border);">
+              <div class="brief-card-top">
+                <div class="brief-card-who">
+                  ${renderAppIcon(slack, 30, false)}
+                  <div>
+                    <div style="font-weight:650;">Slack needs attention</div>
+                    <div class="pane-sub">Sign in again to resume updates</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-sm btn-danger-outline" data-action="nav" data-view="apps">Open apps</button>
+              </div>
+            </article>
+          ` : ''}
+
+          ${showCompleted ? `
+            <article class="brief-card">
+              <div class="brief-card-top">
+                <div class="brief-card-who">
+                  ${renderBotAvatar('cobalt', state.bots.cobalt.status, 30)}
+                  <div>
+                    <div style="font-weight:650;">Executive Digest · Cobalt <span class="role-pill">CEO</span></div>
+                    <div class="pane-sub">Completed 08:11 · Resting</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-sm" data-action="select-target-nav" data-target="cobalt">Review in chat</button>
+              </div>
+              <ul class="brief-list">
+                <li><strong>Sales</strong> · Northstar Studio has a draft quote for $14,800 a year.</li>
+                <li><strong>Operations</strong> · ${attention ? 'Reconnect Slack to resume team updates.' : 'Slack alerts have cleared.'}</li>
+              </ul>
+            </article>
+
+            <article class="brief-card">
+              <div class="brief-card-top">
+                <div class="brief-card-who">
+                  ${renderBotAvatar('mochi', state.bots.mochi.status, 30)}
+                  <div>
+                    <div style="font-weight:650;">Overnight Ledger Check · Mochi <span class="role-pill">CFO</span></div>
+                    <div class="pane-sub">Completed 07:45 · ${STATE_LABELS[state.bots.mochi.status]}</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-sm" data-action="select-target-nav" data-target="mochi">Review in chat</button>
+              </div>
+              <ul class="brief-list">
+                <li><strong>Cash balance</strong> · $64,250 operating cash · 2 open invoices ($4,800 total).</li>
+                <li><strong>Library</strong> · Shared the latest Northstar price sheet with Sales.</li>
+              </ul>
+            </article>
+          ` : ''}
+
+          ${!showProposal && !showCompleted && !showAttention ? `
+            <div class="brief-card">
+              <strong>No open items in this filter.</strong>
+              <span class="pane-sub">Switch back to All items to see the full Morning Briefing.</span>
+            </div>
+          ` : ''}
+        </div>
+
+        ${showProposal ? renderDecisionBar(true) : ''}
+      </main>
+    `;
+  }
+
+  function renderAppCard(app) {
+    const activeBots = Object.values(app.perms).filter(function (v) { return v !== 'off'; }).length;
+    const isAttn = app.status === 'attention';
+    const isConn = app.status === 'connected';
+
+    const action = isAttn || isConn ? 'open-app-modal' : 'connect-app';
+    const label = isAttn ? 'Reconnect' : isConn ? 'Permissions' : 'Connect';
+    const detail = isAttn ? 'Needs attention · Sign in again'
+      : isConn ? (app.id === 'gmail' ? 'Bramble · ' + permLabel(app.perms.bramble) : activeBots + (activeBots === 1 ? ' bot' : ' bots') + ' with access')
+      : app.desc;
+    return `
+      <article class="app-card ${isAttn ? 'is-attention' : ''}">
+        <button type="button" class="app-card-top" data-action="${action}" data-app="${app.id}"
+          aria-label="${escapeHTML(app.name)} · ${label}">
+          ${renderAppIcon(app, 42, false)}
+          <span class="app-card-info">
+            <span class="app-card-name">${escapeHTML(app.name)}</span>
+            <span class="app-card-desc">${escapeHTML(detail)}</span>
+          </span>
+          <span class="btn btn-sm ${isAttn ? 'btn-danger-outline' : isConn ? '' : 'btn-primary'}">${label}</span>
+        </button>
+      </article>
+    `;
+  }
+
+  function renderAppsPane() {
+    const q = state.appsSearch.trim().toLowerCase();
+    const matches = function (a) {
+      if (!q) return true;
+      return a.name.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q);
+    };
+
+    const connectedBuiltins = state.apps.filter(function (a) { return a.builtin && a.status !== 'available' && matches(a); });
+    const availableBuiltins = state.apps.filter(function (a) { return a.builtin && a.status === 'available' && matches(a); });
+    const customApps = state.apps.filter(function (a) { return !a.builtin && matches(a); });
+
+    const f = state.appsFilter;
+    const showConn = (f === 'all' || f === 'connected');
+    const showAvail = (f === 'all' || f === 'available');
+    const showCustom = (f === 'all' || f === 'custom');
+
+    return `
+      <main class="main-pane" aria-label="Connected Apps">
+        <div class="pane-header">
+          <div class="pane-header-left">
+            <button type="button" class="icon-btn" data-action="toggle-list" aria-expanded="${!state.listCollapsed}">
+              ${UI_ICONS.sidebar}
+              <span class="sr-only">${state.listCollapsed ? 'Show' : 'Hide'} groups</span>
+            </button>
+            <div class="pane-title-stack">
+              <div class="pane-title-row">
+                <h1 style="margin:0;display:flex;align-items:center;">${dotTextSVG('CONNECTED APPS', 17, 'var(--ink-1)')}</h1>
+              </div>
+              <span class="pane-sub">Choose the tools each bot can use</span>
+            </div>
+          </div>
+          <div class="pane-header-right">
+            <button type="button" class="btn btn-sm btn-primary" data-action="open-add-custom">+ Add custom</button>
+          </div>
+        </div>
+
+        <div class="pane-scroll">
+          <div class="apps-toolbar">
+            <label class="search-wrap">
+              ${UI_ICONS.search}
+              <span class="sr-only">Filter apps</span>
+              <input type="search" class="search-input" id="apps-search" value="${escapeHTML(state.appsSearch)}" placeholder="Search apps and connections">
+            </label>
+          </div>
+
+          ${showConn ? `
+            <section aria-label="Connected apps">
+              <div class="apps-group-head">
+                <span class="section-kicker" style="margin:0;">Connected (${connectedBuiltins.length})</span>
+              </div>
+              <div class="apps-grid">
+                ${connectedBuiltins.length ? connectedBuiltins.map(renderAppCard).join('') : '<div class="brief-card"><span class="pane-sub">No connected apps match your search.</span></div>'}
+              </div>
+            </section>
+          ` : ''}
+
+          ${showAvail ? `
+            <section aria-label="Available apps">
+              <div class="apps-group-head">
+                <span class="section-kicker" style="margin:0;">Available (${availableBuiltins.length})</span>
+              </div>
+              <div class="apps-grid">
+                ${availableBuiltins.length ? availableBuiltins.map(renderAppCard).join('') : '<div class="brief-card"><span class="pane-sub">No available apps match your search.</span></div>'}
+              </div>
+            </section>
+          ` : ''}
+
+          ${showCustom ? `
+            <section aria-label="Custom MCP connections">
+              <div class="apps-group-head">
+                <span class="section-kicker" style="margin:0;">Custom connections (${customApps.length})</span>
+              </div>
+              <div class="apps-grid">
+                ${customApps.length ? customApps.map(renderAppCard).join('') : '<div class="brief-card"><span class="pane-sub">No custom connections match your search.</span></div>'}
+              </div>
+            </section>
+          ` : ''}
+        </div>
+      </main>
+    `;
+  }
+
+  function renderSheetsPane() {
+    const tab = state.sheetTab;
+    const exprOrder = ['idle', 'sleeping', 'thinking', 'working', 'waiting', 'success', 'error'];
+    const botOrder = ['bramble', 'cobalt', 'mochi'];
+
+    let bodyHTML = '';
+
+    if (tab === 'faces') {
+      const headerCols = `<div></div>` + exprOrder.map(function (e) {
+        return `<div class="expr-col-head">${e}</div>`;
+      }).join('');
+
+      const rows = botOrder.map(function (bid) {
+        const b = state.bots[bid];
+        const label = `
+          <div class="expr-bot-label">
+            <strong>${b.name}</strong>
+            <span class="pane-sub">${b.role}</span>
+          </div>
+        `;
+        const cells = exprOrder.map(function (e) {
+          const alert = e === 'waiting' || e === 'error';
+          return `
+            <div class="expr-cell ${alert ? 'is-alert' : ''}">
+              ${renderBotAvatar(bid, e, 36)}
+              <span class="expr-caption">${STATE_LABELS[e]}</span>
+            </div>
+          `;
+        }).join('');
+        return label + cells;
+      }).join('');
+
+      bodyHTML = `
+        <section class="sheet-card">
+          <div class="brief-card-top">
+            <div>
+              <strong>Bot expressions</strong>
+              <div class="pane-sub">Three teammates, seven states. Only thinking and working use motion.</div>
+            </div>
+            <div class="seg-group avatar-palette" role="group" aria-label="Avatar palette">
+              <button type="button" class="seg-btn" data-action="avatar-palette" data-palette="color" aria-pressed="${state.avatarPalette === 'color'}">Colour</button>
+              <button type="button" class="seg-btn" data-action="avatar-palette" data-palette="mono" aria-pressed="${state.avatarPalette === 'mono'}">Mono</button>
+            </div>
+          </div>
+          <div class="sheet-table-wrap">
+            <div class="expression-grid">
+              ${headerCols}
+              ${rows}
+            </div>
+          </div>
+        </section>
+
+        <section class="sheet-card">
+          <div class="brief-card-top">
+            <div>
+              <strong>In the team list</strong>
+              <div class="pane-sub">Each 28px face has a text label.</div>
+            </div>
+            <button type="button" class="btn btn-sm" data-action="toggle-motion">
+              ${state.reducedMotion ? 'Turn motion on' : 'Turn motion off'}
+            </button>
+          </div>
+          <div class="sidebar-check-strip">
+            <div class="sidebar-check-item">
+              ${renderBotAvatar('bramble', 'waiting', 28)}
+              <div class="list-item-body">
+                <span class="list-item-title">Bramble · Sales</span>
+                <span class="list-item-status is-alert"><span class="status-dot is-red"></span>Waiting for approval</span>
+              </div>
+            </div>
+            <div class="sidebar-check-item">
+              ${renderBotAvatar('bramble', 'error', 28)}
+              <div class="list-item-body">
+                <span class="list-item-title">Bramble · Sales</span>
+                <span class="list-item-status is-alert"><span class="status-dot is-red"></span>Delivery failed</span>
+              </div>
+            </div>
+            <div class="sidebar-check-item">
+              ${renderBotAvatar('cobalt', 'idle', 28)}
+              <div class="list-item-body">
+                <span class="list-item-title">Cobalt · CEO</span>
+                <span class="list-item-status"><span class="status-dot"></span>Resting (still)</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      `;
+    } else if (tab === 'icons') {
+      const builtins = state.apps.filter(function (a) { return a.builtin; });
+      const customSamples = [
+        { id: 'c1', name: 'Local SQLite', builtin: false, initials: 'LS', status: 'connected' },
+        { id: 'c2', name: 'Northstar ERP', builtin: false, initials: 'NE', status: 'available' },
+        { id: 'c3', name: 'Direct MCP Plug', builtin: false, symbol: 'plug', status: 'available' }
+      ];
+
+      bodyHTML = `
+        <section class="sheet-card">
+          <div>
+            <strong>App icons</strong>
+            <div class="pane-sub">The same mark at 40px and 26px.</div>
+          </div>
+          <div class="icon-sheet-grid">
+            ${builtins.map(function (a) {
+              return `
+                <div class="icon-sheet-tile">
+                  <div class="icon-sheet-pair">
+                    ${renderAppIcon(a, 40, false)}
+                    ${renderAppIcon(a, 26, true)}
+                  </div>
+                  <div>
+                    <div style="font-weight:650;">${escapeHTML(a.name)}</div>
+                    <div class="pane-sub">${a.status === 'attention' ? 'Needs attention' : (a.status === 'connected' ? 'Connected' : 'Available')}</div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+
+        <section class="sheet-card">
+          <div>
+            <strong>Custom connections</strong>
+            <div class="pane-sub">Use initials or a plug symbol for a custom connection.</div>
+          </div>
+          <div class="icon-sheet-grid">
+            ${customSamples.map(function (a) {
+              return `
+                <div class="icon-sheet-tile">
+                  <div class="icon-sheet-pair">
+                    ${renderAppIcon(a, 40, false)}
+                    ${renderAppIcon(a, 26, false)}
+                  </div>
+                  <div>
+                    <div style="font-weight:650;">${escapeHTML(a.name)}</div>
+                    <div class="pane-sub">${a.symbol === 'plug' ? 'Local symbol fallback' : 'Initials fallback (' + a.initials + ')'}</div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      `;
+    } else {
+      const destinations = [
+        { name: 'Team', bucket: 'B.01 Live', live: true, view: 'team', desc: 'Pick a pinned bot and go straight to chat. Preserves threads, channels and active drafts.' },
+        { name: 'Briefing', bucket: 'B.01 Live', live: true, view: 'briefing', desc: 'Review pending approvals, overnight results and alerts. Jump directly to originating chat.' },
+        { name: 'Connected Apps', bucket: 'B.01 Live', live: true, view: 'apps', desc: 'Manage 8 built-in apps plus custom MCP servers with per-bot Off / Read only / Can act.' },
+        { name: 'Calendar', bucket: 'B.11 Planned', live: false, desc: 'Day, Week and Month views unifying recurring automations and one-time CRM reminders.' },
+        { name: 'Library', bucket: 'B.09–10 Planned', live: false, desc: 'Searchable company files, versioned price sheets and per-bot read permissions.' },
+        { name: 'CRM', bucket: 'B.12–15 Planned', live: false, desc: 'Contacts, companies, deal pipeline stages, bot ownership and communication history.' },
+        { name: 'Usage', bucket: 'B.06–07 Planned', live: false, desc: 'Auditable cost, token and quota breakdowns by bot, model, account and computer.' },
+        { name: 'Settings', bucket: 'B.05 & B.16 Planned', live: false, desc: 'AI providers, paired local computers, optional remote routes, appearance and privacy.' }
+      ];
+
+      bodyHTML = `
+        <section class="sheet-card">
+          <div>
+            <strong>M Bots 2.0 destinations</strong>
+            <div class="pane-sub">Open the three preview screens or explore what’s planned.</div>
+          </div>
+          <div class="nav-map-grid">
+            ${destinations.map(function (d) {
+              return `
+                <article class="nav-map-card ${d.live ? 'is-live' : ''}">
+                  <div class="brief-card-top">
+                    <strong>${d.name}</strong>
+                    <span class="${d.live ? 'state-pill' : 'role-pill'}">${d.bucket}</span>
+                  </div>
+                  <div class="pane-sub" style="white-space:normal;">${d.desc}</div>
+                  ${d.live ? `<div style="margin-top:auto;padding-top:4px;"><button type="button" class="btn btn-sm btn-primary" data-action="nav" data-view="${d.view}">Open ${d.name}</button></div>` : ''}
+                </article>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    return `
+      <main class="main-pane" aria-label="Design sheets and navigation map">
+        <div class="pane-header">
+          <div class="pane-header-left">
+            <button type="button" class="icon-btn" data-action="toggle-list" aria-expanded="${!state.listCollapsed}">
+              ${UI_ICONS.sidebar}
+              <span class="sr-only">${state.listCollapsed ? 'Show' : 'Hide'} sheets</span>
+            </button>
+            <div class="pane-title-stack">
+              <div class="pane-title-row">
+                <h1 style="margin:0;display:flex;align-items:center;">${dotTextSVG('DESIGN', 17, 'var(--ink-1)')}</h1>
+              </div>
+              <span class="pane-sub">Faces, icons and navigation</span>
+            </div>
+          </div>
+          <div class="pane-header-right">
+            <div class="seg-group" role="group" aria-label="Design sheets">
+              <button type="button" class="seg-btn ${tab === 'faces' ? 'is-active' : ''}" aria-pressed="${tab === 'faces'}" data-action="set-sheet-tab" data-sheet="faces">Faces</button>
+              <button type="button" class="seg-btn ${tab === 'icons' ? 'is-active' : ''}" aria-pressed="${tab === 'icons'}" data-action="set-sheet-tab" data-sheet="icons">Icons</button>
+              <button type="button" class="seg-btn ${tab === 'map' ? 'is-active' : ''}" aria-pressed="${tab === 'map'}" data-action="set-sheet-tab" data-sheet="map">Nav Map</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pane-scroll">
+          ${bodyHTML}
+        </div>
+      </main>
+    `;
+  }
+
+  function renderModal() {
+    if (!state.modal) return '<div class="modal-backdrop" hidden></div>';
+
+    if (state.modal.type === 'app') {
+      const app = getApp(state.modal.appId);
+      if (!app) return '<div class="modal-backdrop" hidden></div>';
+
+      const botRows = ['bramble', 'cobalt', 'mochi'].map(function (bid) {
+        const b = state.bots[bid];
+        const current = app.perms[bid];
+        const opts = [
+          { code: 'off', label: 'Off' },
+          { code: 'read_only', label: 'Read only' },
+          { code: 'can_act', label: 'Can act' }
+        ].map(function (o) {
+          return `<button type="button" class="seg-btn" data-action="set-perm" data-app="${app.id}" data-bot="${bid}" data-perm="${o.code}" aria-pressed="${current === o.code}">${o.label}</button>`;
+        }).join('');
+
+        return `
+          <div class="perm-row">
+            <div class="perm-bot">
+              ${renderBotAvatar(bid, b.status, 28)}
+              <div>
+                <div style="font-weight:600;font-size:12.5px;">${b.name}</div>
+                <div class="pane-sub">${b.role}</div>
+              </div>
+            </div>
+            <div class="seg-group" role="group" aria-label="${escapeHTML(app.name)} permission for ${b.name}">
+              ${opts}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      const attnBlock = app.status === 'attention' ? `
+        <div class="notice-bar" style="border-radius:12px;border:1px solid var(--red-border);" role="alert">
+          <span>${state.slackRetryError
+            ? 'Sign-in timed out. Retry to reconnect with the same settings.'
+            : 'Sign in again to ' + escapeHTML(app.account || app.name) + '. Bots cannot read or post until reconnected.'}</span>
+          <div class="action-group">
+            ${!state.slackRetryError ? `<button type="button" class="btn btn-sm" data-action="slack-sim-fail">Simulate error</button>` : ''}
+            <button type="button" class="btn btn-sm btn-red" data-action="reconnect-app" data-app="${app.id}">${state.slackRetryError ? 'Retry' : 'Reconnect'}</button>
+          </div>
+        </div>
+      ` : '';
+
+      const modalConfirm = state.modalNotice ? `
+        <div class="notice-bar is-neutral" style="border-radius:12px;border:1px solid var(--ink-1);" role="status">
+          <span>${escapeHTML(state.modalNotice)}</span>
+        </div>
+      ` : '';
+
+      const gmailWarning = (app.id === 'gmail' && countPendingApprovals() > 0 && app.perms.bramble !== 'can_act') ? `
+        <div class="notice-bar" style="border-radius:12px;border:1px solid var(--red-border);" role="status">
+          <span>Bramble is set to <strong>${permLabel(app.perms.bramble)}</strong>. Approving the pending Northstar Studio email is now blocked in Team and Morning Briefing.</span>
+        </div>
+      ` : '';
+
+      return `
+        <div class="modal-backdrop" data-action="backdrop-close">
+          <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <div class="modal-head">
+              <div style="display:flex;align-items:center;gap:9px;">
+                ${renderAppIcon(app, 32, false)}
+                <div>
+                  <h2 id="modal-title" style="margin:0;font-size:14px;">${escapeHTML(app.name)}</h2>
+                  <div class="pane-sub">${escapeHTML(app.account || (app.builtin ? 'Simulated workspace' : 'Direct MCP'))}</div>
+                </div>
+              </div>
+              <button type="button" class="icon-btn" data-action="close-modal" aria-label="Close ${escapeHTML(app.name)} details">${UI_ICONS.close}</button>
+            </div>
+            <div class="modal-body">
+              ${attnBlock}
+              <div class="pane-sub" style="white-space:normal;">
+                Even with <strong>Can act</strong>, bots still require your explicit approval before sending messages or changing external records.
+              </div>
+              ${botRows}
+              ${modalConfirm}
+              ${gmailWarning}
+            </div>
+            <div class="modal-foot">
+              <button type="button" class="btn btn-sm btn-danger-outline" data-action="disconnect-app" data-app="${app.id}">Disconnect</button>
+              <button type="button" class="btn btn-sm btn-primary" data-action="close-modal">Done</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (state.modal.type === 'attachment') {
+      return `
+        <div class="modal-backdrop" data-action="backdrop-close">
+          <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <div class="modal-head">
+              <div>
+                <h2 id="modal-title" style="margin:0;font-size:14px;">Q4-Northstar-Price-Sheet-v3.pdf</h2>
+                <div class="pane-sub">Library · Version v3 · Published by Mochi (CFO) · Sales access</div>
+              </div>
+              <button type="button" class="icon-btn" data-action="close-modal" aria-label="Close attachment preview">${UI_ICONS.close}</button>
+            </div>
+            <div class="modal-body">
+              <table class="price-table">
+                <thead>
+                  <tr><th>Tier</th><th>Annual</th><th>Monthly</th><th>Seats</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Studio Core</td><td class="mono-num">$9,600</td><td class="mono-num">$890</td><td class="mono-num">Up to 5</td></tr>
+                  <tr style="background:var(--bg-well);font-weight:650;"><td>Studio Pro (Quoted)</td><td class="mono-num">$14,800</td><td class="mono-num">$1,350</td><td class="mono-num">Up to 15</td></tr>
+                  <tr><td>Enterprise</td><td class="mono-num">$24,000</td><td class="mono-num">$2,200</td><td class="mono-num">Unlimited</td></tr>
+                </tbody>
+              </table>
+              <div class="pane-sub" style="white-space:normal;">
+                Includes 14-day guided onboarding. Bramble used this version for Northstar Studio.
+              </div>
+            </div>
+            <div class="modal-foot">
+              <span class="mono-num">Preview only</span>
+              <button type="button" class="btn btn-sm btn-primary" data-action="close-modal">Close preview</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (state.modal.type === 'add-custom') {
+      return `
+        <div class="modal-backdrop" data-action="backdrop-close">
+          <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <div class="modal-head">
+              <div>
+                <h2 id="modal-title" style="margin:0;font-size:14px;">Add custom connection</h2>
+                <div class="pane-sub">Example details only. Nothing leaves this preview.</div>
+              </div>
+              <button type="button" class="icon-btn" data-action="close-modal" aria-label="Close add custom dialog">${UI_ICONS.close}</button>
+            </div>
+            <form data-action="submit-custom">
+              <div class="modal-body">
+                <div class="field-group">
+                  <label class="field-label" for="custom-name">Connection name</label>
+                  <input id="custom-name" name="name" class="field-input" type="text" autocomplete="off" required maxlength="32" placeholder="e.g. Figma MCP or Warehouse DB">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="custom-endpoint">Example endpoint</label>
+                  <input id="custom-endpoint" name="endpoint" class="field-input" type="text" autocomplete="off" value="mcp://localhost/custom-server" required>
+                </div>
+              </div>
+              <div class="modal-foot">
+                <button type="button" class="btn btn-sm" data-action="close-modal">Cancel</button>
+                <button type="submit" class="btn btn-sm btn-primary">Add connection</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    return '<div class="modal-backdrop" hidden></div>';
+  }
+
+  let lastRenderKey = '';
+
+  function render() {
+    syncThemeAndMotion();
+
+    // Preserve scroll position when staying on the same screen/target
+    const renderKey = [state.view, state.view === 'team' ? state.activeTarget :
+      state.view === 'apps' ? state.appsFilter : state.view === 'briefing' ? state.briefingFilter : state.sheetTab].join(':');
+    const savedModalScroll = appRoot.querySelector('.modal-body')?.scrollTop || 0;
+    const savedAsideScroll = appRoot.querySelector('.context-scroll')?.scrollTop || 0;
+    const prevScroll = appRoot.querySelector('.pane-scroll');
+    const savedScrollTop = (prevScroll && renderKey === lastRenderKey) ? prevScroll.scrollTop : 0;
+    lastRenderKey = renderKey;
+
+    // Preserve active control focus & text selection across DOM refreshes
+    const activeEl = document.activeElement;
+    const isInside = activeEl && appRoot.contains(activeEl);
+    const preserveId = isInside && activeEl.matches('input, textarea') ? activeEl.id : null;
+    const selStart = preserveId ? activeEl.selectionStart : null;
+    const selEnd = preserveId ? activeEl.selectionEnd : null;
+    const focusSel = (!preserveId && isInside) ? buildControlSelector(activeEl) : null;
+
+    let mainHTML = '';
+    if (state.view === 'team') mainHTML = renderTeamPane();
+    else if (state.view === 'briefing') mainHTML = renderBriefingPane();
+    else if (state.view === 'apps') mainHTML = renderAppsPane();
+    else mainHTML = renderSheetsPane();
+
+    const narrowDrawerOpen = window.innerWidth < 560 && !state.listCollapsed;
+    const customForm = appRoot.querySelector('form[data-action="submit-custom"]');
+    const values = customForm ? new FormData(customForm) : null;
+
+    appRoot.innerHTML = `
+      ${renderTopBar()}
+      <div class="shell-body" ${state.modal ? 'inert' : ''}>
+        ${renderRail()}
+        ${renderContextList()}
+        ${narrowDrawerOpen ? '<div class="drawer-scrim" data-action="toggle-list" aria-hidden="true"></div>' : ''}
+        ${mainHTML}
+      </div>
+      ${renderModal()}
+      <div class="toast" role="status" ${state.toast ? '' : 'hidden'}>
+        <span>${state.toast ? escapeHTML(state.toast) : ''}</span>
+      </div>
+    `;
+
+    if (narrowDrawerOpen) appRoot.querySelector('main').inert = true;
+    const nextForm = appRoot.querySelector('form[data-action="submit-custom"]');
+    if (nextForm && values) {
+      nextForm.elements.namedItem('name').value = values.get('name');
+      nextForm.elements.namedItem('endpoint').value = values.get('endpoint');
+    }
+    const modalBody = appRoot.querySelector('.modal-body');
+    if (modalBody) modalBody.scrollTop = savedModalScroll;
+    const aside = appRoot.querySelector('.context-scroll');
+    if (aside) aside.scrollTop = savedAsideScroll;
+    const nextScroll = appRoot.querySelector('.pane-scroll');
+    if (nextScroll && savedScrollTop > 0) {
+      nextScroll.scrollTop = savedScrollTop;
+    }
+
+    if (preserveId) {
+      const nextEl = document.getElementById(preserveId);
+      if (nextEl) {
+        nextEl.focus({ preventScroll: true });
+        if (selStart !== null && nextEl.setSelectionRange) {
+          nextEl.setSelectionRange(selStart, selEnd);
+        }
+      }
+    } else if (focusSel) {
+      const nextControl = appRoot.querySelector(focusSel);
+      if (nextControl && !nextControl.disabled && nextControl.getClientRects().length) {
+        nextControl.focus({ preventScroll: true });
+      } else if (state.modal) {
+        appRoot.querySelector('[role=dialog] [data-action="close-modal"]')?.focus();
+      }
+    }
+  }
+
+  /* =========================================================
+     9. EVENT DELEGATION & KEYBOARD ACCESSIBILITY
+     ========================================================= */
+  appRoot.addEventListener('click', function (e) {
+    const target = e.target.closest('[data-action]');
+    if (!target) return;
+
+    const action = target.getAttribute('data-action');
+    if (action === 'backdrop-close' && e.target !== target) return;
+
+    switch (action) {
+      case 'set-theme':
+        state.themePref = target.getAttribute('data-theme');
+        announce(state.themePref + ' theme');
+        render();
+        break;
+
+      case 'toggle-motion':
+        state.reducedMotion = !state.reducedMotion;
+        announce(state.reducedMotion ? 'Reduced motion enabled' : 'Standard motion enabled');
+        syncThemeAndMotion();
+        updateMotionLabel();
+        break;
+
+      case 'reset-all':
+        resetAll();
+        break;
+
+      case 'nav':
+        state.view = target.getAttribute('data-view');
+        if (state.view === 'briefing') state.briefingFilter = 'all';
+        if (target.getAttribute('data-sheet')) {
+          state.sheetTab = target.getAttribute('data-sheet');
+        }
+        if (window.innerWidth < 560) state.listCollapsed = true;
+        render();
+        break;
+
+      case 'toggle-list':
+        state.listCollapsed = !state.listCollapsed;
+        render();
+        if (window.innerWidth < 560) {
+          appRoot.querySelector(state.listCollapsed ? '.pane-header [data-action="toggle-list"]' : 'aside button')?.focus();
+        }
+        break;
+
+      case 'select-target':
+        state.activeTarget = target.getAttribute('data-target');
+        if (window.innerWidth < 560) state.listCollapsed = true;
+        render();
+        break;
+
+      case 'select-target-nav':
+        state.activeTarget = target.getAttribute('data-target');
+        state.view = 'team';
+        if (window.innerWidth < 560) state.listCollapsed = true;
+        render();
+        break;
+
+      case 'jump-bramble':
+        state.activeTarget = 'bramble';
+        state.view = 'team';
+        if (window.innerWidth < 560) state.listCollapsed = true;
+        render();
+        break;
+
+      case 'bramble-mode':
+        setBrambleMode(target.getAttribute('data-mode'));
+        break;
+
+      case 'decline-proposal':
+        declineProposal();
+        break;
+
+      case 'revise-proposal':
+        reviseProposal();
+        break;
+
+      case 'approve-proposal':
+        approveProposal();
+        break;
+
+      case 'set-briefing-filter':
+        state.briefingFilter = target.matches('.kpi-card[aria-pressed="true"]') ? 'all' : target.getAttribute('data-filter');
+        if (window.innerWidth < 560) state.listCollapsed = true;
+        render();
+        break;
+
+      case 'set-apps-filter':
+        state.appsFilter = target.getAttribute('data-filter');
+        if (window.innerWidth < 560) state.listCollapsed = true;
+        render();
+        break;
+
+      case 'avatar-palette':
+        state.avatarPalette = target.dataset.palette;
+        appRoot.dataset.avatarPalette = state.avatarPalette;
+        target.parentElement.querySelectorAll('[data-palette]').forEach(function (button) {
+          button.setAttribute('aria-pressed', button === target ? 'true' : 'false');
+        });
+        break;
+
+      case 'set-sheet-tab':
+        state.sheetTab = target.getAttribute('data-sheet');
+        if (window.innerWidth < 560) state.listCollapsed = true;
+        render();
+        break;
+
+      case 'open-app-modal':
+        state.slackRetryError = false;
+        openModal({ type: 'app', appId: target.getAttribute('data-app') }, target);
+        break;
+
+      case 'open-attachment':
+        openModal({ type: 'attachment' }, target);
+        break;
+
+      case 'open-add-custom':
+        openModal({ type: 'add-custom' }, target);
+        break;
+
+      case 'close-modal':
+      case 'backdrop-close':
+        closeModal();
+        break;
+
+      case 'connect-app': {
+        const app = getApp(target.getAttribute('data-app'));
+        if (app) {
+          app.status = 'connected';
+          app.account = app.account || (app.builtin ? 'owner@studio-foundry.example' : 'mcp://local/active');
+          if (state.view !== 'apps') {
+            openModal({ type: 'app', appId: app.id }, target);
+            break;
+          }
+          if (state.appsFilter === 'available') state.appsFilter = 'connected';
+          app.statusNote = 'Connected (Simulated)';
+          showToast(app.name + ' connected. Choose who can use it.');
+          render();
+        }
+        break;
+      }
+
+      case 'disconnect-app': {
+        const app = getApp(target.getAttribute('data-app'));
+        if (app) {
+          if (state.appsFilter === 'connected') state.appsFilter = 'all';
+          app.status = 'available';
+          for (const bot in app.perms) app.perms[bot] = 'off';
+          app.statusNote = 'Disconnected';
+          closeModal();
+          showToast(app.name + ' disconnected (simulated)');
+          render();
+        }
+        break;
+      }
+
+      case 'slack-sim-fail':
+        state.slackRetryError = true;
+        announce('Simulated Slack reconnect error');
+        render();
+        break;
+
+      case 'reconnect-app': {
+        const app = getApp(target.getAttribute('data-app'));
+        if (app) {
+          app.status = 'connected';
+          app.statusNote = 'Reconnected · Healthy';
+          state.slackRetryError = false;
+          state.modalNotice = app.name + ' is connected again.';
+          announce(state.modalNotice);
+          render();
+        }
+        break;
+      }
+
+      case 'set-perm': {
+        const app = getApp(target.getAttribute('data-app'));
+        const bid = target.getAttribute('data-bot');
+        const perm = target.getAttribute('data-perm');
+        if (app && bid && perm) {
+          app.perms[bid] = perm;
+          const bName = state.bots[bid].name;
+          state.modalNotice = 'Saved. ' + bName + ' changed to ' + permLabel(perm) + ' for ' + app.name + '.';
+          announce(state.modalNotice);
+          render();
+        }
+        break;
+      }
+    }
+  });
+
+  appRoot.addEventListener('change', function (event) {
+    if (event.target.id !== 'bramble-mode' || state.proposal.busy) return;
+    const mode = event.target.value;
+    if (mode === 'error') simulateProposalFailure();
+    else setBrambleMode(mode);
+  });
+
+  appRoot.addEventListener('input', function (e) {
+    if (e.target.matches('#custom-name, #custom-endpoint')) {
+      e.target.setCustomValidity('');
+    } else if (e.target.id === 'composer-input') {
+      const tid = e.target.getAttribute('data-target');
+      state.composerDrafts[tid] = e.target.value;
+      const sendBtn = appRoot.querySelector('.composer-form button[type="submit"]');
+      if (sendBtn) sendBtn.disabled = !e.target.value.trim();
+    } else if (e.target.id === 'apps-search') {
+      state.appsSearch = e.target.value;
+      render();
+    }
+  });
+
+  appRoot.addEventListener('submit', function (e) {
+    const form = e.target.closest('form[data-action]');
+    if (!form) return;
+    e.preventDefault();
+    const action = form.getAttribute('data-action');
+    if (action === 'send-form') {
+      sendChatMessage(form.getAttribute('data-target'));
+    } else if (action === 'submit-custom') {
+      const nameInput = form.querySelector('#custom-name');
+      const epInput = form.querySelector('#custom-endpoint');
+      const name = nameInput ? nameInput.value.trim() : '';
+      const ep = epInput ? epInput.value.trim() : 'mcp://localhost/custom';
+      if (!name || !ep) {
+        const invalid = !name ? nameInput : epInput;
+        invalid.setCustomValidity('Enter a value to continue.');
+        invalid.reportValidity();
+        return;
+      }
+      const id = 'custom-' + Date.now();
+      state.apps.push({
+        id: id,
+        name: name,
+        builtin: false,
+        initials: makeInitials(name),
+        status: 'connected',
+        account: ep,
+        desc: 'Custom local MCP server added during preview.',
+        perms: { bramble: 'off', cobalt: 'read_only', mochi: 'off' },
+        statusNote: 'Direct MCP · Connected'
+      });
+      state.appsSearch = '';
+      state.appsFilter = 'custom';
+      closeModal();
+      showToast('Added custom connection ' + name + ' (' + makeInitials(name) + ')');
+      render();
+    }
+  });
+
+  appRoot.addEventListener('keydown', function (e) {
+    // Enter sends in composer (Shift+Enter inserts newline)
+    if (e.target.id === 'composer-input' && !e.isComposing && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendChatMessage(e.target.getAttribute('data-target'));
+      return;
+    }
+
+    // Focus trap inside modal dialog
+    if (state.modal && e.key === 'Tab') {
+      const dialog = appRoot.querySelector('.modal-card');
+      if (!dialog) return;
+      const focusables = Array.from(dialog.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      if (state.modal) {
+        e.preventDefault();
+        closeModal();
+      } else if (window.innerWidth < 560 && !state.listCollapsed) {
+        e.preventDefault();
+        state.listCollapsed = true;
+        render();
+        appRoot.querySelector('.pane-header [data-action="toggle-list"]')?.focus();
+      }
+    }
+  });
+
+  // A locally opened file uses the available desktop window. An embedded
+  // preview keeps a stable, content-independent frame height.
+  function fitLocalWindow() {
+    if (location.protocol !== 'file:' || window.top !== window) return;
+    appRoot.style.height = Math.max(420, window.innerHeight) + 'px';
+    appRoot.style.maxWidth = 'none';
+    appRoot.style.borderRadius = '0';
+  }
+  fitLocalWindow();
+  let lastNarrow = window.innerWidth < 560;
+  window.addEventListener('resize', function () {
+    fitLocalWindow();
+    const isNarrow = window.innerWidth < 560;
+    if (isNarrow !== lastNarrow) {
+      lastNarrow = isNarrow;
+      state.listCollapsed = isNarrow;
+      render();
+    }
+  });
+
+  // Initial render
+  render();
+})();
+</script>
+</body>
+</html>

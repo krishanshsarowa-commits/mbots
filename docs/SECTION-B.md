@@ -1,0 +1,131 @@
+# Section B · M Bots 2.0
+
+**Roadmap and [B.01 design](buckets/V2-B01-CHECKPOINT.md) approved · 14 December 2026** · [B.02 approved and in progress](buckets/V2-B02-PLAN.md)
+
+**Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
+
+## What the upgrade should prove
+
+Can a founder trust M Bots to take a lead from first contact to a reviewed follow-up, find the work again and understand the cost, without learning how to manage AI infrastructure?
+
+M Bots should serve as a personal AI team, a place to run a small business and a way to manage work across computers. Design for a founder on one laptop first. Keep the same workflows as people add bots, files, providers and computers. Make **speed, reliability and ease of use** the test for every decision.
+
+### The five-minute walkthrough
+
+Use a fictional customer, a configured test provider and a local test inbox that cannot deliver real mail. Start with an empty pipeline.
+
+1. Open M Bots, pick a Sales bot or hire one, and add a lead called Northstar Studio.
+2. Give Sales access to a price sheet in Library. Ask for a follow-up using that sheet. See when the bot is working and when it needs a decision.
+3. Check the draft, its source version, the customer and recipient. Decline it, revise it and approve one delivery to a test inbox. Verify both decisions and exactly one delivery in the customer history.
+4. Set a reminder for Thursday. Find the same follow-up on the deal and on the calendar. Reopen M Bots and recover the draft, deal and reminder.
+5. Open Usage to see which bot, model, account and computer did the work. Tell what was measured and what was estimated.
+
+Time the walkthrough without coaching. Record any confusion, unexpected waits or lost context. Test a fresh install with no provider separately. The owner should still be able to hire a bot, explore and find the next setup step.
+
+## Starting point and decision boundaries
+
+This is a fresh **2.0 roadmap**. The dotted numbers below belong to Section B. The original [charter](CHARTER.md), [decisions](STATUS-AND-DECISIONS.md) and B0–B7 history keep their original numbering.
+
+- The [B7 checkpoint](buckets/B7-CHECKPOINT.md) on `b7-sleep` at `9655da9` is the reference build. Its merge and optional private preview need separate approval. Preserve the planned hands-on Windows/Linux test. Confirm the starting revision before production edits. Protect the four existing workflows throughout the upgrade — hiring, delegation, real app actions and scheduled work.
+- Keep the Windows and Linux desktop app, local data, optional remote connections, no required M Bots cloud subscription, and human approval for sensitive actions. Flag a proposed change to any of these principles with evidence before adopting it.
+- Keep the original B8 signing, verified updates and rollback work visible at release review. Coordinate with B9 phone access on device identity. The desktop upgrade does not authorize a phone build, relay service, merge, release or version bump.
+- **Connected Apps is a redesign of the existing integrations.** The Apps reference guides layout. A larger catalogue, agent store and skills marketplace are outside this request. The CRM is designed around the agreed workflows because the reference CRM was empty.
+
+## What an owner sees
+
+| Destination | Primary action |
+|---|---|
+| Team | Pick a pinned bot and go straight to chat. Keep threads, channels, hiring, Architect, browser and the org chart within reach. |
+| Briefing | See overnight results, exceptions and approvals. Open their original conversation. |
+| Calendar | Move between Day, Week, Month and upcoming work. Open the existing automation editor or the linked customer. |
+| Library | Find a file, preview it, see who created it and decide which bots may use it. |
+| CRM | See the pipeline, the last contact and the next action. Assign a bot. |
+| Connected Apps | Recognize an app by its icon. Connect, fix or disconnect it and review bot access. |
+| Usage | Check cost, tokens and limits by time, bot, model, account and computer. |
+| Settings | Manage AI providers, paired computers, appearance and privacy. Show advanced setup only when needed. |
+
+**Nothing OS design.** Redesign the full interface, including navigation, both themes and interactions. Use light and dark monochrome surfaces, circular app icons, rounded panels, compact dot-matrix headings and occasional red emphasis. Use clear sans-serif text for conversations, forms and tables. Keep real file previews in their original colours. Pair every important state with words or a symbol. Make the navigation compact and labelled, with an expandable list for the current section.
+
+**Reference details.** Carry the account list, status details, setup controls, computer picker, usage filters and breakdowns from the supplied T3 Code examples into the new style. Use OpenBot's file views, scheduled work and app grouping as layout references. Use Grokbot and OpenBot as inspiration for readable expressions on M Bots' own characters.
+
+**Bot identity and behaviour.** The approved [pixel faces](buckets/v2-b01/captures/faces-dark-1100.png) use colour by default with a [Mono option](buckets/v2-b01/captures/faces-mono-dark-1100.png). Keep each bot recognisable across views and themes by its silhouette, eyes and mouth. Pair the face with a plain status label. Show resting, sleeping, thinking, working, waiting for approval, brief success and error expressions only when supported by actual state. A stopped run never celebrates. Waiting for approval stays visible even if another task finishes. Support reduced motion and static faces. No simulated personalities or continual animation across an idle team.
+
+## Delivery order and checkpoints
+
+Each row is a separate, reviewable bucket. The sequence is proposed. The dependency column identifies what must be ready for the demonstration.
+
+### 1 · Make everyday work feel fast
+
+| Bucket | Deliverable | Uses | Owner checkpoint |
+|---|---|---|---|
+| **B.01** | [Design preview and baseline](buckets/V2-B01-PLAN.md) | B7 references | [Approved](buckets/V2-B01-CHECKPOINT.md) after reviewing Team, Briefing, Connected Apps and the revised avatars. |
+| **B.02** | [Shared controls, navigation and app-wide theme](buckets/V2-B02-PLAN.md) | B.01 | Hire a bot, switch chats, open its profile, delegate, run Show Me and review a schedule. Check every existing screen for old colour styles, clipped actions and lost keyboard focus. |
+| **B.03** | Pixel avatars tied to live activity, with Colour and Mono modes | B.02 | Watch a task start, pause, finish, fail and stop. Identify each state in both palettes with motion disabled and with 50 bots loaded. |
+| **B.04** | Connected Apps redesign and distinct local icons | B.02–03 | Connect test Gmail. Verify Read only blocks sending. Switch Sales to Can act, decline a send request and disconnect. Check all eight apps and custom connections in both themes. |
+
+### 2 · Know what runs and what it costs
+
+| Bucket | Deliverable | Uses | Owner checkpoint |
+|---|---|---|---|
+| **B.05** | Providers by computer and account | B.02 | Detect, install, sign in, name, configure, enable, test and repair providers. Switch between two isolated accounts on a supported provider. Show a recovery path for unsupported operations. Start with this computer. |
+| **B.06** | Local usage records and optional provider history | B.05 | Run chat, delegation, a schedule and a fallback. Import overlapping history twice. Reconcile the totals, disable access and remove imported data without losing M Bots records. |
+| **B.07** | Usage dashboard, budgets and alerts | B.06 | Reconcile known sessions across 24 hours, 7, 30 and 90 days. Filter by provider, account, model, bot and computer using test data. Inspect cost, tokens and limits. Cross a test warning threshold once. |
+| **B.08** | Automatic model selection and safe fallback | B.05–07, B7 | Choose a fixed model or Auto. See why Auto selected an eligible model. Simulate an unavailable primary and a failure after an external action. Confirm no duplicate action. |
+
+### 3 · Find and reuse the team's work
+
+| Bucket | Deliverable | Uses | Owner checkpoint |
+|---|---|---|---|
+| **B.09** | Library for uploads and bot outputs | B.02 | Find a generated proposal and an uploaded sheet by search, folder, file type, bot, recent activity or workflow. Switch grid/list, preview, open the originating chat and find work from an archived bot. |
+| **B.10** | Versions and shared company knowledge | B.09 | Publish a price sheet to Sales only. Verify a permitted answer identifies the file and version. Test a denied read, replace the sheet, restore a version and revoke access. |
+
+### 4 · Follow a customer from lead to outcome
+
+| Bucket | Deliverable | Uses | Owner checkpoint |
+|---|---|---|---|
+| **B.11** | Day, Week and Month calendar with upcoming runs | B.02, B7 | Edit a recurring schedule from Week. Verify all views agree with the next real run, including month boundaries, missed runs and clock changes. |
+| **B.12** | Contacts, companies and communication history | B.04, B.09 | Create a company with two contacts. Link notes, permitted messages, files and conversations to the correct person. Check duplicate handling and history after restart. |
+| **B.13** | Leads, deals, stages and bot ownership | B.12 | Assign Sales, move a deal across a Kanban board or via keyboard, change its value and close date, and recover the same state in list view. |
+| **B.14** | Automated customer follow-ups | B.10–13, B7 | Schedule a draft, change the date once, reject it, revise and approve it. Check one calendar occurrence, one approved test delivery and one recorded outcome. Stop future work when a lead opts out or a deal closes. |
+| **B.15** | AI research, lead scoring, forecasts and sales reports | B.12–14 | Inspect sources, correct an input and override a suggested score. Trace stage totals, weighted pipeline and won revenue to the underlying deals. |
+
+### 5 · Work across computers and validate the release
+
+| Bucket | Deliverable | Uses | Owner checkpoint |
+|---|---|---|---|
+| **B.16** | Pair computers on the local network | B.05–06 | Pair Windows and Linux, open the same bot and conversation, disconnect, reconnect and revoke one device. An unpaired machine cannot open the workspace. |
+| **B.17** | Assign a bot to a computer and run remotely | B.08, B.10, B.16 | Send work to a named computer, see its account and live progress, stop it, and reconcile per-computer usage with the combined total. Disconnect during approval and check the outcome on return. |
+| **B.18** | Optional Tailscale and Cloudflare connections | B.16–17 | Run the same pairing, reconnect and revocation checks separately over each route. Confirm a missing or expired login gives a useful next step. LAN still works independently. |
+| **B.19** | Automatic workload distribution | B.17–18 | Distribute independent tasks across two eligible machines. Take one offline. Respect pinned assignments, permissions, budgets and uncertain outcomes without repeating an action. |
+| **B.20** | Full 2.0 acceptance and release review | B.01–19 | Repeat the five-minute walkthrough, all four B7 workflows, upgrade and recovery on Windows and Linux. Review performance, installer integrity, unresolved issues and release readiness. |
+
+## Engineering decisions to verify in the relevant bucket
+
+**Keep startup local.** Reuse Tauri, React, TypeScript, Zustand, Rust and SQLite. Keep new screens lazy-loaded. Defer provider checks, history reads, preview generation and device discovery until the window is interactive. Page large results and cancel background processing when it is no longer useful. Test each database change on a disposable copy of B7 schema 8 with a recoverable backup. Preserve bot identities, chats, workflows, app permissions and existing files.
+
+**Keep three kinds of connection distinct.** Providers run AI models. Computers host work. Connected Apps give bots access to business tools. Keep Gmail, Google Calendar, Slack, Notion, HubSpot, Stripe, QuickBooks and Google Sheets, plus existing direct MCP connections. Use a unique monochrome mark for each built-in app and an identifiable local fallback for custom ones. Retain Off, Read only and Can act per bot, with approval cards for sensitive actions.
+
+**Prove provider capabilities first.** For Codex, Claude Code, OpenCode and Antigravity, verify installation, official sign-in, account separation, models, usage fields and limits on both platforms. Show supported operations in the app and guide the user through vendor steps when required. Keep credentials on their host. Migrate existing primary and backup choices to named accounts. Auto considers task needs, availability, known limits, cost preferences and permissions. A fixed selection remains fixed unless an explicit backup applies. Never retry an uncertain external action, completed delegation or payment automatically.
+
+**Make usage auditable.** Keep one local record per provider attempt, associated with its run, account, model, machine and bot where known. Count real retries and exclude duplicate imports. Record session counts, token counts for uncached input, cache reads, cache writes and output, and estimated cache savings where calculable. Keep measured tokens, estimated prices, reported charges and remaining quotas distinct. Show unavailable data as unknown, with coverage and last refresh. Keep outside sessions separate when they cannot be matched. Ask for access per provider, account and machine before importing outside usage. Exclude prompts, replies and credentials from the usage records. Include daily charts, model/day breakdowns and configurable budget warnings. Verify that one account used on two computers shows one subscription limit.
+
+**Keep files and customer records under owner control.** Index chosen uploads and deliverables. Exclude internal instructions, credentials and browser profiles. Offer safe previews for supported images, documents, spreadsheets, code and media, with a clear fallback for other files. Check permissions when searching, previewing, answering and transferring. An unrestricted local CLI can read beyond an app-level filter. Verify execution isolation before promising private access. Block protected tasks on providers that cannot enforce the required scope.
+
+**Keep one schedule and one customer history.** Use B7's scheduler for recurring work and add linked, one-time CRM reminders. Store a single occurrence identity across Calendar, Briefing and CRM. Record drafts, decisions and confirmed outcomes separately. Recheck consent, current recipient, message and attachment versions before sending. Edits invalidate prior approval. Keep suggested scores explainable and separate from manually set stage probabilities. Sum deal value times stage probability per currency and expected close period. Show actual wins separately.
+
+**Proposed trust model for B.16.** Begin with computers controlled by one owner. A designated home computer holds the workspace and coordinates schedules. Peers access it through an authenticated app service. SQLite's [write-ahead log requires same-host database access](https://sqlite.org/wal.html#overview). Exchange authorized records and work requests through the service. If home goes offline, mark shared work unavailable, preserve local drafts and reconcile before resuming. Confirm whether employee-owned devices or offline shared editing are needed before committing to this model.
+
+**Remote access is optional.** Use explicit, expiring pairing, verified device identity, encrypted sessions, scoped permissions, revocation and a visible activity log on every route. Keep remote access off until enabled. Use [Tailscale grants](https://tailscale.com/docs/features/access-control/grants) for network restrictions and pair [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/) with [Cloudflare Access policies](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/). Explain external setup prerequisites before enabling a route. Expose only the M Bots service. Keep browser control, approval gateways, credentials and provider sessions on their host. Give each job a durable ID and a single active executor. On a lost response, check its outcome before reassignment. Show “Needs review” if the outcome cannot be determined.
+
+## How each checkpoint works
+
+1. **Plan.** The orchestrator presents scope, exclusions, dependencies, acceptance tests and any new decision. The owner approves that bucket before work begins.
+2. **Build.** Gemini 4 Neon works on the approved bucket only and returns changes, tests, screenshots or walkthrough evidence, and known limitations.
+3. **Review.** The orchestrator independently checks behaviour, visual polish, data safety, concurrency, accessibility and performance. Resolve findings and verify the revised build.
+4. **Owner review.** Demonstrate the table's scenario and a failure case. Record what was verified live, simulated or untested. The owner accepts or requests changes before the next bucket. A roadmap approval alone never starts implementation.
+
+For buckets that change the app, run frontend lint, type checks and tests, Rust Clippy and tests, platform CI, relevant native smoke tests and the isolated [performance harness](../scripts/perf/run.mjs). Verify light and dark layouts at 1100×720 and 760×520, keyboard operation, reduced motion, legible status and recovery after restart. Use synthetic accounts and data for actions. Keep real customer data out of screenshots and test fixtures.
+
+**Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
+
+**Next decision.** Review the B.02 desktop interface against the [approved plan](buckets/V2-B02-PLAN.md) before planning B.03. The B7 merge and private preview remain separate decisions.
