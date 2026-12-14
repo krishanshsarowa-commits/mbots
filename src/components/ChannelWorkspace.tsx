@@ -279,12 +279,14 @@ export interface ChannelWorkspaceProps {
   channel: Channel;
   onEditChannel: (channel: Channel) => void;
   onOpenProviders: () => void;
+  onManageApprovalPermissions?: (approval: ActionApproval) => void;
 }
 
 export function ChannelWorkspace({
   channel,
   onEditChannel,
   onOpenProviders,
+  onManageApprovalPermissions,
 }: ChannelWorkspaceProps) {
   const allMinions = useMinionsStore((state) => state.minions);
   const roles = useRolesStore((state) => state.roles);
@@ -681,7 +683,11 @@ export function ChannelWorkspace({
                     {msgApprovals.length > 0 ? (
                       <div className="lg:pl-11 space-y-2">
                         {msgApprovals.map((card) => (
-                          <ActionApprovalCard key={card.id} approval={card} />
+                          <ActionApprovalCard
+                            key={card.id}
+                            approval={card}
+                            onManagePermissions={onManageApprovalPermissions}
+                          />
                         ))}
                       </div>
                     ) : null}
@@ -691,7 +697,11 @@ export function ChannelWorkspace({
               {unlinkedChannelApprovals.length > 0 ? (
                 <div className="space-y-2">
                   {unlinkedChannelApprovals.map((card) => (
-                    <ActionApprovalCard key={card.id} approval={card} />
+                    <ActionApprovalCard
+                      key={card.id}
+                      approval={card}
+                      onManagePermissions={onManageApprovalPermissions}
+                    />
                   ))}
                 </div>
               ) : null}

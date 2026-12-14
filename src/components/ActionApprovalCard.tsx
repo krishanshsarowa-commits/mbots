@@ -6,11 +6,14 @@ import {
   ChevronRight,
   Loader2,
   MessageSquare,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   XCircle,
 } from 'lucide-react';
-import { formatApiError, type ActionApproval } from '../lib/api';
+import { formatApiError, type ActionApproval, type ConnectedApp } from '../lib/api';
+import { isBrowserApproval } from '../lib/approvalOrigin';
 import type { BotExpression } from '../minions';
 import { useAppsStore } from '../stores/appsStore';
 import { useToastStore } from '../stores/toastStore';
@@ -22,10 +25,73 @@ export interface ActionApprovalCardProps {
   approval: ActionApproval;
   /** Optional handler (e.g. from Briefing) to jump to the exact originating chat. */
   onReviewInChat?: (approval: ActionApproval) => void;
+  /** Optional handler to open contextual Connected Apps / Permissions for this request. */
+  onManagePermissions?: (approval: ActionApproval) => void;
   /** True while verifying/opening the originating conversation. */
   reviewBusy?: boolean;
   /** Inline explanation shown if the originating conversation is unavailable. */
   unavailableMessage?: string | null;
+}
+
+interface PendingAccessGate {
+  blocked: boolean;
+  unknown: boolean;
+  reason: string | null;
+}
+
+function evaluatePendingAppAccess(
+  approval: ActionApproval,
+  appsLoaded: boolean,
+  matchedApp: ConnectedApp | undefined,
+  accessMode: 'read_only' | 'ask_to_act' | undefined,
+): PendingAccessGate {
+  if (approval.status !== 'pending' || isBrowserApproval(approval)) {
+    return { blocked: false, unknown: false, reason: null };
+  }
+  if (!appsLoaded) {
+    return {
+      blocked: true,
+      unknown: true,
+      reason: `Checking ${approval.appName} permissions for ${approval.minionName}…`,
+    };
+  }
+  if (!approval.minionId) {
+    return {
+      blocked: true,
+      unknown: false,
+      reason: `Cannot verify ${approval.appName} access for this request. Review Connected Apps permissions or decline.`,
+    };
+  }
+  if (!approval.appId || !matchedApp) {
+    return {
+      blocked: true,
+      unknown: false,
+      reason: `${approval.appName} is disconnected. Reconnect it and ask ${approval.minionName} for a new request.`,
+    };
+  }
+  if (matchedApp.status !== 'connected') {
+    const detail = matchedApp.lastError?.trim() || 'reconnect required';
+    return {
+      blocked: true,
+      unknown: false,
+      reason: `${matchedApp.name} needs attention (${detail}). Repair the connection before approving.`,
+    };
+  }
+  if (accessMode === 'read_only') {
+    return {
+      blocked: true,
+      unknown: false,
+      reason: `${approval.minionName} is set to Read only for ${matchedApp.name}. Switch to Can act to approve this request.`,
+    };
+  }
+  if (accessMode !== 'ask_to_act') {
+    return {
+      blocked: true,
+      unknown: false,
+      reason: `${approval.minionName} has ${matchedApp.name} turned Off. Switch to Can act to approve this request.`,
+    };
+  }
+  return { blocked: false, unknown: false, reason: null };
 }
 
 function riskBadgeMeta(
@@ -61,13 +127,30 @@ function riskBadgeMeta(
 export const ActionApprovalCard = memo(function ActionApprovalCard({
   approval,
   onReviewInChat,
+  onManagePermissions,
   reviewBusy = false,
   unavailableMessage = null,
 }: ActionApprovalCardProps) {
   const decideApproval = useAppsStore((s) => s.decideApproval);
+  const loadApps = useAppsStore((s) => s.loadApps);
+  const appsLoaded = useAppsStore((s) => s.loaded);
+  // Direct web connections used the globe key before per-app icons. Preserve
+  // the custom mark in history even when the connection has since been removed.
+  const savedIconKey = approval.appIconKey === 'globe' && !isBrowserApproval(approval)
+    ? 'plug'
+    : approval.appIconKey;
+  const matchedApp = useAppsStore((s) =>
+    approval.appId ? s.apps.find((a) => a.id === approval.appId) : undefined,
+  );
+  const actingBotAccess = useAppsStore((s) =>
+    approval.minionId && approval.appId
+      ? s.permissionsByMinionId[approval.minionId]?.[approval.appId]
+      : undefined,
+  );
   const showToast = useToastStore((s) => s.showToast);
 
   const [busy, setBusy] = useState<'approve' | 'decline' | null>(null);
+  const [checkingAccess, setCheckingAccess] = useState(false);
   const [declineNoteOpen, setDeclineNoteOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState('');
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -136,12 +219,32 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
         }
       })());
 
+  const accessGate = evaluatePendingAppAccess(
+    approval,
+    appsLoaded,
+    matchedApp,
+    actingBotAccess,
+  );
+
   const cardBorder = isPending
     ? 'border-danger-border'
     : 'border-border-strong';
 
+  const handleCheckAccess = async () => {
+    if (checkingAccess) return;
+    setCheckingAccess(true);
+    try {
+      await loadApps();
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setCheckingAccess(false);
+    }
+  };
+
   const handleDecision = async (approved: boolean) => {
     if (!isPending || submittingRef.current || busy !== null) return;
+    if (approved && accessGate.blocked) return;
     cardHadFocusRef.current = true;
     submittingRef.current = true;
     setBusy(approved ? 'approve' : 'decline');
@@ -199,9 +302,18 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <span className="text-sm font-semibold text-fg-primary">{approval.actionTitle}</span>
               <span className="text-fg-secondary">· {approval.minionName}</span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface px-2 py-0.5 text-2xs font-medium text-fg-primary">
-                <AppIcon iconKey={approval.appIconKey} className="h-3 w-3 text-fg-primary" />
-                {approval.appName}
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface pl-1 pr-2 py-0.5 text-2xs font-medium text-fg-primary">
+                <AppIcon
+                  iconKey={savedIconKey}
+                  slug={matchedApp?.slug}
+                  kind={matchedApp?.kind}
+                  name={approval.appName}
+                  className="h-4 w-4"
+                />
+                <span>{approval.appName}</span>
+                {matchedApp && matchedApp.kind !== 'composio' ? (
+                  <span className="text-[10px] text-fg-muted">· Direct MCP</span>
+                ) : null}
               </span>
             </div>
           </div>
@@ -332,47 +444,87 @@ export const ActionApprovalCard = memo(function ActionApprovalCard({
               </Button>
             </div>
           ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-primary">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" aria-hidden="true" />
-                <span>Waiting for your approval.</span>
-              </span>
-              <div className="flex flex-wrap items-center gap-2 ml-auto">
-                {onReviewInChat ? (
+            <div className="space-y-2">
+              {accessGate.blocked && accessGate.reason ? (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger-border bg-danger-subtle px-2.5 py-2 text-xs text-danger-ink"
+                >
+                  <span className="min-w-0 flex-1 font-medium">{accessGate.reason}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {accessGate.unknown ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={checkingAccess}
+                        onClick={() => void handleCheckAccess()}
+                      >
+                        <RefreshCw
+                          className={cn('h-3.5 w-3.5', checkingAccess && 'motion-safe:animate-spin')}
+                          aria-hidden="true"
+                        />
+                        <span>Check access</span>
+                      </Button>
+                    ) : null}
+                    {onManagePermissions ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => onManagePermissions(approval)}
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Manage permissions</span>
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-primary">
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" aria-hidden="true" />
+                  <span>
+                    {accessGate.blocked
+                      ? 'Approval blocked until access is updated.'
+                      : 'Waiting for your approval.'}
+                  </span>
+                </span>
+                <div className="flex flex-wrap items-center gap-2 ml-auto">
+                  {onReviewInChat ? (
+                    <Button
+                      ref={reviewButtonRef}
+                      variant="secondary"
+                      size="sm"
+                      disabled={reviewBusy}
+                      onClick={() => onReviewInChat(approval)}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Review in chat</span>
+                    </Button>
+                  ) : null}
                   <Button
-                    ref={reviewButtonRef}
                     variant="secondary"
                     size="sm"
-                    disabled={reviewBusy}
-                    onClick={() => onReviewInChat(approval)}
+                    disabled={busy !== null}
+                    ref={declineButton}
+                    onClick={() => setDeclineNoteOpen(true)}
                   >
-                    <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Review in chat</span>
+                    <XCircle className="h-3.5 w-3.5 text-danger-ink" aria-hidden="true" />
+                    <span>Decline</span>
                   </Button>
-                ) : null}
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy !== null}
-                  ref={declineButton}
-                  onClick={() => setDeclineNoteOpen(true)}
-                >
-                  <XCircle className="h-3.5 w-3.5 text-danger-ink" aria-hidden="true" />
-                  <span>Decline</span>
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={busy !== null || (incomplete && !detailsOpen)}
-                  onClick={() => void handleDecision(true)}
-                >
-                  {busy === 'approve' ? (
-                    <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
-                  ) : (
-                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                  <span>Approve & run</span>
-                </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={busy !== null || accessGate.blocked || (incomplete && !detailsOpen)}
+                    onClick={() => void handleDecision(true)}
+                  >
+                    {busy === 'approve' ? (
+                      <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>Approve & run</span>
+                  </Button>
+                </div>
               </div>
             </div>
           )

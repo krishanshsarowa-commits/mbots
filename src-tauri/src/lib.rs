@@ -1333,14 +1333,7 @@ async fn save_direct_mcp_app(
                 None,
             )?
         } else {
-            let base_slug = sanitize_app_slug(&input.name);
-            let slug = if base_slug.is_empty() {
-                format!("mcp-{}", &db::generate_id()[..6])
-            } else if db.find_connected_app_by_slug(&base_slug)?.is_some() {
-                format!("{base_slug}-{}", &db::generate_id()[..4])
-            } else {
-                base_slug
-            };
+            let slug = apps::direct_mcp_slug(&db, &input.name)?;
             db.create_connected_app(
                 &kind,
                 &slug,

@@ -98,10 +98,36 @@ describe('automationsStore', () => {
     teardownAutomationEventSubscription();
   });
 
+  it('never routes a scheduled email through an unrelated app when Gmail is unavailable', async () => {
+    const sales = await useMinionsStore.getState().hireMinion({
+      name: 'Bramble', roleId: 'sales', characterId: 'bramble', paletteId: 'sky',
+    });
+    const apps = useAppsStore.getState();
+    await apps.saveComposioKey('demo-scheduler-test');
+    const { app } = await apps.connectComposio({ toolkit: 'stripe', name: 'Stripe', category: 'payments' });
+    await apps.setMinionAppAccess(sales.id, app.id, 'ask_to_act');
+    const store = useAutomationsStore.getState();
+    const saved = await store.saveAutomationItem({
+      minionId: sales.id, name: 'Supplier follow-up', prompt: 'Send a follow-up email to the supplier',
+      deliveryMode: 'briefing_only', scheduleKind: 'daily', scheduleDays: [], scheduleTime: '09:00',
+    });
+    vi.useFakeTimers();
+    await store.triggerRunNow(saved.id);
+    await vi.advanceTimersByTimeAsync(500);
+    const briefing = await store.refreshBriefing();
+    expect(briefing.pendingApprovals).toHaveLength(0);
+    expect(briefing.runs[0]?.status).toBe('failed');
+  });
+
   it('prevents double starts and late completions after Stop, including pending briefing-only approvals', async () => {
     const teammate = await useMinionsStore.getState().hireMinion({
       name: 'Bramble', roleId: 'sales', characterId: 'bramble', paletteId: 'amber',
     });
+    await useAppsStore.getState().saveComposioKey('comp_auto_fixture_1122');
+    const { app: gmail } = await useAppsStore.getState().connectComposio({
+      toolkit: 'gmail', name: 'Gmail', category: 'email', iconKey: 'mail',
+    });
+    await useAppsStore.getState().setMinionAppAccess(teammate.id, gmail.id, 'ask_to_act');
     await ensureAutomationEventSubscription();
     const store = useAutomationsStore.getState();
     const saved = await store.saveAutomationItem({

@@ -352,75 +352,130 @@ export async function runAutomationNow(
 
     let createdApproval: ActionApproval | null = null;
     if (wantsOvernightApproval) {
-      createdApproval = {
-        id: randomHexId(),
-        threadId: started.threadId,
-        channelId: null,
-        messageId: started.messageId,
-        minionId: minion.id,
-        minionName: minion.name,
-        minionRoleName: role?.name ?? 'Teammate',
-        minionCharacterId: minion.characterId,
-        minionPaletteId: minion.paletteId,
-        appId: null,
-        appName: wf ? 'Minion Browser' : 'Gmail',
-        appIconKey: wf ? 'globe' : 'mail',
-        toolName: wf ? 'browser_click' : 'gmail_send_email',
-        actionTitle: wf ? 'Confirm Restock Order ($1,240)' : 'Send Follow-Up Email',
-        riskLevel: wf ? 'money' : 'send',
-        summaryFields: wf
-          ? [
+      if (wf) {
+        if (cur.minionBrowserSettings[minion.id]?.accessMode === 'interactive') {
+          createdApproval = {
+            id: randomHexId(),
+            threadId: started.threadId,
+            channelId: null,
+            messageId: started.messageId,
+            minionId: minion.id,
+            minionName: minion.name,
+            minionRoleName: role?.name ?? 'Teammate',
+            minionCharacterId: minion.characterId,
+            minionPaletteId: minion.paletteId,
+            appId: null,
+            appName: 'Minion Browser',
+            appIconKey: 'globe',
+            toolName: 'browser_click',
+            actionTitle: 'Confirm Restock Order ($1,240)',
+            riskLevel: 'money',
+            summaryFields: [
               { label: 'Website', value: wf.startUrl || 'https://portal.northstar-supply.example/orders' },
               { label: 'Workflow', value: wf.name },
               { label: 'Amount', value: '$1,240.00 USD' },
-            ]
-          : [
-              { label: 'To', value: 'sarah@acme.co' },
-              { label: 'Subject', value: 'Checking in on your Q3 proposal' },
             ],
-        argumentsJson: '{}',
-        status: 'pending',
-        decisionNote: null,
-        resultSummary: null,
-        createdAt: Date.now(),
-        decidedAt: null,
-        completedAt: null,
-      };
-      const approvalId = createdApproval.id;
-      browserPendingApprovalResolvers.set(approvalId, (approved) => {
-        const latest = readBrowserDb();
-        const waiting = latest.automationRuns.find((r) => r.id === runId && r.status === 'needs_approval');
-        if (!waiting) return;
-        const nextRun: AutomationRun = {
-          ...waiting, status: approved ? 'completed' : 'stopped', completedAt: Date.now(),
-          finishCheckPassed: approved ? true : null,
-          finishCheckSummary: approved ? 'Finish checks passed.' : null,
-        };
-        // The approval store has already persisted the owner's decision or revocation.
-        deliverSummary(latest, nextRun);
-        writeBrowserDb({
-          ...latest,
-          automations: latest.automations.map((a) => a.id === id ? { ...a, lastStatus: nextRun.status } : a),
-          automationRuns: latest.automationRuns.map((r) => r.id === runId ? nextRun : r),
+            argumentsJson: '{}',
+            status: 'pending',
+            decisionNote: null,
+            resultSummary: null,
+            createdAt: Date.now(),
+            decidedAt: null,
+            completedAt: null,
+          };
+        }
+      } else {
+        // Link simulated app requests strictly to an existing authorised connection (never fake a grant).
+        const allowedAppIds = new Set(
+          cur.minionAppPermissions
+            .filter((p) => p.minionId === minion.id && p.accessMode === 'ask_to_act')
+            .map((p) => p.appId),
+        );
+        const authorizedApps = cur.connectedApps.filter(
+          (a) => a.status === 'connected' && allowedAppIds.has(a.id),
+        );
+        const isMoney = /\b(invoice|pay|payment)\b/i.test(auto.prompt);
+        const authorizedApp = authorizedApps.find((app) =>
+          isMoney
+            ? app.category === 'payments' || app.category === 'accounting'
+            : app.category === 'email',
+        );
+        if (authorizedApp) {
+          createdApproval = {
+            id: randomHexId(),
+            threadId: started.threadId,
+            channelId: null,
+            messageId: started.messageId,
+            minionId: minion.id,
+            minionName: minion.name,
+            minionRoleName: role?.name ?? 'Teammate',
+            minionCharacterId: minion.characterId,
+            minionPaletteId: minion.paletteId,
+            appId: authorizedApp.id,
+            appName: authorizedApp.name,
+            appIconKey: authorizedApp.iconKey,
+            toolName: isMoney ? `${authorizedApp.slug}_create_invoice` : `${authorizedApp.slug}_send_email`,
+            actionTitle: isMoney ? 'Create Follow-Up Invoice' : 'Send Follow-Up Email',
+            riskLevel: isMoney ? 'money' : 'send',
+            summaryFields: isMoney
+              ? [
+                  { label: 'Customer', value: 'Acme Co (billing@acme.co)' },
+                  { label: 'Amount', value: '$450.00 USD' },
+                ]
+              : [
+                  { label: 'To', value: 'sarah@acme.co' },
+                  { label: 'Subject', value: 'Checking in on your Q3 proposal' },
+                ],
+            argumentsJson: '{}',
+            status: 'pending',
+            decisionNote: null,
+            resultSummary: null,
+            createdAt: Date.now(),
+            decidedAt: null,
+            completedAt: null,
+          };
+        }
+      }
+      if (createdApproval) {
+        const approvalId = createdApproval.id;
+        browserPendingApprovalResolvers.set(approvalId, (approved) => {
+          const latest = readBrowserDb();
+          const waiting = latest.automationRuns.find((r) => r.id === runId && r.status === 'needs_approval');
+          if (!waiting) return;
+          const nextRun: AutomationRun = {
+            ...waiting, status: approved ? 'completed' : 'stopped', completedAt: Date.now(),
+            finishCheckPassed: approved ? true : null,
+            finishCheckSummary: approved ? 'Finish checks passed.' : null,
+          };
+          // The approval store has already persisted the owner's decision or revocation.
+          deliverSummary(latest, nextRun);
+          writeBrowserDb({
+            ...latest,
+            automations: latest.automations.map((a) => a.id === id ? { ...a, lastStatus: nextRun.status } : a),
+            automationRuns: latest.automationRuns.map((r) => r.id === runId ? nextRun : r),
+          });
+          emitBrowserAutomationEvent({ kind: 'run_updated', run: nextRun });
         });
-        emitBrowserAutomationEvent({ kind: 'run_updated', run: nextRun });
-      });
+      }
     }
 
+    const missingAccess = wantsOvernightApproval && !createdApproval;
+    const accessError = 'No connected tool has permission for this action. Review access before retrying.';
     const finished: AutomationRun = {
       ...started,
-      status: createdApproval ? 'needs_approval' : 'completed',
+      status: missingAccess ? 'failed' : createdApproval ? 'needs_approval' : 'completed',
+      errorText: missingAccess ? accessError : null,
       usedBackupModel: useBackupPreview,
       backupReason: useBackupPreview
         ? `Primary ${PREVIEW_PROVIDER_NAMES[primaryProvider]} was busy — finished cleanly with backup ${PREVIEW_PROVIDER_NAMES[finalProvider]}.`
         : null,
-      finishCheckPassed: createdApproval ? null : true,
-      finishCheckSummary: createdApproval ? null :
+      finishCheckPassed: createdApproval ? null : !missingAccess,
+      finishCheckSummary: missingAccess ? accessError : createdApproval ? null :
         terms.length > 0
           ? `All ${terms.length + 1} finish checks passed.`
           : 'Deliverable check passed.',
       retryCount: 0,
-      summaryMarkdown,
+      summaryMarkdown: missingAccess ? accessError : summaryMarkdown,
       completedAt: createdApproval ? null : Date.now(),
     };
 

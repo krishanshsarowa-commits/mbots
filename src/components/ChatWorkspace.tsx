@@ -90,6 +90,7 @@ export interface ChatWorkspaceProps {
   onOpenMinionBrowser?: () => void;
   onOpenProviders: () => void;
   onOpenOrgChart?: () => void;
+  onManageApprovalPermissions?: (approval: ActionApproval) => void;
 }
 
 interface ActivityDisclosureProps {
@@ -486,6 +487,7 @@ export function ChatWorkspace({
   onOpenMinionBrowser,
   onOpenProviders,
   onOpenOrgChart,
+  onManageApprovalPermissions,
 }: ChatWorkspaceProps) {
   const allMinions = useMinionsStore((state) => state.minions);
   const botExpression = useBotExpression(minion.id);
@@ -1095,7 +1097,10 @@ export function ChatWorkspace({
                         <div className="lg:pl-11 space-y-2">
                           {msgApprovals.map((card) => (
                             <Suspense key={card.id} fallback={<span role="status">Loading approval…</span>}>
-                              <ActionApprovalCard approval={card} />
+                              <ActionApprovalCard
+                                approval={card}
+                                onManagePermissions={onManageApprovalPermissions}
+                              />
                             </Suspense>
                           ))}
                         </div>
@@ -1107,7 +1112,10 @@ export function ChatWorkspace({
                   <div className="space-y-2">
                     {unlinkedApprovals.map((card) => (
                       <Suspense key={card.id} fallback={<span role="status">Loading approval…</span>}>
-                        <ActionApprovalCard approval={card} />
+                        <ActionApprovalCard
+                          approval={card}
+                          onManagePermissions={onManageApprovalPermissions}
+                        />
                       </Suspense>
                     ))}
                   </div>

@@ -42,7 +42,7 @@ import {
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
-  activeWorkspace?: 'briefing' | 'automations' | null;
+  activeWorkspace?: 'briefing' | 'automations' | 'apps' | null;
   listCollapsed?: boolean;
   onToggleListCollapsed?: () => void;
   onOpenTeam?: () => void;
@@ -52,6 +52,7 @@ export interface SidebarProps {
   onOpenArchitect: () => void;
   onOpenOrgChart: () => void;
   onOpenApps: () => void;
+  onOpenAppsModal?: () => void;
   onOpenNewChannel: () => void;
   onOpenRoles: () => void;
   onOpenProviders: () => void;
@@ -251,6 +252,7 @@ export function Sidebar({
   onOpenArchitect,
   onOpenOrgChart,
   onOpenApps,
+  onOpenAppsModal,
   onOpenNewChannel,
   onOpenRoles,
   onOpenProviders,
@@ -275,7 +277,9 @@ export function Sidebar({
   const appNeedsAttention = useMemo(
     () =>
       pendingApprovals.length > 0 ||
-      connectedApps.some((a) => a.status === 'needs_auth' || a.status === 'error'),
+      connectedApps.some(
+        (a) => a.status === 'needs_auth' || a.status === 'error' || a.status === 'disabled',
+      ),
     [connectedApps, pendingApprovals.length],
   );
 
@@ -475,7 +479,7 @@ export function Sidebar({
         className="w-rail shrink-0 h-full flex flex-col items-center px-0.5 min-[900px]:px-1 py-2.5 min-[900px]:py-3 gap-1.5 bg-rail border-r border-border-subtle"
       >
         {/* Expand button when team list is collapsed */}
-        {isCollapsed ? (
+        {isCollapsed && activeWorkspace !== 'apps' ? (
           <IconButton
             ref={expandBtnRef}
             aria-label="Expand team list"
@@ -588,9 +592,15 @@ export function Sidebar({
         <button
           type="button"
           aria-label="Apps — Open Connected Apps"
+          aria-current={activeWorkspace === 'apps' ? 'page' : undefined}
           title="Connected Apps"
           onClick={onOpenApps}
-          className={cn(railBtnBase, 'text-fg-secondary hover:bg-hover hover:text-fg-primary')}
+          className={cn(
+            railBtnBase,
+            activeWorkspace === 'apps'
+              ? 'bg-accent text-accent-fg'
+              : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+          )}
         >
           <LayoutGrid className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
           <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
@@ -616,7 +626,7 @@ export function Sidebar({
           onOpenAutomations={onOpenAutomations}
           onOpenArchitect={onOpenArchitect}
           onOpenOrgChart={onOpenOrgChart}
-          onOpenApps={onOpenApps}
+          onOpenApps={onOpenAppsModal ?? onOpenApps}
           onOpenRoles={onOpenRoles}
           onOpenProviders={onOpenProviders}
           providerAttention={providersLoaded && !hasReadyProvider}
@@ -624,7 +634,7 @@ export function Sidebar({
       </nav>
 
       {/* Collapsible Contextual Team List — 240px desktop / 186px compact */}
-      {!isCollapsed ? (
+      {!isCollapsed && activeWorkspace !== 'apps' ? (
         <div
           aria-label="Team list panel"
           className="w-sidebar shrink-0 h-full flex flex-col border-r border-border-subtle bg-sidebar min-h-0 overflow-hidden"

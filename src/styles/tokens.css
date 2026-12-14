@@ -38,6 +38,10 @@
   --dot-grid: rgba(17, 17, 17, 0.085);
   --backdrop: rgba(17, 17, 17, 0.42);
   --bot-well: #e5e5df;
+  --app-disc: #e8e8e3;
+  --app-disc-active: #141414;
+  --app-glyph: #141414;
+  --app-glyph-active: #f7f7f5;
 
   /* Layout & Spacing — approved 72 / 240 px desktop widths */
   --rail-width: 72px;
@@ -111,6 +115,10 @@
   --dot-grid: rgba(255, 255, 255, 0.08);
   --backdrop: rgba(0, 0, 0, 0.64);
   --bot-well: #242424;
+  --app-disc: #252525;
+  --app-disc-active: #f2f2ee;
+  --app-glyph: #f2f2ee;
+  --app-glyph-active: #141414;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.36);

@@ -4,6 +4,7 @@ import type {
   ConnectComposioAppInput, ConnectComposioAppResult, ConnectedApp, DirectMcpAppInput,
   MinionAppPermission, StarterAppCatalogItem,
 } from './api';
+import { isBrowserApproval } from './approvalOrigin';
 
 const BROWSER_STARTER_APPS: readonly StarterAppCatalogItem[] = [
   {
@@ -143,7 +144,15 @@ export async function setComposioApiKey({ readBrowserDb, writeBrowserDb }: Brows
       ? '••••••'
       : `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
   const db = readBrowserDb();
-  writeBrowserDb({ ...db, composioMaskedKey: masked });
+  writeBrowserDb({
+    ...db,
+    composioMaskedKey: masked,
+    connectedApps: db.connectedApps.map((app) =>
+      app.kind === 'composio' && (!masked || masked !== db.composioMaskedKey)
+        ? { ...app, status: 'needs_auth', tools: [], lastError: null, updatedAt: Date.now() }
+        : app,
+    ),
+  });
   return { configured: Boolean(masked), maskedKey: masked };
 }
 
@@ -161,7 +170,7 @@ export async function connectComposioApp({ readBrowserDb, writeBrowserDb, slugif
   const slug = slugifyName(input.name || input.toolkit);
   const now = Date.now();
   const tools = previewToolsForSlug(slug, input.name);
-  const existing = db.connectedApps.find((a) => a.slug === slug);
+  const existing = db.connectedApps.find((a) => a.slug === slug && a.kind === 'composio');
   const app: ConnectedApp = existing
     ? {
         ...existing,
@@ -213,7 +222,11 @@ export async function saveDirectMcpApp({ readBrowserDb, writeBrowserDb, slugifyN
   const db = readBrowserDb();
   const now = Date.now();
   const existing = input.id ? db.connectedApps.find((a) => a.id === input.id) : undefined;
-  const slug = existing?.slug ?? slugifyName(name);
+  if (input.id && !existing) throw new Error('This connection was removed.');
+  const base = slugifyName(name);
+  const reserved = BROWSER_STARTER_APPS.some(a => a.slug === base) ||
+    db.connectedApps.some(a => a.slug === base);
+  const slug = existing?.slug ?? (reserved ? base + '-' + randomHexId().slice(0, 6) : base);
   const configJson = existing && !input.replaceSecrets ? existing.configJson :
     input.kind === 'mcp_http'
       ? JSON.stringify({
@@ -269,6 +282,9 @@ export async function testConnectedApp({ readBrowserDb, writeBrowserDb }: Browse
   const db = readBrowserDb();
   const existing = db.connectedApps.find((a) => a.id === appId);
   if (!existing) throw new Error('Connected app was not found.');
+  if (existing.kind === 'composio' && !db.composioMaskedKey) {
+    throw new Error('Save your Composio API key first.');
+  }
   const now = Date.now();
   const updated: ConnectedApp = {
     ...existing,
@@ -346,18 +362,46 @@ export async function decideActionApproval({ readBrowserDb, writeBrowserDb, emit
   if (existing.status !== 'pending') return existing;
 
   const now = Date.now();
-  const revoked = approved && existing.appName === 'Minion Browser' &&
-    (!existing.minionId || db.minionBrowserSettings[existing.minionId]?.accessMode !== 'interactive');
+  let revokedReason: string | null = null;
+  if (approved) {
+    if (isBrowserApproval(existing)) {
+      if (
+        !existing.minionId ||
+        db.minionBrowserSettings[existing.minionId]?.accessMode !== 'interactive'
+      ) {
+        revokedReason = 'Browser permission changed. Action cancelled.';
+      }
+    } else {
+      const app = existing.appId
+        ? db.connectedApps.find((a) => a.id === existing.appId)
+        : undefined;
+      const perm =
+        existing.minionId && existing.appId
+          ? db.minionAppPermissions.find(
+              (p) => p.minionId === existing.minionId && p.appId === existing.appId,
+            )
+          : undefined;
+      if (!app || app.status !== 'connected') {
+        revokedReason = `${existing.appName} is no longer connected. Action cancelled.`;
+      } else if (perm?.accessMode !== 'ask_to_act') {
+        revokedReason = `${existing.minionName} no longer has Can act access for ${app.name}. Action cancelled.`;
+      }
+    }
+  }
+
+  const revoked = revokedReason !== null;
   const cleanNote = note?.trim() ? note.trim() : null;
   const updated: ActionApproval = {
     ...existing,
     status: revoked ? 'cancelled' : approved ? 'completed' : 'declined',
     decisionNote: cleanNote,
-    resultSummary: revoked ? "Browser permission changed. Action cancelled." : approved
-      ? `${existing.actionTitle} completed in ${existing.appName}.`
-      : cleanNote
-        ? `Declined by owner: ${cleanNote}`
-        : 'Declined by owner.',
+    resultSummary: revoked
+      ? revokedReason
+      : approved
+        ? `${existing.actionTitle} completed in ${existing.appName}.`
+        : cleanNote
+          ? `Declined by owner: ${cleanNote}`
+          : 'Declined by owner.',
     decidedAt: now,
     completedAt: now,
   };

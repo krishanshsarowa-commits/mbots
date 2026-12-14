@@ -71,8 +71,8 @@ function previewApproval(
   const pickActionApp = (): ConnectedApp | null => {
     if (actApps.length === 0) return null;
     if (wantsMoney) return actApps.find((a) => a.category === 'payments' || a.category === 'accounting') ?? null;
-    if (wantsEmail) return actApps.find((a) => a.category === 'email') ?? actApps[0] ?? null;
-    if (wantsPost) return actApps.find((a) => a.category === 'messaging') ?? null;
+    if (wantsPost && !/\bemail\b/i.test(trimmed)) return actApps.find((a) => a.category === 'messaging') ?? null;
+    if (wantsEmail) return actApps.find((a) => a.category === 'email') ?? null;
     return null;
   };
   const gatedApp = pickActionApp();

@@ -152,6 +152,20 @@ pub struct ComposioAppConfig {
     pub connected_account_id: Option<String>,
 }
 
+pub fn direct_mcp_slug(db: &crate::db::Database, name: &str) -> Result<String, String> {
+    let base = crate::db::sanitize_app_slug(name);
+    if base.is_empty() {
+        return Ok(format!("mcp-{}", &crate::db::generate_id()[..6]));
+    }
+    // Leave built-in names available even before the first account is connected.
+    if STARTER_BUSINESS_APPS.iter().any(|app| app.slug == base)
+        || db.find_connected_app_by_slug(&base)?.is_some()
+    {
+        return Ok(format!("{base}-{}", &crate::db::generate_id()[..4]));
+    }
+    Ok(base)
+}
+
 pub fn app_headers_secret_key(app_id: &str) -> String {
     format!("app:{app_id}:headers")
 }
@@ -1623,6 +1637,20 @@ pub fn test_and_discover_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_mcp_names_leave_catalogue_slugs_available() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        for app in STARTER_BUSINESS_APPS {
+            let slug = direct_mcp_slug(&db, app.name).unwrap();
+            assert_ne!(slug, app.slug);
+            assert!(slug.starts_with(&format!("{}-", app.slug)));
+        }
+        assert_eq!(
+            direct_mcp_slug(&db, "Local SQLite").unwrap(),
+            "local-sqlite"
+        );
+    }
 
     #[test]
     fn risk_classifier_is_conservative_for_unknown_and_accurate_for_business_tools() {

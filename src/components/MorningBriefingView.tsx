@@ -33,6 +33,7 @@ export interface MorningBriefingViewProps {
   onOpenAutomations: () => void;
   onOpenMinionChat: (minionId: string, threadId?: string) => void | Promise<ReviewInChatResult>;
   onReviewApprovalInChat?: (approval: ActionApproval, signal: AbortSignal) => Promise<ReviewInChatResult>;
+  onManageApprovalPermissions?: (approval: ActionApproval) => void;
 }
 
 function formatRunTime(ts: number): string {
@@ -67,6 +68,7 @@ export function MorningBriefingView({
   onOpenAutomations,
   onOpenMinionChat,
   onReviewApprovalInChat,
+  onManageApprovalPermissions,
 }: MorningBriefingViewProps) {
   const minions = useMinionsStore((s) => s.minions);
   const defaultProviderId = useProvidersStore((s) => s.defaultProviderId);
@@ -458,6 +460,7 @@ export function MorningBriefingView({
                       key={card.id}
                       approval={card}
                       onReviewInChat={(target) => void handleReviewApproval(target)}
+                      onManagePermissions={onManageApprovalPermissions}
                       reviewBusy={reviewingId === card.id}
                       unavailableMessage={unavailableById[card.id] ?? null}
                     />

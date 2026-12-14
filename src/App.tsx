@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { EmptyState } from './components/EmptyState';
 import { Sidebar } from './components/Sidebar';
@@ -54,6 +54,9 @@ const ChannelWorkspace = lazy(() =>
 );
 const ConnectedAppsModal = lazy(() =>
   import('./components/ConnectedAppsModal').then((m) => ({ default: m.ConnectedAppsModal })),
+);
+const ConnectedAppsView = lazy(() =>
+  import('./components/ConnectedAppsView').then((m) => ({ default: m.ConnectedAppsView })),
 );
 const MorningBriefingView = lazy(() =>
   import('./components/MorningBriefingView').then((m) => ({ default: m.MorningBriefingView })),
@@ -149,16 +152,43 @@ export function App() {
   const [architectModalOpen, setArchitectModalOpen] = useState(false);
   const [orgChartModalOpen, setOrgChartModalOpen] = useState(false);
   const [appsModalOpen, setAppsModalOpen] = useState(false);
+  const [appsModalInitialAppId, setAppsModalInitialAppId] = useState<string | null>(null);
   const [channelModalOpen, setChannelModalOpen] = useState(false);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
-  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'apps' | null>(null);
+  const appsReturnView = useRef<'briefing' | 'automations' | null>(null);
+  const appsReturnFocusRef = useRef<HTMLElement | null>(null);
   const [profileId, setProfileId] = useState<string | null>(null);
   const [profileTab, setProfileTab] = useState<'instructions' | 'apps' | 'browser' | 'automations'>('instructions');
   const closeProfile = useCallback(() => {
     setProfileId(null);
     setProfileTab('instructions');
+  }, []);
+  const openAppsWorkspace = useCallback(() => {
+    if (workspaceView === 'apps') return;
+    appsReturnView.current = workspaceView;
+    appsReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setWorkspaceView('apps');
+  }, [workspaceView]);
+  const closeAppsWorkspace = useCallback(() => {
+    setWorkspaceView(appsReturnView.current);
+    requestAnimationFrame(() => {
+      const target = appsReturnFocusRef.current;
+      if (target && document.contains(target)) {
+        target.focus();
+      }
+    });
+  }, []);
+  const openContextualAppsModal = useCallback((appId?: string | null) => {
+    setAppsModalInitialAppId(appId ?? null);
+    setAppsModalOpen(true);
+  }, []);
+  const closeContextualAppsModal = useCallback(() => {
+    setAppsModalOpen(false);
+    setAppsModalInitialAppId(null);
   }, []);
   const handleSelectConversation = useCallback(() => {
     setWorkspaceView(null);
@@ -383,7 +413,8 @@ export function App() {
         onOpenHire={() => setHireModalOpen(true)}
         onOpenArchitect={() => setArchitectModalOpen(true)}
         onOpenOrgChart={() => setOrgChartModalOpen(true)}
-        onOpenApps={() => setAppsModalOpen(true)}
+        onOpenApps={openAppsWorkspace}
+        onOpenAppsModal={() => openContextualAppsModal(null)}
         onOpenNewChannel={() => {
           setEditingChannel(null);
           setChannelModalOpen(true);
@@ -400,6 +431,7 @@ export function App() {
             onOpenAutomations={() => setWorkspaceView('automations')}
             onOpenMinionChat={openMinionChat}
             onReviewApprovalInChat={openApprovalConversation}
+            onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />
         </Suspense>
       ) : workspaceView === 'automations' ? (
@@ -409,6 +441,10 @@ export function App() {
             onOpenMinionChat={(id) => void openMinionChat(id)}
             onOpenHire={() => setHireModalOpen(true)}
           />
+        </Suspense>
+      ) : workspaceView === 'apps' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <ConnectedAppsView onClose={closeAppsWorkspace} />
         </Suspense>
       ) : selectedChannel ? (
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
@@ -420,6 +456,7 @@ export function App() {
               setChannelModalOpen(true);
             }}
             onOpenProviders={() => setProvidersModalOpen(true)}
+            onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />
         </Suspense>
       ) : selectedMinion ? (
@@ -432,7 +469,7 @@ export function App() {
               initialTab={profileTab}
               onBackToChat={closeProfile}
               onOpenProviders={() => setProvidersModalOpen(true)}
-              onOpenApps={() => setAppsModalOpen(true)}
+              onOpenApps={() => openContextualAppsModal(null)}
               onOpenAutomations={() => {
                 closeProfile();
                 setWorkspaceView('automations');
@@ -472,6 +509,7 @@ export function App() {
             }
             onOpenProviders={() => setProvidersModalOpen(true)}
             onOpenOrgChart={() => setOrgChartModalOpen(true)}
+            onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />
         )
       ) : (
@@ -533,7 +571,11 @@ export function App() {
 
       {appsModalOpen ? (
         <Suspense fallback={null}>
-          <ConnectedAppsModal open={appsModalOpen} onClose={() => setAppsModalOpen(false)} />
+          <ConnectedAppsModal
+            open={appsModalOpen}
+            initialAppId={appsModalInitialAppId}
+            onClose={closeContextualAppsModal}
+          />
         </Suspense>
       ) : null}
 

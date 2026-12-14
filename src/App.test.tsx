@@ -667,44 +667,53 @@ describe('M Bots B1–B4 user flows', () => {
     render(<App />);
     expect(await screen.findByRole('heading', { level: 1, name: 'Bramble' })).toBeInTheDocument();
 
-    // Open Connected Apps modal from sidebar
+    // Open Connected Apps workspace from primary rail
     fireEvent.click(screen.getByRole('button', { name: /open connected apps/i }));
-    const appsDialog = await screen.findByRole('dialog', { name: /connected apps/i });
-    expect(within(appsDialog).getByText(/you decide what changes/i)).toBeInTheDocument();
+    const appsWorkspace = await screen.findByRole('main', { name: /connected apps/i });
+    expect(screen.getByRole('button', { name: /open connected apps/i })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
 
     // Save Composio key & connect Gmail
-    const keyInput = within(appsDialog).getByLabelText(/composio api key/i);
+    const keyInput = within(appsWorkspace).getByLabelText(/composio api key/i);
     fireEvent.change(keyInput, { target: { value: 'comp_live_demo_9911' } });
-    fireEvent.click(within(appsDialog).getByRole('button', { name: /save & verify/i }));
-    expect(await within(appsDialog).findByText('comp••••9911')).toBeInTheDocument();
-    expect(appsDialog.textContent).not.toContain('comp_live_demo_9911');
+    fireEvent.click(within(appsWorkspace).getByRole('button', { name: /save & verify/i }));
+    expect(await within(appsWorkspace).findByText('comp••••9911')).toBeInTheDocument();
+    expect(appsWorkspace.textContent).not.toContain('comp_live_demo_9911');
 
-    fireEvent.click(within(appsDialog).getByRole('button', { name: /connect gmail/i }));
+    fireEvent.click(within(appsWorkspace).getByRole('button', { name: /connect gmail/i }));
     expect(await screen.findByText('Gmail is connected')).toBeInTheDocument();
 
-    // Add a Direct MCP server as well
-    fireEvent.click(within(appsDialog).getByRole('tab', { name: /direct mcp servers/i }));
-    fireEvent.click(within(appsDialog).getByRole('button', { name: /add direct mcp server/i }));
-    fireEvent.change(within(appsDialog).getByLabelText(/app name/i), {
+    // Add a Direct MCP server as well via "+ Add custom"
+    fireEvent.click(within(appsWorkspace).getByRole('button', { name: /\+ add custom/i }));
+    const addDialog = await screen.findByRole('dialog', { name: /add direct mcp server/i });
+    fireEvent.change(within(addDialog).getByLabelText(/app name/i), {
       target: { value: 'Company CRM' },
     });
-    fireEvent.change(within(appsDialog).getByLabelText(/server url/i), {
+    fireEvent.change(within(addDialog).getByLabelText(/server url/i), {
       target: { value: 'https://mcp.example.com/crm' },
     });
-    fireEvent.click(within(appsDialog).getByRole('button', { name: /connect & discover tools/i }));
-    expect(await within(appsDialog).findByText('Company CRM')).toBeInTheDocument();
-    fireEvent.click(within(appsDialog).getByRole('button', { name: 'Edit Company CRM' }));
-    expect(within(appsDialog).getByLabelText(/server url/i)).toHaveValue('https://mcp.example.com/crm');
-    fireEvent.change(within(appsDialog).getByLabelText(/app name/i), { target: { value: 'Sales CRM' } });
-    fireEvent.click(within(appsDialog).getByRole('button', { name: /save & test/i }));
-    expect(await within(appsDialog).findByText('Sales CRM')).toBeInTheDocument();
-    expect(within(appsDialog).queryByText('Company CRM')).toBeNull();
+    fireEvent.click(within(addDialog).getByRole('button', { name: /connect & discover tools/i }));
+    expect(await within(appsWorkspace).findByText('Company CRM')).toBeInTheDocument();
+    fireEvent.click(within(appsWorkspace).getByRole('button', { name: 'Edit Company CRM' }));
+    const editDialog = await screen.findByRole('dialog', { name: /edit direct mcp server/i });
+    expect(within(editDialog).getByLabelText(/server url/i)).toHaveValue('https://mcp.example.com/crm');
+    fireEvent.change(within(editDialog).getByLabelText(/app name/i), { target: { value: 'Sales CRM' } });
+    fireEvent.click(within(editDialog).getByRole('button', { name: /save & test/i }));
+    expect(await within(appsWorkspace).findByText('Sales CRM')).toBeInTheDocument();
+    expect(within(appsWorkspace).queryByText('Company CRM')).toBeNull();
 
-    fireEvent.click(within(appsDialog).getByRole('button', { name: /close modal/i }));
+    // Return to Team chat
+    fireEvent.click(screen.getByRole('button', { name: /^Team$/i }));
 
-    // Turn on Gmail for Bramble in Profile -> Connected Apps tab
-    fireEvent.click(screen.getByRole('button', { name: /open bramble profile/i }));
+    // Turn on Gmail for Bramble in Profile -> Connected Apps tab (and verify contextual modal entry)
+    fireEvent.click(await screen.findByRole('button', { name: /open bramble profile/i }));
     fireEvent.click(await screen.findByRole('tab', { name: /connected apps/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /manage connected apps/i }));
+    const contextualDialog = await screen.findByRole('dialog', { name: /connected apps/i });
+    expect(within(contextualDialog).getByText('Sales CRM')).toBeInTheDocument();
+    fireEvent.click(within(contextualDialog).getByRole('button', { name: /close modal/i }));
     const gmailGroup = await screen.findByRole('group', { name: /gmail access for bramble/i });
     fireEvent.click(within(gmailGroup).getByRole('button', { name: /read only/i }));
     expect(await screen.findByText('Bramble can read from Gmail')).toBeInTheDocument();

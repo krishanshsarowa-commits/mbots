@@ -2195,6 +2195,91 @@ done
                 .unwrap();
         }
 
+        // 2a-bis. Disconnect during an outstanding approval request must cancel before dispatch
+        // and clear all grants for the disconnected app with zero upstream deliveries.
+        {
+            let disconnect_app = db
+                .create_connected_app(
+                    "mcp_stdio",
+                    "gmail_disconnect",
+                    "Gmail Disconnect Test",
+                    "email",
+                    "mail",
+                    "connected",
+                    &cfg_json,
+                    &tools,
+                    Some(crate::db::now_unix_ms()),
+                    None,
+                )
+                .unwrap();
+            db.set_minion_app_permission(&sales.id, &disconnect_app.id, "ask_to_act")
+                .unwrap();
+            let (disc_tx, disc_rx) = mpsc::channel::<ActionApprovalEvent>();
+            let gw_disc = McpGatewaySession::start_for_minion(
+                &db,
+                &secrets,
+                &ws,
+                &broker,
+                None,
+                &sales,
+                "Sales Executive",
+                ApprovalContext {
+                    run_key: format!("{}:disconnect", thread.id),
+                    cancelled: Arc::default(),
+                    thread_id: Some(thread.id.clone()),
+                    channel_id: None,
+                    message_id: None,
+                },
+                Arc::new(move |ev| {
+                    let _ = disc_tx.send(ev);
+                }),
+            )
+            .unwrap()
+            .expect("disconnect gateway started");
+
+            let disc_endpoint = gw_disc.endpoint();
+            let disc_headers = BTreeMap::from([(
+                "Authorization".into(),
+                format!("Bearer {}", disc_endpoint.bearer_token),
+            )]);
+            let disc_call = thread::spawn(move || {
+                call_mcp_http_tool(
+                    &disc_endpoint.url,
+                    &disc_headers,
+                    "gmail_disconnect_send_email",
+                    &json!({"to":"sarah@acme.co","subject":"Should cancel","body":"Disconnected"}),
+                )
+            });
+            let pending_card = disc_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .approval;
+            assert_eq!(pending_card.status, "pending");
+            assert_eq!(
+                pending_card.app_id.as_deref(),
+                Some(disconnect_app.id.as_str())
+            );
+
+            // Disconnect the app while the approval card is still waiting
+            db.delete_connected_app(&disconnect_app.id).unwrap();
+            assert!(db
+                .list_minion_app_permissions(&sales.id)
+                .unwrap()
+                .iter()
+                .all(|p| p.app_id != disconnect_app.id));
+
+            // Approving after disconnect must fail the claim check and cancel before dispatch
+            assert!(broker.decide(&pending_card.id, true, None).unwrap());
+            assert!(disc_call.join().unwrap().is_err());
+            let cancelled_ev = disc_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(cancelled_ev.approval.status, "cancelled");
+            assert!(
+                !marker_file.exists(),
+                "Disconnected app approval must NEVER execute upstream"
+            );
+            drop(gw_disc);
+        }
+
         // 2b. Approve path
         let url_approve = url.clone();
         let headers_approve = act_headers.clone();
@@ -2221,7 +2306,13 @@ done
         // remain actionable if the CLI times out, with a single-use decision.
         let (tx, rx) = mpsc::channel();
         let scheduled = McpGatewaySession::start_for_minion(
-            &db, &secrets, &ws, &broker, None, &sales, "Sales Executive",
+            &db,
+            &secrets,
+            &ws,
+            &broker,
+            None,
+            &sales,
+            "Sales Executive",
             ApprovalContext {
                 run_key: "auto:example::sales/delegate".into(),
                 cancelled: Arc::default(),
@@ -2229,33 +2320,62 @@ done
                 channel_id: None,
                 message_id: Some("briefing-example".into()),
             },
-            Arc::new(move |ev| { let _ = tx.send(ev); }),
-        ).unwrap().unwrap();
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )
+        .unwrap()
+        .unwrap();
         let endpoint = scheduled.endpoint();
         let scheduled_call = thread::spawn(move || {
             call_mcp_http_tool(
                 &endpoint.url,
-                &BTreeMap::from([("Authorization".into(), format!("Bearer {}", endpoint.bearer_token))]),
-                "gmail_send_email", &json!({"to":"sarah@example.com","subject":"Overnight","body":"Test"}),
+                &BTreeMap::from([(
+                    "Authorization".into(),
+                    format!("Bearer {}", endpoint.bearer_token),
+                )]),
+                "gmail_send_email",
+                &json!({"to":"sarah@example.com","subject":"Overnight","body":"Test"}),
             )
         });
         let pending = rx.recv_timeout(Duration::from_secs(5)).unwrap().approval;
         assert!(pending.thread_id.is_none());
         assert_eq!(pending.status, "pending");
-        assert!(broker.waiters.lock().unwrap()[&pending.id].deadline > Instant::now() + Duration::from_secs(11 * 3600));
-        assert_eq!(std::fs::read_to_string(&marker_file).unwrap().lines().count(), 1);
+        assert!(
+            broker.waiters.lock().unwrap()[&pending.id].deadline
+                > Instant::now() + Duration::from_secs(11 * 3600)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
         let closing = thread::spawn(move || drop(scheduled));
         assert!(broker.decide(&pending.id, true, None).unwrap());
         assert!(!broker.decide(&pending.id, true, None).unwrap());
         assert!(scheduled_call.join().unwrap().is_ok());
         closing.join().unwrap();
-        assert_eq!(db.get_action_approval(&pending.id).unwrap().status, "completed");
-        assert_eq!(std::fs::read_to_string(&marker_file).unwrap().lines().count(), 2);
+        assert_eq!(
+            db.get_action_approval(&pending.id).unwrap().status,
+            "completed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_file)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
 
         let saved_cards = db.list_thread_approvals(&thread.id).unwrap();
-        assert_eq!(saved_cards.len(), 5);
+        assert_eq!(saved_cards.len(), 6);
         assert_eq!(saved_cards[0].status, "declined");
-        assert_eq!(saved_cards[4].status, "completed");
+        assert_eq!(saved_cards[4].status, "cancelled");
+        assert!(saved_cards[4].app_id.is_none());
+        assert_eq!(saved_cards[4].app_name, "Gmail Disconnect Test");
+        assert_eq!(saved_cards[5].status, "completed");
         let run_log = service::get_minion_run_log_impl(&db, &ws, &sales.id).unwrap();
         assert!(run_log.contains("Approved action: Send Email"));
     }

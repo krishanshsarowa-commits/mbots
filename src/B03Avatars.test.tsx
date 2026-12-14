@@ -214,6 +214,22 @@ describe('B.03 expressive bot avatars, saved looks, preferences, and integrated 
     useChannelsStore.getState().selectChannel(null);
     useMinionsStore.getState().selectMinion(bramble.id);
 
+    await useAppsStore.getState().saveComposioKey('comp_b03_fixture_5678');
+    const { app: gmailApp } = await useAppsStore.getState().connectComposio({
+      toolkit: 'gmail',
+      name: 'Gmail',
+      category: 'email',
+      iconKey: 'mail',
+    });
+    const { app: slackApp } = await useAppsStore.getState().connectComposio({
+      toolkit: 'slack',
+      name: 'Slack',
+      category: 'messaging',
+      iconKey: 'message',
+    });
+    await useAppsStore.getState().setMinionAppAccess(bramble.id, gmailApp.id, 'ask_to_act');
+    await useAppsStore.getState().setMinionAppAccess(bramble.id, slackApp.id, 'ask_to_act');
+
     // Two simultaneous approvals belonging to Bramble:
     // 1. Delegated request in Cobalt's side thread (acting bot = Bramble, thread owner = Cobalt)
     // 2. Channel request in #Sales Desk (acting bot = Bramble)
@@ -223,6 +239,7 @@ describe('B.03 expressive bot avatars, saved looks, preferences, and integrated 
       channelId: null,
       minionId: bramble.id,
       minionName: 'Bramble',
+      appId: gmailApp.id,
       actionTitle: 'Send Northstar Follow-up',
     });
     const channelCard = makeApproval({
@@ -231,6 +248,8 @@ describe('B.03 expressive bot avatars, saved looks, preferences, and integrated 
       channelId: channel.id,
       minionId: bramble.id,
       minionName: 'Bramble',
+      appId: slackApp.id,
+      appIconKey: 'message',
       actionTitle: 'Post Deal Update',
       appName: 'Slack',
     });

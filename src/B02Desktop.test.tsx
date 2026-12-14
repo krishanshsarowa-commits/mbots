@@ -178,12 +178,29 @@ describe('B.02 desktop theme, navigation, drafts, and Briefing approval protecti
     useChannelsStore.getState().selectChannel(null);
     useMinionsStore.getState().selectMinion(bramble.id);
 
+    await useAppsStore.getState().saveComposioKey('comp_b02_fixture_1234');
+    const { app: gmailApp } = await useAppsStore.getState().connectComposio({
+      toolkit: 'gmail',
+      name: 'Gmail',
+      category: 'email',
+      iconKey: 'mail',
+    });
+    const { app: stripeApp } = await useAppsStore.getState().connectComposio({
+      toolkit: 'stripe',
+      name: 'Stripe',
+      category: 'payments',
+      iconKey: 'credit-card',
+    });
+    await useAppsStore.getState().setMinionAppAccess(bramble.id, gmailApp.id, 'ask_to_act');
+    await useAppsStore.getState().setMinionAppAccess(mochi.id, stripeApp.id, 'ask_to_act');
+
     const cardThread = makeApproval({
       id: 'ap-thread-1',
       threadId: sideThread.id,
       channelId: null,
       minionId: bramble.id,
       minionName: 'Bramble',
+      appId: gmailApp.id,
       actionTitle: 'Send Northstar Reply',
       appName: 'Gmail',
       summaryFields: [
@@ -200,6 +217,7 @@ describe('B.02 desktop theme, navigation, drafts, and Briefing approval protecti
       minionRoleName: 'CFO',
       minionCharacterId: 'mochi',
       minionPaletteId: 'mint',
+      appId: stripeApp.id,
       actionTitle: 'Create Invoice',
       appName: 'Stripe',
       appIconKey: 'credit-card',
