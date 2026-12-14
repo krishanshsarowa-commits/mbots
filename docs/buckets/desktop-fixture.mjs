@@ -100,7 +100,8 @@ async function offlinePage(width, height, colorScheme, assets = dist) {
 
 async function openPage(width, height, colorScheme = 'light') {
   const p = await offlinePage(width, height, colorScheme);
-  await p.waitForFunction(key => !!localStorage.getItem(key), dbKey);
+  // Let this account migration finish before injecting the disposable team.
+  await p.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').providerAccounts?.length >= 4, dbKey);
   await p.evaluate(theme => localStorage.setItem('mbots:setting:theme', theme), colorScheme);
   return p;
 }

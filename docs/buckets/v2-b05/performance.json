@@ -1,0 +1,277 @@
+{
+  "host": "Linux Mint x64 · Intel Core i5-7300U · 7.6 GiB RAM",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes. Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "For each build, seed an isolated 50-bot workspace before taking five cold launch readings. Read the app process tree at eight seconds, then use a fresh seeded workspace for a separate 24-second reading. Warm switching uses 20 samples after six warmups in offline Chromium and ends one frame after the composer is ready.",
+  "b04": {
+    "commit": "362ddba8be145fc465cbff1e1cf8a0650e50261c",
+    "sha256": "c7960991f4720d9cc7a30bba98f29ffcd6b01982522bafb31c30f17a54446e1e",
+    "main_js_gzip_bytes": 103402,
+    "installers_mb": {
+      "appimage": 81.72,
+      "deb": 4.4
+    },
+    "timestamp": "2026-12-14T15:44:01.030Z",
+    "startup": {
+      "runs": [
+        1669,
+        2121,
+        2234,
+        1972,
+        2044
+      ],
+      "median_ms": 2044
+    },
+    "switch_ms": {
+      "median": 33.4,
+      "p95": 35
+    },
+    "idle_8s": {
+      "pss_mb": 704.25,
+      "rss_mb": 966.77,
+      "private_dirty_mb": 413.55,
+      "processes": [
+        {
+          "name": "mbots",
+          "pss_mb": 76.57
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 18.16
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 155.31
+        },
+        {
+          "name": "agy",
+          "pss_mb": 165.43
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 55.52
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 233.26
+        }
+      ]
+    },
+    "idle_24s": {
+      "timestamp": "2026-12-14T15:44:28.390Z",
+      "pss_mb": 246.8,
+      "rss_mb": 399.99,
+      "private_dirty_mb": 105.47,
+      "processes": [
+        {
+          "name": "mbots",
+          "pss_mb": 76.29
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 18.12
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 152.4
+        }
+      ]
+    },
+    "passed": false,
+    "repeat": {
+      "timestamp": "2026-12-14T16:30:48.165Z",
+      "startup": {
+        "runs": [
+          1948,
+          2134,
+          2665,
+          2580,
+          1958
+        ],
+        "median_ms": 2134
+      },
+      "idle_8s": {
+        "pss_mb": 260.83,
+        "rss_mb": 420.21,
+        "private_dirty_mb": 108.59,
+        "processes": [
+          {
+            "name": "mbots",
+            "pss_mb": 79.53
+          },
+          {
+            "name": "WebKitNetworkPr",
+            "pss_mb": 19.01
+          },
+          {
+            "name": "WebKitWebProces",
+            "pss_mb": 162.29
+          }
+        ]
+      },
+      "passed": false
+    }
+  },
+  "b05": {
+    "commit": "2fbe9915168b2816c151e93a019b1e2d7665f1a2",
+    "sha256": "c166676f676256be9856e85c5eca433cfbf61643fc06686861327861537313fc",
+    "main_js_gzip_bytes": 107652,
+    "installers_mb": {
+      "appimage": 81.8,
+      "deb": 4.52
+    },
+    "timestamp": "2026-12-14T16:29:05.325Z",
+    "startup": {
+      "runs": [
+        1688,
+        2211,
+        1946,
+        2218,
+        2454
+      ],
+      "median_ms": 2211
+    },
+    "switch_ms": {
+      "median": 33.4,
+      "p95": 34.1
+    },
+    "idle_8s": {
+      "pss_mb": 570.59,
+      "rss_mb": 774.07,
+      "private_dirty_mb": 334.25,
+      "processes": [
+        {
+          "name": "mbots",
+          "pss_mb": 80.18
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 18.98
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 162.43
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 55.89
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 253.11
+        }
+      ]
+    },
+    "idle_24s": {
+      "timestamp": "2026-12-14T16:29:32.543Z",
+      "pss_mb": 256.84,
+      "rss_mb": 416.29,
+      "private_dirty_mb": 104.12,
+      "processes": [
+        {
+          "name": "mbots",
+          "pss_mb": 79.58
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 18.97
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 158.3
+        }
+      ]
+    },
+    "passed": false,
+    "repeat": {
+      "timestamp": "2026-12-14T16:31:09.812Z",
+      "startup": {
+        "runs": [
+          1725,
+          2267,
+          1557,
+          1890,
+          2249
+        ],
+        "median_ms": 1890
+      },
+      "idle_8s": {
+        "pss_mb": 263.17,
+        "rss_mb": 422.3,
+        "private_dirty_mb": 110.45,
+        "processes": [
+          {
+            "name": "mbots",
+            "pss_mb": 79.94
+          },
+          {
+            "name": "WebKitNetworkPr",
+            "pss_mb": 18.95
+          },
+          {
+            "name": "WebKitWebProces",
+            "pss_mb": 164.29
+          }
+        ]
+      },
+      "passed": true
+    }
+  },
+  "paired": {
+    "method": "Ten pairs on separate, identically seeded temporary 50-bot workspaces, alternating which executable launches first. Times use the native readiness signal.",
+    "pairs_ms": [
+      {
+        "first": "baseline",
+        "baseline": 1426,
+        "candidate": 2205
+      },
+      {
+        "first": "candidate",
+        "candidate": 1530,
+        "baseline": 2052
+      },
+      {
+        "first": "baseline",
+        "baseline": 2157,
+        "candidate": 2331
+      },
+      {
+        "first": "candidate",
+        "candidate": 2452,
+        "baseline": 1828
+      },
+      {
+        "first": "baseline",
+        "baseline": 2057,
+        "candidate": 2037
+      },
+      {
+        "first": "candidate",
+        "candidate": 2157,
+        "baseline": 2381
+      },
+      {
+        "first": "baseline",
+        "baseline": 2111,
+        "candidate": 2227
+      },
+      {
+        "first": "candidate",
+        "candidate": 2378,
+        "baseline": 2536
+      },
+      {
+        "first": "baseline",
+        "baseline": 1962,
+        "candidate": 1953
+      },
+      {
+        "first": "candidate",
+        "candidate": 1408,
+        "baseline": 2276
+      }
+    ],
+    "baseline_median_ms": 2084,
+    "candidate_median_ms": 2181
+  }
+}

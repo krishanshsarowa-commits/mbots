@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.05 AI Providers review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:173px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:34px 1fr 61px;align-items:center;gap:6px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="providers" data-note="Start in Settings → AI Providers. Check which accounts are ready on this computer and which ones need your attention.">01 · AI Providers</option>
+<option value="add" data-note="Create a second Codex account for work. Its model is optional. Each managed account starts with its own profile.">02 · Add an account</option>
+<option value="work" data-note="The search shows two Codex accounts. Work is now the default. Test checks just that account.">03 · Two accounts</option>
+<option value="profile" data-note="Bramble uses Work for new conversations and System as the backup for scheduled tasks. The chat draft stays in place.">04 · Bot assignment</option>
+<option value="chat" data-note="Change the active account using the chip in the chat header. The next turn starts a new provider session and the unsent draft stays in the composer.">05 · Switch in chat</option>
+<option value="repair" data-note="A simulated expired session takes Bramble’s owner to the affected account. Sign in there, then check it again.">06 · Expired sign-in</option>
+<option value="advanced" data-note="Configure the model and program path for one account. Sign-out and removal are in Advanced setup.">07 · Advanced setup</option>
+<option value="guide" data-note="Antigravity uses a single login. The switch guide explains how to change the account on this computer.">08 · Switch accounts</option>
+<option value="remove" data-note="Before removing Work, review the affected bots and decide whether to remove the managed profile folder.">09 · Remove an account</option>
+<option value="setup" data-note="This fresh installation has no providers. Follow the setup instructions, then use Re-check to discover the installed tools.">10 · First run</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="providers-dark-1100" width="1100" height="720" alt="AI Providers, dark theme at 1100 pixels" src="captures/providers-dark-1100.png">
+<img hidden id="providers-dark-760" width="760" height="520" alt="AI Providers, dark theme at 760 pixels" src="captures/providers-dark-760.png">
+<img hidden id="providers-light-1100" width="1100" height="720" alt="AI Providers, light theme at 1100 pixels" src="captures/providers-light-1100.png">
+<img hidden id="providers-light-760" width="760" height="520" alt="AI Providers, light theme at 760 pixels" src="captures/providers-light-760.png">
+<img hidden id="add-dark-1100" width="1100" height="720" alt="Add an account, dark theme at 1100 pixels" src="captures/add-dark-1100.png">
+<img hidden id="add-dark-760" width="760" height="520" alt="Add an account, dark theme at 760 pixels" src="captures/add-dark-760.png">
+<img hidden id="add-light-1100" width="1100" height="720" alt="Add an account, light theme at 1100 pixels" src="captures/add-light-1100.png">
+<img hidden id="add-light-760" width="760" height="520" alt="Add an account, light theme at 760 pixels" src="captures/add-light-760.png">
+<img hidden id="work-dark-1100" width="1100" height="720" alt="Two accounts, dark theme at 1100 pixels" src="captures/work-dark-1100.png">
+<img hidden id="work-dark-760" width="760" height="520" alt="Two accounts, dark theme at 760 pixels" src="captures/work-dark-760.png">
+<img hidden id="work-light-1100" width="1100" height="720" alt="Two accounts, light theme at 1100 pixels" src="captures/work-light-1100.png">
+<img hidden id="work-light-760" width="760" height="520" alt="Two accounts, light theme at 760 pixels" src="captures/work-light-760.png">
+<img hidden id="profile-dark-1100" width="1100" height="720" alt="Bot assignment, dark theme at 1100 pixels" src="captures/profile-dark-1100.png">
+<img hidden id="profile-dark-760" width="760" height="520" alt="Bot assignment, dark theme at 760 pixels" src="captures/profile-dark-760.png">
+<img hidden id="profile-light-1100" width="1100" height="720" alt="Bot assignment, light theme at 1100 pixels" src="captures/profile-light-1100.png">
+<img hidden id="profile-light-760" width="760" height="520" alt="Bot assignment, light theme at 760 pixels" src="captures/profile-light-760.png">
+<img hidden id="chat-dark-1100" width="1100" height="720" alt="Switch in chat, dark theme at 1100 pixels" src="captures/chat-dark-1100.png">
+<img hidden id="chat-dark-760" width="760" height="520" alt="Switch in chat, dark theme at 760 pixels" src="captures/chat-dark-760.png">
+<img hidden id="chat-light-1100" width="1100" height="720" alt="Switch in chat, light theme at 1100 pixels" src="captures/chat-light-1100.png">
+<img hidden id="chat-light-760" width="760" height="520" alt="Switch in chat, light theme at 760 pixels" src="captures/chat-light-760.png">
+<img hidden id="repair-dark-1100" width="1100" height="720" alt="Expired sign-in, dark theme at 1100 pixels" src="captures/repair-dark-1100.png">
+<img hidden id="repair-dark-760" width="760" height="520" alt="Expired sign-in, dark theme at 760 pixels" src="captures/repair-dark-760.png">
+<img hidden id="repair-light-1100" width="1100" height="720" alt="Expired sign-in, light theme at 1100 pixels" src="captures/repair-light-1100.png">
+<img hidden id="repair-light-760" width="760" height="520" alt="Expired sign-in, light theme at 760 pixels" src="captures/repair-light-760.png">
+<img hidden id="advanced-dark-1100" width="1100" height="720" alt="Advanced setup, dark theme at 1100 pixels" src="captures/advanced-dark-1100.png">
+<img hidden id="advanced-dark-760" width="760" height="520" alt="Advanced setup, dark theme at 760 pixels" src="captures/advanced-dark-760.png">
+<img hidden id="advanced-light-1100" width="1100" height="720" alt="Advanced setup, light theme at 1100 pixels" src="captures/advanced-light-1100.png">
+<img hidden id="advanced-light-760" width="760" height="520" alt="Advanced setup, light theme at 760 pixels" src="captures/advanced-light-760.png">
+<img hidden id="guide-dark-1100" width="1100" height="720" alt="Switch accounts, dark theme at 1100 pixels" src="captures/guide-dark-1100.png">
+<img hidden id="guide-dark-760" width="760" height="520" alt="Switch accounts, dark theme at 760 pixels" src="captures/guide-dark-760.png">
+<img hidden id="guide-light-1100" width="1100" height="720" alt="Switch accounts, light theme at 1100 pixels" src="captures/guide-light-1100.png">
+<img hidden id="guide-light-760" width="760" height="520" alt="Switch accounts, light theme at 760 pixels" src="captures/guide-light-760.png">
+<img hidden id="remove-dark-1100" width="1100" height="720" alt="Remove an account, dark theme at 1100 pixels" src="captures/remove-dark-1100.png">
+<img hidden id="remove-dark-760" width="760" height="520" alt="Remove an account, dark theme at 760 pixels" src="captures/remove-dark-760.png">
+<img hidden id="remove-light-1100" width="1100" height="720" alt="Remove an account, light theme at 1100 pixels" src="captures/remove-light-1100.png">
+<img hidden id="remove-light-760" width="760" height="520" alt="Remove an account, light theme at 760 pixels" src="captures/remove-light-760.png">
+<img hidden id="setup-dark-1100" width="1100" height="720" alt="First run, dark theme at 1100 pixels" src="captures/setup-dark-1100.png">
+<img hidden id="setup-dark-760" width="760" height="520" alt="First run, dark theme at 760 pixels" src="captures/setup-dark-760.png">
+<img hidden id="setup-light-1100" width="1100" height="720" alt="First run, light theme at 1100 pixels" src="captures/setup-light-1100.png">
+<img hidden id="setup-light-760" width="760" height="520" alt="First run, light theme at 760 pixels" src="captures/setup-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Linux · 50 bots</summary><div class="metrics"><div><h3>Cold start · 5 launches</h3><div class="line"><span>B.04</span><div class="track" aria-hidden="true"><span style="width:92.45%"></span></div><b>2,044 ms</b></div><div class="line"><span>B.05</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>2,211 ms</b></div></div><div><h3>Settled memory · 24 s</h3><div class="line"><span>B.04</span><div class="track" aria-hidden="true"><span style="width:96.09%"></span></div><b>246.8 MB</b></div><div class="line"><span>B.05</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>256.8 MB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.04</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.4 ms</b></div><div class="line"><span>B.05</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.4 ms</b></div></div></div><p>Lower is faster or uses less memory. Each chart has its own scale. Memory counts the app’s share of shared pages.</p></details><details><summary>About this walkthrough</summary><p>Offline captures of the desktop app with reduced motion. The team, sign-ins and expired session are simulated. The first-run example starts with no team or providers.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>
