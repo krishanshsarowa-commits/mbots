@@ -1956,17 +1956,31 @@ mod tests {
         assert_eq!(cl_recs[0].output_tokens, Some(85));
 
         // Write synthetic OpenCode SQLite DB (session_v2 + session_message).
-        let oc_env = resolve_account_exec_env(&accounts_root, &work_oc).unwrap();
-        let oc_dir = PathBuf::from(
-            oc_env
-                .env_vars
-                .iter()
-                .find(|(k, _)| k == "XDG_DATA_HOME")
-                .unwrap()
-                .1
-                .clone(),
-        )
-        .join("opencode");
+        let (oc_target_account, oc_dir) = {
+            #[cfg(not(windows))]
+            {
+                let oc_env = resolve_account_exec_env(&accounts_root, &work_oc).unwrap();
+                let dir_path = PathBuf::from(
+                    oc_env
+                        .env_vars
+                        .iter()
+                        .find(|(k, _)| k == "XDG_DATA_HOME")
+                        .unwrap()
+                        .1
+                        .clone(),
+                )
+                .join("opencode");
+                (work_oc.clone(), dir_path)
+            }
+            #[cfg(windows)]
+            {
+                // On Windows, OpenCode isolated XDG accounts are intentionally unsupported;
+                // exercise the same read-only SQLite importer directly against the system account.
+                assert!(resolve_account_exec_env(&accounts_root, &work_oc).is_err());
+                let sys_oc = db.get_provider_account("sys-opencode").unwrap();
+                (sys_oc, dir.path().join("opencode-win"))
+            }
+        };
         fs::create_dir_all(&oc_dir).unwrap();
         let oc_conn = Connection::open(oc_dir.join("opencode.db")).unwrap();
         oc_conn
@@ -1988,12 +2002,32 @@ mod tests {
             )
             .unwrap();
         drop(oc_conn);
-        db.set_provider_history_access(&work_oc.id, true).unwrap();
-        let oc_import =
-            import_provider_history_for_account(&db, &accounts_root, &work_oc.id).unwrap();
-        assert_eq!(oc_import.added_count, 1);
+        #[cfg(not(windows))]
+        {
+            db.set_provider_history_access(&oc_target_account.id, true)
+                .unwrap();
+            let oc_import = import_provider_history_for_account(
+                &db,
+                &accounts_root,
+                &oc_target_account.id,
+            )
+            .unwrap();
+            assert_eq!(oc_import.added_count, 1);
+        }
+        #[cfg(windows)]
+        {
+            let canon_oc = fs::canonicalize(&oc_dir).unwrap();
+            let stats = import_opencode_db(
+                &db,
+                &oc_target_account,
+                &canon_oc,
+                &HashSet::new(),
+            )
+            .unwrap();
+            assert_eq!(stats.added, 1);
+        }
         let oc_recs = db
-            .list_usage_records(Some("imported"), Some(&work_oc.id), 10)
+            .list_usage_records(Some("imported"), Some(&oc_target_account.id), 10)
             .unwrap();
         assert_eq!(oc_recs[0].reported_cost_usd, Some(0.004));
         assert_eq!(oc_recs[0].uncached_input_tokens, Some(350));
