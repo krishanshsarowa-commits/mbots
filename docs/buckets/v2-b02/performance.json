@@ -1,0 +1,350 @@
+{
+  "host": "Linux Mint x64, Intel Core i5-7300U, 7.6 GiB RAM",
+  "units": "Harness MB values use 1,048,576 bytes. Gzip kB values are decimal.",
+  "bots": 50,
+  "method": "Same native release harness with isolated data, five startup launches and a separate idle launch. The 24 s measurement uses another idle launch after detection. Chat switch timing uses offline Chromium, six warm-up switches and 20 measured switches with an enabled composer followed by one frame. A repeat run on each binary checked variability. Both reported 24 s samples reuse the five launch times from the corresponding 8 s report.",
+  "b7": {
+    "commit": "9655da97ac4f880c70383c4fe9407d006c146565",
+    "startup": {
+      "runs": [
+        1863,
+        1886,
+        1922,
+        1931,
+        1845
+      ],
+      "median_ms": 1886
+    },
+    "artifacts": [
+      [
+        "appimage",
+        80.43
+      ],
+      [
+        "deb",
+        4.39
+      ]
+    ],
+    "tested": 50,
+    "early": {
+      "pss": 798.03,
+      "rss": 1111.68,
+      "privateDirty": 552.46,
+      "processes": [
+        "mbots",
+        "WebKitNetworkPr",
+        "WebKitWebProces",
+        "opencode",
+        "agy",
+        "opencode"
+      ],
+      "components": [
+        {
+          "name": "mbots",
+          "pss_mb": 53.81,
+          "private_dirty_mb": 25.54
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 15.25,
+          "private_dirty_mb": 7.41
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 140.08,
+          "private_dirty_mb": 79.11
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 54.28,
+          "private_dirty_mb": 32.57
+        },
+        {
+          "name": "agy",
+          "pss_mb": 161.47,
+          "private_dirty_mb": 96.09
+        },
+        {
+          "name": "opencode",
+          "pss_mb": 373.14,
+          "private_dirty_mb": 311.75
+        }
+      ]
+    },
+    "late": {
+      "pss": 207.32,
+      "rss": 408.42,
+      "privateDirty": 110.1,
+      "processes": [
+        "mbots",
+        "WebKitNetworkPr",
+        "WebKitWebProces"
+      ],
+      "components": [
+        {
+          "name": "mbots",
+          "pss_mb": 53.49,
+          "private_dirty_mb": 25.02
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 15.25,
+          "private_dirty_mb": 7.41
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 138.58,
+          "private_dirty_mb": 77.68
+        }
+      ]
+    },
+    "entryGzipKB": 92.48,
+    "switchMs": {
+      "median": 33.2,
+      "p95": 33.4
+    },
+    "passed": true,
+    "repeat": {
+      "startup": {
+        "runs": [
+          2147,
+          1613,
+          2291,
+          2472,
+          1977
+        ],
+        "median_ms": 2147
+      },
+      "passed": false,
+      "early": {
+        "pss": 597.09,
+        "rss": 856.88,
+        "privateDirty": 323.96,
+        "processes": [
+          "mbots",
+          "WebKitNetworkPr",
+          "WebKitWebProces",
+          "agy",
+          "opencode",
+          "opencode"
+        ],
+        "components": [
+          {
+            "name": "mbots",
+            "pss_mb": 59.53,
+            "private_dirty_mb": 26.25
+          },
+          {
+            "name": "WebKitNetworkPr",
+            "pss_mb": 15.86,
+            "private_dirty_mb": 7.39
+          },
+          {
+            "name": "WebKitWebProces",
+            "pss_mb": 146.86,
+            "private_dirty_mb": 79.8
+          },
+          {
+            "name": "agy",
+            "pss_mb": 221.14,
+            "private_dirty_mb": 99
+          },
+          {
+            "name": "opencode",
+            "pss_mb": 49.73,
+            "private_dirty_mb": 33.75
+          },
+          {
+            "name": "opencode",
+            "pss_mb": 103.97,
+            "private_dirty_mb": 77.77
+          }
+        ]
+      },
+      "late": {
+        "pss": 217.52,
+        "rss": 413.55,
+        "privateDirty": 108.01,
+        "processes": [
+          "mbots",
+          "WebKitNetworkPr",
+          "WebKitWebProces"
+        ],
+        "components": [
+          {
+            "name": "mbots",
+            "pss_mb": 59.03,
+            "private_dirty_mb": 24.92
+          },
+          {
+            "name": "WebKitNetworkPr",
+            "pss_mb": 15.82,
+            "private_dirty_mb": 7.39
+          },
+          {
+            "name": "WebKitWebProces",
+            "pss_mb": 142.67,
+            "private_dirty_mb": 75.7
+          }
+        ]
+      }
+    }
+  },
+  "b02": {
+    "commit": "f6047d748b7397c42223fd4c0af125f49b5946f9",
+    "startup": {
+      "runs": [
+        1773,
+        2054,
+        1692,
+        1657,
+        1725
+      ],
+      "median_ms": 1725
+    },
+    "artifacts": [
+      [
+        "appimage",
+        81.7
+      ],
+      [
+        "deb",
+        4.39
+      ]
+    ],
+    "tested": 50,
+    "early": {
+      "pss": 224.16,
+      "rss": 419.77,
+      "privateDirty": 114.55,
+      "processes": [
+        "mbots",
+        "WebKitNetworkPr",
+        "WebKitWebProces"
+      ],
+      "components": [
+        {
+          "name": "mbots",
+          "pss_mb": 59.49,
+          "private_dirty_mb": 25.46
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 15.85,
+          "private_dirty_mb": 7.4
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 148.82,
+          "private_dirty_mb": 81.7
+        }
+      ]
+    },
+    "late": {
+      "pss": 219.12,
+      "rss": 415.13,
+      "privateDirty": 110.21,
+      "processes": [
+        "mbots",
+        "WebKitNetworkPr",
+        "WebKitWebProces"
+      ],
+      "components": [
+        {
+          "name": "mbots",
+          "pss_mb": 58.56,
+          "private_dirty_mb": 25.05
+        },
+        {
+          "name": "WebKitNetworkPr",
+          "pss_mb": 15.88,
+          "private_dirty_mb": 7.39
+        },
+        {
+          "name": "WebKitWebProces",
+          "pss_mb": 144.68,
+          "private_dirty_mb": 77.77
+        }
+      ]
+    },
+    "entryGzipKB": 95.49,
+    "switchMs": {
+      "median": 33.4,
+      "p95": 34.2
+    },
+    "passed": true,
+    "repeat": {
+      "startup": {
+        "runs": [
+          1710,
+          1843,
+          2189,
+          1671,
+          1611
+        ],
+        "median_ms": 1710
+      },
+      "passed": true,
+      "early": {
+        "pss": 441.36,
+        "rss": 638.84,
+        "privateDirty": 210.28,
+        "processes": [
+          "mbots",
+          "WebKitNetworkPr",
+          "WebKitWebProces",
+          "agy"
+        ],
+        "components": [
+          {
+            "name": "mbots",
+            "pss_mb": 59.28,
+            "private_dirty_mb": 26.28
+          },
+          {
+            "name": "WebKitNetworkPr",
+            "pss_mb": 15.91,
+            "private_dirty_mb": 7.39
+          },
+          {
+            "name": "WebKitWebProces",
+            "pss_mb": 147.48,
+            "private_dirty_mb": 80.38
+          },
+          {
+            "name": "agy",
+            "pss_mb": 218.68,
+            "private_dirty_mb": 96.23
+          }
+        ]
+      },
+      "late": {
+        "pss": 221.58,
+        "rss": 417.38,
+        "privateDirty": 111.7,
+        "processes": [
+          "mbots",
+          "WebKitNetworkPr",
+          "WebKitWebProces"
+        ],
+        "components": [
+          {
+            "name": "mbots",
+            "pss_mb": 59.26,
+            "private_dirty_mb": 25
+          },
+          {
+            "name": "WebKitNetworkPr",
+            "pss_mb": 15.89,
+            "private_dirty_mb": 7.38
+          },
+          {
+            "name": "WebKitWebProces",
+            "pss_mb": 146.44,
+            "private_dirty_mb": 79.32
+          }
+        ]
+      }
+    }
+  }
+}

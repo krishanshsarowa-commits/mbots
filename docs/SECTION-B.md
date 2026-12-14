@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap and [B.01 design](buckets/V2-B01-CHECKPOINT.md) approved · 14 December 2026** · [B.02 approved and in progress](buckets/V2-B02-PLAN.md)
+**Roadmap and [B.01 design](buckets/V2-B01-CHECKPOINT.md) approved · 14 December 2026** · [B.02 ready for owner review](buckets/V2-B02-CHECKPOINT.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision.** Review the B.02 desktop interface against the [approved plan](buckets/V2-B02-PLAN.md) before planning B.03. The B7 merge and private preview remain separate decisions.
+**Next decision** — Review the [B.02 desktop checkpoint](buckets/V2-B02-CHECKPOINT.md) and [screen gallery](buckets/v2-b02/index.html) against the [approved plan](buckets/V2-B02-PLAN.md) before planning B.03. The B7 merge and private preview remain separate decisions.

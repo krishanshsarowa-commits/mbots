@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.02 · Desktop theme and navigation
 
-**Approved · 14 December 2026** · [Section B](../SECTION-B.md) · [Approved design](V2-B01-CHECKPOINT.md) · [Interactive reference](v2-b01/index.html)
+**Approved · 14 December 2026** · [Review the result](V2-B02-CHECKPOINT.md) · [Section B](../SECTION-B.md) · [Approved design](V2-B01-CHECKPOINT.md) · [Interactive reference](v2-b01/index.html)
 
 **Owner decision** — Can a founder switch conversations, find an approval, act on it and return to an unfinished message without losing their place, even at the smallest desktop window size?
 

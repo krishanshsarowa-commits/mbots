@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.02 desktop review</title>
+<style>
+* {box-sizing:border-box}
+html,body,main {margin:0;padding:0;background:transparent}
+body {font:13px/1.45 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main {max-width:1100px;margin-inline:auto}
+button,select,summary {font:inherit;color:inherit;cursor:pointer}
+nav,.group,.foot,.steps,.options {display:flex;align-items:center;gap:6px}
+nav,.foot {justify-content:space-between;flex-wrap:wrap;gap:8px}
+.options {flex-wrap:wrap}
+nav {margin-bottom:12px}
+select,button,.group {border:1px solid var(--border,GrayText);background:transparent;border-radius:var(--radius,9px)}
+button,select {min-height:32px;padding:4px 9px;white-space:nowrap;font-weight:500;font-size:12px}
+option {color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+button:hover,select:hover {background:var(--secondary,ButtonFace)}
+.group {padding:2px;gap:1px}
+.group button {border:0;min-height:26px;border-radius:calc(var(--radius,9px) - 3px);font-variant-numeric:tabular-nums}
+button[aria-pressed=true] {background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible {outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.steps button {width:32px;padding:2px;display:grid;place-items:center}
+#scene {width:159px}
+svg {stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#stage {overflow:auto;border-radius:var(--radius,10px);position:relative;scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img {display:block;width:100%;height:auto;max-width:100%;margin:auto}
+#stage img[hidden] {display:none}
+#stage.zoom img {width:auto;max-width:none}
+#stage.zoom {max-height:490px}
+.foot {align-items:baseline;margin:11px 0;gap:9px}
+#count {font:11px var(--font-mono,monospace);font-variant-numeric:tabular-nums}
+p {margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption {flex:1;min-width:160px}
+details {border-top:1px solid var(--border,GrayText);margin-top:14px;padding:9px 0}
+summary {font-weight:550;font-size:12px}
+.metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:8px 20px;margin-bottom:12px}
+h3 {font-size:12px;font-weight:500;margin:12px 0 5px}
+.line {display:grid;grid-template-columns:32px 1fr 70px;align-items:center;gap:6px;font:11px/1.95 var(--font-mono,monospace)}
+.line b {text-align:right;font-weight:500}
+.track {background:var(--secondary,ButtonFace);height:7px;border-radius:4px;overflow:hidden}
+.track>div {height:7px;background:var(--foreground,CanvasText);opacity:0.45;border-radius:4px}
+.line:last-child .track>div {opacity:1}
+@media(max-width:585px){.options{width:100%;justify-content:space-between}.steps{flex:1}#scene{width:0;flex:1}.group button{padding:3px 7px;font-size:11px}#stage.zoom {max-height:350px}}
+</style></head>
+<body><main>
+<nav aria-label="Review screenshots">
+<div class="steps">
+<button id="prev" aria-label="Previous screen"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select id="scene" aria-label="Screen"><option value="team" data-note="Bramble’s sales conversation opens on the request that needs a decision.">01 · Team chat</option><option value="briefing" data-note="Two requests are waiting. Each has its own details, actions and link to the original chat.">02 · Briefing</option><option value="decision" data-note="The reason stays visible. The other request is still waiting, and both unsent drafts are marked.">03 · After declining</option><option value="channel" data-note="Review in chat opens the original channel with its draft intact.">04 · Team channel</option><option value="recovery" data-note="When a conversation is unavailable, the owner stays in Briefing and the request stays pending.">05 · Missing conversation</option><option value="collapsed" data-note="The list collapses in one action. The conversation and unsent message remain in place.">06 · Collapsed list</option><option value="hire" data-note="Choose a Sales Executive and keep the role description in view.">07 · Hiring</option><option value="delegation" data-note="Cobalt collects work from Bramble and Mochi for a launch plan.">08 · Delegation</option><option value="show-me" data-note="Review a recorded browser routine before saving it.">09 · Show Me</option><option value="schedule" data-note="Assign the morning cash and invoice check to Mochi.">10 · Schedule editor</option><option value="schedules" data-note="The saved weekday schedule is still present after reopening the workspace.">11 · Schedules</option><option value="apps" data-note="The current connections dialog uses the new theme. The catalogue redesign follows in B.04.">12 · Connected Apps</option><option value="no-provider" data-note="With no provider ready, Robin’s chat still opens and preserves the draft.">13 · First launch</option><option value="setup" data-note="Setup explains what is missing. Escape returns to the draft.">14 · Provider setup</option></select>
+<button id="next" aria-label="Next screen"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="options">
+<div class="group" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="group" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div>
+</nav>
+<div id="stage" tabindex="0" aria-label="Desktop capture"><img hidden id="team-light-1100" alt="Team chat in light mode at 1100 pixels" width="1100" height="720" src="captures/team-light-1100.png">
+<img hidden id="team-light-760" alt="Team chat in light mode at 760 pixels" width="760" height="520" src="captures/team-light-760.png">
+<img hidden id="team-dark-1100" alt="Team chat in dark mode at 1100 pixels" width="1100" height="720" src="captures/team-dark-1100.png">
+<img hidden id="team-dark-760" alt="Team chat in dark mode at 760 pixels" width="760" height="520" src="captures/team-dark-760.png">
+<img hidden id="briefing-light-1100" alt="Briefing in light mode at 1100 pixels" width="1100" height="720" src="captures/briefing-light-1100.png">
+<img hidden id="briefing-light-760" alt="Briefing in light mode at 760 pixels" width="760" height="520" src="captures/briefing-light-760.png">
+<img hidden id="briefing-dark-1100" alt="Briefing in dark mode at 1100 pixels" width="1100" height="720" src="captures/briefing-dark-1100.png">
+<img hidden id="briefing-dark-760" alt="Briefing in dark mode at 760 pixels" width="760" height="520" src="captures/briefing-dark-760.png">
+<img hidden id="decision-light-1100" alt="After declining in light mode at 1100 pixels" width="1100" height="720" src="captures/decision-light-1100.png">
+<img hidden id="decision-light-760" alt="After declining in light mode at 760 pixels" width="760" height="520" src="captures/decision-light-760.png">
+<img hidden id="decision-dark-1100" alt="After declining in dark mode at 1100 pixels" width="1100" height="720" src="captures/decision-dark-1100.png">
+<img hidden id="decision-dark-760" alt="After declining in dark mode at 760 pixels" width="760" height="520" src="captures/decision-dark-760.png">
+<img hidden id="channel-light-1100" alt="Team channel in light mode at 1100 pixels" width="1100" height="720" src="captures/channel-light-1100.png">
+<img hidden id="channel-light-760" alt="Team channel in light mode at 760 pixels" width="760" height="520" src="captures/channel-light-760.png">
+<img hidden id="channel-dark-1100" alt="Team channel in dark mode at 1100 pixels" width="1100" height="720" src="captures/channel-dark-1100.png">
+<img hidden id="channel-dark-760" alt="Team channel in dark mode at 760 pixels" width="760" height="520" src="captures/channel-dark-760.png">
+<img hidden id="recovery-light-1100" alt="Missing conversation in light mode at 1100 pixels" width="1100" height="720" src="captures/recovery-light-1100.png">
+<img hidden id="recovery-light-760" alt="Missing conversation in light mode at 760 pixels" width="760" height="520" src="captures/recovery-light-760.png">
+<img hidden id="recovery-dark-1100" alt="Missing conversation in dark mode at 1100 pixels" width="1100" height="720" src="captures/recovery-dark-1100.png">
+<img hidden id="recovery-dark-760" alt="Missing conversation in dark mode at 760 pixels" width="760" height="520" src="captures/recovery-dark-760.png">
+<img hidden id="collapsed-light-1100" alt="Collapsed list in light mode at 1100 pixels" width="1100" height="720" src="captures/collapsed-light-1100.png">
+<img hidden id="collapsed-light-760" alt="Collapsed list in light mode at 760 pixels" width="760" height="520" src="captures/collapsed-light-760.png">
+<img hidden id="collapsed-dark-1100" alt="Collapsed list in dark mode at 1100 pixels" width="1100" height="720" src="captures/collapsed-dark-1100.png">
+<img hidden id="collapsed-dark-760" alt="Collapsed list in dark mode at 760 pixels" width="760" height="520" src="captures/collapsed-dark-760.png">
+<img hidden id="hire-light-1100" alt="Hiring in light mode at 1100 pixels" width="1100" height="720" src="captures/hire-light-1100.png">
+<img hidden id="hire-light-760" alt="Hiring in light mode at 760 pixels" width="760" height="520" src="captures/hire-light-760.png">
+<img hidden id="hire-dark-1100" alt="Hiring in dark mode at 1100 pixels" width="1100" height="720" src="captures/hire-dark-1100.png">
+<img hidden id="hire-dark-760" alt="Hiring in dark mode at 760 pixels" width="760" height="520" src="captures/hire-dark-760.png">
+<img hidden id="delegation-light-1100" alt="Delegation in light mode at 1100 pixels" width="1100" height="720" src="captures/delegation-light-1100.png">
+<img hidden id="delegation-light-760" alt="Delegation in light mode at 760 pixels" width="760" height="520" src="captures/delegation-light-760.png">
+<img hidden id="delegation-dark-1100" alt="Delegation in dark mode at 1100 pixels" width="1100" height="720" src="captures/delegation-dark-1100.png">
+<img hidden id="delegation-dark-760" alt="Delegation in dark mode at 760 pixels" width="760" height="520" src="captures/delegation-dark-760.png">
+<img hidden id="show-me-light-1100" alt="Show Me in light mode at 1100 pixels" width="1100" height="720" src="captures/show-me-light-1100.png">
+<img hidden id="show-me-light-760" alt="Show Me in light mode at 760 pixels" width="760" height="520" src="captures/show-me-light-760.png">
+<img hidden id="show-me-dark-1100" alt="Show Me in dark mode at 1100 pixels" width="1100" height="720" src="captures/show-me-dark-1100.png">
+<img hidden id="show-me-dark-760" alt="Show Me in dark mode at 760 pixels" width="760" height="520" src="captures/show-me-dark-760.png">
+<img hidden id="schedule-light-1100" alt="Schedule editor in light mode at 1100 pixels" width="1100" height="720" src="captures/schedule-light-1100.png">
+<img hidden id="schedule-light-760" alt="Schedule editor in light mode at 760 pixels" width="760" height="520" src="captures/schedule-light-760.png">
+<img hidden id="schedule-dark-1100" alt="Schedule editor in dark mode at 1100 pixels" width="1100" height="720" src="captures/schedule-dark-1100.png">
+<img hidden id="schedule-dark-760" alt="Schedule editor in dark mode at 760 pixels" width="760" height="520" src="captures/schedule-dark-760.png">
+<img hidden id="schedules-light-1100" alt="Schedules in light mode at 1100 pixels" width="1100" height="720" src="captures/schedules-light-1100.png">
+<img hidden id="schedules-light-760" alt="Schedules in light mode at 760 pixels" width="760" height="520" src="captures/schedules-light-760.png">
+<img hidden id="schedules-dark-1100" alt="Schedules in dark mode at 1100 pixels" width="1100" height="720" src="captures/schedules-dark-1100.png">
+<img hidden id="schedules-dark-760" alt="Schedules in dark mode at 760 pixels" width="760" height="520" src="captures/schedules-dark-760.png">
+<img hidden id="apps-light-1100" alt="Connected Apps in light mode at 1100 pixels" width="1100" height="720" src="captures/apps-light-1100.png">
+<img hidden id="apps-light-760" alt="Connected Apps in light mode at 760 pixels" width="760" height="520" src="captures/apps-light-760.png">
+<img hidden id="apps-dark-1100" alt="Connected Apps in dark mode at 1100 pixels" width="1100" height="720" src="captures/apps-dark-1100.png">
+<img hidden id="apps-dark-760" alt="Connected Apps in dark mode at 760 pixels" width="760" height="520" src="captures/apps-dark-760.png">
+<img hidden id="no-provider-light-1100" alt="First launch in light mode at 1100 pixels" width="1100" height="720" src="captures/no-provider-light-1100.png">
+<img hidden id="no-provider-light-760" alt="First launch in light mode at 760 pixels" width="760" height="520" src="captures/no-provider-light-760.png">
+<img hidden id="no-provider-dark-1100" alt="First launch in dark mode at 1100 pixels" width="1100" height="720" src="captures/no-provider-dark-1100.png">
+<img hidden id="no-provider-dark-760" alt="First launch in dark mode at 760 pixels" width="760" height="520" src="captures/no-provider-dark-760.png">
+<img hidden id="setup-light-1100" alt="Provider setup in light mode at 1100 pixels" width="1100" height="720" src="captures/setup-light-1100.png">
+<img hidden id="setup-light-760" alt="Provider setup in light mode at 760 pixels" width="760" height="520" src="captures/setup-light-760.png">
+<img hidden id="setup-dark-1100" alt="Provider setup in dark mode at 1100 pixels" width="1100" height="720" src="captures/setup-dark-1100.png">
+<img hidden id="setup-dark-760" alt="Provider setup in dark mode at 760 pixels" width="760" height="520" src="captures/setup-dark-760.png"></div>
+<div class="foot"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details><summary>Linux performance with 50 bots</summary>
+ <div class="metrics"><section><h3>Median cold start</h3><div class="line"><span>B7</span><div class="track"><div style="width:94.3%"></div></div><b>1886 ms</b></div><div class="line"><span>B.02</span><div class="track"><div style="width:86.25%"></div></div><b>1725 ms</b></div></section><section><h3>Settled memory (PSS)</h3><div class="line"><span>B7</span><div class="track"><div style="width:82.928%"></div></div><b>207.32 MB</b></div><div class="line"><span>B.02</span><div class="track"><div style="width:87.648%"></div></div><b>219.12 MB</b></div></section><section><h3>Median chat switch</h3><div class="line"><span>B7</span><div class="track"><div style="width:83.00000000000001%"></div></div><b>33.2 ms</b></div><div class="line"><span>B.02</span><div class="track"><div style="width:83.5%"></div></div><b>33.4 ms</b></div></section></div>
+ <p>The bars show the first measurement. A second five-launch run gave medians of 2,147 ms for B7 and 1,710 ms for B.02. Settled memory after 24 seconds was 217.52 MB and 221.58 MB on that repeat. Chat switching uses 20 warm switches in the offline browser test.</p>
+ </details>
+</main>
+<script>
+const byId = id=>document.getElementById(id);
+const scene = byId('scene'), stage = byId('stage');
+let theme='dark', size=innerWidth<585?'760':'1100';
+function show(){
+  const key = scene.value+'-'+theme+'-'+size;
+  stage.querySelectorAll('img').forEach(el=>el.hidden=el.id!==key);
+  stage.scrollTop=stage.scrollLeft=0;
+  document.querySelectorAll('[data-theme],[data-size]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.theme===theme||el.dataset.size===size)));
+  byId('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+  byId('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(delta){scene.selectedIndex=(scene.selectedIndex+delta+scene.options.length)%scene.options.length;show()}
+byId('prev').onclick=()=>move(-1); byId('next').onclick=()=>move(1);scene.onchange=show;
+byId('zoom').onclick=()=>{byId('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';stage.scrollTop=stage.scrollLeft=0};
+document.querySelectorAll('[data-theme],[data-size]').forEach(el=>el.onclick=()=>{theme=el.dataset.theme||theme;size=el.dataset.size||size;show()});
+show();
+</script>
+</body></html>
