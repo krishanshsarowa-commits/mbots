@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.04 · Connected Apps and Nothing OS icons
 
-**Proposed for owner review · 14 December 2026** · [Section B](../SECTION-B.md) · [Approved avatars](V2-B03-CHECKPOINT.md) · [Builder checklist](../superpowers/plans/2026-12-14-connected-apps.md)
+**Approved for implementation · 14 December 2026** · [Section B](../SECTION-B.md) · [Approved avatars](V2-B03-CHECKPOINT.md) · [Builder checklist](../superpowers/plans/2026-12-14-connected-apps.md)
 
 **Owner decision** — Can you find Gmail, see which bots can use it and change what Sales may do without losing the Northstar draft?
 
@@ -14,7 +14,7 @@ Open **Apps** from the rail. Search for Gmail, connect the test account and open
 | [App icons](v2-b01/captures/icons-dark-1100.png) | Use distinct circular monochrome marks for Gmail, Slack, Google Calendar, Notion, HubSpot, Stripe, QuickBooks and Google Sheets. Show custom tools with initials or a plug and a readable name. Use the same marks in profiles and approval cards, independent of bot colours. |
 | [Bot permissions](v2-b01/captures/permissions-dark-1100.png) | **Off** prevents access. **Read only** permits reads. **Can act** allows a bot to request changes. Sensitive actions still require your approval. |
 
-## Choices to confirm
+## Approved choices
 
 1. **Make Apps a full workspace.** Keep the existing shortcuts from Settings and bot profiles. A shortcut opened during a task should take you back to the same conversation, draft and keyboard position when you close it.
 2. **Keep connection and permission separate.** Preserve saved access on upgrade. New connections start with every bot Off. A failed connection shows **Needs attention** and an action to repair it. Explicitly disconnecting clears that connection’s grants. Connecting again requires fresh permission.
@@ -22,7 +22,7 @@ Open **Apps** from the rail. Search for Gmail, connect the test account and open
 
 ## Build order
 
-Gemini 4 Neon builds from the approved B.03 application at `1791d44` after plan approval. GPT 6.3 Astra independently reviews the result.
+Gemini 4 Neon builds on `b-v2-04-connected-apps` from `17927f4`. The application source matches the approved B.03 build at `1791d44`. GPT 6.3 Astra independently reviews the result.
 
 1. Bring the approved local icons into the app and check all eight at 40 px and 26 px, including small uses in conversation history.
 2. Build the searchable workspace around the existing Composio sign-in and Direct MCP setup for web endpoints and local commands. Preserve connection tests, credential controls and error recovery. Before disconnecting, show which bots will lose access and ask for confirmation.

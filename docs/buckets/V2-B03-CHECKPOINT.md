@@ -61,4 +61,4 @@ Repeat the last three commands with `--mono`. The [shared fixture](desktop-fixtu
 
 **Limits** — The gallery shows Chromium captures of the desktop frontend. The native smoke tests exercised Linux services with isolated data. Windows installation, Windows startup and memory, and a hands-on cross-platform desktop walkthrough remain unverified. The macOS job checks compilation only. No real account delivery, customer data, public preview, release or merge was included.
 
-**Owner decision** — B.03 is approved. The [B.04 Connected Apps plan](V2-B04-PLAN.md) is ready for review. Implementation needs a separate decision.
+**Owner decision** — B.03 is approved. The owner also approved the [B.04 Connected Apps plan](V2-B04-PLAN.md) for implementation.
