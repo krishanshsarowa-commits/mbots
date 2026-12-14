@@ -51,6 +51,8 @@ export interface ProvidersViewProps {
   mode?: 'workspace' | 'modal';
   /** Optional account to repair from a bot's profile or chat. */
   initialAccountId?: string | null;
+  /** Optional bridge to Usage & optional outside CLI history workspace. */
+  onOpenUsage?: () => void;
 }
 
 /** Keeps visible provider copy owner-friendly without raw technical acronyms. */
@@ -110,6 +112,7 @@ export function ProvidersView({
   onClose,
   mode = 'workspace',
   initialAccountId = null,
+  onOpenUsage,
 }: ProvidersViewProps): ReactElement {
   const accounts = useProvidersStore((s) => s.accounts);
   const capabilities = useProvidersStore((s) => s.capabilities);
@@ -1223,6 +1226,25 @@ export function ProvidersView({
               </p>
             ) : null}
           </section>
+
+          {mode === 'workspace' && onOpenUsage ? (
+            <section
+              aria-label="Usage and outside history"
+              className="rounded-xl border border-border-subtle bg-surface p-3.5 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <h2 className="text-xs font-semibold text-fg-primary">
+                  Usage records &amp; optional outside history
+                </h2>
+                <p className="text-2xs text-fg-secondary">
+                  Review M Bots attempt totals or opt in per account to import read-only outside history.
+                </p>
+              </div>
+              <Button variant="secondary" size="sm" onClick={onOpenUsage}>
+                <span>Open Usage</span>
+              </Button>
+            </section>
+          ) : null}
         </div>
       </div>
 

@@ -604,6 +604,16 @@ pub struct ActionRuntimeHooks {
     pub on_approval: Arc<dyn Fn(crate::mcp_gateway::ActionApprovalEvent) + Send + Sync>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UsageRunTag {
+    pub account_id: Option<String>,
+    pub account_name: String,
+    pub attempt_kind: &'static str,
+    pub attempt_number: i64,
+    pub automation_run_id: Option<String>,
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_manager_turn_with_delegation(
     db: &Arc<Database>,
@@ -626,8 +636,73 @@ pub fn run_manager_turn_with_delegation(
     on_chat_event: &(dyn Fn(ParsedCliEvent) + Send + Sync),
     on_delegation_event: &(dyn Fn(TeamDelegationEvent) + Send + Sync),
 ) -> Result<CliTurnOutcome, String> {
+    run_manager_turn_with_delegation_tagged(
+        db,
+        workspace,
+        accounts_root,
+        reservation,
+        thread_id,
+        parent_message_id,
+        minion,
+        provider,
+        model,
+        exec_env,
+        detected_default,
+        workspace_dir,
+        agents_md,
+        memory_md,
+        user_message,
+        resume_session_id,
+        actions,
+        None,
+        on_chat_event,
+        on_delegation_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_manager_turn_with_delegation_tagged(
+    db: &Arc<Database>,
+    workspace: &Arc<WorkspaceRoot>,
+    accounts_root: Option<&ProviderAccountsRoot>,
+    reservation: &Reservation,
+    thread_id: &str,
+    parent_message_id: &str,
+    minion: &Minion,
+    provider: CliProviderId,
+    model: Option<&str>,
+    exec_env: Option<AccountExecEnv>,
+    detected_default: Option<&str>,
+    workspace_dir: std::path::PathBuf,
+    agents_md: String,
+    memory_md: String,
+    user_message: &str,
+    resume_session_id: Option<String>,
+    actions: Option<&ActionRuntimeHooks>,
+    usage_tag: Option<UsageRunTag>,
+    on_chat_event: &(dyn Fn(ParsedCliEvent) + Send + Sync),
+    on_delegation_event: &(dyn Fn(TeamDelegationEvent) + Send + Sync),
+) -> Result<CliTurnOutcome, String> {
     let mut visited = HashSet::new();
     visited.insert(minion.id.clone());
+    let resolved_tag = usage_tag.unwrap_or_else(|| {
+        let acct_id = minion
+            .provider_account_id
+            .clone()
+            .or_else(|| Some(crate::db::system_account_id(provider.as_str())));
+        let acct_name = acct_id
+            .as_deref()
+            .and_then(|id| db.get_provider_account(id).ok())
+            .map(|a| a.name)
+            .unwrap_or_else(|| provider.display_name().to_string());
+        UsageRunTag {
+            account_id: acct_id,
+            account_name: acct_name,
+            attempt_kind: "chat",
+            attempt_number: 1,
+            automation_run_id: None,
+        }
+    });
 
     execute_delegating_minion(
         db,
@@ -651,6 +726,7 @@ pub fn run_manager_turn_with_delegation(
         &visited,
         true,
         actions,
+        &resolved_tag,
         on_chat_event,
         on_delegation_event,
     )
@@ -665,6 +741,7 @@ pub fn run_manager_turn_with_delegation(
             session_id: None,
             status: "stopped".into(),
             error_text: None,
+            usage: Default::default(),
         })
     })
 }
@@ -700,6 +777,7 @@ fn execute_delegating_minion(
     visited_ancestors: &HashSet<String>,
     emit_chat_stream: bool,
     actions: Option<&ActionRuntimeHooks>,
+    usage_tag: &UsageRunTag,
     on_chat_event: &(dyn Fn(ParsedCliEvent) + Send + Sync),
     on_delegation_event: &(dyn Fn(TeamDelegationEvent) + Send + Sync),
 ) -> Result<CliTurnOutcome, String> {
@@ -779,7 +857,75 @@ fn execute_delegating_minion(
         None if automated || !eligible_reports.is_empty() => Some(reservation.acquire_team_slot()?),
         permit => permit,
     };
-    let outcome1 = stream_team_reply(reservation, &req1, on_chat_event)?;
+    let attempt1_started = crate::usage::now_ms();
+    let outcome1 = match stream_team_reply(reservation, &req1, on_chat_event) {
+        Ok(out) => {
+            let _ = crate::usage::record_mbots_attempt(
+                db,
+                &crate::usage::AttemptUsageContext {
+                    computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+                    provider,
+                    account_id: usage_tag.account_id.clone(),
+                    account_name: usage_tag.account_name.clone(),
+                    requested_model: model.map(str::to_string),
+                    attempt_kind: if depth > 0 {
+                        "delegation"
+                    } else {
+                        usage_tag.attempt_kind
+                    },
+                    attempt_number: usage_tag.attempt_number,
+                    minion_id: Some(minion.id.clone()),
+                    minion_name: Some(minion.name.clone()),
+                    thread_id: has_thread.then(|| thread_id.to_string()),
+                    channel_id: None,
+                    automation_run_id: usage_tag.automation_run_id.clone(),
+                    started_at: attempt1_started,
+                },
+                &out,
+            );
+            out
+        }
+        Err(err) => {
+            let err_outcome = CliTurnOutcome {
+                content: String::new(),
+                thinking: None,
+                tool_events: vec![],
+                session_id: None,
+                status: if reservation.is_cancelled() {
+                    "stopped"
+                } else {
+                    "error"
+                }
+                .into(),
+                error_text: Some(err.clone()),
+                usage: Default::default(),
+            };
+            let _ = crate::usage::record_mbots_attempt(
+                db,
+                &crate::usage::AttemptUsageContext {
+                    computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+                    provider,
+                    account_id: usage_tag.account_id.clone(),
+                    account_name: usage_tag.account_name.clone(),
+                    requested_model: model.map(str::to_string),
+                    attempt_kind: if depth > 0 {
+                        "delegation"
+                    } else {
+                        usage_tag.attempt_kind
+                    },
+                    attempt_number: usage_tag.attempt_number,
+                    minion_id: Some(minion.id.clone()),
+                    minion_name: Some(minion.name.clone()),
+                    thread_id: has_thread.then(|| thread_id.to_string()),
+                    channel_id: None,
+                    automation_run_id: usage_tag.automation_run_id.clone(),
+                    started_at: attempt1_started,
+                },
+                &err_outcome,
+            );
+            return Err(err);
+        }
+    };
     drop(initial_permit);
 
     if outcome1.status != "completed" || reservation.is_cancelled() || eligible_reports.is_empty() {
@@ -938,6 +1084,13 @@ fn execute_delegating_minion(
                 let child_provider = child_resolved.provider;
                 let child_model = child_resolved.model;
                 let child_exec_env = child_resolved.exec_env;
+                let child_usage_tag = UsageRunTag {
+                    account_id: child_resolved.account_id,
+                    account_name: child_resolved.account_name,
+                    attempt_kind: "delegation",
+                    attempt_number: 1,
+                    automation_run_id: usage_tag.automation_run_id.clone(),
+                };
 
                 let running = db_ref
                     .update_delegation(
@@ -1011,6 +1164,7 @@ fn execute_delegating_minion(
                     &child_visited,
                     false,
                     actions,
+                    &child_usage_tag,
                     &|_| {},
                     on_delegation_event,
                 );
@@ -1091,6 +1245,7 @@ fn execute_delegating_minion(
             session_id: outcome1.session_id,
             status: "stopped".to_string(),
             error_text: None,
+            usage: outcome1.usage,
         });
     }
 
@@ -1140,7 +1295,28 @@ fn execute_delegating_minion(
     };
 
     let _synthesis_slot = reservation.acquire_team_slot()?;
-    let mut outcome2 = finish_reply(stream_team_reply(reservation, &req2, on_chat_event)?);
+    let synth_started = crate::usage::now_ms();
+    let raw_outcome2 = stream_team_reply(reservation, &req2, on_chat_event)?;
+    let _ = crate::usage::record_mbots_attempt(
+        db,
+        &crate::usage::AttemptUsageContext {
+            computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+            provider,
+            account_id: usage_tag.account_id.clone(),
+            account_name: usage_tag.account_name.clone(),
+            requested_model: model.map(str::to_string),
+            attempt_kind: "delegation_synthesis",
+            attempt_number: 1,
+            minion_id: Some(minion.id.clone()),
+            minion_name: Some(minion.name.clone()),
+            thread_id: has_thread.then(|| thread_id.to_string()),
+            channel_id: None,
+            automation_run_id: usage_tag.automation_run_id.clone(),
+            started_at: synth_started,
+        },
+        &raw_outcome2,
+    );
+    let mut outcome2 = finish_reply(raw_outcome2);
     if outcome2.session_id.is_none() {
         outcome2.session_id = outcome1.session_id;
     }
@@ -1388,6 +1564,7 @@ pub fn run_channel_turn<FEvent>(
                     "Could not start this reply. Check AI Providers and try again.".to_string()
                 })
             };
+            let channel_started = crate::usage::now_ms();
             let out = run().unwrap_or_else(|error| {
                 let stopped = reservation.is_cancelled() || error == "Stopped";
                 CliTurnOutcome {
@@ -1397,8 +1574,30 @@ pub fn run_channel_turn<FEvent>(
                     session_id: None,
                     status: if stopped { "stopped" } else { "error" }.into(),
                     error_text: (!stopped).then_some(error),
+                    usage: Default::default(),
                 }
             });
+            if let Ok(ref resolved_acct) = resolved {
+                let _ = crate::usage::record_mbots_attempt(
+                    db,
+                    &crate::usage::AttemptUsageContext {
+                        computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+                        provider: resolved_acct.provider,
+                        account_id: resolved_acct.account_id.clone(),
+                        account_name: resolved_acct.account_name.clone(),
+                        requested_model: resolved_acct.model.clone(),
+                        attempt_kind: "channel",
+                        attempt_number: 1,
+                        minion_id: Some(minion.id.clone()),
+                        minion_name: Some(minion.name.clone()),
+                        thread_id: None,
+                        channel_id: Some(channel.id.clone()),
+                        automation_run_id: None,
+                        started_at: channel_started,
+                    },
+                    &out,
+                );
+            }
             let _ = service::append_minion_run_log_impl(
                 db,
                 workspace,
@@ -1825,6 +2024,28 @@ esac
         let mochi_log = service::get_minion_run_log_impl(&db, &ws, &cfo.id).unwrap();
         assert!(mochi_log.contains("Delegated by Cobalt"));
         assert!(!del_events.lock().unwrap().is_empty());
+
+        // Verify B.06 usage records captured initial chat, both delegated turns, and synthesis.
+        let usage_recs = db.list_usage_records(Some("mbots"), None, 20).unwrap();
+        assert_eq!(usage_recs.len(), 4);
+        assert_eq!(
+            usage_recs.iter().filter(|r| r.attempt_kind == "chat").count(),
+            1
+        );
+        assert_eq!(
+            usage_recs
+                .iter()
+                .filter(|r| r.attempt_kind == "delegation")
+                .count(),
+            2
+        );
+        assert_eq!(
+            usage_recs
+                .iter()
+                .filter(|r| r.attempt_kind == "delegation_synthesis")
+                .count(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -10,6 +10,7 @@ mod scheduler;
 mod secrets;
 mod service;
 mod team;
+mod usage;
 mod workspace;
 
 use browser::{
@@ -57,8 +58,12 @@ use secrets::SecretStore;
 use std::collections::BTreeMap;
 use team::{
     pick_initial_channel_responders, resolve_minion_account, run_channel_turn,
-    run_manager_turn_with_delegation, should_resume_thread_session, ActionRuntimeHooks,
-    CHANNEL_EVENT_NAME, TEAM_DELEGATION_EVENT_NAME,
+    run_manager_turn_with_delegation_tagged, should_resume_thread_session, ActionRuntimeHooks,
+    UsageRunTag, CHANNEL_EVENT_NAME, TEAM_DELEGATION_EVENT_NAME,
+};
+use usage::{
+    build_usage_overview, import_provider_history_for_account, refresh_provider_quota_for_account,
+    remove_imported_history_for_account, HistoryImportResult, RemoveImportedResult, UsageOverview,
 };
 use roles::Role;
 use serde::{Deserialize, Serialize};
@@ -1247,6 +1252,7 @@ fn send_message(
     let provider = resolved.provider;
     let model = resolved.model;
     let account_id = resolved.account_id;
+    let account_name = resolved.account_name;
     let exec_env = resolved.exec_env;
     let (workspace_dir, agents_md, memory_md) =
         service::read_minion_grounding_impl(&db, &workspace, &minion.id)
@@ -1274,6 +1280,7 @@ fn send_message(
     let prompt_text = trimmed.to_string();
     let model_clone = model.clone();
     let account_id_for_ev = account_id.clone();
+    let account_name_for_usage = account_name;
 
     thread::spawn(move || {
         let hooks = ActionRuntimeHooks {
@@ -1284,7 +1291,7 @@ fn send_message(
                 let _ = approval_app.emit(ACTIONS_EVENT_NAME, ev);
             }),
         };
-        let outcome_res = run_manager_turn_with_delegation(
+        let outcome_res = run_manager_turn_with_delegation_tagged(
             &db_arc,
             &ws_arc,
             Some(&accounts_arc),
@@ -1302,6 +1309,13 @@ fn send_message(
             &prompt_text,
             resume_session_id,
             Some(&hooks),
+            Some(UsageRunTag {
+                account_id: account_id_for_ev.clone(),
+                account_name: account_name_for_usage,
+                attempt_kind: "chat",
+                attempt_number: 1,
+                automation_run_id: None,
+            }),
             &|ev| match ev {
                 ParsedCliEvent::SessionId(sid) => {
                     let _ = db_arc.update_thread_account_session(
@@ -2337,6 +2351,70 @@ fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatus, String> {
     write_autostart_enabled(enabled)
 }
 
+#[tauri::command]
+fn get_usage_overview(
+    computer_id: Option<String>,
+    source: Option<String>,
+    account_id: Option<String>,
+    limit: Option<usize>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<UsageOverview, String> {
+    build_usage_overview(
+        &db,
+        computer_id.as_deref(),
+        source.as_deref(),
+        account_id.as_deref(),
+        limit.unwrap_or(150),
+    )
+}
+
+#[tauri::command]
+fn set_provider_history_access(
+    account_id: String,
+    enabled: bool,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<db::ProviderHistoryAccess, String> {
+    db.set_provider_history_access(&account_id, enabled)
+}
+
+#[tauri::command]
+async fn import_provider_history(
+    account_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+) -> Result<HistoryImportResult, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        import_provider_history_for_account(&db, &root, &account_id)
+    })
+    .await
+    .map_err(|_| "Usage import task interrupted.".to_string())?
+}
+
+#[tauri::command]
+fn remove_imported_provider_history(
+    account_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<RemoveImportedResult, String> {
+    remove_imported_history_for_account(&db, &account_id)
+}
+
+#[tauri::command]
+async fn refresh_provider_quota(
+    account_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+) -> Result<Vec<db::ProviderQuotaSnapshot>, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        refresh_provider_quota_for_account(&db, &root, &account_id)
+    })
+    .await
+    .map_err(|_| "Quota refresh task interrupted.".to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -2526,7 +2604,12 @@ pub fn run(started_at: Instant) {
             acknowledge_briefing_runs,
             generate_morning_briefing,
             get_autostart_status,
-            set_autostart_enabled
+            set_autostart_enabled,
+            get_usage_overview,
+            set_provider_history_access,
+            import_provider_history,
+            remove_imported_provider_history,
+            refresh_provider_quota
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

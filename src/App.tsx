@@ -67,6 +67,9 @@ const MorningBriefingView = lazy(() =>
 const AutomationsView = lazy(() =>
   import('./components/AutomationsView').then((m) => ({ default: m.AutomationsView })),
 );
+const UsageView = lazy(() =>
+  import('./components/UsageView').then((m) => ({ default: m.UsageView })),
+);
 
 let ready: Promise<void> | undefined;
 
@@ -163,11 +166,13 @@ export function App() {
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [providersModalInitialAccountId, setProvidersModalInitialAccountId] = useState<string | null>(null);
-  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'apps' | 'providers' | null>(null);
-  const appsReturnView = useRef<'briefing' | 'automations' | 'providers' | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'apps' | 'providers' | 'usage' | null>(null);
+  const appsReturnView = useRef<'briefing' | 'automations' | 'providers' | 'usage' | null>(null);
   const appsReturnFocusRef = useRef<HTMLElement | null>(null);
-  const providersReturnView = useRef<'briefing' | 'automations' | 'apps' | null>(null);
+  const providersReturnView = useRef<'briefing' | 'automations' | 'apps' | 'usage' | null>(null);
   const providersReturnFocusRef = useRef<HTMLElement | null>(null);
+  const usageReturnView = useRef<'briefing' | 'automations' | 'apps' | 'providers' | null>(null);
+  const usageReturnFocusRef = useRef<HTMLElement | null>(null);
   const [profileId, setProfileId] = useState<string | null>(null);
   const [profileTab, setProfileTab] = useState<'instructions' | 'apps' | 'browser' | 'automations'>('instructions');
   const closeProfile = useCallback(() => {
@@ -201,6 +206,22 @@ export function App() {
     setWorkspaceView(providersReturnView.current);
     requestAnimationFrame(() => {
       const target = providersReturnFocusRef.current;
+      if (target && document.contains(target)) {
+        target.focus();
+      }
+    });
+  }, []);
+  const openUsageWorkspace = useCallback(() => {
+    if (workspaceView === 'usage') return;
+    usageReturnView.current = workspaceView;
+    usageReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setWorkspaceView('usage');
+  }, [workspaceView]);
+  const closeUsageWorkspace = useCallback(() => {
+    setWorkspaceView(usageReturnView.current);
+    requestAnimationFrame(() => {
+      const target = usageReturnFocusRef.current;
       if (target && document.contains(target)) {
         target.focus();
       }
@@ -444,6 +465,7 @@ export function App() {
           closeProfile();
           setWorkspaceView('automations');
         }}
+        onOpenUsage={openUsageWorkspace}
         onOpenHire={() => setHireModalOpen(true)}
         onOpenArchitect={() => setArchitectModalOpen(true)}
         onOpenOrgChart={() => setOrgChartModalOpen(true)}
@@ -482,7 +504,17 @@ export function App() {
         </Suspense>
       ) : workspaceView === 'providers' ? (
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
-          <ProvidersView onClose={closeProvidersWorkspace} />
+          <ProvidersView
+            onClose={closeProvidersWorkspace}
+            onOpenUsage={openUsageWorkspace}
+          />
+        </Suspense>
+      ) : workspaceView === 'usage' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <UsageView
+            onClose={closeUsageWorkspace}
+            onOpenProviders={openProvidersWorkspace}
+          />
         </Suspense>
       ) : selectedChannel ? (
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>

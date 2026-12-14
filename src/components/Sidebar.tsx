@@ -1,6 +1,7 @@
 import { plainText } from '../lib/ownerText';
 import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
+  BarChart3,
   CalendarClock,
   GitFork,
   Hash,
@@ -42,12 +43,13 @@ import {
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
-  activeWorkspace?: 'briefing' | 'automations' | 'apps' | 'providers' | null;
+  activeWorkspace?: 'briefing' | 'automations' | 'apps' | 'providers' | 'usage' | null;
   listCollapsed?: boolean;
   onToggleListCollapsed?: () => void;
   onOpenTeam?: () => void;
   onOpenBriefing?: () => void;
   onOpenAutomations?: () => void;
+  onOpenUsage?: () => void;
   onOpenHire: () => void;
   onOpenArchitect: () => void;
   onOpenOrgChart: () => void;
@@ -248,6 +250,7 @@ export function Sidebar({
   onOpenTeam,
   onOpenBriefing,
   onOpenAutomations,
+  onOpenUsage,
   onOpenHire,
   onOpenArchitect,
   onOpenOrgChart,
@@ -483,7 +486,10 @@ export function Sidebar({
         className="w-rail shrink-0 h-full flex flex-col items-center px-0.5 min-[900px]:px-1 py-2.5 min-[900px]:py-3 gap-1.5 bg-rail border-r border-border-subtle"
       >
         {/* Expand button when team list is collapsed */}
-        {isCollapsed && activeWorkspace !== 'apps' && activeWorkspace !== 'providers' ? (
+        {isCollapsed &&
+        activeWorkspace !== 'apps' &&
+        activeWorkspace !== 'providers' &&
+        activeWorkspace !== 'usage' ? (
           <IconButton
             ref={expandBtnRef}
             aria-label="Expand team list"
@@ -622,6 +628,27 @@ export function Sidebar({
           ) : null}
         </button>
 
+        {onOpenUsage ? (
+          <button
+            type="button"
+            aria-label="Usage — Open Usage and History"
+            aria-current={activeWorkspace === 'usage' ? 'page' : undefined}
+            title="Usage and History"
+            onClick={onOpenUsage}
+            className={cn(
+              railBtnBase,
+              activeWorkspace === 'usage'
+                ? 'bg-accent text-accent-fg'
+                : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+            )}
+          >
+            <BarChart3 className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+            <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+              Usage
+            </span>
+          </button>
+        ) : null}
+
         <div className="flex-1" />
         <div className="w-7 h-px bg-border-subtle my-0.5" aria-hidden="true" />
 
@@ -638,7 +665,10 @@ export function Sidebar({
       </nav>
 
       {/* Collapsible Contextual Team List — 240px desktop / 186px compact */}
-      {!isCollapsed && activeWorkspace !== 'apps' && activeWorkspace !== 'providers' ? (
+      {!isCollapsed &&
+      activeWorkspace !== 'apps' &&
+      activeWorkspace !== 'providers' &&
+      activeWorkspace !== 'usage' ? (
         <div
           aria-label="Team list panel"
           className="w-sidebar shrink-0 h-full flex flex-col border-r border-border-subtle bg-sidebar min-h-0 overflow-hidden"

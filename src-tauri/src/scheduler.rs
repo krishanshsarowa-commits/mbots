@@ -1,7 +1,6 @@
 use crate::browser::BrowserManager;
 use crate::cli::{
-    resolve_account_exec_env, AccountExecEnv, ChatRuntime, CliProviderId, CliTurnOutcome,
-    ProviderAccountsRoot,
+    resolve_account_exec_env, ChatRuntime, CliProviderId, CliTurnOutcome, ProviderAccountsRoot,
 };
 use crate::db::{
     now_unix_ms, system_account_id, ActionApproval, Automation, AutomationRun, Database,
@@ -11,7 +10,8 @@ use crate::mcp_gateway::{ActionApprovalEvent, ApprovalBroker};
 use crate::secrets::SecretStore;
 use crate::service;
 use crate::team::{
-    resolve_minion_account, run_manager_turn_with_delegation, ActionRuntimeHooks, ResolvedAccount,
+    resolve_minion_account, run_manager_turn_with_delegation_tagged, ActionRuntimeHooks,
+    ResolvedAccount, UsageRunTag,
 };
 use crate::workspace::{RunLogEntry, WorkspaceRoot};
 use chrono::{
@@ -1037,7 +1037,12 @@ impl SchedulerRuntime {
             .unwrap_or_else(|| format!("briefing-msg-{run_id}"));
 
         // Execute with automatic Backup Model Failover + Finish Checks!
-        let exec_res = run_with_failover_and_finish_checks(
+        let primary_kind = if automation.id.is_empty() {
+            "briefing_digest"
+        } else {
+            "schedule"
+        };
+        let exec_res = run_with_failover_and_finish_checks_tagged(
             &ctx.db,
             &ctx.workspace,
             Some(&ctx.accounts_root),
@@ -1055,6 +1060,8 @@ impl SchedulerRuntime {
             &automation.finish_check,
             (!automation.id.is_empty()).then_some(&hooks),
             &requested,
+            Some(run_id),
+            primary_kind,
         );
 
         let (
@@ -1270,7 +1277,7 @@ pub struct FailoverRunOutput {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_with_failover_and_finish_checks(
+pub fn run_with_failover_and_finish_checks_tagged(
     db: &Arc<Database>,
     workspace: &Arc<WorkspaceRoot>,
     accounts_root: Option<&ProviderAccountsRoot>,
@@ -1288,45 +1295,53 @@ pub fn run_with_failover_and_finish_checks(
     finish_check: &FinishCheckConfig,
     actions: Option<&ActionRuntimeHooks>,
     requested: &AtomicBool,
+    automation_run_id: Option<&str>,
+    primary_kind: &'static str,
 ) -> Result<FailoverRunOutput, String> {
     let delegated = AtomicBool::new(false);
-    let run_once =
-        |prov: CliProviderId, mdl: Option<&str>, exec_env: Option<AccountExecEnv>, msg: &str| {
-            run_manager_turn_with_delegation(
-                db,
-                workspace,
-                accounts_root,
-                reservation,
-                thread_id,
-                parent_message_id,
-                minion,
-                prov,
-                mdl,
-                exec_env,
-                detected_default,
-                workspace_dir.clone(),
-                agents_md.clone(),
-                memory_md.clone(),
-                msg,
-                None,
-                actions,
-                &|_| {},
-                &|_| delegated.store(true, Ordering::Release),
-            )
-        };
+    let run_once = |acct: &ResolvedAccount,
+                    attempt_kind: &'static str,
+                    attempt_number: i64,
+                    msg: &str| {
+        run_manager_turn_with_delegation_tagged(
+            db,
+            workspace,
+            accounts_root,
+            reservation,
+            thread_id,
+            parent_message_id,
+            minion,
+            acct.provider,
+            acct.model.as_deref(),
+            acct.exec_env.clone(),
+            detected_default,
+            workspace_dir.clone(),
+            agents_md.clone(),
+            memory_md.clone(),
+            msg,
+            None,
+            actions,
+            Some(UsageRunTag {
+                account_id: acct.account_id.clone(),
+                account_name: acct.account_name.clone(),
+                attempt_kind,
+                attempt_number,
+                automation_run_id: automation_run_id.map(str::to_string),
+            }),
+            &|_| {},
+            &|_| delegated.store(true, Ordering::Release),
+        )
+    };
 
     let mut active_provider = primary.provider;
     let mut active_model = primary.model.clone();
     let mut active_exec_env = primary.exec_env.clone();
+    let mut active_account_id = primary.account_id.clone();
+    let mut active_account_name = primary.account_name.clone();
     let mut used_backup = false;
     let mut backup_reason: Option<String> = None;
 
-    let mut outcome = match run_once(
-        primary.provider,
-        primary.model.as_deref(),
-        primary.exec_env.clone(),
-        prompt,
-    ) {
+    let mut outcome = match run_once(primary, primary_kind, 1, prompt) {
         Ok(out) if out.status == "completed" && !out.content.trim().is_empty() => out,
         primary_res => {
             if reservation.is_cancelled() {
@@ -1338,6 +1353,7 @@ pub fn run_with_failover_and_finish_checks(
                         session_id: None,
                         status: "stopped".into(),
                         error_text: None,
+                        usage: Default::default(),
                     },
                     provider: primary.provider,
                     model: primary.model.clone(),
@@ -1365,23 +1381,22 @@ pub fn run_with_failover_and_finish_checks(
                 active_provider = backup_acct.provider;
                 active_model = backup_acct.model.clone();
                 active_exec_env = backup_acct.exec_env.clone();
+                active_account_id = backup_acct.account_id.clone();
+                active_account_name = backup_acct.account_name.clone();
                 backup_reason = Some(format!(
                     "Primary {} was unavailable — switched to backup {}.",
                     primary.account_name, backup_acct.account_name
                 ));
-                run_once(
-                    backup_acct.provider,
-                    backup_acct.model.as_deref(),
-                    backup_acct.exec_env.clone(),
-                    prompt,
-                )
-                .unwrap_or_else(|_| CliTurnOutcome {
-                    content: String::new(),
-                    thinking: None,
-                    tool_events: vec![],
-                    session_id: None,
-                    status: "error".into(),
-                    error_text: None,
+                run_once(backup_acct, "schedule_failover", 2, prompt).unwrap_or_else(|_| {
+                    CliTurnOutcome {
+                        content: String::new(),
+                        thinking: None,
+                        tool_events: vec![],
+                        session_id: None,
+                        status: "error".into(),
+                        error_text: None,
+                        usage: Default::default(),
+                    }
                 })
             } else {
                 primary_res?
@@ -1423,7 +1438,27 @@ pub fn run_with_failover_and_finish_checks(
             exec_env: active_exec_env,
         };
         let _permit = reservation.acquire_team_slot()?;
+        let retry_started = crate::usage::now_ms();
         if let Ok(retried) = crate::cli::stream_cli_turn(reservation, &req, |_| {}) {
+            let _ = crate::usage::record_mbots_attempt(
+                db,
+                &crate::usage::AttemptUsageContext {
+                    computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+                    provider: active_provider,
+                    account_id: active_account_id,
+                    account_name: active_account_name,
+                    requested_model: active_model.clone(),
+                    attempt_kind: "schedule_retry",
+                    attempt_number: if used_backup { 3 } else { 2 },
+                    minion_id: Some(minion.id.clone()),
+                    minion_name: Some(minion.name.clone()),
+                    thread_id: (!thread_id.is_empty()).then(|| thread_id.to_string()),
+                    channel_id: None,
+                    automation_run_id: automation_run_id.map(str::to_string),
+                    started_at: retry_started,
+                },
+                &retried,
+            );
             if retried.status == "completed" && !retried.content.trim().is_empty() {
                 outcome = retried;
                 fc_eval = evaluate_finish_check(finish_check, &outcome.content);
@@ -2034,6 +2069,24 @@ fi
         let run = sched
             .execute_automation(&ctx, &auto, "scheduled", Some("codex"))
             .unwrap();
+
+        // Verify B.06 usage records captured primary failure, backup failover, and finish-check retry.
+        let run_usage: Vec<_> = db
+            .list_usage_records(Some("mbots"), None, 20)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.automation_run_id.as_deref() == Some(run.id.as_str()))
+            .collect();
+        assert_eq!(run_usage.len(), 3);
+        assert!(run_usage
+            .iter()
+            .any(|r| r.attempt_kind == "schedule" && r.status == "error" && r.attempt_number == 1));
+        assert!(run_usage
+            .iter()
+            .any(|r| r.attempt_kind == "schedule_failover" && r.attempt_number == 2));
+        assert!(run_usage
+            .iter()
+            .any(|r| r.attempt_kind == "schedule_retry" && r.attempt_number == 3));
 
         // Persistent misses are failures, even after a single draft-only retry.
         std::fs::write(

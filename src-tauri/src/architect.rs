@@ -913,7 +913,7 @@ pub fn propose_architect_team_impl(
         None
     };
 
-    let (provider, provider_label, model, exec_env) = if let Some(acct) = target_account {
+    let (provider, resolved_account_id, provider_label, model, exec_env) = if let Some(acct) = target_account {
         if !acct.enabled {
             return Err(format!(
                 "'{}' is disabled. Re-enable it in AI Providers or use the instant starter blueprint.",
@@ -940,7 +940,7 @@ pub fn propose_architect_team_impl(
             Some(root) => Some(resolve_account_exec_env(root, &acct)?),
             None => None,
         };
-        (prov, acct.name, mdl, env)
+        (prov, Some(acct.id), acct.name, mdl, env)
     } else {
         let chosen_id = input
             .provider_id
@@ -966,7 +966,13 @@ pub fn propose_architect_team_impl(
             .get_setting(&format!("default_model:{}", prov.as_str()))?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        (prov, prov.display_name().to_string(), mdl, None)
+        (
+            prov,
+            Some(crate::db::system_account_id(prov.as_str())),
+            prov.display_name().to_string(),
+            mdl,
+            None,
+        )
     };
 
     let scratch = scratch_dir()?;
@@ -979,7 +985,7 @@ pub fn propose_architect_team_impl(
 
     let req = CliTurnRequest {
         provider,
-        model,
+        model: model.clone(),
         permission_level: "ask".to_string(),
         workspace_dir: scratch.path().to_path_buf(),
         agents_md: "You are the M Bots Team Architect. Respond with strict JSON only.".to_string(),
@@ -990,8 +996,28 @@ pub fn propose_architect_team_impl(
         exec_env,
     };
 
+    let arch_started = crate::usage::now_ms();
     let outcome = stream_cli_turn(reservation, &req, |_| {})
         .map_err(|_| "Could not reach your AI tool. Try again or use the starter blueprint.")?;
+    let _ = crate::usage::record_mbots_attempt(
+        db,
+        &crate::usage::AttemptUsageContext {
+            computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+            provider,
+            account_id: resolved_account_id,
+            account_name: provider_label.clone(),
+            requested_model: model,
+            attempt_kind: "architect",
+            attempt_number: 1,
+            minion_id: None,
+            minion_name: Some("Team Architect".to_string()),
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: None,
+            started_at: arch_started,
+        },
+        &outcome,
+    );
     if reservation.is_cancelled() || outcome.status == "stopped" {
         return Err("Architect proposal cancelled.".to_string());
     }

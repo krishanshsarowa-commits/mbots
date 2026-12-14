@@ -492,6 +492,26 @@ export async function browserSendMessage(
             parentMessageId: assistantMessage.id,
             delegation: completed,
           });
+          void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
+            recordBrowserUsageAttempt(runtime, {
+              providerId: readyProvider.id,
+              accountId: resolvedAccount.accountId,
+              accountName: resolvedAccount.accountName,
+              modelId: rec.modelId ?? resolvedAccount.modelId,
+              attemptKind: 'delegation',
+              attemptNumber: 1,
+              status: 'completed',
+              minionId: rec.toMinionId,
+              minionName: rec.toMinionName,
+              threadId,
+              externalSessionId: `${readyProvider.id}-del-${rec.id}`,
+              uncachedInputTokens: 310,
+              cacheReadTokens: 1120,
+              outputTokens: 140,
+              startedAt: rec.createdAt,
+              completedAt: completed.completedAt,
+            });
+          });
         }, 80 + idx * 25),
       );
     });
@@ -579,6 +599,62 @@ export async function browserSendMessage(
         toolEvent: null,
         message: finalMsg,
         error: null,
+      });
+      void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
+        if (hasDelegations) {
+          recordBrowserUsageAttempt(runtime, {
+            providerId: readyProvider.id,
+            accountId: resolvedAccount.accountId,
+            accountName: resolvedAccount.accountName,
+            modelId: resolvedAccount.modelId,
+            attemptKind: 'chat',
+            attemptNumber: 1,
+            status: 'completed',
+            minionId,
+            minionName,
+            threadId,
+            externalSessionId: nextSessionId,
+            uncachedInputTokens: 290,
+            cacheReadTokens: 1200,
+            outputTokens: 115,
+            startedAt: now,
+            completedAt: now + 300,
+          });
+          recordBrowserUsageAttempt(runtime, {
+            providerId: readyProvider.id,
+            accountId: resolvedAccount.accountId,
+            accountName: resolvedAccount.accountName,
+            modelId: resolvedAccount.modelId,
+            attemptKind: 'delegation_synthesis',
+            attemptNumber: 1,
+            status: 'completed',
+            minionId,
+            minionName,
+            threadId,
+            externalSessionId: nextSessionId,
+            uncachedInputTokens: 480,
+            cacheReadTokens: 1850,
+            outputTokens: 230,
+            startedAt: now + 350,
+            completedAt: finishedAt,
+          });
+        } else {
+          recordBrowserUsageAttempt(runtime, {
+            providerId: readyProvider.id,
+            accountId: resolvedAccount.accountId,
+            accountName: resolvedAccount.accountName,
+            modelId: resolvedAccount.modelId,
+            attemptKind: 'chat',
+            attemptNumber: 1,
+            status: 'completed',
+            minionId,
+            minionName,
+            threadId,
+            externalSessionId: nextSessionId,
+            startedAt: now,
+            completedAt: finishedAt,
+          });
+        }
       });
     }, streamOffsetMs + replyChunks.length * 30 + 35),
   );
@@ -784,6 +860,23 @@ export async function browserSendChannelMessage(
         toolEvent: null,
         message: doneMsg,
         error: null,
+      });
+      const acct = resolvedByMinionId.get(minion.id) ?? primaryResolved;
+      void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
+        recordBrowserUsageAttempt(runtime, {
+          providerId: acct.providerId,
+          accountId: acct.accountId,
+          accountName: acct.accountName,
+          modelId: acct.modelId,
+          attemptKind: 'channel',
+          attemptNumber: 1,
+          status: 'completed',
+          minionId: minion.id,
+          minionName: minion.name,
+          channelId,
+          startedAt: existing.createdAt,
+          completedAt: finishedAt,
+        });
       });
     };
 

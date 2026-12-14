@@ -555,6 +555,59 @@ export async function runAutomationNow(
       emitBrowserApprovalEvent({ kind: 'requested', approval: createdApproval });
     }
     emitBrowserAutomationEvent({ kind: 'run_updated', run: finished });
+    void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
+      if (useBackupPreview && backupAcct) {
+        recordBrowserUsageAttempt(runtime, {
+          providerId: primaryProvider,
+          accountId: primaryResolved?.accountId ?? minion.providerAccountId ?? `sys-${primaryProvider}`,
+          accountName: primaryName,
+          modelId: primaryResolved?.modelId ?? minion.modelId,
+          attemptKind: 'schedule',
+          attemptNumber: 1,
+          status: 'error',
+          minionId: minion.id,
+          minionName: minion.name,
+          threadId: finished.threadId,
+          automationRunId: finished.id,
+          uncachedInputTokens: null,
+          cacheReadTokens: null,
+          outputTokens: null,
+          startedAt: finished.startedAt,
+          completedAt: finished.startedAt + 350,
+        });
+        recordBrowserUsageAttempt(runtime, {
+          providerId: backupAcct.providerId,
+          accountId: backupAcct.id,
+          accountName: backupAcct.name,
+          modelId: backupModel,
+          attemptKind: 'schedule_failover',
+          attemptNumber: 2,
+          status: finished.status === 'failed' ? 'error' : 'completed',
+          minionId: minion.id,
+          minionName: minion.name,
+          threadId: finished.threadId,
+          automationRunId: finished.id,
+          startedAt: finished.startedAt + 400,
+          completedAt: finished.completedAt ?? Date.now(),
+        });
+      } else {
+        recordBrowserUsageAttempt(runtime, {
+          providerId: finalProvider,
+          accountId: primaryResolved?.accountId ?? minion.providerAccountId ?? `sys-${finalProvider}`,
+          accountName: finalAccountName,
+          modelId: finished.modelId,
+          attemptKind: 'schedule',
+          attemptNumber: 1,
+          status: finished.status === 'failed' ? 'error' : 'completed',
+          minionId: minion.id,
+          minionName: minion.name,
+          threadId: finished.threadId,
+          automationRunId: finished.id,
+          startedAt: finished.startedAt,
+          completedAt: finished.completedAt ?? Date.now(),
+        });
+      }
+    });
   }, 60);
 
   return started;

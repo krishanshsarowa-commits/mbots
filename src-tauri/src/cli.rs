@@ -2,7 +2,7 @@ use crate::db::{ProviderAccount, ToolEvent};
 use command_group::{CommandGroup, GroupChild};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -316,6 +316,50 @@ pub enum ParsedCliEvent {
     Error(String),
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CliRateLimitWindow {
+    pub window_label: String,
+    pub used_percent: Option<f64>,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CliRateLimits {
+    pub vendor_account_fingerprint: Option<String>,
+    pub plan_label: Option<String>,
+    pub windows: Vec<CliRateLimitWindow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CliTurnUsage {
+    pub model_id: Option<String>,
+    pub uncached_input_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub reported_cost_usd: Option<f64>,
+    pub rate_limits: Option<CliRateLimits>,
+}
+
+impl CliTurnUsage {
+    pub fn coverage(&self) -> &'static str {
+        if self.uncached_input_tokens.is_some() && self.output_tokens.is_some() {
+            "measured"
+        } else if self.uncached_input_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.reasoning_tokens.is_some()
+            || self.reported_cost_usd.is_some()
+        {
+            "partial"
+        } else {
+            "unknown"
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct StreamParserState {
     pub session_id: Option<String>,
@@ -326,6 +370,10 @@ pub struct StreamParserState {
     thinking_bytes: usize,
     pub tool_names_by_id: HashMap<String, String>,
     pub accumulated_text: String,
+    pub usage: CliTurnUsage,
+    seen_usage_part_ids: HashSet<String>,
+    seen_claude_usage_ids: HashSet<String>,
+    saw_authoritative_usage: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +384,7 @@ pub struct CliTurnOutcome {
     pub session_id: Option<String>,
     pub status: String, // "completed" | "stopped" | "error"
     pub error_text: Option<String>,
+    pub usage: CliTurnUsage,
 }
 
 #[derive(Default)]
@@ -1989,6 +2038,16 @@ fn run_probe(
     run_probe_with_env(run, bin, args, &[], timeout)
 }
 
+pub(crate) fn run_bounded_cli_probe(
+    bin: &Path,
+    args: &[&str],
+    env_vars: &[(String, String)],
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let run = ActiveRun::default();
+    run_probe_with_env(&run, bin, args, env_vars, timeout)
+}
+
 fn run_probe_with_env(
     run: &ActiveRun,
     bin: &Path,
@@ -2328,6 +2387,39 @@ fn parse_codex_event(val: &Value, state: &mut StreamParserState) -> Vec<ParsedCl
                 _ => {}
             }
         }
+        "turn.completed" => {
+            if let Some(model) = val
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.usage.model_id = Some(model.to_string());
+            }
+            if let Some(usage) = val.get("usage") {
+                apply_codex_usage_object(&mut state.usage, usage);
+            }
+        }
+        "event_msg" => {
+            if let Some(payload) = val.get("payload") {
+                if payload.get("type").and_then(Value::as_str) == Some("token_count") {
+                    if let Some(info) = payload.get("info") {
+                        if let Some(u) = info
+                            .get("last_token_usage")
+                            .or_else(|| info.get("total_token_usage"))
+                        {
+                            apply_codex_usage_object(&mut state.usage, u);
+                        }
+                    }
+                    if let Some(rl) = payload
+                        .get("rate_limits")
+                        .and_then(|v| parse_codex_rate_limits_value(v, None))
+                    {
+                        state.usage.rate_limits = Some(rl);
+                    }
+                }
+            }
+        }
         "turn.failed" => {
             let msg = val
                 .get("error")
@@ -2429,6 +2521,48 @@ fn parse_opencode_event(val: &Value, state: &mut StreamParserState) -> Vec<Parse
                 }));
             }
         }
+        "step_finish" => {
+            if let Some(p) = part {
+                let part_id = p
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let is_dup = part_id
+                    .as_ref()
+                    .is_some_and(|id| !state.seen_usage_part_ids.insert(id.clone()));
+                if !is_dup {
+                    if let Some(model) = p
+                        .get("modelID")
+                        .or_else(|| p.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        state.usage.model_id = Some(model.to_string());
+                    }
+                    if let Some(tokens) = p.get("tokens") {
+                        let input = json_non_neg_i64(tokens.get("input"));
+                        let output = json_non_neg_i64(tokens.get("output"));
+                        let reasoning = json_non_neg_i64(tokens.get("reasoning"));
+                        let cache_read = tokens
+                            .get("cache")
+                            .and_then(|c| json_non_neg_i64(c.get("read")));
+                        let cache_write = tokens
+                            .get("cache")
+                            .and_then(|c| json_non_neg_i64(c.get("write")));
+                        add_opt_i64(&mut state.usage.uncached_input_tokens, input);
+                        add_opt_i64(&mut state.usage.output_tokens, output);
+                        add_opt_i64(&mut state.usage.reasoning_tokens, reasoning);
+                        add_opt_i64(&mut state.usage.cache_read_tokens, cache_read);
+                        add_opt_i64(&mut state.usage.cache_write_tokens, cache_write);
+                    }
+                    if let Some(cost) = json_non_neg_f64(p.get("cost")) {
+                        state.usage.reported_cost_usd =
+                            Some(state.usage.reported_cost_usd.unwrap_or(0.0) + cost);
+                    }
+                }
+            }
+        }
         "error" => {
             let msg = val
                 .get("error")
@@ -2464,6 +2598,16 @@ fn parse_claude_like_event(val: &Value, state: &mut StreamParserState) -> Vec<Pa
 
     let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
+        "system" => {
+            if let Some(model) = val
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.usage.model_id = Some(model.to_string());
+            }
+        }
         "stream_event" => {
             if let Some(ev) = val.get("event") {
                 let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
@@ -2517,6 +2661,42 @@ fn parse_claude_like_event(val: &Value, state: &mut StreamParserState) -> Vec<Pa
             }
         }
         "assistant" => {
+            if let Some(msg) = val.get("message") {
+                if let Some(model) = msg
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    state.usage.model_id = Some(model.to_string());
+                }
+                if !state.saw_authoritative_usage {
+                    if let Some(u) = msg.get("usage") {
+                        let msg_id = msg.get("id").and_then(Value::as_str).map(str::to_string);
+                        let is_dup = msg_id
+                            .as_ref()
+                            .is_some_and(|id| !state.seen_claude_usage_ids.insert(id.clone()));
+                        if !is_dup {
+                            add_opt_i64(
+                                &mut state.usage.uncached_input_tokens,
+                                json_non_neg_i64(u.get("input_tokens")),
+                            );
+                            add_opt_i64(
+                                &mut state.usage.cache_read_tokens,
+                                json_non_neg_i64(u.get("cache_read_input_tokens")),
+                            );
+                            add_opt_i64(
+                                &mut state.usage.cache_write_tokens,
+                                json_non_neg_i64(u.get("cache_creation_input_tokens")),
+                            );
+                            add_opt_i64(
+                                &mut state.usage.output_tokens,
+                                json_non_neg_i64(u.get("output_tokens")),
+                            );
+                        }
+                    }
+                }
+            }
             if let Some(blocks) = val
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -2609,6 +2789,47 @@ fn parse_claude_like_event(val: &Value, state: &mut StreamParserState) -> Vec<Pa
             }
         }
         "result" => {
+            if let Some(usage) = val.get("usage") {
+                let uncached = json_non_neg_i64(usage.get("input_tokens"));
+                let cache_read = json_non_neg_i64(usage.get("cache_read_input_tokens"));
+                let cache_write = json_non_neg_i64(usage.get("cache_creation_input_tokens"));
+                let output = json_non_neg_i64(usage.get("output_tokens"));
+                let reasoning = json_non_neg_i64(
+                    usage
+                        .get("reasoning_tokens")
+                        .or_else(|| usage.get("reasoning_output_tokens")),
+                );
+                if uncached.is_some()
+                    || cache_read.is_some()
+                    || cache_write.is_some()
+                    || output.is_some()
+                {
+                    state.usage.uncached_input_tokens = uncached;
+                    state.usage.cache_read_tokens = cache_read;
+                    state.usage.cache_write_tokens = cache_write;
+                    state.usage.output_tokens = output;
+                    state.usage.reasoning_tokens = reasoning;
+                    state.saw_authoritative_usage = true;
+                }
+            }
+            if let Some(cost) = json_non_neg_f64(
+                val.get("total_cost_usd")
+                    .or_else(|| val.get("cost_usd"))
+                    .or_else(|| val.get("cost")),
+            ) {
+                state.usage.reported_cost_usd = Some(cost);
+            }
+            if state.usage.model_id.is_none() {
+                if let Some(model) = val
+                    .get("modelUsage")
+                    .and_then(Value::as_object)
+                    .and_then(|obj| obj.keys().next())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    state.usage.model_id = Some(model.to_string());
+                }
+            }
             let is_error = val.get("is_error").and_then(Value::as_bool).unwrap_or(false)
                 || val.get("subtype").and_then(Value::as_str) == Some("error");
             if is_error {
@@ -2728,6 +2949,108 @@ fn parse_antigravity_event(val: &Value, state: &mut StreamParserState) -> Vec<Pa
     }
 
     events
+}
+
+fn json_non_neg_i64(v: Option<&Value>) -> Option<i64> {
+    v.and_then(Value::as_i64).map(|n| n.max(0))
+}
+
+fn json_non_neg_f64(v: Option<&Value>) -> Option<f64> {
+    v.and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+fn add_opt_i64(slot: &mut Option<i64>, delta: Option<i64>) {
+    if let Some(d) = delta {
+        *slot = Some(slot.unwrap_or(0).saturating_add(d.max(0)));
+    }
+}
+
+pub(crate) fn apply_codex_usage_object(target: &mut CliTurnUsage, usage: &Value) {
+    let raw_input = json_non_neg_i64(usage.get("input_tokens"));
+    let cached = json_non_neg_i64(usage.get("cached_input_tokens"));
+    let cache_write = json_non_neg_i64(usage.get("cache_write_input_tokens"));
+    let output = json_non_neg_i64(usage.get("output_tokens"));
+    let reasoning = json_non_neg_i64(usage.get("reasoning_output_tokens"));
+    if let Some(inp) = raw_input {
+        // Verified against codex-cli 0.177.3: input_tokens includes cached_input_tokens.
+        let deducted = cached.unwrap_or(0).saturating_add(cache_write.unwrap_or(0));
+        target.uncached_input_tokens = Some(inp.saturating_sub(deducted));
+    }
+    if cached.is_some() {
+        target.cache_read_tokens = cached;
+    }
+    if cache_write.is_some() {
+        target.cache_write_tokens = cache_write;
+    }
+    if output.is_some() {
+        target.output_tokens = output;
+    }
+    if reasoning.is_some() {
+        target.reasoning_tokens = reasoning;
+    }
+}
+
+pub(crate) fn parse_codex_rate_limits_value(
+    val: &Value,
+    vendor_fingerprint: Option<String>,
+) -> Option<CliRateLimits> {
+    let obj = val.as_object()?;
+    let plan_label = obj
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut chars = s.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        });
+    let mut windows = Vec::new();
+    for (key, fallback_label) in [("primary", "5-hour window"), ("secondary", "7-day window")] {
+        if let Some(w) = obj.get(key).and_then(Value::as_object) {
+            let used_percent = w
+                .get("used_percent")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let resets_at = w.get("resets_at").and_then(Value::as_i64).map(|sec| {
+                if sec < 10_000_000_000 {
+                    sec.saturating_mul(1000)
+                } else {
+                    sec
+                }
+            });
+            let mins = w.get("window_minutes").and_then(Value::as_i64);
+            let window_label = match mins {
+                Some(m) if m > 0 && m % 1440 == 0 => {
+                    let days = m / 1440;
+                    format!("{days}-day window")
+                }
+                Some(m) if m > 0 && m % 60 == 0 => {
+                    let hours = m / 60;
+                    format!("{hours}-hour window")
+                }
+                _ => fallback_label.to_string(),
+            };
+            if used_percent.is_some() || resets_at.is_some() {
+                windows.push(CliRateLimitWindow {
+                    window_label,
+                    used_percent,
+                    resets_at,
+                });
+            }
+        }
+    }
+    if windows.is_empty() && plan_label.is_none() {
+        return None;
+    }
+    Some(CliRateLimits {
+        vendor_account_fingerprint: vendor_fingerprint,
+        plan_label,
+        windows,
+    })
 }
 
 fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
@@ -2930,6 +3253,7 @@ where
                 session_id: None,
                 status: "stopped".into(),
                 error_text: None,
+                usage: CliTurnUsage::default(),
             });
         }
         Err(e) => return Err(e),
@@ -3045,6 +3369,7 @@ where
             session_id: parser_state.session_id,
             status: "stopped".to_string(),
             error_text: None,
+            usage: parser_state.usage,
         });
     }
 
@@ -3056,6 +3381,7 @@ where
             session_id: parser_state.session_id,
             status: "error".to_string(),
             error_text: Some(friendly_cli_error(req.provider, &err_msg)),
+            usage: parser_state.usage,
         });
     }
 
@@ -3081,6 +3407,7 @@ where
             session_id: parser_state.session_id,
             status: "error".to_string(),
             error_text: Some(msg),
+            usage: parser_state.usage,
         });
     }
 
@@ -3098,6 +3425,7 @@ where
         session_id: parser_state.session_id,
         status: "completed".to_string(),
         error_text: None,
+        usage: parser_state.usage,
     })
 }
 

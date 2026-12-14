@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 9;
+pub const LATEST_SCHEMA_VERSION: u32 = 10;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -27,8 +27,170 @@ pub const VALID_SCHEDULE_KINDS: &[&str] =
     &["daily", "weekdays", "weekly", "interval_hours", "monthly"];
 pub const VALID_DELIVERY_MODES: &[&str] =
     &["briefing_and_chat", "briefing_only", "dedicated_thread"];
+pub const VALID_USAGE_SOURCES: &[&str] = &["mbots", "imported"];
+pub const VALID_USAGE_COVERAGE: &[&str] = &["measured", "partial", "unknown"];
+pub const VALID_ATTEMPT_KINDS: &[&str] = &[
+    "chat",
+    "delegation",
+    "delegation_synthesis",
+    "channel",
+    "schedule",
+    "schedule_failover",
+    "schedule_retry",
+    "briefing_digest",
+    "architect",
+    "outside_cli",
+];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecord {
+    pub id: String,
+    pub source: String, // "mbots" | "imported"
+    pub dedup_key: Option<String>,
+    pub computer_id: String,
+    pub provider_id: String,
+    pub account_id: Option<String>,
+    pub account_name_snapshot: String,
+    pub model_id: Option<String>,
+    pub attempt_kind: String,
+    pub attempt_number: i64,
+    pub status: String, // "completed" | "stopped" | "error"
+    pub minion_id: Option<String>,
+    pub minion_name_snapshot: Option<String>,
+    pub thread_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub automation_run_id: Option<String>,
+    pub external_session_id: Option<String>,
+    pub uncached_input_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub usage_coverage: String, // "measured" | "partial" | "unknown"
+    pub estimated_cost_usd: Option<f64>,
+    pub estimated_cache_savings_usd: Option<f64>,
+    pub reported_cost_usd: Option<f64>,
+    pub pricing_version: Option<String>,
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewUsageRecord {
+    pub source: String,
+    pub dedup_key: Option<String>,
+    pub computer_id: String,
+    pub provider_id: String,
+    pub account_id: Option<String>,
+    pub account_name_snapshot: String,
+    pub model_id: Option<String>,
+    pub attempt_kind: String,
+    pub attempt_number: i64,
+    pub status: String,
+    pub minion_id: Option<String>,
+    pub minion_name_snapshot: Option<String>,
+    pub thread_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub automation_run_id: Option<String>,
+    pub external_session_id: Option<String>,
+    pub uncached_input_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub usage_coverage: String,
+    pub estimated_cost_usd: Option<f64>,
+    pub estimated_cache_savings_usd: Option<f64>,
+    pub reported_cost_usd: Option<f64>,
+    pub pricing_version: Option<String>,
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBucketTotals {
+    pub record_count: i64,
+    pub session_count: i64,
+    pub retry_count: i64,
+    pub failover_count: i64,
+    pub measured_count: i64,
+    pub partial_count: i64,
+    pub unknown_count: i64,
+    pub uncached_input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub estimated_cost_usd: Option<f64>,
+    pub estimated_cache_savings_usd: Option<f64>,
+    pub reported_cost_usd: Option<f64>,
+    pub estimated_cost_count: i64,
+    pub reported_cost_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderHistoryAccess {
+    pub computer_id: String,
+    pub account_id: String,
+    pub provider_id: String,
+    pub account_name: String,
+    pub profile_kind: String,
+    pub account_enabled: bool,
+    pub enabled: bool,
+    pub consent_granted_at: Option<i64>,
+    pub last_import_at: Option<i64>,
+    pub last_import_status: Option<String>,
+    pub last_import_note: Option<String>,
+    pub last_added_count: i64,
+    pub last_skipped_duplicate_count: i64,
+    pub last_skipped_overlap_count: i64,
+    pub imported_record_count: i64,
+    pub mbots_record_count: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderQuotaSnapshot {
+    pub id: String,
+    pub computer_id: String,
+    pub account_id: String,
+    pub provider_id: String,
+    pub vendor_account_fingerprint: Option<String>,
+    pub plan_label: Option<String>,
+    pub window_label: String,
+    pub used_percent: Option<f64>,
+    pub resets_at: Option<i64>,
+    pub status: String, // "available" | "unknown" | "error"
+    pub note: Option<String>,
+    pub captured_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewQuotaSnapshot {
+    pub vendor_account_fingerprint: Option<String>,
+    pub plan_label: Option<String>,
+    pub window_label: String,
+    pub used_percent: Option<f64>,
+    pub resets_at: Option<i64>,
+    pub status: String,
+    pub note: Option<String>,
+    pub captured_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportedInsertOutcome {
+    Inserted(Box<UsageRecord>),
+    Duplicate,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4247,6 +4409,765 @@ impl Database {
                 .map_err(|e| format!("Failed to mark briefing read: {e}")),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // B.06 · Usage records, opt-in outside history access & quota snapshots
+    // -------------------------------------------------------------------------
+
+    pub fn insert_usage_record(&self, input: &NewUsageRecord) -> Result<UsageRecord, String> {
+        let validated = validate_usage_record(input)?;
+        let conn = self.lock_conn()?;
+        let id = format!("use-{}", generate_id());
+        let created_at = now_unix_ms();
+        conn.execute(
+            "INSERT INTO usage_records (
+                id, source, dedup_key, computer_id, provider_id, account_id,
+                account_name_snapshot, model_id, attempt_kind, attempt_number,
+                status, minion_id, minion_name_snapshot, thread_id, channel_id,
+                automation_run_id, external_session_id,
+                uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                output_tokens, reasoning_tokens, usage_coverage,
+                estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
+                pricing_version, started_at, completed_at, duration_ms, created_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17,
+                ?18, ?19, ?20,
+                ?21, ?22, ?23,
+                ?24, ?25, ?26,
+                ?27, ?28, ?29, ?30, ?31
+             )",
+            params![
+                id,
+                validated.source,
+                validated.dedup_key,
+                validated.computer_id,
+                validated.provider_id,
+                validated.account_id,
+                validated.account_name_snapshot,
+                validated.model_id,
+                validated.attempt_kind,
+                validated.attempt_number,
+                validated.status,
+                validated.minion_id,
+                validated.minion_name_snapshot,
+                validated.thread_id,
+                validated.channel_id,
+                validated.automation_run_id,
+                validated.external_session_id,
+                validated.uncached_input_tokens,
+                validated.cache_read_tokens,
+                validated.cache_write_tokens,
+                validated.output_tokens,
+                validated.reasoning_tokens,
+                validated.usage_coverage,
+                validated.estimated_cost_usd,
+                validated.estimated_cache_savings_usd,
+                validated.reported_cost_usd,
+                validated.pricing_version,
+                validated.started_at,
+                validated.completed_at,
+                validated.duration_ms,
+                created_at
+            ],
+        )
+        .map_err(|e| format!("Failed to record usage attempt: {e}"))?;
+        get_usage_record_with_conn(&conn, &id)
+    }
+
+    pub fn insert_imported_usage_record(
+        &self,
+        input: &NewUsageRecord,
+    ) -> Result<ImportedInsertOutcome, String> {
+        let mut normalized = input.clone();
+        normalized.source = "imported".to_string();
+        let dedup_key = normalized
+            .dedup_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Imported usage records require a dedup key.".to_string())?
+            .to_string();
+        normalized.dedup_key = Some(dedup_key);
+        let validated = validate_usage_record(&normalized)?;
+
+        let conn = self.lock_conn()?;
+        let id = format!("use-{}", generate_id());
+        let created_at = now_unix_ms();
+        let affected = conn
+            .execute(
+                "INSERT OR IGNORE INTO usage_records (
+                    id, source, dedup_key, computer_id, provider_id, account_id,
+                    account_name_snapshot, model_id, attempt_kind, attempt_number,
+                    status, minion_id, minion_name_snapshot, thread_id, channel_id,
+                    automation_run_id, external_session_id,
+                    uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, usage_coverage,
+                    estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
+                    pricing_version, started_at, completed_at, duration_ms, created_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17,
+                    ?18, ?19, ?20,
+                    ?21, ?22, ?23,
+                    ?24, ?25, ?26,
+                    ?27, ?28, ?29, ?30, ?31
+                 )",
+                params![
+                    id,
+                    validated.source,
+                    validated.dedup_key,
+                    validated.computer_id,
+                    validated.provider_id,
+                    validated.account_id,
+                    validated.account_name_snapshot,
+                    validated.model_id,
+                    validated.attempt_kind,
+                    validated.attempt_number,
+                    validated.status,
+                    validated.minion_id,
+                    validated.minion_name_snapshot,
+                    validated.thread_id,
+                    validated.channel_id,
+                    validated.automation_run_id,
+                    validated.external_session_id,
+                    validated.uncached_input_tokens,
+                    validated.cache_read_tokens,
+                    validated.cache_write_tokens,
+                    validated.output_tokens,
+                    validated.reasoning_tokens,
+                    validated.usage_coverage,
+                    validated.estimated_cost_usd,
+                    validated.estimated_cache_savings_usd,
+                    validated.reported_cost_usd,
+                    validated.pricing_version,
+                    validated.started_at,
+                    validated.completed_at,
+                    validated.duration_ms,
+                    created_at
+                ],
+            )
+            .map_err(|e| format!("Failed to store imported usage record: {e}"))?;
+        if affected == 0 {
+            return Ok(ImportedInsertOutcome::Duplicate);
+        }
+        Ok(ImportedInsertOutcome::Inserted(Box::new(
+            get_usage_record_with_conn(&conn, &id)?,
+        )))
+    }
+
+    pub fn list_mbots_external_sessions(
+        &self,
+        computer_id: &str,
+        account_id: &str,
+    ) -> Result<HashSet<String>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT external_session_id
+                 FROM usage_records
+                 WHERE source = 'mbots'
+                   AND computer_id = ?1
+                   AND account_id = ?2
+                   AND external_session_id IS NOT NULL
+                   AND external_session_id <> ''",
+            )
+            .map_err(|e| format!("Failed to prepare M Bots session lookup: {e}"))?;
+        let rows = stmt
+            .query_map(params![computer_id, account_id], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Failed to read M Bots sessions: {e}"))?;
+        let mut out = HashSet::new();
+        for r in rows {
+            out.insert(r.map_err(|e| format!("Failed to collect M Bots session: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_usage_records(
+        &self,
+        source_filter: Option<&str>,
+        account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UsageRecord>, String> {
+        if let Some(src) = source_filter {
+            if !VALID_USAGE_SOURCES.contains(&src) {
+                return Err("Unsupported usage source filter.".to_string());
+            }
+        }
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source, dedup_key, computer_id, provider_id, account_id,
+                        account_name_snapshot, model_id, attempt_kind, attempt_number,
+                        status, minion_id, minion_name_snapshot, thread_id, channel_id,
+                        automation_run_id, external_session_id,
+                        uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, usage_coverage,
+                        estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
+                        pricing_version, started_at, completed_at, duration_ms, created_at
+                 FROM usage_records
+                 WHERE (?1 IS NULL OR source = ?1)
+                   AND (?2 IS NULL OR account_id = ?2)
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("Failed to prepare usage record query: {e}"))?;
+        let rows = stmt
+            .query_map(params![source_filter, account_id, cap], map_usage_record_row)
+            .map_err(|e| format!("Failed to list usage records: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to collect usage records: {e}"))
+    }
+
+    pub fn get_usage_bucket_totals(
+        &self,
+        source_filter: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Result<UsageBucketTotals, String> {
+        if let Some(src) = source_filter {
+            if !VALID_USAGE_SOURCES.contains(&src) {
+                return Err("Unsupported usage source filter.".to_string());
+            }
+        }
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT
+                COUNT(*),
+                COUNT(DISTINCT COALESCE(
+                    NULLIF(external_session_id, ''),
+                    NULLIF(thread_id, ''),
+                    NULLIF(channel_id, ''),
+                    NULLIF(automation_run_id, ''),
+                    id
+                )),
+                COALESCE(SUM(CASE WHEN attempt_number > 1 OR attempt_kind = 'schedule_retry' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN attempt_kind = 'schedule_failover' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN usage_coverage = 'measured' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN usage_coverage = 'partial' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN usage_coverage = 'unknown' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(COALESCE(uncached_input_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(output_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0),
+                CASE WHEN COUNT(estimated_cost_usd) > 0 THEN SUM(estimated_cost_usd) ELSE NULL END,
+                CASE WHEN COUNT(estimated_cache_savings_usd) > 0 THEN SUM(estimated_cache_savings_usd) ELSE NULL END,
+                CASE WHEN COUNT(reported_cost_usd) > 0 THEN SUM(reported_cost_usd) ELSE NULL END,
+                COUNT(estimated_cost_usd),
+                COUNT(reported_cost_usd)
+             FROM usage_records
+             WHERE (?1 IS NULL OR source = ?1)
+               AND (?2 IS NULL OR account_id = ?2)",
+            params![source_filter, account_id],
+            |row| {
+                Ok(UsageBucketTotals {
+                    record_count: row.get(0)?,
+                    session_count: row.get(1)?,
+                    retry_count: row.get(2)?,
+                    failover_count: row.get(3)?,
+                    measured_count: row.get(4)?,
+                    partial_count: row.get(5)?,
+                    unknown_count: row.get(6)?,
+                    uncached_input_tokens: row.get(7)?,
+                    cache_read_tokens: row.get(8)?,
+                    cache_write_tokens: row.get(9)?,
+                    output_tokens: row.get(10)?,
+                    reasoning_tokens: row.get(11)?,
+                    estimated_cost_usd: row.get(12)?,
+                    estimated_cache_savings_usd: row.get(13)?,
+                    reported_cost_usd: row.get(14)?,
+                    estimated_cost_count: row.get(15)?,
+                    reported_cost_count: row.get(16)?,
+                })
+            },
+        )
+        .map_err(|e| format!("Failed to summarize usage records: {e}"))
+    }
+
+    pub fn list_provider_history_access(
+        &self,
+        computer_id: Option<&str>,
+    ) -> Result<Vec<ProviderHistoryAccess>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                    pa.computer_id,
+                    pa.id,
+                    pa.provider_id,
+                    pa.name,
+                    pa.profile_kind,
+                    pa.enabled,
+                    COALESCE(pha.enabled, 0),
+                    pha.consent_granted_at,
+                    pha.last_import_at,
+                    pha.last_import_status,
+                    pha.last_import_note,
+                    COALESCE(pha.last_added_count, 0),
+                    COALESCE(pha.last_skipped_duplicate_count, 0),
+                    COALESCE(pha.last_skipped_overlap_count, 0),
+                    (SELECT COUNT(*) FROM usage_records ur WHERE ur.account_id = pa.id AND ur.source = 'imported'),
+                    (SELECT COUNT(*) FROM usage_records ur WHERE ur.account_id = pa.id AND ur.source = 'mbots'),
+                    COALESCE(pha.updated_at, pa.updated_at)
+                 FROM provider_accounts pa
+                 LEFT JOIN provider_history_access pha
+                   ON pha.computer_id = pa.computer_id AND pha.account_id = pa.id
+                 WHERE (?1 IS NULL OR pa.computer_id = ?1)
+                 ORDER BY
+                    CASE pa.provider_id
+                        WHEN 'codex' THEN 0
+                        WHEN 'claude' THEN 1
+                        WHEN 'opencode' THEN 2
+                        WHEN 'antigravity' THEN 3
+                        ELSE 4
+                    END ASC,
+                    CASE pa.profile_kind WHEN 'system' THEN 0 ELSE 1 END ASC,
+                    pa.created_at ASC",
+            )
+            .map_err(|e| format!("Failed to query provider history access: {e}"))?;
+        let rows = stmt
+            .query_map(params![computer_id], map_provider_history_access_row)
+            .map_err(|e| format!("Failed to read provider history access: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to collect provider history access: {e}"))
+    }
+
+    pub fn get_provider_history_access(
+        &self,
+        account_id: &str,
+    ) -> Result<ProviderHistoryAccess, String> {
+        let conn = self.lock_conn()?;
+        get_provider_history_access_with_conn(&conn, account_id)
+    }
+
+    pub fn set_provider_history_access(
+        &self,
+        account_id: &str,
+        enabled: bool,
+    ) -> Result<ProviderHistoryAccess, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin history access update: {e}"))?;
+        let account = get_provider_account_with_conn(&tx, account_id)?;
+        let now = now_unix_ms();
+        let consent_ts = if enabled { Some(now) } else { None };
+        tx.execute(
+            "INSERT INTO provider_history_access (
+                computer_id, account_id, provider_id, enabled, consent_granted_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(computer_id, account_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                consent_granted_at = CASE
+                    WHEN excluded.enabled = 1 THEN COALESCE(provider_history_access.consent_granted_at, excluded.consent_granted_at)
+                    ELSE NULL
+                END,
+                updated_at = excluded.updated_at",
+            params![
+                account.computer_id,
+                account.id,
+                account.provider_id,
+                if enabled { 1i64 } else { 0i64 },
+                consent_ts,
+                now
+            ],
+        )
+        .map_err(|e| format!("Failed to update history access consent: {e}"))?;
+        let updated = get_provider_history_access_with_conn(&tx, account_id)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit history access update: {e}"))?;
+        Ok(updated)
+    }
+
+    pub fn record_provider_history_import_result(
+        &self,
+        account_id: &str,
+        status: &str,
+        note: Option<&str>,
+        added: i64,
+        skipped_duplicate: i64,
+        skipped_overlap: i64,
+    ) -> Result<ProviderHistoryAccess, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin import summary update: {e}"))?;
+        let account = get_provider_account_with_conn(&tx, account_id)?;
+        let now = now_unix_ms();
+        let clean_note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect::<String>());
+        tx.execute(
+            "INSERT INTO provider_history_access (
+                computer_id, account_id, provider_id, enabled, consent_granted_at,
+                last_import_at, last_import_status, last_import_note,
+                last_added_count, last_skipped_duplicate_count, last_skipped_overlap_count,
+                updated_at
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?4)
+             ON CONFLICT(computer_id, account_id) DO UPDATE SET
+                last_import_at = excluded.last_import_at,
+                last_import_status = excluded.last_import_status,
+                last_import_note = excluded.last_import_note,
+                last_added_count = excluded.last_added_count,
+                last_skipped_duplicate_count = excluded.last_skipped_duplicate_count,
+                last_skipped_overlap_count = excluded.last_skipped_overlap_count,
+                updated_at = excluded.updated_at",
+            params![
+                account.computer_id,
+                account.id,
+                account.provider_id,
+                now,
+                status,
+                clean_note,
+                added.max(0),
+                skipped_duplicate.max(0),
+                skipped_overlap.max(0)
+            ],
+        )
+        .map_err(|e| format!("Failed to save history import result: {e}"))?;
+        let updated = get_provider_history_access_with_conn(&tx, account_id)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit history import result: {e}"))?;
+        Ok(updated)
+    }
+
+    pub fn delete_imported_usage_for_account(&self, account_id: &str) -> Result<usize, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin imported usage removal: {e}"))?;
+        let account = get_provider_account_with_conn(&tx, account_id)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM usage_records
+                 WHERE source = 'imported' AND computer_id = ?1 AND account_id = ?2",
+                params![account.computer_id, account.id],
+            )
+            .map_err(|e| format!("Failed to remove imported usage records: {e}"))?;
+        let now = now_unix_ms();
+        tx.execute(
+            "UPDATE provider_history_access
+             SET last_import_at = NULL,
+                 last_import_status = NULL,
+                 last_import_note = NULL,
+                 last_added_count = 0,
+                 last_skipped_duplicate_count = 0,
+                 last_skipped_overlap_count = 0,
+                 updated_at = ?1
+             WHERE computer_id = ?2 AND account_id = ?3",
+            params![now, account.computer_id, account.id],
+        )
+        .map_err(|e| format!("Failed to reset history import metadata: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit imported usage removal: {e}"))?;
+        Ok(removed)
+    }
+
+    pub fn replace_provider_quota_snapshots(
+        &self,
+        account_id: &str,
+        snapshots: &[NewQuotaSnapshot],
+    ) -> Result<Vec<ProviderQuotaSnapshot>, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin quota update: {e}"))?;
+        let account = get_provider_account_with_conn(&tx, account_id)?;
+        tx.execute(
+            "DELETE FROM provider_quota_snapshots WHERE computer_id = ?1 AND account_id = ?2",
+            params![account.computer_id, account.id],
+        )
+        .map_err(|e| format!("Failed to clear old quota snapshots: {e}"))?;
+
+        let mut inserted = Vec::with_capacity(snapshots.len());
+        for snap in snapshots {
+            let id = format!("qta-{}", generate_id());
+            let clean_note = snap
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(200).collect::<String>());
+            tx.execute(
+                "INSERT INTO provider_quota_snapshots (
+                    id, computer_id, account_id, provider_id, vendor_account_fingerprint,
+                    plan_label, window_label, used_percent, resets_at, status, note, captured_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    id,
+                    account.computer_id,
+                    account.id,
+                    account.provider_id,
+                    snap.vendor_account_fingerprint,
+                    snap.plan_label,
+                    snap.window_label,
+                    snap.used_percent,
+                    snap.resets_at,
+                    snap.status,
+                    clean_note,
+                    snap.captured_at
+                ],
+            )
+            .map_err(|e| format!("Failed to store quota snapshot: {e}"))?;
+            inserted.push(ProviderQuotaSnapshot {
+                id,
+                computer_id: account.computer_id.clone(),
+                account_id: account.id.clone(),
+                provider_id: account.provider_id.clone(),
+                vendor_account_fingerprint: snap.vendor_account_fingerprint.clone(),
+                plan_label: snap.plan_label.clone(),
+                window_label: snap.window_label.clone(),
+                used_percent: snap.used_percent,
+                resets_at: snap.resets_at,
+                status: snap.status.clone(),
+                note: clean_note,
+                captured_at: snap.captured_at,
+            });
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed to commit quota snapshots: {e}"))?;
+        Ok(inserted)
+    }
+
+    pub fn list_provider_quota_snapshots(
+        &self,
+        computer_id: Option<&str>,
+    ) -> Result<Vec<ProviderQuotaSnapshot>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, computer_id, account_id, provider_id, vendor_account_fingerprint,
+                        plan_label, window_label, used_percent, resets_at, status, note, captured_at
+                 FROM provider_quota_snapshots
+                 WHERE (?1 IS NULL OR computer_id = ?1)
+                 ORDER BY captured_at DESC, window_label ASC",
+            )
+            .map_err(|e| format!("Failed to prepare quota query: {e}"))?;
+        let rows = stmt
+            .query_map(params![computer_id], map_provider_quota_snapshot_row)
+            .map_err(|e| format!("Failed to load quota snapshots: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to collect quota snapshots: {e}"))
+    }
+}
+
+fn validate_usage_record(input: &NewUsageRecord) -> Result<NewUsageRecord, String> {
+    let source = input.source.trim().to_string();
+    if !VALID_USAGE_SOURCES.contains(&source.as_str()) {
+        return Err("Unsupported usage record source.".to_string());
+    }
+    let provider_id = input.provider_id.trim().to_string();
+    if !VALID_PROVIDER_IDS.contains(&provider_id.as_str()) {
+        return Err("Unsupported provider ID for usage record.".to_string());
+    }
+    let attempt_kind = input.attempt_kind.trim().to_string();
+    if !VALID_ATTEMPT_KINDS.contains(&attempt_kind.as_str()) {
+        return Err("Unsupported attempt kind for usage record.".to_string());
+    }
+    let usage_coverage = input.usage_coverage.trim().to_string();
+    if !VALID_USAGE_COVERAGE.contains(&usage_coverage.as_str()) {
+        return Err("Unsupported usage coverage level.".to_string());
+    }
+    let status = match input.status.trim() {
+        "completed" | "stopped" | "error" => input.status.trim().to_string(),
+        _ => "completed".to_string(),
+    };
+    let clean_non_neg = |v: Option<i64>| v.map(|n| n.max(0));
+    let clean_usd = |v: Option<f64>| {
+        v.filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| (n * 1_000_000.0).round() / 1_000_000.0)
+    };
+    let clean_short = |s: &Option<String>, max_len: usize| -> Option<String> {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.chars().take(max_len).collect())
+    };
+    let account_name_snapshot = {
+        let trimmed = input.account_name_snapshot.trim();
+        if trimmed.is_empty() {
+            system_account_default_name(&provider_id).to_string()
+        } else {
+            trimmed.chars().take(120).collect()
+        }
+    };
+    Ok(NewUsageRecord {
+        source,
+        dedup_key: clean_short(&input.dedup_key, 240),
+        computer_id: if input.computer_id.trim().is_empty() {
+            LOCAL_COMPUTER_ID.to_string()
+        } else {
+            input.computer_id.trim().chars().take(80).collect()
+        },
+        provider_id,
+        account_id: clean_short(&input.account_id, 120),
+        account_name_snapshot,
+        model_id: clean_short(&input.model_id, 120),
+        attempt_kind,
+        attempt_number: input.attempt_number.max(1),
+        status,
+        minion_id: clean_short(&input.minion_id, 120),
+        minion_name_snapshot: clean_short(&input.minion_name_snapshot, 120),
+        thread_id: clean_short(&input.thread_id, 120),
+        channel_id: clean_short(&input.channel_id, 120),
+        automation_run_id: clean_short(&input.automation_run_id, 120),
+        external_session_id: clean_short(&input.external_session_id, 200),
+        uncached_input_tokens: clean_non_neg(input.uncached_input_tokens),
+        cache_read_tokens: clean_non_neg(input.cache_read_tokens),
+        cache_write_tokens: clean_non_neg(input.cache_write_tokens),
+        output_tokens: clean_non_neg(input.output_tokens),
+        reasoning_tokens: clean_non_neg(input.reasoning_tokens),
+        usage_coverage,
+        estimated_cost_usd: clean_usd(input.estimated_cost_usd),
+        estimated_cache_savings_usd: clean_usd(input.estimated_cache_savings_usd),
+        reported_cost_usd: clean_usd(input.reported_cost_usd),
+        pricing_version: clean_short(&input.pricing_version, 40),
+        started_at: input.started_at,
+        completed_at: input.completed_at,
+        duration_ms: clean_non_neg(input.duration_ms),
+    })
+}
+
+fn map_usage_record_row(row: &rusqlite::Row<'_>) -> Result<UsageRecord, rusqlite::Error> {
+    Ok(UsageRecord {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        dedup_key: row.get(2)?,
+        computer_id: row.get(3)?,
+        provider_id: row.get(4)?,
+        account_id: row.get(5)?,
+        account_name_snapshot: row.get(6)?,
+        model_id: row.get(7)?,
+        attempt_kind: row.get(8)?,
+        attempt_number: row.get(9)?,
+        status: row.get(10)?,
+        minion_id: row.get(11)?,
+        minion_name_snapshot: row.get(12)?,
+        thread_id: row.get(13)?,
+        channel_id: row.get(14)?,
+        automation_run_id: row.get(15)?,
+        external_session_id: row.get(16)?,
+        uncached_input_tokens: row.get(17)?,
+        cache_read_tokens: row.get(18)?,
+        cache_write_tokens: row.get(19)?,
+        output_tokens: row.get(20)?,
+        reasoning_tokens: row.get(21)?,
+        usage_coverage: row.get(22)?,
+        estimated_cost_usd: row.get(23)?,
+        estimated_cache_savings_usd: row.get(24)?,
+        reported_cost_usd: row.get(25)?,
+        pricing_version: row.get(26)?,
+        started_at: row.get(27)?,
+        completed_at: row.get(28)?,
+        duration_ms: row.get(29)?,
+        created_at: row.get(30)?,
+    })
+}
+
+fn get_usage_record_with_conn(conn: &Connection, id: &str) -> Result<UsageRecord, String> {
+    conn.query_row(
+        "SELECT id, source, dedup_key, computer_id, provider_id, account_id,
+                account_name_snapshot, model_id, attempt_kind, attempt_number,
+                status, minion_id, minion_name_snapshot, thread_id, channel_id,
+                automation_run_id, external_session_id,
+                uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                output_tokens, reasoning_tokens, usage_coverage,
+                estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
+                pricing_version, started_at, completed_at, duration_ms, created_at
+         FROM usage_records
+         WHERE id = ?1",
+        params![id],
+        map_usage_record_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load usage record '{id}': {e}"))?
+    .ok_or_else(|| format!("Usage record '{id}' was not found."))
+}
+
+fn map_provider_history_access_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<ProviderHistoryAccess, rusqlite::Error> {
+    let acct_enabled: i64 = row.get(5)?;
+    let hist_enabled: i64 = row.get(6)?;
+    Ok(ProviderHistoryAccess {
+        computer_id: row.get(0)?,
+        account_id: row.get(1)?,
+        provider_id: row.get(2)?,
+        account_name: row.get(3)?,
+        profile_kind: row.get(4)?,
+        account_enabled: acct_enabled != 0,
+        enabled: hist_enabled != 0,
+        consent_granted_at: row.get(7)?,
+        last_import_at: row.get(8)?,
+        last_import_status: row.get(9)?,
+        last_import_note: row.get(10)?,
+        last_added_count: row.get(11)?,
+        last_skipped_duplicate_count: row.get(12)?,
+        last_skipped_overlap_count: row.get(13)?,
+        imported_record_count: row.get(14)?,
+        mbots_record_count: row.get(15)?,
+        updated_at: row.get(16)?,
+    })
+}
+
+fn get_provider_history_access_with_conn(
+    conn: &Connection,
+    account_id: &str,
+) -> Result<ProviderHistoryAccess, String> {
+    conn.query_row(
+        "SELECT
+            pa.computer_id,
+            pa.id,
+            pa.provider_id,
+            pa.name,
+            pa.profile_kind,
+            pa.enabled,
+            COALESCE(pha.enabled, 0),
+            pha.consent_granted_at,
+            pha.last_import_at,
+            pha.last_import_status,
+            pha.last_import_note,
+            COALESCE(pha.last_added_count, 0),
+            COALESCE(pha.last_skipped_duplicate_count, 0),
+            COALESCE(pha.last_skipped_overlap_count, 0),
+            (SELECT COUNT(*) FROM usage_records ur WHERE ur.account_id = pa.id AND ur.source = 'imported'),
+            (SELECT COUNT(*) FROM usage_records ur WHERE ur.account_id = pa.id AND ur.source = 'mbots'),
+            COALESCE(pha.updated_at, pa.updated_at)
+         FROM provider_accounts pa
+         LEFT JOIN provider_history_access pha
+           ON pha.computer_id = pa.computer_id AND pha.account_id = pa.id
+         WHERE pa.id = ?1",
+        params![account_id],
+        map_provider_history_access_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to read history access for '{account_id}': {e}"))?
+    .ok_or_else(|| format!("AI provider account '{account_id}' was not found."))
+}
+
+fn map_provider_quota_snapshot_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<ProviderQuotaSnapshot, rusqlite::Error> {
+    Ok(ProviderQuotaSnapshot {
+        id: row.get(0)?,
+        computer_id: row.get(1)?,
+        account_id: row.get(2)?,
+        provider_id: row.get(3)?,
+        vendor_account_fingerprint: row.get(4)?,
+        plan_label: row.get(5)?,
+        window_label: row.get(6)?,
+        used_percent: row.get(7)?,
+        resets_at: row.get(8)?,
+        status: row.get(9)?,
+        note: row.get(10)?,
+        captured_at: row.get(11)?,
+    })
 }
 
 struct ValidatedAutomation {
@@ -5786,6 +6707,100 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 9: {e}"))?;
     }
 
+    if version < 10 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 10: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 10: {e}"))?;
+        if version < 10 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS usage_records (
+                     id TEXT PRIMARY KEY,
+                     source TEXT NOT NULL DEFAULT 'mbots',
+                     dedup_key TEXT,
+                     computer_id TEXT NOT NULL DEFAULT 'local',
+                     provider_id TEXT NOT NULL,
+                     account_id TEXT,
+                     account_name_snapshot TEXT NOT NULL,
+                     model_id TEXT,
+                     attempt_kind TEXT NOT NULL DEFAULT 'chat',
+                     attempt_number INTEGER NOT NULL DEFAULT 1,
+                     status TEXT NOT NULL DEFAULT 'completed',
+                     minion_id TEXT,
+                     minion_name_snapshot TEXT,
+                     thread_id TEXT,
+                     channel_id TEXT,
+                     automation_run_id TEXT,
+                     external_session_id TEXT,
+                     uncached_input_tokens INTEGER,
+                     cache_read_tokens INTEGER,
+                     cache_write_tokens INTEGER,
+                     output_tokens INTEGER,
+                     reasoning_tokens INTEGER,
+                     usage_coverage TEXT NOT NULL DEFAULT 'unknown',
+                     estimated_cost_usd REAL,
+                     estimated_cache_savings_usd REAL,
+                     reported_cost_usd REAL,
+                     pricing_version TEXT,
+                     started_at INTEGER NOT NULL,
+                     completed_at INTEGER,
+                     duration_ms INTEGER,
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_records_source_dedup
+                     ON usage_records(source, dedup_key)
+                     WHERE dedup_key IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_started
+                     ON usage_records(started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_source_account
+                     ON usage_records(source, account_id, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_session_overlap
+                     ON usage_records(computer_id, account_id, external_session_id)
+                     WHERE external_session_id IS NOT NULL;
+
+                 CREATE TABLE IF NOT EXISTS provider_history_access (
+                     computer_id TEXT NOT NULL DEFAULT 'local',
+                     account_id TEXT NOT NULL REFERENCES provider_accounts(id) ON DELETE CASCADE,
+                     provider_id TEXT NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 0,
+                     consent_granted_at INTEGER,
+                     last_import_at INTEGER,
+                     last_import_status TEXT,
+                     last_import_note TEXT,
+                     last_added_count INTEGER NOT NULL DEFAULT 0,
+                     last_skipped_duplicate_count INTEGER NOT NULL DEFAULT 0,
+                     last_skipped_overlap_count INTEGER NOT NULL DEFAULT 0,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (computer_id, account_id)
+                 );
+
+                 CREATE TABLE IF NOT EXISTS provider_quota_snapshots (
+                     id TEXT PRIMARY KEY,
+                     computer_id TEXT NOT NULL DEFAULT 'local',
+                     account_id TEXT NOT NULL REFERENCES provider_accounts(id) ON DELETE CASCADE,
+                     provider_id TEXT NOT NULL,
+                     vendor_account_fingerprint TEXT,
+                     plan_label TEXT,
+                     window_label TEXT NOT NULL,
+                     used_percent REAL,
+                     resets_at INTEGER,
+                     status TEXT NOT NULL DEFAULT 'unknown',
+                     note TEXT,
+                     captured_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_provider_quota_account
+                     ON provider_quota_snapshots(computer_id, account_id, captured_at DESC);
+
+                 PRAGMA user_version = 10;",
+            )
+            .map_err(|e| format!("failed to apply migration 10 schema: {e}"))?;
+            version = 10;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 10: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -6721,9 +7736,9 @@ mod tests {
         std::fs::copy(&path, &backup_path).unwrap();
         assert!(backup_path.exists());
 
-        // Reopen -> runs Migration 9 automatically.
+        // Reopen -> runs Migration 9 (and any subsequent migrations) automatically.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
 
         let accounts = db.list_provider_accounts(Some(LOCAL_COMPUTER_ID)).unwrap();
         assert_eq!(accounts.len(), 4);
@@ -6877,7 +7892,285 @@ mod tests {
 
         // Verify backup copy opens & upgrades cleanly as well (recoverable backup check).
         let backup_db = Database::open(&backup_path).unwrap();
-        assert_eq!(backup_db.schema_version().unwrap(), 9);
+        assert_eq!(backup_db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(backup_db.get_minion(&minion.id).unwrap().name, "Vesper");
+    }
+
+    #[test]
+    fn migration_9_to_10_usage_records_overlap_dedup_and_clean_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots-v9-upgrade.db");
+        let backup_path = dir.path().join("mbots-v9-backup.db");
+
+        // Build a populated schema-9 DB, downgrade explicitly to 9, back it up, then upgrade to 10.
+        let db = Database::open(&path).unwrap();
+        let work = db
+            .create_provider_account(LOCAL_COMPUTER_ID, "codex", "Codex · Work", Some("gpt-5"), None)
+            .unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion(
+                    "Bramble",
+                    "sales",
+                    "bramble",
+                    "sky",
+                    "bramble",
+                    100,
+                    Some("codex"),
+                    Some("gpt-5"),
+                    Some("full"),
+                )
+            })
+            .unwrap();
+        db.set_minion_provider_account(&minion.id, Some(&work.id), Some("gpt-5"))
+            .unwrap();
+
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DROP TABLE IF EXISTS provider_quota_snapshots;
+                 DROP TABLE IF EXISTS provider_history_access;
+                 DROP TABLE IF EXISTS usage_records;
+                 PRAGMA user_version = 9;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        }
+        drop(db);
+        std::fs::copy(&path, &backup_path).unwrap();
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.get_minion(&minion.id).unwrap().provider_account_id.as_deref(), Some(work.id.as_str()));
+
+        // All accounts start with outside history access OFF by default.
+        let access_list = db.list_provider_history_access(Some(LOCAL_COMPUTER_ID)).unwrap();
+        assert_eq!(access_list.len(), 5);
+        assert!(access_list.iter().all(|a| !a.enabled && a.imported_record_count == 0));
+
+        // Record M Bots attempts: chat, failed schedule attempt, and backup failover retry.
+        let mbots_chat = db
+            .insert_usage_record(&NewUsageRecord {
+                source: "mbots".into(),
+                dedup_key: None,
+                computer_id: LOCAL_COMPUTER_ID.into(),
+                provider_id: "codex".into(),
+                account_id: Some(work.id.clone()),
+                account_name_snapshot: work.name.clone(),
+                model_id: Some("gpt-5".into()),
+                attempt_kind: "chat".into(),
+                attempt_number: 1,
+                status: "completed".into(),
+                minion_id: Some(minion.id.clone()),
+                minion_name_snapshot: Some(minion.name.clone()),
+                thread_id: Some("thr-1".into()),
+                channel_id: None,
+                automation_run_id: None,
+                external_session_id: Some("codex-sess-mbots-1".into()),
+                uncached_input_tokens: Some(400),
+                cache_read_tokens: Some(1200),
+                cache_write_tokens: Some(0),
+                output_tokens: Some(180),
+                reasoning_tokens: Some(40),
+                usage_coverage: "measured".into(),
+                estimated_cost_usd: Some(0.0024),
+                estimated_cache_savings_usd: Some(0.0011),
+                reported_cost_usd: None,
+                pricing_version: Some("2026-12-v1".into()),
+                started_at: 1_000,
+                completed_at: Some(2_500),
+                duration_ms: Some(1_500),
+            })
+            .unwrap();
+        assert_eq!(mbots_chat.source, "mbots");
+
+        db.insert_usage_record(&NewUsageRecord {
+            source: "mbots".into(),
+            dedup_key: None,
+            computer_id: LOCAL_COMPUTER_ID.into(),
+            provider_id: "codex".into(),
+            account_id: Some(work.id.clone()),
+            account_name_snapshot: work.name.clone(),
+            model_id: Some("gpt-5".into()),
+            attempt_kind: "schedule".into(),
+            attempt_number: 1,
+            status: "error".into(),
+            minion_id: Some(minion.id.clone()),
+            minion_name_snapshot: Some(minion.name.clone()),
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: Some("run-1".into()),
+            external_session_id: None,
+            uncached_input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: None,
+            reasoning_tokens: None,
+            usage_coverage: "unknown".into(),
+            estimated_cost_usd: None,
+            estimated_cache_savings_usd: None,
+            reported_cost_usd: None,
+            pricing_version: None,
+            started_at: 3_000,
+            completed_at: Some(3_400),
+            duration_ms: Some(400),
+        })
+        .unwrap();
+
+        db.insert_usage_record(&NewUsageRecord {
+            source: "mbots".into(),
+            dedup_key: None,
+            computer_id: LOCAL_COMPUTER_ID.into(),
+            provider_id: "opencode".into(),
+            account_id: Some("sys-opencode".into()),
+            account_name_snapshot: "OpenCode (System)".into(),
+            model_id: Some("opencode/big-pickle".into()),
+            attempt_kind: "schedule_failover".into(),
+            attempt_number: 2,
+            status: "completed".into(),
+            minion_id: Some(minion.id.clone()),
+            minion_name_snapshot: Some(minion.name.clone()),
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: Some("run-1".into()),
+            external_session_id: Some("oc-sess-2".into()),
+            uncached_input_tokens: Some(300),
+            cache_read_tokens: Some(900),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(110),
+            reasoning_tokens: Some(25),
+            usage_coverage: "measured".into(),
+            estimated_cost_usd: None,
+            estimated_cache_savings_usd: None,
+            reported_cost_usd: Some(0.0),
+            pricing_version: None,
+            started_at: 3_500,
+            completed_at: Some(5_000),
+            duration_ms: Some(1_500),
+        })
+        .unwrap();
+
+        // Overlap index returns M Bots external session IDs accurately.
+        let sessions = db
+            .list_mbots_external_sessions(LOCAL_COMPUTER_ID, &work.id)
+            .unwrap();
+        assert!(sessions.contains("codex-sess-mbots-1"));
+
+        // Enable history consent and insert an imported record twice -> second is Duplicate.
+        let enabled = db.set_provider_history_access(&work.id, true).unwrap();
+        assert!(enabled.enabled && enabled.consent_granted_at.is_some());
+        let imported_input = NewUsageRecord {
+            source: "imported".into(),
+            dedup_key: Some(format!("codex:{}:ext-sess-9:1", work.id)),
+            computer_id: LOCAL_COMPUTER_ID.into(),
+            provider_id: "codex".into(),
+            account_id: Some(work.id.clone()),
+            account_name_snapshot: work.name.clone(),
+            model_id: Some("gpt-5".into()),
+            attempt_kind: "outside_cli".into(),
+            attempt_number: 1,
+            status: "completed".into(),
+            minion_id: None,
+            minion_name_snapshot: None,
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: None,
+            external_session_id: Some("ext-sess-9".into()),
+            uncached_input_tokens: Some(500),
+            cache_read_tokens: Some(2000),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(210),
+            reasoning_tokens: Some(0),
+            usage_coverage: "measured".into(),
+            estimated_cost_usd: Some(0.003),
+            estimated_cache_savings_usd: Some(0.002),
+            reported_cost_usd: None,
+            pricing_version: Some("2026-12-v1".into()),
+            started_at: 6_000,
+            completed_at: Some(6_900),
+            duration_ms: Some(900),
+        };
+        assert!(matches!(
+            db.insert_imported_usage_record(&imported_input).unwrap(),
+            ImportedInsertOutcome::Inserted(_)
+        ));
+        assert_eq!(
+            db.insert_imported_usage_record(&imported_input).unwrap(),
+            ImportedInsertOutcome::Duplicate
+        );
+
+        let mbots_totals = db.get_usage_bucket_totals(Some("mbots"), None).unwrap();
+        assert_eq!(mbots_totals.record_count, 3);
+        assert_eq!(mbots_totals.retry_count, 1);
+        assert_eq!(mbots_totals.failover_count, 1);
+        assert_eq!(mbots_totals.unknown_count, 1);
+        assert_eq!(mbots_totals.measured_count, 2);
+        assert_eq!(mbots_totals.uncached_input_tokens, 700);
+        assert_eq!(mbots_totals.reported_cost_usd, Some(0.0));
+
+        let imported_totals = db.get_usage_bucket_totals(Some("imported"), None).unwrap();
+        assert_eq!(imported_totals.record_count, 1);
+        assert_eq!(imported_totals.uncached_input_tokens, 500);
+
+        // Disable access and remove imported data -> M Bots records survive 100% untouched.
+        let disabled = db.set_provider_history_access(&work.id, false).unwrap();
+        assert!(!disabled.enabled);
+        let removed = db.delete_imported_usage_for_account(&work.id).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(
+            db.get_usage_bucket_totals(Some("imported"), None)
+                .unwrap()
+                .record_count,
+            0
+        );
+        assert_eq!(
+            db.get_usage_bucket_totals(Some("mbots"), None)
+                .unwrap()
+                .record_count,
+            3
+        );
+
+        // Quota snapshots store and replace cleanly.
+        let snaps = db
+            .replace_provider_quota_snapshots(
+                &work.id,
+                &[NewQuotaSnapshot {
+                    vendor_account_fingerprint: Some("sha256:abc".into()),
+                    plan_label: Some("Plus".into()),
+                    window_label: "5-hour window".into(),
+                    used_percent: Some(42.5),
+                    resets_at: Some(1_800_000_000_000),
+                    status: "available".into(),
+                    note: None,
+                    captured_at: 7_000,
+                }],
+            )
+            .unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(
+            db.list_provider_quota_snapshots(Some(LOCAL_COMPUTER_ID))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Deleting the isolated account removes access/quota rows (CASCADE) while keeping M Bots usage history.
+        db.delete_provider_account(&work.id).unwrap();
+        assert_eq!(
+            db.get_usage_bucket_totals(Some("mbots"), None)
+                .unwrap()
+                .record_count,
+            3
+        );
+        assert!(db
+            .list_provider_quota_snapshots(Some(LOCAL_COMPUTER_ID))
+            .unwrap()
+            .is_empty());
+
+        // Backup copy opens & upgrades cleanly as well.
+        let backup_db = Database::open(&backup_path).unwrap();
+        assert_eq!(backup_db.schema_version().unwrap(), 10);
+        assert_eq!(backup_db.get_minion(&minion.id).unwrap().name, "Bramble");
     }
 }
