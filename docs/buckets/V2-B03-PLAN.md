@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.03 · Expressive bot avatars
 
-**Approved for implementation · 14 December 2026** · [Section B](../SECTION-B.md) · [Approved desktop](V2-B02-CHECKPOINT.md) · [Colour reference](v2-b01/captures/faces-dark-1100.png) · [Mono reference](v2-b01/captures/faces-mono-light-1100.png)
+**Approved for implementation · 14 December 2026** · [Review B.03](V2-B03-CHECKPOINT.md) · [Section B](../SECTION-B.md) · [Approved desktop](V2-B02-CHECKPOINT.md) · [Colour reference](v2-b01/captures/faces-dark-1100.png) · [Mono reference](v2-b01/captures/faces-mono-light-1100.png)
 
 **Owner decision** — With 50 bots and motion turned off, can you spot who needs your approval, who is still working and whose task failed without opening a chat?
 

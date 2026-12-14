@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md) and [B.02 desktop](buckets/V2-B02-CHECKPOINT.md) approved · 14 December 2026** · [B.03 approved and in progress](buckets/V2-B03-PLAN.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md) and [B.02 desktop](buckets/V2-B02-CHECKPOINT.md) approved · 14 December 2026** · [B.03 avatar review](buckets/V2-B03-CHECKPOINT.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -60,7 +60,7 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 |---|---|---|---|
 | **B.01** | [Design preview and baseline](buckets/V2-B01-PLAN.md) | B7 references | [Approved](buckets/V2-B01-CHECKPOINT.md) after reviewing Team, Briefing, Connected Apps and the revised avatars. |
 | **B.02** | [Shared controls, navigation and app-wide theme](buckets/V2-B02-PLAN.md) | B.01 | [Approved](buckets/V2-B02-CHECKPOINT.md) after review of the desktop layout, drafts, approval handoff and performance. |
-| **B.03** | [Pixel avatars tied to live activity, with Colour and Mono modes](buckets/V2-B03-PLAN.md) | B.02 | Watch a task start, wait for approval, finish, fail and stop. Identify each state in both modes with motion disabled and 50 bots loaded. |
+| **B.03** | [Pixel avatars tied to live activity, with Colour and Mono modes](buckets/V2-B03-PLAN.md) | B.02 | [Ready for review](buckets/V2-B03-CHECKPOINT.md). Follow a task through work, approval, completion, failure and stopping in [both modes](buckets/v2-b03/index.html) with motion off and 50 bots loaded. |
 | **B.04** | Connected Apps redesign and distinct local icons | B.02–03 | Connect test Gmail. Verify Read only blocks sending. Switch Sales to Can act, decline a send request and disconnect. Check all eight apps and custom connections in both themes. |
 
 ### 2 · Know what runs and what it costs
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Review B.03 against the [approved plan](buckets/V2-B03-PLAN.md) before planning B.04. The B7 merge and private preview remain separate decisions.
+**Next decision** — Review the [B.03 results](buckets/V2-B03-CHECKPOINT.md) against the [approved plan](buckets/V2-B03-PLAN.md) before planning B.04. The B7 merge and private preview remain separate decisions.

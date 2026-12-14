@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.03 avatar review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:153px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:34px 1fr 61px;align-items:center;gap:6px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="faces" data-note="Each row is one character. Read across to compare all seven expressions with motion off.">01 · All 84 faces</option>
+<option value="resting" data-note="An idle team stays still. The three pinned faces match their rows in Team.">02 · Resting</option>
+<option value="thinking" data-note="Bramble looks up as a thinking event arrives. The app uses the event type to pick the expression.">03 · Thinking</option>
+<option value="working" data-note="Bramble starts writing. Teammate 4 has the same blue cat face and remains at rest.">04 · Working</option>
+<option value="stopped" data-note="Stopping the reply returns Bramble to Resting. The chat keeps its Stopped label.">05 · Stopped</option>
+<option value="completed" data-note="A confirmed reply earns a two-second smile. Reopening a past reply leaves the face at rest.">06 · Completed</option>
+<option value="sleeping" data-note="After 15 minutes without work or open issues, the eyes close. Bots can still receive work.">07 · Sleeping</option>
+<option value="wake" data-note="Bramble wakes to ask for approval. The others stay asleep. This email is a local simulation.">08 · New request</option>
+<option value="concurrent" data-note="Cobalt finishes a team task. Bramble still has two requests waiting for your decision.">09 · Two requests</option>
+<option value="declined" data-note="Both requests have been declined. Bramble returns to Resting and Team HQ keeps the decision.">10 · Declined</option>
+<option value="failure" data-note="The test connector failed. The original draft and explanation stay together. Dismissing the alert keeps the record.">11 · Failed delivery</option>
+<option value="retry" data-note="A new send requires fresh approval. The test connector succeeds and the original failure stays in history.">12 · Retry approved</option>
+<option value="settings" data-note="Settings keeps your choice of Colour or Mono and Standard or Static across restarts. System reduced motion always takes priority.">13 · Appearance</option>
+<option value="setup" data-note="A bot without a working provider stays neutral. The chat shows what needs setup, even after 30 minutes.">14 · Setup needed</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Bot faces"><button data-palette="color">Colour</button><button data-palette="mono">Mono</button></div>
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img hidden id="faces-color-light-1100" width="1100" height="720" alt="All 84 faces in Colour, light theme at 1100 pixels" src="captures/faces-color-light-1100.png">
+<img hidden id="faces-color-light-760" width="760" height="520" alt="All 84 faces in Colour, light theme at 760 pixels" src="captures/faces-color-light-760.png">
+<img id="faces-color-dark-1100" width="1100" height="720" alt="All 84 faces in Colour, dark theme at 1100 pixels" src="captures/faces-color-dark-1100.png">
+<img hidden id="faces-color-dark-760" width="760" height="520" alt="All 84 faces in Colour, dark theme at 760 pixels" src="captures/faces-color-dark-760.png">
+<img hidden id="faces-mono-light-1100" width="1100" height="720" alt="All 84 faces in Mono, light theme at 1100 pixels" src="captures/faces-mono-light-1100.png">
+<img hidden id="faces-mono-light-760" width="760" height="520" alt="All 84 faces in Mono, light theme at 760 pixels" src="captures/faces-mono-light-760.png">
+<img hidden id="faces-mono-dark-1100" width="1100" height="720" alt="All 84 faces in Mono, dark theme at 1100 pixels" src="captures/faces-mono-dark-1100.png">
+<img hidden id="faces-mono-dark-760" width="760" height="520" alt="All 84 faces in Mono, dark theme at 760 pixels" src="captures/faces-mono-dark-760.png">
+<img hidden id="resting-color-light-1100" width="1100" height="720" alt="Resting in Colour, light theme at 1100 pixels" src="captures/resting-light-1100.png">
+<img hidden id="resting-color-light-760" width="760" height="520" alt="Resting in Colour, light theme at 760 pixels" src="captures/resting-light-760.png">
+<img hidden id="resting-color-dark-1100" width="1100" height="720" alt="Resting in Colour, dark theme at 1100 pixels" src="captures/resting-dark-1100.png">
+<img hidden id="resting-color-dark-760" width="760" height="520" alt="Resting in Colour, dark theme at 760 pixels" src="captures/resting-dark-760.png">
+<img hidden id="resting-mono-light-1100" width="1100" height="720" alt="Resting in Mono, light theme at 1100 pixels" src="captures/mono-resting-light-1100.png">
+<img hidden id="resting-mono-light-760" width="760" height="520" alt="Resting in Mono, light theme at 760 pixels" src="captures/mono-resting-light-760.png">
+<img hidden id="resting-mono-dark-1100" width="1100" height="720" alt="Resting in Mono, dark theme at 1100 pixels" src="captures/mono-resting-dark-1100.png">
+<img hidden id="resting-mono-dark-760" width="760" height="520" alt="Resting in Mono, dark theme at 760 pixels" src="captures/mono-resting-dark-760.png">
+<img hidden id="thinking-color-light-1100" width="1100" height="720" alt="Thinking in Colour, light theme at 1100 pixels" src="captures/thinking-light-1100.png">
+<img hidden id="thinking-color-light-760" width="760" height="520" alt="Thinking in Colour, light theme at 760 pixels" src="captures/thinking-light-760.png">
+<img hidden id="thinking-color-dark-1100" width="1100" height="720" alt="Thinking in Colour, dark theme at 1100 pixels" src="captures/thinking-dark-1100.png">
+<img hidden id="thinking-color-dark-760" width="760" height="520" alt="Thinking in Colour, dark theme at 760 pixels" src="captures/thinking-dark-760.png">
+<img hidden id="thinking-mono-light-1100" width="1100" height="720" alt="Thinking in Mono, light theme at 1100 pixels" src="captures/mono-thinking-light-1100.png">
+<img hidden id="thinking-mono-light-760" width="760" height="520" alt="Thinking in Mono, light theme at 760 pixels" src="captures/mono-thinking-light-760.png">
+<img hidden id="thinking-mono-dark-1100" width="1100" height="720" alt="Thinking in Mono, dark theme at 1100 pixels" src="captures/mono-thinking-dark-1100.png">
+<img hidden id="thinking-mono-dark-760" width="760" height="520" alt="Thinking in Mono, dark theme at 760 pixels" src="captures/mono-thinking-dark-760.png">
+<img hidden id="working-color-light-1100" width="1100" height="720" alt="Working in Colour, light theme at 1100 pixels" src="captures/working-light-1100.png">
+<img hidden id="working-color-light-760" width="760" height="520" alt="Working in Colour, light theme at 760 pixels" src="captures/working-light-760.png">
+<img hidden id="working-color-dark-1100" width="1100" height="720" alt="Working in Colour, dark theme at 1100 pixels" src="captures/working-dark-1100.png">
+<img hidden id="working-color-dark-760" width="760" height="520" alt="Working in Colour, dark theme at 760 pixels" src="captures/working-dark-760.png">
+<img hidden id="working-mono-light-1100" width="1100" height="720" alt="Working in Mono, light theme at 1100 pixels" src="captures/mono-working-light-1100.png">
+<img hidden id="working-mono-light-760" width="760" height="520" alt="Working in Mono, light theme at 760 pixels" src="captures/mono-working-light-760.png">
+<img hidden id="working-mono-dark-1100" width="1100" height="720" alt="Working in Mono, dark theme at 1100 pixels" src="captures/mono-working-dark-1100.png">
+<img hidden id="working-mono-dark-760" width="760" height="520" alt="Working in Mono, dark theme at 760 pixels" src="captures/mono-working-dark-760.png">
+<img hidden id="stopped-color-light-1100" width="1100" height="720" alt="Stopped in Colour, light theme at 1100 pixels" src="captures/stopped-light-1100.png">
+<img hidden id="stopped-color-light-760" width="760" height="520" alt="Stopped in Colour, light theme at 760 pixels" src="captures/stopped-light-760.png">
+<img hidden id="stopped-color-dark-1100" width="1100" height="720" alt="Stopped in Colour, dark theme at 1100 pixels" src="captures/stopped-dark-1100.png">
+<img hidden id="stopped-color-dark-760" width="760" height="520" alt="Stopped in Colour, dark theme at 760 pixels" src="captures/stopped-dark-760.png">
+<img hidden id="stopped-mono-light-1100" width="1100" height="720" alt="Stopped in Mono, light theme at 1100 pixels" src="captures/mono-stopped-light-1100.png">
+<img hidden id="stopped-mono-light-760" width="760" height="520" alt="Stopped in Mono, light theme at 760 pixels" src="captures/mono-stopped-light-760.png">
+<img hidden id="stopped-mono-dark-1100" width="1100" height="720" alt="Stopped in Mono, dark theme at 1100 pixels" src="captures/mono-stopped-dark-1100.png">
+<img hidden id="stopped-mono-dark-760" width="760" height="520" alt="Stopped in Mono, dark theme at 760 pixels" src="captures/mono-stopped-dark-760.png">
+<img hidden id="completed-color-light-1100" width="1100" height="720" alt="Completed in Colour, light theme at 1100 pixels" src="captures/completed-light-1100.png">
+<img hidden id="completed-color-light-760" width="760" height="520" alt="Completed in Colour, light theme at 760 pixels" src="captures/completed-light-760.png">
+<img hidden id="completed-color-dark-1100" width="1100" height="720" alt="Completed in Colour, dark theme at 1100 pixels" src="captures/completed-dark-1100.png">
+<img hidden id="completed-color-dark-760" width="760" height="520" alt="Completed in Colour, dark theme at 760 pixels" src="captures/completed-dark-760.png">
+<img hidden id="completed-mono-light-1100" width="1100" height="720" alt="Completed in Mono, light theme at 1100 pixels" src="captures/mono-completed-light-1100.png">
+<img hidden id="completed-mono-light-760" width="760" height="520" alt="Completed in Mono, light theme at 760 pixels" src="captures/mono-completed-light-760.png">
+<img hidden id="completed-mono-dark-1100" width="1100" height="720" alt="Completed in Mono, dark theme at 1100 pixels" src="captures/mono-completed-dark-1100.png">
+<img hidden id="completed-mono-dark-760" width="760" height="520" alt="Completed in Mono, dark theme at 760 pixels" src="captures/mono-completed-dark-760.png">
+<img hidden id="sleeping-color-light-1100" width="1100" height="720" alt="Sleeping in Colour, light theme at 1100 pixels" src="captures/sleeping-light-1100.png">
+<img hidden id="sleeping-color-light-760" width="760" height="520" alt="Sleeping in Colour, light theme at 760 pixels" src="captures/sleeping-light-760.png">
+<img hidden id="sleeping-color-dark-1100" width="1100" height="720" alt="Sleeping in Colour, dark theme at 1100 pixels" src="captures/sleeping-dark-1100.png">
+<img hidden id="sleeping-color-dark-760" width="760" height="520" alt="Sleeping in Colour, dark theme at 760 pixels" src="captures/sleeping-dark-760.png">
+<img hidden id="sleeping-mono-light-1100" width="1100" height="720" alt="Sleeping in Mono, light theme at 1100 pixels" src="captures/mono-sleeping-light-1100.png">
+<img hidden id="sleeping-mono-light-760" width="760" height="520" alt="Sleeping in Mono, light theme at 760 pixels" src="captures/mono-sleeping-light-760.png">
+<img hidden id="sleeping-mono-dark-1100" width="1100" height="720" alt="Sleeping in Mono, dark theme at 1100 pixels" src="captures/mono-sleeping-dark-1100.png">
+<img hidden id="sleeping-mono-dark-760" width="760" height="520" alt="Sleeping in Mono, dark theme at 760 pixels" src="captures/mono-sleeping-dark-760.png">
+<img hidden id="wake-color-light-1100" width="1100" height="720" alt="New request in Colour, light theme at 1100 pixels" src="captures/wake-light-1100.png">
+<img hidden id="wake-color-light-760" width="760" height="520" alt="New request in Colour, light theme at 760 pixels" src="captures/wake-light-760.png">
+<img hidden id="wake-color-dark-1100" width="1100" height="720" alt="New request in Colour, dark theme at 1100 pixels" src="captures/wake-dark-1100.png">
+<img hidden id="wake-color-dark-760" width="760" height="520" alt="New request in Colour, dark theme at 760 pixels" src="captures/wake-dark-760.png">
+<img hidden id="wake-mono-light-1100" width="1100" height="720" alt="New request in Mono, light theme at 1100 pixels" src="captures/mono-wake-light-1100.png">
+<img hidden id="wake-mono-light-760" width="760" height="520" alt="New request in Mono, light theme at 760 pixels" src="captures/mono-wake-light-760.png">
+<img hidden id="wake-mono-dark-1100" width="1100" height="720" alt="New request in Mono, dark theme at 1100 pixels" src="captures/mono-wake-dark-1100.png">
+<img hidden id="wake-mono-dark-760" width="760" height="520" alt="New request in Mono, dark theme at 760 pixels" src="captures/mono-wake-dark-760.png">
+<img hidden id="concurrent-color-light-1100" width="1100" height="720" alt="Two requests in Colour, light theme at 1100 pixels" src="captures/concurrent-light-1100.png">
+<img hidden id="concurrent-color-light-760" width="760" height="520" alt="Two requests in Colour, light theme at 760 pixels" src="captures/concurrent-light-760.png">
+<img hidden id="concurrent-color-dark-1100" width="1100" height="720" alt="Two requests in Colour, dark theme at 1100 pixels" src="captures/concurrent-dark-1100.png">
+<img hidden id="concurrent-color-dark-760" width="760" height="520" alt="Two requests in Colour, dark theme at 760 pixels" src="captures/concurrent-dark-760.png">
+<img hidden id="concurrent-mono-light-1100" width="1100" height="720" alt="Two requests in Mono, light theme at 1100 pixels" src="captures/mono-concurrent-light-1100.png">
+<img hidden id="concurrent-mono-light-760" width="760" height="520" alt="Two requests in Mono, light theme at 760 pixels" src="captures/mono-concurrent-light-760.png">
+<img hidden id="concurrent-mono-dark-1100" width="1100" height="720" alt="Two requests in Mono, dark theme at 1100 pixels" src="captures/mono-concurrent-dark-1100.png">
+<img hidden id="concurrent-mono-dark-760" width="760" height="520" alt="Two requests in Mono, dark theme at 760 pixels" src="captures/mono-concurrent-dark-760.png">
+<img hidden id="declined-color-light-1100" width="1100" height="720" alt="Declined in Colour, light theme at 1100 pixels" src="captures/declined-light-1100.png">
+<img hidden id="declined-color-light-760" width="760" height="520" alt="Declined in Colour, light theme at 760 pixels" src="captures/declined-light-760.png">
+<img hidden id="declined-color-dark-1100" width="1100" height="720" alt="Declined in Colour, dark theme at 1100 pixels" src="captures/declined-dark-1100.png">
+<img hidden id="declined-color-dark-760" width="760" height="520" alt="Declined in Colour, dark theme at 760 pixels" src="captures/declined-dark-760.png">
+<img hidden id="declined-mono-light-1100" width="1100" height="720" alt="Declined in Mono, light theme at 1100 pixels" src="captures/mono-declined-light-1100.png">
+<img hidden id="declined-mono-light-760" width="760" height="520" alt="Declined in Mono, light theme at 760 pixels" src="captures/mono-declined-light-760.png">
+<img hidden id="declined-mono-dark-1100" width="1100" height="720" alt="Declined in Mono, dark theme at 1100 pixels" src="captures/mono-declined-dark-1100.png">
+<img hidden id="declined-mono-dark-760" width="760" height="520" alt="Declined in Mono, dark theme at 760 pixels" src="captures/mono-declined-dark-760.png">
+<img hidden id="failure-color-light-1100" width="1100" height="720" alt="Failed delivery in Colour, light theme at 1100 pixels" src="captures/failure-light-1100.png">
+<img hidden id="failure-color-light-760" width="760" height="520" alt="Failed delivery in Colour, light theme at 760 pixels" src="captures/failure-light-760.png">
+<img hidden id="failure-color-dark-1100" width="1100" height="720" alt="Failed delivery in Colour, dark theme at 1100 pixels" src="captures/failure-dark-1100.png">
+<img hidden id="failure-color-dark-760" width="760" height="520" alt="Failed delivery in Colour, dark theme at 760 pixels" src="captures/failure-dark-760.png">
+<img hidden id="failure-mono-light-1100" width="1100" height="720" alt="Failed delivery in Mono, light theme at 1100 pixels" src="captures/mono-failure-light-1100.png">
+<img hidden id="failure-mono-light-760" width="760" height="520" alt="Failed delivery in Mono, light theme at 760 pixels" src="captures/mono-failure-light-760.png">
+<img hidden id="failure-mono-dark-1100" width="1100" height="720" alt="Failed delivery in Mono, dark theme at 1100 pixels" src="captures/mono-failure-dark-1100.png">
+<img hidden id="failure-mono-dark-760" width="760" height="520" alt="Failed delivery in Mono, dark theme at 760 pixels" src="captures/mono-failure-dark-760.png">
+<img hidden id="retry-color-light-1100" width="1100" height="720" alt="Retry approved in Colour, light theme at 1100 pixels" src="captures/retry-light-1100.png">
+<img hidden id="retry-color-light-760" width="760" height="520" alt="Retry approved in Colour, light theme at 760 pixels" src="captures/retry-light-760.png">
+<img hidden id="retry-color-dark-1100" width="1100" height="720" alt="Retry approved in Colour, dark theme at 1100 pixels" src="captures/retry-dark-1100.png">
+<img hidden id="retry-color-dark-760" width="760" height="520" alt="Retry approved in Colour, dark theme at 760 pixels" src="captures/retry-dark-760.png">
+<img hidden id="retry-mono-light-1100" width="1100" height="720" alt="Retry approved in Mono, light theme at 1100 pixels" src="captures/mono-retry-light-1100.png">
+<img hidden id="retry-mono-light-760" width="760" height="520" alt="Retry approved in Mono, light theme at 760 pixels" src="captures/mono-retry-light-760.png">
+<img hidden id="retry-mono-dark-1100" width="1100" height="720" alt="Retry approved in Mono, dark theme at 1100 pixels" src="captures/mono-retry-dark-1100.png">
+<img hidden id="retry-mono-dark-760" width="760" height="520" alt="Retry approved in Mono, dark theme at 760 pixels" src="captures/mono-retry-dark-760.png">
+<img hidden id="settings-color-light-1100" width="1100" height="720" alt="Appearance in Colour, light theme at 1100 pixels" src="captures/settings-light-1100.png">
+<img hidden id="settings-color-light-760" width="760" height="520" alt="Appearance in Colour, light theme at 760 pixels" src="captures/settings-light-760.png">
+<img hidden id="settings-color-dark-1100" width="1100" height="720" alt="Appearance in Colour, dark theme at 1100 pixels" src="captures/settings-dark-1100.png">
+<img hidden id="settings-color-dark-760" width="760" height="520" alt="Appearance in Colour, dark theme at 760 pixels" src="captures/settings-dark-760.png">
+<img hidden id="settings-mono-light-1100" width="1100" height="720" alt="Appearance in Mono, light theme at 1100 pixels" src="captures/mono-settings-light-1100.png">
+<img hidden id="settings-mono-light-760" width="760" height="520" alt="Appearance in Mono, light theme at 760 pixels" src="captures/mono-settings-light-760.png">
+<img hidden id="settings-mono-dark-1100" width="1100" height="720" alt="Appearance in Mono, dark theme at 1100 pixels" src="captures/mono-settings-dark-1100.png">
+<img hidden id="settings-mono-dark-760" width="760" height="520" alt="Appearance in Mono, dark theme at 760 pixels" src="captures/mono-settings-dark-760.png">
+<img hidden id="setup-color-light-1100" width="1100" height="720" alt="Setup needed in Colour, light theme at 1100 pixels" src="captures/setup-light-1100.png">
+<img hidden id="setup-color-light-760" width="760" height="520" alt="Setup needed in Colour, light theme at 760 pixels" src="captures/setup-light-760.png">
+<img hidden id="setup-color-dark-1100" width="1100" height="720" alt="Setup needed in Colour, dark theme at 1100 pixels" src="captures/setup-dark-1100.png">
+<img hidden id="setup-color-dark-760" width="760" height="520" alt="Setup needed in Colour, dark theme at 760 pixels" src="captures/setup-dark-760.png">
+<img hidden id="setup-mono-light-1100" width="1100" height="720" alt="Setup needed in Mono, light theme at 1100 pixels" src="captures/mono-setup-light-1100.png">
+<img hidden id="setup-mono-light-760" width="760" height="520" alt="Setup needed in Mono, light theme at 760 pixels" src="captures/mono-setup-light-760.png">
+<img hidden id="setup-mono-dark-1100" width="1100" height="720" alt="Setup needed in Mono, dark theme at 1100 pixels" src="captures/mono-setup-dark-1100.png">
+<img hidden id="setup-mono-dark-760" width="760" height="520" alt="Setup needed in Mono, dark theme at 760 pixels" src="captures/mono-setup-dark-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Linux performance · 50 bots</summary><div class="metrics"><section><h3>Startup · first run</h3><div class="line"><span>B.02</span><div class="track"><span style="width:60.78%"></span></div><b>1.398 s</b></div><div class="line"><span>B.03</span><div class="track"><span style="width:91.48%;background:var(--destructive,crimson)"></span></div><b>2.104 s</b></div></section><section><h3>Startup · repeat</h3><div class="line"><span>B.02</span><div class="track"><span style="width:67.43%"></span></div><b>1.551 s</b></div><div class="line"><span>B.03</span><div class="track"><span style="width:80.96%"></span></div><b>1.862 s</b></div></section><section><h3>Startup · alternating</h3><div class="line"><span>B.02</span><div class="track"><span style="width:81.76%"></span></div><b>1.881 s</b></div><div class="line"><span>B.03</span><div class="track"><span style="width:74.48%"></span></div><b>1.713 s</b></div></section></div><p>Target under two seconds. The first and repeat tests each used five launches per build. The last test alternated the builds across ten pairs on the same laptop.</p></details>
+<details><summary>How these views were made</summary><p>These are desktop screenshots with motion off. The face sheet renders the app’s actual avatar component. The walkthrough uses 50 fictional bots and a test email connector. No customer messages were sent. Use the controls above the image to change view.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',palette:'color',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.palette,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>
