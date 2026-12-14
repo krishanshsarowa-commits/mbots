@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.04 Connected Apps review
 
-**Ready for owner review** · [Explore eight views](v2-b04/index.html) · [Approved plan](V2-B04-PLAN.md) · [Section B](../SECTION-B.md)
+**Approved · 14 December 2026** · [Explore eight views](v2-b04/index.html) · [Approved plan](V2-B04-PLAN.md) · [Section B](../SECTION-B.md)
 
 **Can you find Gmail, see what Bramble may do, and stop a pending send without losing the Northstar draft?** Start with the [compact workspace](v2-b04/captures/apps-light-760.png). All the examples use fictional accounts.
 
@@ -58,4 +58,4 @@ Run from the repository root. The walkthroughs use isolated browser data and the
 
 **Scope.** The screens use simulated Gmail, Slack, Composio and custom connections. The Linux service checks used isolated test data. No customer email or payment was sent. Real third-party sign-in, live customer accounts, Windows installation and performance, and hands-on macOS testing remain unverified.
 
-**Owner decision.** Review B.04 before planning B.05, providers by computer and account. No merge or release is included.
+**Owner decision.** B.04 is approved (14 December 2026). Drafted [B.05 Providers by computer and account](V2-B05-PLAN.md) for owner approval before implementation. No merge or release is included.

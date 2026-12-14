@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md) and [B.03 avatars](buckets/V2-B03-CHECKPOINT.md) approved · 14 December 2026** · [Approved B.04 plan](buckets/V2-B04-PLAN.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md) and [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md) approved · 14 December 2026** · [Proposed B.05 plan](buckets/V2-B05-PLAN.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -61,13 +61,13 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 | **B.01** | [Design preview and baseline](buckets/V2-B01-PLAN.md) | B7 references | [Approved](buckets/V2-B01-CHECKPOINT.md) after reviewing Team, Briefing, Connected Apps and the revised avatars. |
 | **B.02** | [Shared controls, navigation and app-wide theme](buckets/V2-B02-PLAN.md) | B.01 | [Approved](buckets/V2-B02-CHECKPOINT.md) after review of the desktop layout, drafts, approval handoff and performance. |
 | **B.03** | [Pixel avatars tied to live activity, with Colour and Mono modes](buckets/V2-B03-PLAN.md) | B.02 | [Approved](buckets/V2-B03-CHECKPOINT.md) after review of [live expressions](buckets/v2-b03/index.html), approval handoffs, motion settings and performance with 50 bots. |
-| **B.04** | [Connected Apps redesign and distinct local icons](buckets/V2-B04-PLAN.md) | B.02–03 | Approved for implementation. Connect test Gmail. Verify Read only blocks sending. Switch Sales to Can act, decline a request and disconnect. Check all eight apps and custom connections in both themes. |
+| **B.04** | [Connected Apps redesign and distinct local icons](buckets/V2-B04-PLAN.md) | B.02–03 | [Approved](buckets/V2-B04-CHECKPOINT.md) after review of [eight views](buckets/v2-b04/index.html), icons, revocation safety and 50-bot performance. |
 
 ### 2 · Know what runs and what it costs
 
 | Bucket | Deliverable | Uses | Owner checkpoint |
 |---|---|---|---|
-| **B.05** | Providers by computer and account | B.02 | Detect, install, sign in, name, configure, enable, test and repair providers. Switch between two isolated accounts on a supported provider. Show a recovery path for unsupported operations. Start with this computer. |
+| **B.05** | [Providers by computer and account](buckets/V2-B05-PLAN.md) | B.02 | Proposed for approval. Detect, install, sign in, name, configure, enable, test and repair providers. Switch between two isolated accounts on a supported provider. Show a recovery path for unsupported operations. Start with this computer. |
 | **B.06** | Local usage records and optional provider history | B.05 | Run chat, delegation, a schedule and a fallback. Import overlapping history twice. Reconcile the totals, disable access and remove imported data without losing M Bots records. |
 | **B.07** | Usage dashboard, budgets and alerts | B.06 | Reconcile known sessions across 24 hours, 7, 30 and 90 days. Filter by provider, account, model, bot and computer using test data. Inspect cost, tokens and limits. Cross a test warning threshold once. |
 | **B.08** | Automatic model selection and safe fallback | B.05–07, B7 | Choose a fixed model or Auto. See why Auto selected an eligible model. Simulate an unavailable primary and a failure after an external action. Confirm no duplicate action. |
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Review the B.04 build against the [approved plan](buckets/V2-B04-PLAN.md) before planning B.05. The B7 merge and private preview remain separate decisions.
+**Next decision** — Approve the [B.05 Providers by computer and account plan](buckets/V2-B05-PLAN.md) before starting implementation. The B7 merge and private preview remain separate decisions.
