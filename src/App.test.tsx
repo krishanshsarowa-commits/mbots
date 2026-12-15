@@ -905,8 +905,15 @@ describe('M Bots B1–B4 user flows', () => {
     fireEvent.click(within(sidebar).getByRole('button', { name: /Mochi/i }));
     fireEvent.click(await screen.findByRole('button', { name: /open mochi profile/i }));
 
-    const backupSelect = await screen.findByLabelText(/backup ai provider/i);
-    fireEvent.change(backupSelect, { target: { value: 'opencode' } });
+    const backupTrigger = await screen.findByRole('button', {
+      name: /backup ai account and model for mochi/i,
+    });
+    fireEvent.click(backupTrigger);
+    const backupDialog = await screen.findByRole('dialog', {
+      name: /choose backup ai account and model/i,
+    });
+    fireEvent.click(within(backupDialog).getByRole('button', { name: /^OpenCode \(System\)$/i }));
+    fireEvent.click(within(backupDialog).getByRole('button', { name: /^Apply$/i }));
     expect(await screen.findByText(/backup AI provider set to OpenCode/i)).toBeInTheDocument();
 
     // 2. Open Automations from sidebar and schedule a starter cash check for Mochi + a workflow routine for Bramble

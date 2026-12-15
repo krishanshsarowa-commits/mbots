@@ -227,8 +227,11 @@ export function formatModelDisplayName(modelId: string): string {
   return leaf || trimmed;
 }
 
-export function isVerifiedFreeModel(providerId: CliProviderId, modelId: string): boolean {
-  if (providerId !== 'opencode') return false;
-  const base = (modelId.split('#')[0] ?? '').toLowerCase();
-  return base.endsWith('-free') || base.endsWith(':free') || base === 'opencode/big-pickle';
+export function isVerifiedFreeModel(
+  account: ProviderAccountStatus | null | undefined,
+  modelId: string,
+): boolean {
+  if (!account?.verifiedFreeModels?.length) return false;
+  const base = (modelId.split('#')[0] ?? '').trim();
+  return Boolean(base && account.verifiedFreeModels.includes(base));
 }

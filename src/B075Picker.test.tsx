@@ -1,0 +1,392 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import App from './App';
+import {
+  createProviderAccount,
+  resetBrowserApiState,
+  setBrowserMockProviders,
+  setMinionProviderAccount,
+} from './lib/api';
+import { useMinionsStore } from './stores/minionsStore';
+import { useProvidersStore } from './stores/providersStore';
+import { useRolesStore } from './stores/rolesStore';
+
+describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
+  beforeEach(() => {
+    resetBrowserApiState();
+    useMinionsStore.getState().reset();
+    useRolesStore.getState().reset();
+    useProvidersStore.getState().reset();
+    vi.restoreAllMocks();
+  });
+
+  it('opens_from_chat_hire_and_profile and persists staged edits only on Apply', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: '/usr/local/bin/codex',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '0.118.0',
+        statusNote: 'Ready',
+        models: ['gpt-5', 'gpt-5.4-mini'],
+        installHint: '',
+        loginCommand: 'codex login',
+      },
+      {
+        id: 'opencode',
+        name: 'OpenCode',
+        binaryPath: '/usr/local/bin/opencode',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '2.5.1',
+        statusNote: 'Ready',
+        models: [
+          'opencode/big-pickle',
+          'opencode/deepseek-v4.1-flash-free#high',
+          'opencode/deepseek-v4.1-flash-free#max',
+        ],
+        installHint: '',
+        loginCommand: 'opencode auth login',
+      },
+    ]);
+
+    const workCodex = await createProviderAccount({
+      providerId: 'codex',
+      name: 'Codex Work',
+      defaultModel: 'gpt-5',
+    });
+    await useRolesStore.getState().loadRoles();
+    await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'sky',
+    });
+
+    render(<App />);
+    const composer = await screen.findByRole('textbox', { name: /message bramble/i });
+    fireEvent.change(composer, { target: { value: 'Keep this draft safe' } });
+
+    // 1. Chat header custom button (no native combobox!)
+    const chatTrigger = await screen.findByRole('button', { name: 'AI account for Bramble' });
+    await waitFor(() => expect(chatTrigger).not.toBeDisabled());
+    expect(screen.queryByRole('combobox', { name: 'AI account for Bramble' })).toBeNull();
+    expect(chatTrigger).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(chatTrigger);
+
+    const dialog = await screen.findByRole('dialog', { name: /choose ai account, model, and effort/i });
+    expect(chatTrigger).toHaveAttribute('aria-expanded', 'true');
+    expect(chatTrigger.getAttribute('aria-controls')).toBe(dialog.id);
+    const search = within(dialog).getByRole('searchbox', { name: /search models/i });
+    expect(document.activeElement).toBe(search);
+
+    // Select OpenCode account on the left rail, filter models, pick verified Max effort, Apply
+    fireEvent.click(within(dialog).getByRole('button', { name: /^OpenCode \(System\)$/i }));
+    fireEvent.change(search, { target: { value: 'deepseek' } });
+    fireEvent.click(within(dialog).getByRole('radio', { name: /deepseek-v4\.1-flash-free/i }));
+    fireEvent.click(within(dialog).getByRole('radio', { name: /^Max$/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Apply$/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /choose ai account, model, and effort/i })).toBeNull();
+    });
+
+    const updated = useMinionsStore.getState().minions.find((m) => m.name === 'Bramble');
+    expect(updated?.providerAccountId).toBe('sys-opencode');
+    expect(updated?.modelId).toBe('opencode/deepseek-v4.1-flash-free');
+    expect(updated?.reasoningEffort).toBe('max');
+    // Unsent chat draft stayed intact
+    expect((screen.getByRole('textbox', { name: /message bramble/i }) as HTMLTextAreaElement).value).toBe(
+      'Keep this draft safe',
+    );
+
+    // 2. Profile primary + backup pickers
+    fireEvent.click(screen.getByRole('button', { name: /open bramble profile/i }));
+    const primaryProfileTrigger = await screen.findByRole('button', {
+      name: /^ai account and model for bramble$/i,
+    });
+    fireEvent.click(primaryProfileTrigger);
+    const profDialog = await screen.findByRole('dialog', {
+      name: /choose ai account, model, and effort/i,
+    });
+    fireEvent.click(within(profDialog).getByRole('button', { name: /codex work/i }));
+    fireEvent.click(within(profDialog).getByRole('radio', { name: /^gpt-5$/i }));
+    fireEvent.click(within(profDialog).getByRole('radio', { name: /^High$/i }));
+    fireEvent.click(within(profDialog).getByRole('button', { name: /^Apply$/i }));
+
+    await waitFor(() => {
+      const m = useMinionsStore.getState().minions.find((b) => b.name === 'Bramble');
+      expect(m?.providerAccountId).toBe(workCodex.id);
+      expect(m?.reasoningEffort).toBe('high');
+    });
+
+    // 3. Hire Step 3 picker creates bot with explicit account, model, and effort
+    fireEvent.click(screen.getByRole('button', { name: /hire a minion/i }));
+    const hireDialog = await screen.findByRole('dialog', { name: /hire a minion/i });
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /next/i }));
+    fireEvent.change(within(hireDialog).getByLabelText(/minion name/i), {
+      target: { value: 'Nova' },
+    });
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /next/i }));
+
+    const hirePickerBtn = await within(hireDialog).findByRole('button', {
+      name: /ai account and model for nova/i,
+    });
+    fireEvent.click(hirePickerBtn);
+    const hirePopover = await screen.findByRole('dialog', {
+      name: /choose ai account, model, and effort/i,
+    });
+    fireEvent.click(within(hirePopover).getByRole('button', { name: /codex work/i }));
+    fireEvent.click(within(hirePopover).getByRole('radio', { name: /^gpt-5\.4-mini$/i }));
+    fireEvent.click(within(hirePopover).getByRole('radio', { name: /^Low$/i }));
+    fireEvent.click(within(hirePopover).getByRole('button', { name: /^Apply$/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /choose ai account, model, and effort/i })).toBeNull();
+    });
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /create agent/i }));
+
+    await waitFor(() => {
+      const nova = useMinionsStore.getState().minions.find((m) => m.name === 'Nova');
+      expect(nova?.providerAccountId).toBe(workCodex.id);
+      expect(nova?.modelId).toBe('gpt-5.4-mini');
+      expect(nova?.reasoningEffort).toBe('low');
+    });
+  });
+
+  it('escape_closes_only_top_layer inside Hire modal and restores focus to trigger', async () => {
+    await useRolesStore.getState().loadRoles();
+    await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'sky',
+    });
+
+    render(<App />);
+    await screen.findByRole('textbox', { name: /message bramble/i });
+
+    fireEvent.click(screen.getByRole('button', { name: /hire a minion/i }));
+    const hireDialog = await screen.findByRole('dialog', { name: /hire a minion/i });
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /next/i }));
+    fireEvent.change(within(hireDialog).getByLabelText(/minion name/i), {
+      target: { value: 'Kestrel' },
+    });
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /next/i }));
+
+    const hirePickerBtn = await within(hireDialog).findByRole('button', {
+      name: /ai account and model for kestrel/i,
+    });
+    fireEvent.click(hirePickerBtn);
+    await screen.findByRole('dialog', { name: /choose ai account, model, and effort/i });
+
+    // First Escape closes ONLY the picker popover; Hire modal stays open and focus returns to trigger
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /choose ai account, model, and effort/i })).toBeNull();
+    });
+    expect(screen.getByRole('dialog', { name: /hire a minion/i })).toBeTruthy();
+    expect(document.activeElement).toBe(hirePickerBtn);
+  });
+
+  it('late_save_does_not_change_new_bot when switching bots mid-save', async () => {
+    await useRolesStore.getState().loadRoles();
+    const botA = await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'sky',
+    });
+    const botB = await useMinionsStore.getState().hireMinion({
+      name: 'Mochi',
+      roleId: 'cfo',
+      characterId: 'mochi',
+      paletteId: 'mint',
+    });
+
+    let resolveSave!: () => void;
+    const realSetProviderAccount = useMinionsStore.getState().setProviderAccount;
+    const delayed = vi.spyOn(useMinionsStore.getState(), 'setProviderAccount').mockImplementation(
+      async (id, accountId, modelId, effort) => {
+        await new Promise<void>((r) => {
+          resolveSave = r;
+        });
+        return realSetProviderAccount(id, accountId, modelId, effort);
+      },
+    );
+
+    render(<App />);
+    act(() => {
+      useMinionsStore.getState().selectMinion(botA.id);
+    });
+    const chatTrigger = await screen.findByRole('button', { name: 'AI account for Bramble' });
+    await waitFor(() => expect(chatTrigger).not.toBeDisabled());
+    fireEvent.click(chatTrigger);
+    const dialog = await screen.findByRole('dialog', { name: /choose ai account, model, and effort/i });
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Codex \(System\)$/i }));
+    fireEvent.click(within(dialog).getByRole('radio', { name: /^High$/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Apply$/i }));
+
+    // Switch active bot to Mochi BEFORE Bramble's save resolves
+    act(() => {
+      useMinionsStore.getState().selectMinion(botB.id);
+    });
+    await screen.findByRole('button', { name: 'AI account for Mochi' });
+
+    resolveSave();
+    await waitFor(() => {
+      expect(delayed).toHaveBeenCalledWith(botA.id, 'sys-codex', null, 'high');
+    });
+
+    // Bot B (Mochi) MUST stay untouched on App default, while Bot A (Bramble) received its save!
+    const refreshedB = useMinionsStore.getState().minions.find((m) => m.id === botB.id);
+    const refreshedA = useMinionsStore.getState().minions.find((m) => m.id === botA.id);
+    expect(refreshedB?.providerAccountId ?? null).toBeNull();
+    expect(refreshedB?.reasoningEffort ?? null).toBeNull();
+    expect(refreshedA?.providerAccountId).toBe('sys-codex');
+    expect(refreshedA?.reasoningEffort).toBe('high');
+
+    // Clean verification that direct API helper still works
+    const resetA = await setMinionProviderAccount(botA.id, null, null, null);
+    expect(resetA.reasoningEffort).toBeNull();
+  });
+
+  it('preserves Hire draft across Back and Manage AI accounts, blocks search Enter submission, and retries inline on save failure', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: '/usr/local/bin/codex',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '0.118.0',
+        statusNote: 'Ready',
+        models: ['gpt-5', 'gpt-5.4-mini'],
+        installHint: '',
+        loginCommand: 'codex login',
+      },
+      {
+        id: 'opencode',
+        name: 'OpenCode',
+        binaryPath: '/usr/local/bin/opencode',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '2.5.1',
+        statusNote: 'Ready',
+        models: ['opencode/big-pickle'],
+        verifiedFreeModels: ['opencode/big-pickle'],
+        installHint: '',
+        loginCommand: 'opencode auth login',
+      },
+    ]);
+
+    await useRolesStore.getState().loadRoles();
+    await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'sky',
+    });
+
+    render(<App />);
+    await screen.findByRole('textbox', { name: /message bramble/i });
+
+    // Open Hire modal -> advance to Step 3 -> open picker -> pick custom explicit OpenCode variant
+    fireEvent.click(screen.getByRole('button', { name: /hire a minion/i }));
+    const hireDialog = await screen.findByRole('dialog', { name: /hire a minion/i });
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /next/i }));
+    fireEvent.change(within(hireDialog).getByLabelText(/minion name/i), {
+      target: { value: 'Pip' },
+    });
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /next/i }));
+
+    const hirePickerBtn = await within(hireDialog).findByRole('button', {
+      name: /ai account and model for pip/i,
+    });
+    fireEvent.click(hirePickerBtn);
+    const popover = await screen.findByRole('dialog', { name: /choose ai account, model, and effort/i });
+    fireEvent.click(within(popover).getByRole('button', { name: /^OpenCode \(System\)$/i }));
+    // Verified FREE badge appears only for verified metadata
+    expect(within(popover).getByText('FREE')).toBeTruthy();
+
+    // Pressing Enter in Search models must NOT submit Hire modal
+    const search = within(popover).getByRole('searchbox', { name: /search models/i });
+    fireEvent.change(search, { target: { value: 'nonexistent-model' } });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(screen.getByRole('dialog', { name: /hire a minion/i })).toBeTruthy();
+    expect(useMinionsStore.getState().minions.some((m) => m.name === 'Pip')).toBe(false);
+    fireEvent.click(within(popover).getByRole('button', { name: /clear search/i }));
+
+    // Enter explicit #variant model -> locks Effort on Default with clear explanation
+    fireEvent.click(within(popover).getByRole('button', { name: /enter custom model id/i }));
+    const customInput = within(popover).getByRole('textbox', { name: /custom model id/i });
+    fireEvent.change(customInput, { target: { value: 'vendor/m#fast' } });
+    fireEvent.click(within(popover).getByRole('button', { name: /^Set$/i }));
+    expect(within(popover).getByText(/explicit variant/i)).toBeTruthy();
+    fireEvent.click(within(popover).getByRole('button', { name: /^Apply$/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /choose ai account, model, and effort/i })).toBeNull();
+    });
+    expect(hirePickerBtn.textContent).toMatch(/m#fast/i);
+
+    // Go Back to Step 2 and Next to Step 3 -> choice draft survives!
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /back/i }));
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /next/i }));
+    expect(
+      within(hireDialog).getByRole('button', { name: /ai account and model for pip/i }).textContent,
+    ).toMatch(/m#fast/i);
+
+    // Open Manage AI accounts from inside Hire picker -> Providers modal opens on top, Hire stays open with draft!
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /ai account and model for pip/i }));
+    const popover2 = await screen.findByRole('dialog', { name: /choose ai account, model, and effort/i });
+    fireEvent.click(within(popover2).getByRole('button', { name: /^Manage AI accounts$/i }));
+    const provModal = await screen.findByRole('dialog', { name: 'AI Providers' });
+    fireEvent.click(within(provModal).getByRole('button', { name: /close modal/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'AI Providers' })).toBeNull();
+    });
+    expect(
+      within(hireDialog).getByRole('button', { name: /ai account and model for pip/i }).textContent,
+    ).toMatch(/m#fast/i);
+
+    // Cancel Hire -> creates NO bot
+    fireEvent.click(within(hireDialog).getByRole('button', { name: /close modal/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /hire a minion/i })).toBeNull();
+    });
+    expect(useMinionsStore.getState().minions.some((m) => m.name === 'Pip')).toBe(false);
+
+    // Inline error retry in chat preserves prior selection on failure and succeeds on retry
+    const chatTrigger = await screen.findByRole('button', { name: 'AI account for Bramble' });
+    await waitFor(() => expect(chatTrigger).not.toBeDisabled());
+    const realSave = useMinionsStore.getState().setProviderAccount;
+    const failOnce = vi
+      .spyOn(useMinionsStore.getState(), 'setProviderAccount')
+      .mockRejectedValueOnce(new Error('Simulated save failure'))
+      .mockImplementation(realSave);
+
+    fireEvent.click(chatTrigger);
+    const chatPopover = await screen.findByRole('dialog', { name: /choose ai account, model, and effort/i });
+    fireEvent.click(within(chatPopover).getByRole('button', { name: /^Codex \(System\)$/i }));
+    fireEvent.click(within(chatPopover).getByRole('radio', { name: /^Medium$/i }));
+    fireEvent.click(within(chatPopover).getByRole('button', { name: /^Apply$/i }));
+
+    expect(await within(chatPopover).findByRole('alert')).toHaveTextContent(/Simulated save failure/i);
+    expect(useMinionsStore.getState().minions.find((m) => m.name === 'Bramble')?.reasoningEffort ?? null).toBeNull();
+
+    // Retry succeeds cleanly
+    fireEvent.click(within(chatPopover).getByRole('button', { name: /^Apply$/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /choose ai account, model, and effort/i })).toBeNull();
+    });
+    expect(failOnce).toHaveBeenCalledTimes(2);
+    expect(useMinionsStore.getState().minions.find((m) => m.name === 'Bramble')?.reasoningEffort).toBe('medium');
+  });
+});

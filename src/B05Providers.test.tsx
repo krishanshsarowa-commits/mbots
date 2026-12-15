@@ -242,11 +242,17 @@ describe('B.05 AI Providers by computer and named account', () => {
     render(<App />);
     await screen.findByRole('textbox', { name: /message bramble/i });
 
-    // 1. Open Profile and assign Bramble to Codex · Work
+    // 1. Open Profile and assign Bramble to Codex · Work via the custom model picker
     fireEvent.click(screen.getByRole('button', { name: /open bramble profile/i }));
     const profileMain = await screen.findByRole('main', { name: /bramble profile/i });
-    const primarySelect = within(profileMain).getByLabelText(/^ai provider$/i);
-    fireEvent.change(primarySelect, { target: { value: work.id } });
+    fireEvent.click(
+      within(profileMain).getByRole('button', { name: /^ai account and model for bramble$/i }),
+    );
+    const profilePicker = await screen.findByRole('dialog', {
+      name: /choose ai account, model, and effort/i,
+    });
+    fireEvent.click(within(profilePicker).getByRole('button', { name: /^Codex · Work$/i }));
+    fireEvent.click(within(profilePicker).getByRole('button', { name: /^Apply$/i }));
     expect(await screen.findByText(/Bramble now uses Codex · Work/i)).toBeInTheDocument();
 
     // Return to chat -> header/footer displays Codex · Work -> send message on Account B
@@ -269,10 +275,19 @@ describe('B.05 AI Providers by computer and named account', () => {
     // 2. Switch Bramble to Codex (System) -> next message rotates session ID (never resumes Work's session!)
     const composer2 = await screen.findByRole('textbox', { name: /message bramble/i });
     fireEvent.change(composer2, { target: { value: 'Hello on System account' } });
-    const accountPicker = screen.getByRole('combobox', { name: 'AI account for Bramble' });
-    expect(accountPicker).toHaveValue(work.id);
-    fireEvent.change(accountPicker, { target: { value: 'sys-codex' } });
-    await waitFor(() => expect(accountPicker).toHaveValue('sys-codex'));
+    const accountPicker = screen.getByRole('button', { name: 'AI account for Bramble' });
+    expect(accountPicker).toHaveTextContent(/gpt-5\.4/i);
+    fireEvent.click(accountPicker);
+    const chatPicker = await screen.findByRole('dialog', {
+      name: /choose ai account, model, and effort/i,
+    });
+    fireEvent.click(within(chatPicker).getByRole('button', { name: /^Codex \(System\)$/i }));
+    fireEvent.click(within(chatPicker).getByRole('button', { name: /^Apply$/i }));
+    await waitFor(() =>
+      expect(
+        useMinionsStore.getState().minions.find((m) => m.id === bramble.id)?.providerAccountId,
+      ).toBe('sys-codex'),
+    );
     expect(composer2).toHaveValue('Hello on System account');
     fireEvent.click(await screen.findByRole('button', { name: /send message/i }));
     await waitFor(async () => {

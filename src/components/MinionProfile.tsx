@@ -30,11 +30,12 @@ import {
   openMinionFolder,
   setMinionMemory,
   type Automation,
-  type CliProviderId,
+  type BotChoice,
   type Minion,
   type PermissionLevel,
   type Role,
 } from '../lib/api';
+import { formatEffortLabel } from '../lib/modelChoices';
 import { formatScheduleSummary } from '../lib/scheduleFormat';
 import { PERMISSION_OPTIONS } from '../lib/starterPrompts';
 import { isTauriEnvironment } from '../lib/tauri';
@@ -46,8 +47,6 @@ import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
-  PROVIDER_IDS,
-  PROVIDER_LABELS,
   resolveEffectiveAccount,
   useProvidersStore,
 } from '../stores/providersStore';
@@ -56,6 +55,7 @@ import { Avatar, BotStatusBadge, Button, Modal, RoleBadge, cn } from '../ui';
 import { AppAccessControl } from './AppAccessControl';
 import { AppIcon } from './AppIcon';
 import { EditMinionModal } from './EditMinionModal';
+import { ModelPickerTrigger } from './ModelPickerTrigger';
 const MarkdownContent = lazy(() =>
   import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
 );
@@ -99,9 +99,7 @@ export function MinionProfile({
   const setManager = useMinionsStore((state) => state.setManager);
   const setPinned = useMinionsStore((state) => state.setPinned);
   const setPermission = useMinionsStore((state) => state.setPermission);
-  const setProvider = useMinionsStore((state) => state.setProvider);
   const setProviderAccount = useMinionsStore((state) => state.setProviderAccount);
-  const setBackupProvider = useMinionsStore((state) => state.setBackupProvider);
   const setBackupProviderAccount = useMinionsStore((state) => state.setBackupProviderAccount);
   const letGoMinion = useMinionsStore((state) => state.letGoMinion);
   const clearMinionState = useChatStore((state) => state.clearMinionState);
@@ -111,8 +109,6 @@ export function MinionProfile({
   const defaultProviderId = useProvidersStore((state) => state.defaultProviderId);
   const defaultAccountId = useProvidersStore((state) => state.defaultAccountId);
   const defaultModels = useProvidersStore((state) => state.defaultModels);
-  const globalBackupProviderId = useProvidersStore((state) => state.backupProviderId);
-  const globalBackupAccountId = useProvidersStore((state) => state.backupAccountId);
   const connectedApps = useAppsStore((state) => state.apps);
   const minionAppPerms = useAppsStore(
     (state) => state.permissionsByMinionId[minion.id],
@@ -130,10 +126,6 @@ export function MinionProfile({
 
   const editorId = useId();
   const memoryId = useId();
-  const providerSelectId = useId();
-  const modelInputId = useId();
-  const backupProviderSelectId = useId();
-  const backupModelInputId = useId();
   const permSelectId = useId();
   const managerSelectId = useId();
 
@@ -155,17 +147,6 @@ export function MinionProfile({
   const [runLog, setRunLog] = useState<string>('');
   const [loadingLog, setLoadingLog] = useState(false);
 
-  const [modelDraft, setModelDraft] = useState<string>(minion.modelId ?? '');
-  const [backupModelDraft, setBackupModelDraft] = useState<string>(minion.backupModelId ?? '');
-
-  useEffect(() => {
-    setModelDraft(minion.modelId ?? '');
-  }, [minion.modelId]);
-
-  useEffect(() => {
-    setBackupModelDraft(minion.backupModelId ?? '');
-  }, [minion.backupModelId]);
-
   const [pinBusy, setPinBusy] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [letGoOpen, setLetGoOpen] = useState(false);
@@ -175,8 +156,6 @@ export function MinionProfile({
   const isPinned = minion.pinnedAt !== null;
   const isDirty = draft !== savedContent;
   const isMemoryDirty = memoryDraft !== savedMemory;
-  const isModelDirty = modelDraft.trim() !== (minion.modelId ?? '').trim();
-  const isBackupModelDirty = backupModelDraft.trim() !== (minion.backupModelId ?? '').trim();
 
   const effectivePrimary = useMemo(
     () =>
@@ -191,50 +170,11 @@ export function MinionProfile({
     [accounts, defaultAccountId, defaultModels, defaultProviderId, minion, providers],
   );
 
-  const selectedAccountStatus = useMemo(() => {
-    if (accounts.length > 0 && effectivePrimary.accountId) {
-      return accounts.find((a) => a.id === effectivePrimary.accountId);
-    }
-    return undefined;
-  }, [accounts, effectivePrimary.accountId]);
-
-  const selectedProviderStatus = useMemo(() => {
-    const pid = minion.providerId ?? defaultProviderId;
-    return pid ? providers.find((p) => p.id === pid) : undefined;
-  }, [minion.providerId, defaultProviderId, providers]);
-
-  const activePrimaryModels = selectedAccountStatus?.models ?? selectedProviderStatus?.models ?? [];
-
   const assignedPrimaryAccountId =
     minion.providerAccountId ?? (minion.providerId ? `sys-${minion.providerId}` : null);
   const assignedBackupAccountId =
     minion.backupProviderAccountId ??
     (minion.backupProviderId ? `sys-${minion.backupProviderId}` : null);
-
-  const accountOptionValue = (acct: { id: string; providerId: CliProviderId; profileKind: 'system' | 'isolated' }) =>
-    acct.profileKind === 'system' ? acct.providerId : acct.id;
-
-  const selectedPrimaryOptionValue = useMemo(() => {
-    if (!assignedPrimaryAccountId) return '';
-    const acct = accounts.find((a) => a.id === assignedPrimaryAccountId);
-    if (acct) return accountOptionValue(acct);
-    return minion.providerId ?? assignedPrimaryAccountId;
-  }, [accounts, assignedPrimaryAccountId, minion.providerId]);
-
-  const selectedBackupOptionValue = useMemo(() => {
-    if (!assignedBackupAccountId) return '';
-    const acct = accounts.find((a) => a.id === assignedBackupAccountId);
-    if (acct) return accountOptionValue(acct);
-    return minion.backupProviderId ?? assignedBackupAccountId;
-  }, [accounts, assignedBackupAccountId, minion.backupProviderId]);
-
-  const primaryAccountOptions = useMemo(() => {
-    return accounts.filter((a) => a.enabled || a.id === assignedPrimaryAccountId);
-  }, [accounts, assignedPrimaryAccountId]);
-
-  const backupAccountOptions = useMemo(() => {
-    return accounts.filter((a) => a.enabled || a.id === assignedBackupAccountId);
-  }, [accounts, assignedBackupAccountId]);
 
   const selectedBackupAccount = useMemo(
     () => (assignedBackupAccountId ? accounts.find((a) => a.id === assignedBackupAccountId) : undefined),
@@ -245,17 +185,6 @@ export function MinionProfile({
     const pid = minion.backupProviderId;
     return pid ? providers.find((p) => p.id === pid) : undefined;
   }, [minion.backupProviderId, providers]);
-
-  const activeBackupModels = selectedBackupAccount?.models ?? selectedBackupStatus?.models ?? [];
-
-  const globalBackupAccount = useMemo(
-    () => (globalBackupAccountId ? accounts.find((a) => a.id === globalBackupAccountId) : undefined),
-    [accounts, globalBackupAccountId],
-  );
-  const defaultAccount = useMemo(
-    () => (defaultAccountId ? accounts.find((a) => a.id === defaultAccountId) : undefined),
-    [accounts, defaultAccountId],
-  );
 
   const minionAutomations = useMemo(
     () => allAutomations.filter((a) => a.minionId === minion.id),
@@ -439,94 +368,32 @@ export function MinionProfile({
     }
   };
 
-  const handleProviderChange = async (value: string) => {
-    try {
-      if (!value) {
-        if (accounts.length > 0) {
-          await setProviderAccount(minion.id, null, null);
-        } else {
-          await setProvider(minion.id, null, null);
-        }
-        setModelDraft('');
-        showToast(`${minion.name} now uses the default AI account`);
-        return;
-      }
-      const matched = accounts.find(
-        (a) => a.id === value || (a.profileKind === 'system' && a.providerId === value),
-      );
-      if (matched) {
-        await setProviderAccount(minion.id, matched.id, null);
-        setModelDraft('');
-        showToast(`${minion.name} now uses ${matched.name}`);
-      } else {
-        const nextProvider = value as CliProviderId;
-        await setProvider(minion.id, nextProvider, null);
-        setModelDraft('');
-        showToast(`${minion.name} now uses ${PROVIDER_LABELS[nextProvider]}`);
-      }
-    } catch (err) {
-      showToast(formatApiError(err));
-    }
+  const handlePrimaryChoiceApply = async (choice: BotChoice) => {
+    await setProviderAccount(
+      minion.id,
+      choice.accountId,
+      choice.modelId,
+      choice.reasoningEffort,
+    );
+    const acctName = choice.accountId
+      ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
+      : 'the default AI account';
+    const effortSuffix = choice.reasoningEffort
+      ? ` · ${formatEffortLabel(choice.reasoningEffort)}`
+      : '';
+    showToast(`${minion.name} now uses ${acctName}${effortSuffix}`);
   };
 
-  const handleModelSave = async (nextModel: string) => {
-    const clean = nextModel.trim() || null;
-    try {
-      if (accounts.length > 0) {
-        await setProviderAccount(minion.id, assignedPrimaryAccountId, clean);
-      } else {
-        await setProvider(minion.id, minion.providerId, clean);
-      }
-      setModelDraft(clean ?? '');
-      showToast(clean ? `Model set to ${clean}` : 'Reset to automatic model');
-    } catch (err) {
-      showToast(formatApiError(err));
-    }
-  };
-
-  const handleBackupProviderChange = async (value: string) => {
-    try {
-      if (!value) {
-        if (accounts.length > 0) {
-          await setBackupProviderAccount(minion.id, null, null);
-        } else {
-          await setBackupProvider(minion.id, null, null);
-        }
-        setBackupModelDraft('');
-        showToast(`${minion.name} now uses the app backup setting`);
-        return;
-      }
-      const matched = accounts.find(
-        (a) => a.id === value || (a.profileKind === 'system' && a.providerId === value),
-      );
-      if (matched) {
-        await setBackupProviderAccount(minion.id, matched.id, null);
-        setBackupModelDraft('');
-        showToast(`${minion.name}'s backup AI provider set to ${matched.name}`);
-      } else {
-        const nextBackup = value as CliProviderId;
-        await setBackupProvider(minion.id, nextBackup, null);
-        setBackupModelDraft('');
-        showToast(`${minion.name}'s backup AI provider set to ${PROVIDER_LABELS[nextBackup]}`);
-      }
-    } catch (err) {
-      showToast(formatApiError(err));
-    }
-  };
-
-  const handleBackupModelSave = async (nextModel: string) => {
-    const clean = nextModel.trim() || null;
-    try {
-      if (accounts.length > 0) {
-        await setBackupProviderAccount(minion.id, assignedBackupAccountId, clean);
-      } else {
-        await setBackupProvider(minion.id, minion.backupProviderId, clean);
-      }
-      setBackupModelDraft(clean ?? '');
-      showToast(clean ? `Backup model set to ${clean}` : 'Backup model reset to automatic');
-    } catch (err) {
-      showToast(formatApiError(err));
-    }
+  const handleBackupChoiceApply = async (choice: BotChoice) => {
+    await setBackupProviderAccount(minion.id, choice.accountId, choice.modelId);
+    const acctName = choice.accountId
+      ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
+      : 'the app backup setting';
+    showToast(
+      choice.accountId
+        ? `${minion.name}'s backup AI provider set to ${acctName}`
+        : `${minion.name} now uses ${acctName}`,
+    );
   };
 
   const handlePermissionChange = async (level: PermissionLevel) => {
@@ -567,12 +434,6 @@ export function MinionProfile({
       setLettingGo(false);
     }
   };
-
-  const defaultProviderLabel = defaultAccount
-    ? `Default (${defaultAccount.name})`
-    : defaultProviderId
-      ? `Default (${PROVIDER_LABELS[defaultProviderId]})`
-      : 'Default AI provider';
 
   return (
     <main
@@ -674,95 +535,25 @@ export function MinionProfile({
             </div>
           </div>
 
-          {/* Compact AI Provider, Permissions & Reporting strip */}
+          {/* Compact AI Account, Permissions & Reporting strip */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-border-subtle/70">
-            <div>
-              <label
-                htmlFor={providerSelectId}
-                className="flex items-center gap-1 text-2xs font-medium text-fg-muted mb-1"
-              >
-                <Cpu className="h-3 w-3" />
-                <span>AI Provider</span>
-              </label>
-              <select
-                id={providerSelectId}
-                value={selectedPrimaryOptionValue}
-                onChange={(e) => void handleProviderChange(e.target.value)}
-                className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
-              >
-                <option value="">{defaultProviderLabel}</option>
-                {primaryAccountOptions.length > 0
-                  ? primaryAccountOptions.map((acct) => (
-                      <option
-                        key={acct.id}
-                        value={accountOptionValue(acct)}
-                        disabled={!acct.enabled}
-                      >
-                        {acct.name}
-                        {!acct.enabled
-                          ? ' (Disabled)'
-                          : !acct.ready
-                            ? ' (Needs setup)'
-                            : ''}
-                      </option>
-                    ))
-                  : PROVIDER_IDS.map((pid) => (
-                      <option key={pid} value={pid}>
-                        {PROVIDER_LABELS[pid]}
-                      </option>
-                    ))}
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor={modelInputId}
-                className="block text-2xs font-medium text-fg-muted mb-1"
-              >
-                Model
-              </label>
-              {activePrimaryModels.length > 0 ? (
-                <select
-                  id={modelInputId}
-                  value={modelDraft}
-                  onChange={(e) => {
-                    setModelDraft(e.target.value);
-                    void handleModelSave(e.target.value);
-                  }}
-                  className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
-                >
-                  <option value="">Automatic</option>
-                  {modelDraft && !activePrimaryModels.includes(modelDraft) ? (
-                    <option value={modelDraft}>{modelDraft}</option>
-                  ) : null}
-                  {activePrimaryModels.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <div className="flex items-center gap-1">
-                  <input
-                    id={modelInputId}
-                    type="text"
-                    value={modelDraft}
-                    onChange={(e) => setModelDraft(e.target.value)}
-                    maxLength={120}
-                    placeholder="Automatic"
-                    className="min-w-0 flex-1 h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
-                  />
-                  {isModelDirty ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => void handleModelSave(modelDraft)}
-                    >
-                      Save
-                    </Button>
-                  ) : null}
-                </div>
-              )}
+            <div className="sm:col-span-2">
+              <div className="flex items-center gap-1 text-2xs font-medium text-fg-muted mb-1">
+                <Cpu className="h-3 w-3" aria-hidden="true" />
+                <span>AI Account, Model &amp; Effort</span>
+              </div>
+              <ModelPickerTrigger
+                value={{
+                  accountId: assignedPrimaryAccountId,
+                  modelId: minion.modelId,
+                  reasoningEffort: minion.reasoningEffort ?? null,
+                }}
+                mode="primary"
+                ariaLabel={`AI account and model for ${minion.name}`}
+                onApply={handlePrimaryChoiceApply}
+                onManage={(accountId) => onOpenProviders?.(accountId ?? effectivePrimary.accountId)}
+                className="w-full"
+              />
             </div>
 
             <div>
@@ -841,110 +632,26 @@ export function MinionProfile({
             </div>
           ) : null}
 
-          {/* Automatic Backup AI Provider & Model */}
+          {/* Automatic Backup AI Account & Model */}
           <div className="rounded-lg border border-border-strong bg-surface-2 px-3 py-2.5">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 items-end">
-              <div>
-                <label
-                  htmlFor={backupProviderSelectId}
-                  className="flex items-center gap-1 text-2xs font-medium text-fg-primary mb-1"
-                >
+              <div className="sm:col-span-2">
+                <div className="flex items-center gap-1 text-2xs font-medium text-fg-primary mb-1">
                   <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                  <span>Backup AI Provider</span>
-                </label>
-                <select
-                  id={backupProviderSelectId}
-                  value={selectedBackupOptionValue}
-                  onChange={(e) => void handleBackupProviderChange(e.target.value)}
-                  className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
-                >
-                  <option value="">
-                    {globalBackupAccount
-                      ? `App backup (${globalBackupAccount.name})`
-                      : globalBackupProviderId
-                        ? `App backup (${PROVIDER_LABELS[globalBackupProviderId]})`
-                        : 'None (no automatic backup)'}
-                  </option>
-                  {backupAccountOptions.length > 0
-                    ? backupAccountOptions.map((acct) => (
-                        <option
-                          key={acct.id}
-                          value={accountOptionValue(acct)}
-                          disabled={!acct.enabled}
-                        >
-                          {acct.name}
-                          {!acct.enabled
-                            ? ' (Disabled)'
-                            : !acct.ready
-                              ? ' (Needs setup)'
-                              : ''}
-                        </option>
-                      ))
-                    : PROVIDER_IDS.map((pid) => (
-                        <option key={pid} value={pid}>
-                          {PROVIDER_LABELS[pid]}
-                        </option>
-                      ))}
-                </select>
-              </div>
-
-              <div>
-                <label
-                  htmlFor={backupModelInputId}
-                  className="block text-2xs font-medium text-fg-muted mb-1"
-                >
-                  Backup Model
-                </label>
-                {assignedBackupAccountId ? (
-                  activeBackupModels.length > 0 ? (
-                    <select
-                      id={backupModelInputId}
-                      value={minion.backupModelId ?? ''}
-                      onChange={(e) => void handleBackupModelSave(e.target.value)}
-                      className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
-                    >
-                      <option value="">Automatic</option>
-                      {minion.backupModelId && !activeBackupModels.includes(minion.backupModelId) ? (
-                        <option value={minion.backupModelId}>{minion.backupModelId}</option>
-                      ) : null}
-                      {activeBackupModels.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <div className="flex items-center gap-1">
-                      <input
-                        id={backupModelInputId}
-                        type="text"
-                        value={backupModelDraft}
-                        onChange={(e) => setBackupModelDraft(e.target.value)}
-                        maxLength={120}
-                        placeholder="Automatic"
-                        className="min-w-0 flex-1 h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
-                      />
-                      {isBackupModelDirty ? (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => void handleBackupModelSave(backupModelDraft)}
-                        >
-                          Save
-                        </Button>
-                      ) : null}
-                    </div>
-                  )
-                ) : (
-                  <div
-                    id={backupModelInputId}
-                    className="flex h-8 items-center rounded-md border border-border-subtle/70 bg-canvas/60 px-2.5 text-2xs text-fg-muted"
-                  >
-                    {globalBackupAccount || globalBackupProviderId
-                      ? 'Uses app backup model'
-                      : 'No backup selected'}
-                  </div>
-                )}
+                  <span>Backup AI Account &amp; Model</span>
+                </div>
+                <ModelPickerTrigger
+                  value={{
+                    accountId: assignedBackupAccountId,
+                    modelId: minion.backupModelId,
+                    reasoningEffort: null,
+                  }}
+                  mode="backup"
+                  ariaLabel={`Backup AI account and model for ${minion.name}`}
+                  onApply={handleBackupChoiceApply}
+                  onManage={(accountId) => onOpenProviders?.(accountId ?? assignedBackupAccountId)}
+                  className="w-full"
+                />
               </div>
 
               <p className="text-2xs leading-snug text-fg-secondary sm:col-span-2 lg:col-span-1">

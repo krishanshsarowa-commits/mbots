@@ -419,6 +419,7 @@ function toAccountStatus(
     statusNote,
     models,
     modelVariants,
+    verifiedFreeModels: baseStatus?.verifiedFreeModels,
     installHint: meta.installHint,
     loginCommand: meta.loginCommand,
     manualLoginCommand,

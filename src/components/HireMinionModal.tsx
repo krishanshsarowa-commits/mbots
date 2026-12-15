@@ -2,7 +2,7 @@ import { useChannelsStore } from '../stores/channelsStore';
 import { applyPlainEdits, plainText } from '../lib/ownerText';
 import { useEffect, useId, useState, type KeyboardEvent } from 'react';
 import { ArrowLeft, ArrowRight, Check, Plus } from 'lucide-react';
-import { formatApiError } from '../lib/api';
+import { formatApiError, type BotChoice } from '../lib/api';
 import {
   getMinionCharacter,
   type MinionCharacterId,
@@ -22,10 +22,12 @@ import {
   cn,
 } from '../ui';
 import { MinionLookPicker } from './MinionLookPicker';
+import { ModelPickerTrigger } from './ModelPickerTrigger';
 
 export interface HireMinionModalProps {
   open: boolean;
   onClose: () => void;
+  onOpenProviders?: (accountId: string | null) => void;
 }
 
 type HireStep = 1 | 2 | 3;
@@ -38,7 +40,7 @@ const STEPS: ReadonlyArray<{ num: HireStep; label: string }> = [
 
 const DEFAULT_CHARACTER = getMinionCharacter('bramble');
 
-export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
+export function HireMinionModal({ open, onClose, onOpenProviders }: HireMinionModalProps) {
   const roles = useRolesStore((state) => state.roles);
   const createRole = useRolesStore((state) => state.createRole);
   const hireMinion = useMinionsStore((state) => state.hireMinion);
@@ -70,8 +72,13 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
   const [paletteCustomized, setPaletteCustomized] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
 
-  // Step 3: instructions
+  // Step 3: instructions & primary AI choice draft (preserved across Back / validation / Manage AI accounts)
   const [instructions, setInstructions] = useState('');
+  const [choice, setChoice] = useState<BotChoice>({
+    accountId: null,
+    modelId: null,
+    reasoningEffort: null,
+  });
   const [submitting, setSubmitting] = useState(false);
 
   // Reset modal state only when opening
@@ -95,6 +102,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
     setPaletteCustomized(false);
     setNameError(null);
     setInstructions(plainText(firstRole?.instructions ?? ''));
+    setChoice({ accountId: null, modelId: null, reasoningEffort: null });
     setSubmitting(false);
   }, [open]);
 
@@ -205,6 +213,7 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
         instructions: instructions.trim()
           ? applyPlainEdits(selectedRole.instructions, instructions.trim())
           : selectedRole.instructions,
+        choice,
       });
       useChannelsStore.getState().selectChannel(null);
       onClose();
@@ -218,8 +227,9 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
 
   const handleBodyKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'Enter') return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const target = event.target as HTMLElement | null;
-    if (!target) return;
+    if (!target || !event.currentTarget.contains(target)) return;
     // Let Enter work naturally inside textareas and on buttons
     if (target.tagName === 'TEXTAREA' || target.tagName === 'BUTTON') return;
 
@@ -538,10 +548,31 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
               </div>
               <textarea
                 id={reviewInstructionsId}
-                rows={8}
+                rows={7}
                 value={instructions}
                 onChange={(e) => setInstructions(e.target.value)}
                 className="w-full rounded-lg border border-border-subtle bg-surface px-3 py-2.5 text-sm leading-relaxed text-fg-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+              />
+            </div>
+
+            <div className="rounded-xl border border-border-subtle bg-surface-2 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-fg-primary">
+                  AI account, model &amp; effort
+                </div>
+                <p className="mt-0.5 text-2xs text-fg-muted">
+                  Defaults to your workspace account, or pin a model and effort level before creating.
+                </p>
+              </div>
+              <ModelPickerTrigger
+                value={choice}
+                mode="hire"
+                ariaLabel={`AI account and model for ${trimmedDisplayName}`}
+                onApply={async (next) => {
+                  setChoice(next);
+                }}
+                onManage={(accountId) => onOpenProviders?.(accountId)}
+                className="shrink-0"
               />
             </div>
           </div>

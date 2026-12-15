@@ -661,7 +661,11 @@ export function App() {
 
       {hireModalOpen ? (
         <Suspense fallback={null}>
-          <HireMinionModal open={hireModalOpen} onClose={() => setHireModalOpen(false)} />
+          <HireMinionModal
+            open={hireModalOpen}
+            onClose={() => setHireModalOpen(false)}
+            onOpenProviders={(accountId) => openContextualProvidersModal(accountId)}
+          />
         </Suspense>
       ) : null}
 

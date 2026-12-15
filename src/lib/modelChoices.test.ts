@@ -3,6 +3,7 @@ import type { ProviderAccountStatus } from './api';
 import {
   formatEffortLabel,
   getEffortSupportState,
+  isVerifiedFreeModel,
   supportedEfforts,
   validateOpencodeModelAndEffort,
 } from './modelChoices';
@@ -120,5 +121,18 @@ describe('modelChoices effort support matrix (B.07.5 Task 3)', () => {
     expect(validateOpencodeModelAndEffort('vendor/m#-bad', null).ok).toBe(false);
     expect(formatEffortLabel(null)).toBe('Default');
     expect(formatEffortLabel('xhigh')).toBe('Extra High');
+
+    // Never infer FREE pricing from model names; require explicit verified metadata.
+    const ocNamedFree = makeAccount('opencode', {
+      models: ['opencode/deepseek-v4.1-flash-free', 'opencode/big-pickle'],
+    });
+    expect(isVerifiedFreeModel(ocNamedFree, 'opencode/deepseek-v4.1-flash-free')).toBe(false);
+    expect(isVerifiedFreeModel(ocNamedFree, 'opencode/big-pickle')).toBe(false);
+    const ocVerifiedFree = makeAccount('opencode', {
+      models: ['opencode/deepseek-v4.1-flash-free', 'opencode/big-pickle'],
+      verifiedFreeModels: ['opencode/deepseek-v4.1-flash-free'],
+    });
+    expect(isVerifiedFreeModel(ocVerifiedFree, 'opencode/deepseek-v4.1-flash-free')).toBe(true);
+    expect(isVerifiedFreeModel(ocVerifiedFree, 'opencode/big-pickle')).toBe(false);
   });
 });

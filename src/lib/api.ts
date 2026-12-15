@@ -113,6 +113,7 @@ export interface ProviderAccountStatus {
   statusNote: string;
   models: string[];
   modelVariants?: Record<string, ReasoningEffort[]>;
+  verifiedFreeModels?: string[];
   installHint: string;
   loginCommand: string;
   manualLoginCommand: string;
@@ -168,6 +169,7 @@ export interface CliProviderStatus {
   statusNote: string;
   models: string[];
   modelVariants?: Record<string, ReasoningEffort[]>;
+  verifiedFreeModels?: string[];
   installHint: string;
   loginCommand: string;
 }

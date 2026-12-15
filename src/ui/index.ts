@@ -15,6 +15,7 @@ export { IconButton, type IconButtonProps, type IconButtonSize, type IconButtonV
 export { Input, type InputProps } from './Input';
 export { ListItem, type ListItemProps } from './ListItem';
 export { Modal, type ModalProps, type ModalSize } from './Modal';
+export { isTopOverlayLayer, registerOverlayLayer } from './overlayStack';
 export { RoleBadge, type RoleBadgeProps } from './RoleBadge';
 export {
   ROLE_TONE_OPTIONS,

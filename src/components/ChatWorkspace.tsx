@@ -19,7 +19,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Cpu,
   GitFork,
   History,
   Loader2,
@@ -37,6 +36,7 @@ import {
 import {
   formatApiError,
   type ActionApproval,
+  type BotChoice,
   type ChatMessage,
   type DelegationRecord,
   type Minion,
@@ -44,6 +44,7 @@ import {
   type Role,
   type ToolEvent,
 } from '../lib/api';
+import { formatEffortLabel } from '../lib/modelChoices';
 import {
   getPermissionMeta,
   getStarterPromptsForRole,
@@ -54,6 +55,7 @@ import type { BotExpression } from '../minions';
 import { useAppsStore } from '../stores/appsStore';
 import { useBotActivityStore, useBotExpression } from '../stores/botActivityStore';
 import { DismissBotAlert } from './DismissBotAlert';
+import { ModelPickerTrigger } from './ModelPickerTrigger';
 import { useChatStore } from '../stores/chatStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
@@ -585,20 +587,36 @@ export function ChatWorkspace({
   const [showLatest, setShowLatest] = useState(false);
   const [sending, setSending] = useState(false);
   const [changingAccount, setChangingAccount] = useState(false);
+  const minionIdRef = useRef(minion.id);
+  minionIdRef.current = minion.id;
   const assignedAccount = minion.providerAccountId ?? (minion.providerId ? `sys-${minion.providerId}` : '');
-  const switchAccount = async (id: string) => {
-    if (id === 'manage') return onOpenProviders(effectiveProvider.accountId);
-    if (id === 'profile') return onOpenProfile();
-    if (changingAccount || id === assignedAccount) return;
+  const applyModelChoice = async (choice: BotChoice) => {
+    if (changingAccount || sending || isThreadStreaming) {
+      throw new Error('Wait for the current reply to finish before changing accounts.');
+    }
+    const targetMinionId = minion.id;
+    const targetMinionName = minion.name;
     setChangingAccount(true);
     try {
-      await useMinionsStore.getState().setProviderAccount(minion.id, id || null, null);
-      const name = accounts.find((a) => a.id === id)?.name ?? 'the app default';
-      showToast(`${minion.name} now uses ${name}`);
-    } catch (error) {
-      showToast(formatApiError(error));
+      await useMinionsStore
+        .getState()
+        .setProviderAccount(
+          targetMinionId,
+          choice.accountId,
+          choice.modelId,
+          choice.reasoningEffort,
+        );
+      const acctName = choice.accountId
+        ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
+        : 'the app default';
+      const effortSuffix = choice.reasoningEffort
+        ? ` · ${formatEffortLabel(choice.reasoningEffort)}`
+        : '';
+      showToast(`${targetMinionName} now uses ${acctName}${effortSuffix}`);
     } finally {
-      setChangingAccount(false);
+      if (minionIdRef.current === targetMinionId) {
+        setChangingAccount(false);
+      }
     }
   };
   const [threadsOpen, setThreadsOpen] = useState(false);
@@ -956,35 +974,20 @@ export function ChatWorkspace({
             </div>
 
             {!threadsOpen ? (
-              <label
-                title={providersLoaded ? effectiveProvider.accountName : 'Checking accounts…'}
-                className="relative inline-flex h-8 items-center gap-1 rounded-full border border-border-strong bg-surface px-2 text-xs text-fg-secondary hover:bg-hover focus-within:ring-2 focus-within:ring-fg-primary"
-              >
-                <Cpu className={cn('h-3.5 w-3.5', providersLoaded && !effectiveProvider.ready && 'text-danger-ink')} aria-hidden="true" />
-                <span aria-hidden="true" className="hidden max-w-[130px] truncate min-[1100px]:inline">
-                  {providersLoaded ? effectiveProvider.accountName : 'Checking…'}
-                </span>
-                <ChevronDown className="h-3 w-3 opacity-70" aria-hidden="true" />
-                <select
-                  aria-label={`AI account for ${minion.name}`}
-                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-wait"
-                  value={assignedAccount}
-                  disabled={!providersLoaded || changingAccount || sending || isThreadStreaming}
-                  onChange={(e) => void switchAccount(e.target.value)}
-                >
-                  <option value="">App default{defaultAccountId ? ` (${accounts.find((a) => a.id === defaultAccountId)?.name ?? 'Unavailable'})` : ''}</option>
-                  {accounts.filter((a) => a.enabled || a.id === assignedAccount).map((a) => (
-                    <option key={a.id} value={a.id} disabled={!a.enabled || !a.ready}>
-                      {a.name}{!a.enabled ? ' (Disabled)' : !a.ready ? ' (Needs setup)' : ''}
-                    </option>
-                  ))}
-                  {assignedAccount && !accounts.some((a) => a.id === assignedAccount) ? (
-                    <option value={assignedAccount} disabled>Account unavailable</option>
-                  ) : null}
-                  <option value="profile">Model and scheduled backup…</option>
-                  <option value="manage">Manage AI accounts…</option>
-                </select>
-              </label>
+              <ModelPickerTrigger
+                value={{
+                  accountId: assignedAccount || null,
+                  modelId: minion.modelId,
+                  reasoningEffort: minion.reasoningEffort ?? null,
+                }}
+                mode="primary"
+                compact
+                disabled={!providersLoaded || changingAccount || sending || isThreadStreaming}
+                ariaLabel={`AI account for ${minion.name}`}
+                onApply={applyModelChoice}
+                onManage={(accountId) => onOpenProviders(accountId ?? effectiveProvider.accountId)}
+                onProfile={onOpenProfile}
+              />
             ) : null}
 
             {/* Threads toggle */}
@@ -1238,7 +1241,8 @@ export function ChatWorkspace({
               <span className="shrink-0">Enter to send · Shift+Enter for a new line</span>
               <span className="ml-3 truncate">
                 {providersLoaded ? effectiveProvider.accountName : 'Checking AI tools…'}
-                {effectiveProvider.modelId ? ` · ${effectiveProvider.modelId}` : ''} ·{' '}
+                {effectiveProvider.modelId ? ` · ${effectiveProvider.modelId}` : ''}
+                {minion.reasoningEffort ? ` · ${formatEffortLabel(minion.reasoningEffort)}` : ''} ·{' '}
                 {permMeta.shortLabel}
               </span>
             </div>

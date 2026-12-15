@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { IconButton } from './IconButton';
 import { cn } from './cn';
+import { isTopOverlayLayer, registerOverlayLayer } from './overlayStack';
 
 export type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
 
@@ -34,8 +35,6 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
-const openModalStack: string[] = [];
-
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
     (el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getAttribute('aria-hidden') !== 'true',
@@ -64,14 +63,14 @@ export function Modal({
   useEffect(() => {
     if (!open) return;
 
-    openModalStack.push(modalId);
+    const unregister = registerOverlayLayer(modalId);
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     // Move focus inside the dialog if nothing inside it already has focus
     const frameId = requestAnimationFrame(() => {
       const dialog = dialogRef.current;
-      if (!dialog || openModalStack.at(-1) !== modalId) return;
+      if (!dialog || !isTopOverlayLayer(modalId)) return;
       if (!dialog.contains(document.activeElement)) {
         const focusables = getFocusableElements(dialog);
         const firstNonClose = focusables.find(
@@ -83,7 +82,7 @@ export function Modal({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       // Only handle keyboard events for the topmost open modal
-      if (openModalStack[openModalStack.length - 1] !== modalId) return;
+      if (!isTopOverlayLayer(modalId)) return;
 
       if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
         event.preventDefault();
@@ -121,8 +120,7 @@ export function Modal({
     return () => {
       cancelAnimationFrame(frameId);
       window.removeEventListener('keydown', handleKeyDown);
-      const idx = openModalStack.lastIndexOf(modalId);
-      if (idx !== -1) openModalStack.splice(idx, 1);
+      unregister();
       if (previouslyFocused && document.contains(previouslyFocused)) {
         previouslyFocused.focus();
       }
@@ -135,7 +133,7 @@ export function Modal({
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-backdrop"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) {
+        if (event.target === event.currentTarget && isTopOverlayLayer(modalId)) {
           onClose();
         }
       }}
