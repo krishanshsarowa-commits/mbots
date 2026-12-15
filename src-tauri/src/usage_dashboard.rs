@@ -40,12 +40,17 @@ pub const INFERRED_SESSION_TUPLE_SQL: &str = "CASE WHEN NULLIF(u.external_sessio
 // Budget background evaluation & readiness gate
 // -----------------------------------------------------------------------------
 
+struct BudgetErrorState {
+    error: Option<String>,
+    generation: u64,
+}
+
 pub struct BudgetEvalGate {
     ready: AtomicBool,
     dirty: AtomicBool,
     running: Mutex<bool>,
     runtime_hook: Mutex<Option<(Arc<Database>, tauri::AppHandle)>>,
-    last_error: Mutex<Option<String>>,
+    error_state: Mutex<BudgetErrorState>,
 }
 
 impl Default for BudgetEvalGate {
@@ -55,7 +60,10 @@ impl Default for BudgetEvalGate {
             dirty: AtomicBool::new(false),
             running: Mutex::new(false),
             runtime_hook: Mutex::new(None),
-            last_error: Mutex::new(None),
+            error_state: Mutex::new(BudgetErrorState {
+                error: None,
+                generation: 0,
+            }),
         }
     }
 }
@@ -90,12 +98,36 @@ impl BudgetEvalGate {
     }
 
     pub fn last_error(&self) -> Option<String> {
-        self.last_error.lock().ok().and_then(|g| g.clone())
+        self.error_state
+            .lock()
+            .ok()
+            .and_then(|g| g.error.clone())
+    }
+
+    pub(crate) fn error_generation(&self) -> u64 {
+        self.error_state
+            .lock()
+            .map(|g| g.generation)
+            .unwrap_or(0)
     }
 
     pub(crate) fn set_last_error(&self, err: Option<String>) {
-        if let Ok(mut guard) = self.last_error.lock() {
-            *guard = err;
+        if let Ok(mut guard) = self.error_state.lock() {
+            if err.is_some() {
+                guard.generation = guard.generation.wrapping_add(1);
+            }
+            guard.error = err;
+        }
+    }
+
+    /// Clear `last_error` ONLY if no newer error was published since `expected_generation`
+    /// was captured, preventing an older successful evaluator from wiping a newer failure
+    /// committed concurrently (Review #16 Medium).
+    pub(crate) fn clear_last_error_if_generation(&self, expected_generation: u64) {
+        if let Ok(mut guard) = self.error_state.lock() {
+            if guard.generation == expected_generation {
+                guard.error = None;
+            }
         }
     }
 
@@ -111,14 +143,11 @@ impl BudgetEvalGate {
             self.spawn_worker_if_idle(arc_db, app);
         } else {
             // Headless / test mode without Tauri runtime: drain inline cleanly.
+            // `evaluate_usage_budgets` clears any prior error atomically inside its writer
+            // lock using generation checking so we never clear a newer concurrent error here.
             self.dirty.store(false, Ordering::Release);
-            match db.evaluate_usage_budgets(now_ms()) {
-                Ok(_) => {
-                    if !db.has_pending_removal_reconcile().unwrap_or(true) {
-                        self.set_last_error(None);
-                    }
-                }
-                Err(_) => self.set_last_error(Some("Budget check unavailable.".to_string())),
+            if db.evaluate_usage_budgets(now_ms()).is_err() {
+                self.set_last_error(Some("Budget check unavailable.".to_string()));
             }
         }
     }
@@ -174,10 +203,12 @@ impl BudgetEvalGate {
                     let had_prev_err = spawn_db.budget_gate().last_error().is_some();
                     match spawn_db.evaluate_usage_budgets(now_ms()) {
                         Ok(summary) => {
-                            if !spawn_db.has_pending_removal_reconcile().unwrap_or(true) {
-                                spawn_db.budget_gate().set_last_error(None);
-                            }
-                            if had_prev_err || summary.inserted_count > 0 || summary.retired_count > 0 {
+                            let cleared_prev_err =
+                                had_prev_err && spawn_db.budget_gate().last_error().is_none();
+                            if cleared_prev_err
+                                || summary.inserted_count > 0
+                                || summary.retired_count > 0
+                            {
                                 use tauri::Emitter;
                                 let _ = spawn_app.emit("usage-changed", ());
                             }
@@ -8534,8 +8565,9 @@ mod tests {
         assert!(db_r12.budget_gate().last_error().is_none());
 
         // 12c: Contention fallback path (force all 3 optimistic attempts to miss via concurrent
-        // unrelated opencode writes on attempts 0 & 1 and faulted removal + reimport on attempt 2,
-        // entering the writer-locked contention fallback with an active ack-only fault!):
+        // Claude writes in `mid_hook`, then inject the faulted OpenCode removal + reimport in
+        // `fallback_hook` strictly before the writer-locked contention fallback executes, and
+        // assert `budget_eval_retry_count() == 3` and `budget_eval_fallback_count() == 1`!):
         db_r12
             .insert_imported_usage_record_at(
                 &make_rec("imported", Some("v12-oc-1"), None, "opencode", "sys-opencode", 100, base + 43_000),
@@ -8572,14 +8604,16 @@ mod tests {
             .unwrap();
         db_r12.reset_budget_eval_counters();
         let step_12c = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let db_12c_hook = std::sync::Arc::clone(&db_r12);
-        let step_12c_hook = std::sync::Arc::clone(&step_12c);
+        let db_12c_mid = std::sync::Arc::clone(&db_r12);
+        let step_12c_mid = std::sync::Arc::clone(&step_12c);
+        let db_12c_fb = std::sync::Arc::clone(&db_r12);
         let err_12c = db_r12
-            .evaluate_usage_budgets_with_mid_hook(base + 50_000, move || {
-                let s = step_12c_hook.fetch_add(1, Ordering::AcqRel);
-                if s < 2 {
-                    // Bump usage_write_rev on attempts 0 & 1 so we reach attempt 2 -> contention fallback!
-                    db_12c_hook
+            .evaluate_usage_budgets_with_hooks(
+                base + 50_000,
+                move || {
+                    let s = step_12c_mid.fetch_add(1, Ordering::AcqRel);
+                    // Bump usage_write_rev on all 3 optimistic attempts (0, 1, 2) so all 3 miss!
+                    db_12c_mid
                         .insert_imported_usage_record_at(
                             &make_rec(
                                 "imported",
@@ -8593,14 +8627,16 @@ mod tests {
                             base + 45_000 + s as i64,
                         )
                         .unwrap();
-                } else if s == 2 {
+                },
+                move || {
+                    // Runs strictly after all 3 optimistic misses, right before the contention fallback!
                     assert_eq!(
-                        db_12c_hook
+                        db_12c_fb
                             .delete_imported_usage_for_account_at("sys-opencode", base + 47_000)
                             .unwrap(),
                         1
                     );
-                    db_12c_hook
+                    db_12c_fb
                         .insert_imported_usage_record_at(
                             &make_rec(
                                 "imported",
@@ -8614,10 +8650,20 @@ mod tests {
                             base + 49_000,
                         )
                         .unwrap();
-                }
-            })
+                },
+            )
             .unwrap_err();
         assert_eq!(err_12c, "Budget check unavailable.");
+        assert_eq!(
+            db_r12.budget_eval_retry_count(),
+            3,
+            "Variant 12c (Review #16 Low): all 3 optimistic attempts must miss before fallback"
+        );
+        assert_eq!(
+            db_r12.budget_eval_fallback_count(),
+            1,
+            "Variant 12c (Review #16 Low): contention fallback must execute and catch pending retirement"
+        );
         assert!(db_r12.has_pending_removal_reconcile().unwrap());
         db_r12
             .with_write_conn(|conn| {
@@ -8632,6 +8678,101 @@ mod tests {
             "Variant 12c recovery: contention-fallback pending retirement must retire original warning cleanly"
         );
         assert!(db_r12.budget_gate().last_error().is_none());
+
+        // 12d (Review #16 Medium — Generation-checked error clearing serialized with removal commits):
+        //   (1) An older evaluator holding an earlier generation cannot clear a newer concurrent error.
+        //   (2) End-to-end interleaving: a concurrent faulted removal committed during an older
+        //       evaluator's mid-hook keeps budget_gate.last_error set (and a read-only no-op
+        //       evaluation with a newer concurrent error cannot clear it either!).
+        let gate_gen0 = db_r12.budget_gate().error_generation();
+        db_r12
+            .budget_gate()
+            .set_last_error(Some("Budget check unavailable.".to_string()));
+        let gate_gen1 = db_r12.budget_gate().error_generation();
+        assert_ne!(gate_gen0, gate_gen1);
+        // Stale generation clear must be ignored!
+        db_r12.budget_gate().clear_last_error_if_generation(gate_gen0);
+        assert_eq!(
+            db_r12.budget_gate().last_error().as_deref(),
+            Some("Budget check unavailable."),
+            "Variant 12d: stale generation clear must never wipe a newer error"
+        );
+        // Exact generation clear succeeds cleanly.
+        db_r12.budget_gate().clear_last_error_if_generation(gate_gen1);
+        assert!(db_r12.budget_gate().last_error().is_none());
+
+        // End-to-end interleaving: seed a Claude warning, hold a concurrent faulted removal inside
+        // evaluate_usage_budgets_with_mid_hook while an older evaluator is in flight -> newer error
+        // MUST stay set after the evaluator returns AND after a concurrent list_usage_budgets call!
+        let v12_claude = db_r12
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "claude".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 3,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 52_000,
+            )
+            .unwrap();
+        assert!(v12_claude.active_alert_id.is_some());
+        db_r12
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER fail_v12d_ack_only BEFORE UPDATE ON usage_budget_alerts
+                     WHEN NEW.acknowledged_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'ack blocked'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Start an older evaluator (gen before removal), commit faulted Claude removal mid-flight,
+        // verify evaluator fails and newer error remains intact across list_usage_budgets too!
+        let fired_12d = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let db_12d_hook = std::sync::Arc::clone(&db_r12);
+        let fired_12d_hook = std::sync::Arc::clone(&fired_12d);
+        assert!(db_r12
+            .evaluate_usage_budgets_with_mid_hook(base + 55_000, move || {
+                if !fired_12d_hook.swap(true, Ordering::AcqRel) {
+                    assert!(
+                        db_12d_hook
+                            .delete_imported_usage_for_account_at("sys-claude", base + 54_000)
+                            .unwrap()
+                            >= 1
+                    );
+                }
+            })
+            .is_err());
+        assert_eq!(
+            db_r12.budget_gate().last_error().as_deref(),
+            Some("Budget check unavailable.")
+        );
+        // Calling list_usage_budgets while fault persists MUST keep error set!
+        let _ = db_r12.list_usage_budgets(base + 56_000).unwrap();
+        assert_eq!(
+            db_r12.budget_gate().last_error().as_deref(),
+            Some("Budget check unavailable.")
+        );
+        // Drop fault -> list_usage_budgets recovers pending retirement and clears error atomically!
+        db_r12
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v12d_ack_only", [])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let _ = db_r12.list_usage_budgets(base + 57_000).unwrap();
+        assert!(
+            db_r12.budget_gate().last_error().is_none(),
+            "Variant 12d recovery: list_usage_budgets must drain pending retirement and clear error gate cleanly"
+        );
+        assert!(db_r12.list_usage_budget_alerts(base + 57_000).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&rb_dir_imp_rm_rb);
 
         // ---------------------------------------------------------------------

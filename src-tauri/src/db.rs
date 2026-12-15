@@ -5524,19 +5524,14 @@ impl Database {
     pub fn list_usage_budgets(&self, now_ms: i64) -> Result<Vec<BudgetProgress>, String> {
         // If a prior background budget check failed or a durable pending removal reconciliation
         // remains in SQLite (including across app restart), attempt recovery on explicit load/retry.
+        // `evaluate_usage_budgets` clears any prior error atomically inside its writer lock via
+        // generation checking so an older success can never clear a newer concurrent error.
         let has_pending = self.has_pending_removal_reconcile().unwrap_or(true);
-        if self.budget_gate.last_error().is_some() || has_pending {
-            match self.evaluate_usage_budgets(now_ms) {
-                Ok(_) => {
-                    if !self.has_pending_removal_reconcile().unwrap_or(true) {
-                        self.budget_gate.set_last_error(None);
-                    }
-                }
-                Err(_) => {
-                    self.budget_gate
-                        .set_last_error(Some("Budget check unavailable.".to_string()));
-                }
-            }
+        if (self.budget_gate.last_error().is_some() || has_pending)
+            && self.evaluate_usage_budgets(now_ms).is_err()
+        {
+            self.budget_gate
+                .set_last_error(Some("Budget check unavailable.".to_string()));
         }
         self.with_read_conn(|conn| list_usage_budgets_with_conn(conn, now_ms))
     }
@@ -5628,7 +5623,7 @@ impl Database {
     }
 
     pub fn evaluate_usage_budgets(&self, now_ms: i64) -> Result<BudgetEvalSummary, String> {
-        self.evaluate_usage_budgets_inner(now_ms, None)
+        self.evaluate_usage_budgets_inner(now_ms, None, None)
     }
 
     #[cfg(test)]
@@ -5638,13 +5633,24 @@ impl Database {
         hook: impl FnMut(),
     ) -> Result<BudgetEvalSummary, String> {
         let mut hook = hook;
-        self.evaluate_usage_budgets_inner(now_ms, Some(&mut hook))
+        self.evaluate_usage_budgets_inner(now_ms, Some(&mut hook), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evaluate_usage_budgets_with_hooks(
+        &self,
+        now_ms: i64,
+        mut mid_hook: impl FnMut(),
+        mut fallback_hook: impl FnMut(),
+    ) -> Result<BudgetEvalSummary, String> {
+        self.evaluate_usage_budgets_inner(now_ms, Some(&mut mid_hook), Some(&mut fallback_hook))
     }
 
     fn evaluate_usage_budgets_inner(
         &self,
         now_ms: i64,
         mut mid_hook: Option<&mut dyn FnMut()>,
+        mut fallback_hook: Option<&mut dyn FnMut()>,
     ) -> Result<BudgetEvalSummary, String> {
         // First drain any durable pending authoritative removal reconciliation left behind by a
         // prior savepoint fault during imported-history removal (Review #12 M1 + Review #13 M1/M2).
@@ -5703,19 +5709,44 @@ impl Database {
                 let p = compute_budget_eval_plan_with_conn(conn, eval_now)?;
                 Ok((Some(p), has_pending))
             })?;
-            let Some(plan) = plan else {
-                return Ok(pending_summary);
+            let early_noop = match plan.as_ref() {
+                None => true,
+                Some(p) => {
+                    p.decisions.is_empty()
+                        && p.watermark.open_alerts_count == 0
+                        && !has_pending_snap
+                }
             };
-            if plan.decisions.is_empty()
-                && plan.watermark.open_alerts_count == 0
-                && !has_pending_snap
-            {
+            if early_noop {
+                if self.budget_gate.last_error().is_some() {
+                    // Serialize error-gate clearing with removal commits under the writer mutex
+                    // and verify generation so an older success can never clear a newer failure.
+                    let mut conn = self.lock_conn()?;
+                    let tx_err_gen = self.budget_gate.error_generation();
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(|_| "Budget check unavailable.".to_string())?;
+                    let (drained_noop, did_drain_noop) = drain_pending_removal_reconcile_in_tx(&tx)?;
+                    if did_drain_noop {
+                        pending_summary.inserted_count += drained_noop.inserted_count;
+                        pending_summary.retired_count += drained_noop.retired_count;
+                        tx.commit()
+                            .map_err(|_| "Budget check unavailable.".to_string())?;
+                        self.bump_usage_write_rev();
+                        drop(conn);
+                        continue;
+                    }
+                    drop(tx);
+                    self.budget_gate.clear_last_error_if_generation(tx_err_gen);
+                }
                 return Ok(pending_summary);
             }
+            let plan = plan.expect("checked non-empty plan");
             if let Some(ref mut hook) = mid_hook {
                 hook();
             }
             let mut conn = self.lock_conn()?;
+            let tx_err_gen = self.budget_gate.error_generation();
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| "Budget check unavailable.".to_string())?;
@@ -5740,6 +5771,9 @@ impl Database {
                     if summary.inserted_count > 0 || summary.retired_count > 0 {
                         self.bump_usage_write_rev();
                     }
+                    // Clear any prior error atomically while still holding the writer mutex and
+                    // checking generation so a concurrent failure can never be overwritten (Review #16 M).
+                    self.budget_gate.clear_last_error_if_generation(tx_err_gen);
                     summary.inserted_count += pending_summary.inserted_count;
                     summary.retired_count += pending_summary.retired_count;
                     return Ok(summary);
@@ -5809,12 +5843,16 @@ impl Database {
 
         // Under sustained concurrent contention, converge atomically inside the writer transaction
         // with the refreshed evaluation clock.
+        if let Some(ref mut hook) = fallback_hook {
+            hook();
+        }
         #[cfg(test)]
         self.budget_eval_fallback_count
             .fetch_add(1, Ordering::AcqRel);
         let elapsed = now_unix_ms().saturating_sub(start_wall);
         eval_now = eval_now.max(now_ms.saturating_add(elapsed));
         let mut conn = self.lock_conn()?;
+        let tx_err_gen = self.budget_gate.error_generation();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "Budget check unavailable.".to_string())?;
@@ -5825,6 +5863,7 @@ impl Database {
         if did_drain_fb || summary.inserted_count > 0 || summary.retired_count > 0 {
             self.bump_usage_write_rev();
         }
+        self.budget_gate.clear_last_error_if_generation(tx_err_gen);
         summary.inserted_count += pending_summary.inserted_count + drained_fb.inserted_count;
         summary.retired_count += pending_summary.retired_count + drained_fb.retired_count;
         Ok(summary)
@@ -5832,13 +5871,11 @@ impl Database {
 
     pub fn list_usage_budget_alerts(&self, now_ms: i64) -> Result<Vec<BudgetAlert>, String> {
         // Reconcile current period on open/resume/retry and propagate safe evaluation errors (H5).
+        // Error clearing happens atomically inside `evaluate_usage_budgets` under the writer mutex.
         if self.evaluate_usage_budgets(now_ms).is_err() {
             self.budget_gate
                 .set_last_error(Some("Budget check unavailable.".to_string()));
             return Err("Budget check unavailable.".to_string());
-        }
-        if !self.has_pending_removal_reconcile().unwrap_or(true) {
-            self.budget_gate.set_last_error(None);
         }
         self.with_read_conn(|conn| list_usage_budget_alerts_with_conn(conn, now_ms))
     }
