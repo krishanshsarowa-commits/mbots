@@ -3,13 +3,14 @@ use crate::roles::{
 };
 use crate::usage_dashboard::{
     acknowledge_usage_budget_alert_with_conn, apply_budget_eval_plan_with_conn,
-    compute_budget_eval_plan_with_conn, create_usage_budget_with_conn,
+    apply_pending_removal_retirements_with_conn, compute_budget_eval_plan_with_conn,
+    compute_imported_removal_retirements_with_conn, create_usage_budget_with_conn,
     delete_usage_budget_with_conn, evaluate_usage_budgets_for_imported_removal_targets_with_conn,
-    evaluate_usage_budgets_for_imported_removal_with_conn, evaluate_usage_budgets_with_conn,
-    list_usage_budget_alerts_with_conn, list_usage_budgets_with_conn,
-    query_usage_dashboard_with_conn, update_usage_budget_with_conn, BudgetAlert, BudgetEvalGate,
-    BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress, ResolvedUsageQuery,
-    UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
+    evaluate_usage_budgets_with_conn, list_usage_budget_alerts_with_conn,
+    list_usage_budgets_with_conn, query_usage_dashboard_with_conn, update_usage_budget_with_conn,
+    BudgetAlert, BudgetEvalGate, BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress,
+    PendingRemovalFallbackTarget, PendingRemovalReconcileState, PendingRemovalRetirement,
+    ResolvedUsageQuery, UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -5098,39 +5099,53 @@ impl Database {
                     |r| r.get::<_, i64>(0),
                 )
                 .map(|v| v != 0);
+            let mut pending_retirements_to_persist: Vec<PendingRemovalRetirement> = Vec::new();
+            let mut persist_fallback_target = false;
             match affected_check {
                 Ok(false) => {}
-                Ok(true) => {
-                    if tx.execute_batch("SAVEPOINT sp_removal_budget_eval").is_ok() {
-                        match evaluate_usage_budgets_for_imported_removal_with_conn(
-                            &tx,
-                            &account.provider_id,
-                            &account.id,
-                            now_ms,
-                        ) {
-                            Ok(_) => {
-                                let _ = tx.execute_batch("RELEASE SAVEPOINT sp_removal_budget_eval");
+                Ok(true) => match compute_imported_removal_retirements_with_conn(
+                    &tx,
+                    &account.provider_id,
+                    &account.id,
+                    now_ms,
+                ) {
+                    Ok(retirements) if retirements.is_empty() => {}
+                    Ok(retirements) => {
+                        if tx.execute_batch("SAVEPOINT sp_removal_budget_eval").is_ok() {
+                            match apply_pending_removal_retirements_with_conn(&tx, &retirements) {
+                                Ok(_) => {
+                                    let _ = tx
+                                        .execute_batch("RELEASE SAVEPOINT sp_removal_budget_eval");
+                                }
+                                Err(_) => {
+                                    let _ = tx.execute_batch(
+                                        "ROLLBACK TO SAVEPOINT sp_removal_budget_eval;
+                                         RELEASE SAVEPOINT sp_removal_budget_eval;",
+                                    );
+                                    removal_eval_err = true;
+                                    pending_retirements_to_persist = retirements;
+                                }
                             }
-                            Err(_) => {
-                                let _ = tx.execute_batch(
-                                    "ROLLBACK TO SAVEPOINT sp_removal_budget_eval;
-                                     RELEASE SAVEPOINT sp_removal_budget_eval;",
-                                );
-                                removal_eval_err = true;
-                            }
+                        } else {
+                            removal_eval_err = true;
+                            pending_retirements_to_persist = retirements;
                         }
-                    } else {
-                        removal_eval_err = true;
                     }
-                }
+                    Err(_) => {
+                        removal_eval_err = true;
+                        persist_fallback_target = true;
+                    }
+                },
                 Err(_) => {
                     removal_eval_err = true;
+                    persist_fallback_target = true;
                 }
             }
             if removal_eval_err {
-                // Persist pending authoritative removal target atomically with the committed
-                // removal so subsequent retry/evaluation reconciles authoritatively even across
-                // clock rollbacks or app restart (Review #12 M1).
+                // Persist exact removal-time alert retirements (or fallback target if read-side
+                // computation itself failed) atomically with the committed removal so recovery
+                // retires the original markers even if usage is reimported before retry and never
+                // prematurely retires shared warnings across overlapping removals (Review #13 M1/M2).
                 let existing_raw: Option<String> = tx
                     .query_row(
                         "SELECT value FROM settings WHERE key = 'usage_pending_removal_reconcile'",
@@ -5139,19 +5154,38 @@ impl Database {
                     )
                     .optional()
                     .map_err(|e| format!("Failed to read pending removal reconcile state: {e}"))?;
-                let mut targets: Vec<(String, String, i64)> = existing_raw
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
-                if let Some(slot) = targets
-                    .iter_mut()
-                    .find(|(p, a, _)| *p == account.provider_id && *a == account.id)
-                {
-                    slot.2 = now_ms;
-                } else {
-                    targets.push((account.provider_id.clone(), account.id.clone(), now_ms));
+                let mut state: PendingRemovalReconcileState = match existing_raw.as_deref() {
+                    Some(s) => serde_json::from_str(s).map_err(|e| {
+                        format!("Failed to parse pending removal reconcile state: {e}")
+                    })?,
+                    None => PendingRemovalReconcileState::default(),
+                };
+                for ret in pending_retirements_to_persist {
+                    if let Some(slot) = state
+                        .retire_alerts
+                        .iter_mut()
+                        .find(|existing| existing.alert_id == ret.alert_id)
+                    {
+                        slot.rm_ts = ret.rm_ts;
+                    } else {
+                        state.retire_alerts.push(ret);
+                    }
                 }
-                let serialized = serde_json::to_string(&targets)
+                if persist_fallback_target {
+                    if let Some(slot) = state.fallback_targets.iter_mut().find(|existing| {
+                        existing.provider_id == account.provider_id
+                            && existing.account_id == account.id
+                    }) {
+                        slot.rm_ts = now_ms;
+                    } else {
+                        state.fallback_targets.push(PendingRemovalFallbackTarget {
+                            provider_id: account.provider_id.clone(),
+                            account_id: account.id.clone(),
+                            rm_ts: now_ms,
+                        });
+                    }
+                }
+                let serialized = serde_json::to_string(&state)
                     .map_err(|e| format!("Failed to serialize pending removal reconcile: {e}"))?;
                 tx.execute(
                     "INSERT INTO settings (key, value) VALUES ('usage_pending_removal_reconcile', ?1)
@@ -5335,11 +5369,29 @@ impl Database {
         self.with_read_conn(|conn| query_usage_dashboard_with_conn(conn, resolved, eval_err))
     }
 
+    fn has_pending_removal_reconcile(&self) -> Result<bool, String> {
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'usage_pending_removal_reconcile')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .map_err(|_| "Budget check unavailable.".to_string())
+        })
+    }
+
     pub fn list_usage_budgets(&self, now_ms: i64) -> Result<Vec<BudgetProgress>, String> {
-        // If a prior background budget check failed, attempt recovery on explicit load/retry.
-        if self.budget_gate.last_error().is_some() {
+        // If a prior background budget check failed or a durable pending removal reconciliation
+        // remains in SQLite (including across app restart), attempt recovery on explicit load/retry.
+        let has_pending = self.has_pending_removal_reconcile().unwrap_or(true);
+        if self.budget_gate.last_error().is_some() || has_pending {
             match self.evaluate_usage_budgets(now_ms) {
-                Ok(_) => self.budget_gate.set_last_error(None),
+                Ok(_) => {
+                    if !self.has_pending_removal_reconcile().unwrap_or(true) {
+                        self.budget_gate.set_last_error(None);
+                    }
+                }
                 Err(_) => {
                     self.budget_gate
                         .set_last_error(Some("Budget check unavailable.".to_string()));
@@ -5453,19 +5505,10 @@ impl Database {
         mut mid_hook: Option<&mut dyn FnMut()>,
     ) -> Result<BudgetEvalSummary, String> {
         // First drain any durable pending authoritative removal reconciliation left behind by a
-        // prior savepoint fault during imported-history removal (Review #12 M1). O(1) PK lookup
-        // returns None immediately in normal operation without touching the writer lock.
+        // prior savepoint fault during imported-history removal (Review #12 M1 + Review #13 M1/M2).
+        // O(1) PK lookup returns false immediately in normal operation without touching the writer lock.
         let mut pending_summary = BudgetEvalSummary::default();
-        let has_pending_removal: bool = self.with_read_conn(|conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'usage_pending_removal_reconcile')",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|v| v != 0)
-            .map_err(|_| "Budget check unavailable.".to_string())
-        })?;
-        if has_pending_removal {
+        if self.has_pending_removal_reconcile()? {
             let mut conn = self.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -5479,34 +5522,66 @@ impl Database {
                 .optional()
                 .map_err(|_| "Budget check unavailable.".to_string())?;
             if let Some(json) = raw {
-                let all_targets: Vec<(String, String, i64)> = serde_json::from_str(&json)
+                let mut state: PendingRemovalReconcileState = serde_json::from_str(&json)
                     .map_err(|_| "Budget check unavailable.".to_string())?;
-                // Only drain pending removal targets whose committed removal timestamp is
-                // `<= now_ms` so a delayed/older evaluation can never drain a newer removal
-                // prematurely and retire a warning before replacement imports become eligible.
-                let mut ready_targets: Vec<(String, String)> = Vec::new();
-                let mut remaining_targets: Vec<(String, String, i64)> = Vec::new();
-                for (prov, acct, rm_ts) in all_targets {
-                    if rm_ts <= now_ms {
-                        ready_targets.push((prov, acct));
-                    } else {
-                        remaining_targets.push((prov, acct, rm_ts));
+                let mut did_mutate = false;
+                // 1) Drain exact removal-time alert retirements unconditionally: these alert IDs
+                //    were already verified non-qualifying at the committed removal instant, so
+                //    retiring them directly preserves the exact removal-time decision even if
+                //    usage was reimported or the clock rolled back before recovery (Review #13 M1).
+                if !state.retire_alerts.is_empty() {
+                    let ret_summary =
+                        apply_pending_removal_retirements_with_conn(&tx, &state.retire_alerts)?;
+                    pending_summary.retired_count += ret_summary.retired_count;
+                    state.retire_alerts.clear();
+                    did_mutate = true;
+                }
+                // 2) Drain read-fault fallback targets ONLY once `now_ms` is at or after every
+                //    pending fallback removal timestamp AND the latest committed global removal
+                //    timestamp, preventing a delayed evaluation from draining an earlier removal
+                //    and prematurely retiring a shared workspace warning while a newer removal and
+                //    replacement import are in flight (Review #13 M2).
+                if !state.fallback_targets.is_empty() {
+                    let has_newer_fallback =
+                        state.fallback_targets.iter().any(|t| t.rm_ts > now_ms);
+                    let global_mut_ts: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(CAST(value AS INTEGER), 0)
+                             FROM settings
+                             WHERE key = 'usage_ledger_last_mutation_ms'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|_| "Budget check unavailable.".to_string())?
+                        .unwrap_or(0);
+                    let has_newer_removal = global_mut_ts > now_ms;
+                    if !has_newer_fallback && !has_newer_removal {
+                        let targets: Vec<(String, String)> = state
+                            .fallback_targets
+                            .iter()
+                            .map(|t| (t.provider_id.clone(), t.account_id.clone()))
+                            .collect();
+                        let fb_summary =
+                            evaluate_usage_budgets_for_imported_removal_targets_with_conn(
+                                &tx, &targets, now_ms,
+                            )?;
+                        pending_summary.inserted_count += fb_summary.inserted_count;
+                        pending_summary.retired_count += fb_summary.retired_count;
+                        state.fallback_targets.clear();
+                        did_mutate = true;
                     }
                 }
-                if !ready_targets.is_empty() {
-                    pending_summary = evaluate_usage_budgets_for_imported_removal_targets_with_conn(
-                        &tx,
-                        &ready_targets,
-                        now_ms,
-                    )?;
-                    if remaining_targets.is_empty() {
+                if did_mutate || (state.retire_alerts.is_empty() && state.fallback_targets.is_empty())
+                {
+                    if state.retire_alerts.is_empty() && state.fallback_targets.is_empty() {
                         tx.execute(
                             "DELETE FROM settings WHERE key = 'usage_pending_removal_reconcile'",
                             [],
                         )
                         .map_err(|_| "Budget check unavailable.".to_string())?;
                     } else {
-                        let serialized = serde_json::to_string(&remaining_targets)
+                        let serialized = serde_json::to_string(&state)
                             .map_err(|_| "Budget check unavailable.".to_string())?;
                         tx.execute(
                             "UPDATE settings SET value = ?1 WHERE key = 'usage_pending_removal_reconcile'",
@@ -5667,7 +5742,9 @@ impl Database {
                 .set_last_error(Some("Budget check unavailable.".to_string()));
             return Err("Budget check unavailable.".to_string());
         }
-        self.budget_gate.set_last_error(None);
+        if !self.has_pending_removal_reconcile().unwrap_or(true) {
+            self.budget_gate.set_last_error(None);
+        }
         self.with_read_conn(|conn| list_usage_budget_alerts_with_conn(conn, now_ms))
     }
 
