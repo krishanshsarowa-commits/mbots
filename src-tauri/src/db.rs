@@ -5652,6 +5652,10 @@ impl Database {
         mut mid_hook: Option<&mut dyn FnMut()>,
         mut fallback_hook: Option<&mut dyn FnMut()>,
     ) -> Result<BudgetEvalSummary, String> {
+        // Capture the error-gate generation BEFORE reading any snapshot so a newer failure
+        // published concurrently (even one that leaves the DB watermark unchanged, such as a
+        // later-clock insert fault) can never be cleared by this older evaluation (Review #17 M).
+        let eval_start_err_gen = self.budget_gate.error_generation();
         // First drain any durable pending authoritative removal reconciliation left behind by a
         // prior savepoint fault during imported-history removal (Review #12 M1 + Review #13 M1/M2).
         // O(1) PK lookup returns false immediately in normal operation without touching the writer lock.
@@ -5722,7 +5726,6 @@ impl Database {
                     // Serialize error-gate clearing with removal commits under the writer mutex
                     // and verify generation so an older success can never clear a newer failure.
                     let mut conn = self.lock_conn()?;
-                    let tx_err_gen = self.budget_gate.error_generation();
                     let tx = conn
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                         .map_err(|_| "Budget check unavailable.".to_string())?;
@@ -5737,7 +5740,8 @@ impl Database {
                         continue;
                     }
                     drop(tx);
-                    self.budget_gate.clear_last_error_if_generation(tx_err_gen);
+                    self.budget_gate
+                        .clear_last_error_if_generation(eval_start_err_gen);
                 }
                 return Ok(pending_summary);
             }
@@ -5746,7 +5750,6 @@ impl Database {
                 hook();
             }
             let mut conn = self.lock_conn()?;
-            let tx_err_gen = self.budget_gate.error_generation();
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| "Budget check unavailable.".to_string())?;
@@ -5772,8 +5775,10 @@ impl Database {
                         self.bump_usage_write_rev();
                     }
                     // Clear any prior error atomically while still holding the writer mutex and
-                    // checking generation so a concurrent failure can never be overwritten (Review #16 M).
-                    self.budget_gate.clear_last_error_if_generation(tx_err_gen);
+                    // checking the pre-snapshot generation so a newer concurrent failure can never
+                    // be overwritten by an older successful plan (Review #16 M + Review #17 M).
+                    self.budget_gate
+                        .clear_last_error_if_generation(eval_start_err_gen);
                     summary.inserted_count += pending_summary.inserted_count;
                     summary.retired_count += pending_summary.retired_count;
                     return Ok(summary);
@@ -5852,7 +5857,6 @@ impl Database {
         let elapsed = now_unix_ms().saturating_sub(start_wall);
         eval_now = eval_now.max(now_ms.saturating_add(elapsed));
         let mut conn = self.lock_conn()?;
-        let tx_err_gen = self.budget_gate.error_generation();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "Budget check unavailable.".to_string())?;
@@ -5863,7 +5867,8 @@ impl Database {
         if did_drain_fb || summary.inserted_count > 0 || summary.retired_count > 0 {
             self.bump_usage_write_rev();
         }
-        self.budget_gate.clear_last_error_if_generation(tx_err_gen);
+        self.budget_gate
+            .clear_last_error_if_generation(eval_start_err_gen);
         summary.inserted_count += pending_summary.inserted_count + drained_fb.inserted_count;
         summary.retired_count += pending_summary.retired_count + drained_fb.retired_count;
         Ok(summary)

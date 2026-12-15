@@ -8773,6 +8773,84 @@ mod tests {
             "Variant 12d recovery: list_usage_budgets must drain pending retirement and clear error gate cleanly"
         );
         assert!(db_r12.list_usage_budget_alerts(base + 57_000).unwrap().is_empty());
+
+        // 12e (Review #17 Medium — Successful-but-stale evaluation at T MUST NOT clear a newer
+        // insert-only failure published by Evaluator B at T+1 that left the DB watermark unchanged!):
+        let db_r12e = std::sync::Arc::new(
+            Database::open(&rb_dir_imp_rm_rb.join("v12e.db")).expect("open v12e"),
+        );
+        // Pre-store an imported record with started_at = T+1s (not yet eligible at T, eligible at T+1s).
+        let t_stale = base + 60_000;
+        let t_newer = base + 61_000;
+        db_r12e
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v12e-future"), None, "codex", "sys-codex", 100, t_newer),
+                base + 55_000,
+            )
+            .unwrap();
+        let v12e_bud = db_r12e
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 56_000,
+            )
+            .unwrap();
+        assert!(v12e_bud.active_alert_id.is_none());
+        // Install an insert-only fault so Evaluator B fails without changing the DB watermark.
+        db_r12e
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER fail_v12e_insert BEFORE INSERT ON usage_budget_alerts
+                     BEGIN SELECT RAISE(ABORT, 'insert blocked'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Evaluator A computes below-threshold plan at T; during mid-hook, Evaluator B runs at T+1s,
+        // hits the insert fault, and publishes the error (leaving DB watermark unchanged).
+        // Evaluator A then commits its older T plan and returns Ok — MUST NOT clear B's error!
+        let fired_12e = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let db_12e_hook = std::sync::Arc::clone(&db_r12e);
+        let fired_12e_hook = std::sync::Arc::clone(&fired_12e);
+        let a_summary = db_r12e
+            .evaluate_usage_budgets_with_mid_hook(t_stale, move || {
+                if !fired_12e_hook.swap(true, Ordering::AcqRel) {
+                    let b_err = db_12e_hook.list_usage_budget_alerts(t_newer).unwrap_err();
+                    assert_eq!(b_err, "Budget check unavailable.");
+                }
+            })
+            .unwrap();
+        assert_eq!(a_summary.inserted_count, 0);
+        assert_eq!(
+            db_r12e.budget_gate().last_error().as_deref(),
+            Some("Budget check unavailable."),
+            "Variant 12e (Review #17 M): older successful evaluation at T must never clear newer insert failure published at T+1"
+        );
+        // Once insert fault clears, fresh evaluation at T+1 inserts the warning and clears the gate!
+        db_r12e
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v12e_insert", [])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let v12e_alerts = db_r12e.list_usage_budget_alerts(t_newer).unwrap();
+        assert_eq!(v12e_alerts.len(), 1);
+        assert_eq!(v12e_alerts[0].budget_id, v12e_bud.id);
+        assert!(
+            db_r12e.budget_gate().last_error().is_none(),
+            "Variant 12e recovery: fresh evaluation after fault clears must open warning and clear error gate"
+        );
         let _ = std::fs::remove_dir_all(&rb_dir_imp_rm_rb);
 
         // ---------------------------------------------------------------------
