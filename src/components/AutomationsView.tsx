@@ -27,8 +27,9 @@ import { useMinionsStore } from '../stores/minionsStore';
 import { useProvidersStore } from '../stores/providersStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, BotStatusBadge, Button, DotText, RoleBadge, cn } from '../ui';
+import { Avatar, BotStatusBadge, Button, DotText, IndustrialBackdrop, RoleBadge, cn } from '../ui';
 import { formatScheduleSummary } from '../lib/scheduleFormat';
+import { StarterFlowCard } from './StarterFlowCard';
 
 const AutomationEditorModal = lazy(() =>
   import('./AutomationEditorModal').then((m) => ({ default: m.AutomationEditorModal })),
@@ -127,6 +128,7 @@ export function AutomationsView({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'paused'>('all');
 
   useEffect(() => {
     if (!loaded) {
@@ -188,51 +190,62 @@ export function AutomationsView({
   };
 
   const activeCount = automations.filter((a) => a.enabled).length;
+  const pausedCount = automations.length - activeCount;
+  const visibleAutomations = useMemo(() => {
+    if (statusFilter === 'active') return automations.filter((a) => a.enabled);
+    if (statusFilter === 'paused') return automations.filter((a) => !a.enabled);
+    return automations;
+  }, [automations, statusFilter]);
 
   return (
-    <main aria-label="Scheduled Automations" className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-canvas">
-      <header className="shrink-0 border-b border-border-subtle bg-surface px-3 min-[900px]:px-5 py-2.5 min-[900px]:py-3">
-        <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h1 className="inline-flex items-center text-fg-primary">
-                <DotText text="SCHEDULES" label="Automations" height={16} />
-              </h1>
-              {activeCount > 0 ? (
-                <span className="rounded-full border border-border-strong bg-subtle px-2 py-0.5 font-mono text-2xs font-semibold text-fg-primary">
-                  {activeCount} active
-                </span>
-              ) : null}
+    <div className="relative flex-1 min-w-0 h-full overflow-hidden bg-canvas">
+      <IndustrialBackdrop />
+      <main
+        aria-label="Scheduled Automations"
+        className="relative z-10 flex-1 min-w-0 h-full flex flex-col overflow-hidden"
+      >
+        <header className="shrink-0 border-b border-border-subtle bg-surface/95 px-3 min-[900px]:px-5 py-2.5 min-[900px]:py-3">
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h1 className="inline-flex items-center text-fg-primary">
+                  <DotText text="SCHEDULES" label="Automations" height={17} />
+                </h1>
+                {activeCount > 0 ? (
+                  <span className="rounded-full border border-border-strong bg-subtle px-2 py-0.5 font-mono text-2xs font-semibold text-fg-primary">
+                    {activeCount} active
+                  </span>
+                ) : null}
+              </div>
+              <p className="mt-0.5 text-xs text-fg-secondary">
+                Keep M Bots open for scheduled work. Missed runs can catch up within 12 hours.
+              </p>
             </div>
-            <p className="mt-0.5 text-xs text-fg-secondary">
-              Keep M Bots open for scheduled work. Missed runs can catch up within 12 hours.
-            </p>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={onOpenBriefing}>
-              <Sun className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Morning Briefing</span>
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={minions.length === 0}
-              onClick={() => {
-                setEditingAuto(null);
-                setSelectedTemplate(null);
-                setEditorOpen(true);
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>New automation</span>
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={onOpenBriefing}>
+                <Sun className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Morning Briefing</span>
+              </Button>
+              <Button
+                variant="action"
+                size="sm"
+                disabled={minions.length === 0}
+                onClick={() => {
+                  setEditingAuto(null);
+                  setSelectedTemplate(null);
+                  setEditorOpen(true);
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>New automation</span>
+              </Button>
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <div className="flex-1 overflow-y-auto mbots-scroll px-4 lg:px-6 py-4 [overflow-wrap:anywhere]">
-        <div className="max-w-4xl mx-auto space-y-4">
+        <div className="flex-1 overflow-y-auto mbots-scroll px-4 lg:px-6 py-4 [overflow-wrap:anywhere]">
+          <div className="max-w-5xl mx-auto space-y-5">
           {/* Background startup bar */}
           {autostart.supported ? (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-border-subtle bg-surface px-4 py-3 shadow-xs">
@@ -274,24 +287,75 @@ export function AutomationsView({
             </div>
           ) : (
             <>
-              {/* Active & Paused Automations */}
+              {/* Active & Paused Automations with derived All/Active/Paused KPI counts & filter pills */}
               <section className="space-y-2.5">
-                <h2 className="text-sm font-semibold text-fg-primary">
-                  Your schedules ({automations.length})
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-mono text-sm font-semibold text-fg-primary">
+                    Your schedules ({automations.length})
+                  </h2>
+
+                  <div
+                    role="group"
+                    aria-label="Filter schedules"
+                    className="inline-flex items-center rounded-lg border border-border-subtle bg-surface p-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: 'All', count: automations.length },
+                        { id: 'active', label: 'Active', count: activeCount },
+                        { id: 'paused', label: 'Paused', count: pausedCount },
+                      ] as const
+                    ).map((item) => {
+                      const active = statusFilter === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setStatusFilter(item.id)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs font-medium transition-colors duration-fast',
+                            active
+                              ? 'bg-accent text-accent-fg shadow-xs'
+                              : 'text-fg-secondary hover:text-fg-primary',
+                          )}
+                        >
+                          <span>{item.label}</span>
+                          <span
+                            className={cn(
+                              'rounded-full px-1.5 py-0.2 text-[10px]',
+                              active ? 'bg-accent-fg/15 text-accent-fg' : 'bg-subtle text-fg-muted',
+                            )}
+                          >
+                            {item.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
                 {automations.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-border-strong bg-surface p-7 text-center space-y-2">
-                    <p className="text-sm font-medium text-fg-primary">
+                    <p className="font-mono text-sm font-semibold text-fg-primary">
                       No scheduled automations yet
                     </p>
                     <p className="text-xs text-fg-secondary max-w-md mx-auto">
                       Pick a starter schedule below or click <strong>New automation</strong> to have your team prepare overnight updates for your Morning Briefing.
                     </p>
                   </div>
+                ) : visibleAutomations.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-border-strong bg-surface p-6 text-center space-y-1.5">
+                    <p className="text-sm font-medium text-fg-primary">
+                      {statusFilter === 'active' ? 'No active schedules' : 'No paused schedules'}
+                    </p>
+                    <p className="text-xs text-fg-muted">
+                      Switch back to All to view every schedule.
+                    </p>
+                  </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {automations.map((auto) => {
+                    {visibleAutomations.map((auto) => {
                       const minion = minionMap.get(auto.minionId);
                       const role = minion ? roleMap.get(minion.roleId) : undefined;
                       const wf = auto.workflowId
@@ -532,42 +596,29 @@ export function AutomationsView({
                   </div>
                 </details>
               ) : null}
-              {/* Starter Templates */}
+              {/* Six Mini-Flow Starter Templates (3/2/1 responsive grid) */}
               {templates.length > 0 ? (
-                <section className="space-y-2.5">
-                  <div className="flex items-center gap-1.5 font-mono text-2xs font-semibold uppercase tracking-[0.08em] text-fg-muted">
-                    <Sparkles className="h-3.5 w-3.5 text-fg-primary" aria-hidden="true" />
+                <section aria-label="Starter schedules" className="space-y-2.5">
+                  <div className="flex items-center gap-2 font-mono text-2xs font-semibold uppercase tracking-[0.08em] text-fg-muted">
+                    <span
+                      aria-hidden="true"
+                      className="flex h-4 w-4 items-center justify-center rounded-full bg-[var(--action-red)] text-white"
+                    >
+                      <Sparkles className="h-2.5 w-2.5" />
+                    </span>
                     <span>Starter schedules</span>
                   </div>
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                     {templates.map((tpl) => (
-                      <button
+                      <StarterFlowCard
                         key={tpl.id}
-                        type="button"
-                        onClick={() => {
+                        template={tpl}
+                        onSelect={(selected) => {
                           setEditingAuto(null);
-                          setSelectedTemplate(tpl);
+                          setSelectedTemplate(selected);
                           setEditorOpen(true);
                         }}
-                        className="group text-left rounded-lg border border-border-subtle bg-surface p-3.5 shadow-xs hover:border-border-strong hover:bg-hover transition-colors duration-fast"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-fg-primary">
-                            {tpl.name}
-                          </span>
-                          <span className="shrink-0 rounded-full bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">
-                            {formatScheduleSummary(
-                              tpl.scheduleKind,
-                              tpl.scheduleTime,
-                              tpl.scheduleDays,
-                              4,
-                            )}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs text-fg-secondary line-clamp-2">
-                          {tpl.prompt}
-                        </p>
-                      </button>
+                      />
                     ))}
                   </div>
                 </section>
@@ -594,5 +645,6 @@ export function AutomationsView({
         </Suspense>
       ) : null}
     </main>
+    </div>
   );
 }

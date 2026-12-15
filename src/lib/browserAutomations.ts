@@ -76,6 +76,30 @@ const PREVIEW_TEMPLATES: readonly StarterAutomationTemplate[] = [
     requiredTerms: ['wins', 'risk', 'next week'],
     checkInstructions: 'Keep it scannable in 60 seconds with clear bullets.',
   },
+  {
+    id: 'support-inbox-triage',
+    name: 'Support inbox triage',
+    roleHint: 'support',
+    scheduleKind: 'weekdays',
+    scheduleTime: '09:00',
+    scheduleDays: [],
+    prompt:
+      'Group available support requests by priority and draft replies for review. Flag missing information. Do not send replies.',
+    requiredTerms: ['priority', 'draft'],
+    checkInstructions: 'Identify urgent items and separate drafts from actions.',
+  },
+  {
+    id: 'weekly-content-draft',
+    name: 'Weekly content draft',
+    roleHint: 'marketing',
+    scheduleKind: 'weekly',
+    scheduleTime: '10:00',
+    scheduleDays: [1],
+    prompt:
+      'Review available ideas and prepare one post draft for the intended audience. Flag missing sources. Do not publish.',
+    requiredTerms: ['audience', 'draft'],
+    checkInstructions: 'Name the audience and provide one draft for review.',
+  },
 ];
 
 function computePreviewNextRun(

@@ -119,6 +119,28 @@ pub const STARTER_AUTOMATION_TEMPLATES: &[StarterAutomationTemplate] = &[
         required_terms: &["wins", "risk", "next week"],
         check_instructions: "Keep it scannable in 60 seconds with clear bullets.",
     },
+    StarterAutomationTemplate {
+        id: "support-inbox-triage",
+        name: "Support inbox triage",
+        role_hint: "support",
+        schedule_kind: "weekdays",
+        schedule_time: "09:00",
+        schedule_days: &[],
+        prompt: "Group available support requests by priority and draft replies for review. Flag missing information. Do not send replies.",
+        required_terms: &["priority", "draft"],
+        check_instructions: "Identify urgent items and separate drafts from actions.",
+    },
+    StarterAutomationTemplate {
+        id: "weekly-content-draft",
+        name: "Weekly content draft",
+        role_hint: "marketing",
+        schedule_kind: "weekly",
+        schedule_time: "10:00",
+        schedule_days: &[1],
+        prompt: "Review available ideas and prepare one post draft for the intended audience. Flag missing sources. Do not publish.",
+        required_terms: &["audience", "draft"],
+        check_instructions: "Name the audience and provide one draft for review.",
+    },
 ];
 
 pub fn parse_hh_mm(raw: &str) -> (u32, u32) {
@@ -2444,5 +2466,54 @@ exit 1
             .unwrap();
         db.set_provider_account_enabled(&work.id, false).unwrap();
         assert!(resolve_backup_account(&db, None, &minion_work_backup, &primary).is_none());
+    }
+
+    #[test]
+    fn six_starters_match_editor_defaults() {
+        assert_eq!(STARTER_AUTOMATION_TEMPLATES.len(), 6);
+        let ids: Vec<&str> = STARTER_AUTOMATION_TEMPLATES.iter().map(|t| t.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "morning-cash-check",
+                "daily-sales-followup",
+                "weekly-portal-check",
+                "friday-exec-recap",
+                "support-inbox-triage",
+                "weekly-content-draft",
+            ]
+        );
+
+        let support = &STARTER_AUTOMATION_TEMPLATES[4];
+        assert_eq!(support.name, "Support inbox triage");
+        assert_eq!(support.role_hint, "support");
+        assert_eq!(support.schedule_kind, "weekdays");
+        assert_eq!(support.schedule_time, "09:00");
+        assert!(support.schedule_days.is_empty());
+        assert_eq!(
+            support.prompt,
+            "Group available support requests by priority and draft replies for review. Flag missing information. Do not send replies."
+        );
+        assert_eq!(support.required_terms, &["priority", "draft"]);
+        assert_eq!(
+            support.check_instructions,
+            "Identify urgent items and separate drafts from actions."
+        );
+
+        let content = &STARTER_AUTOMATION_TEMPLATES[5];
+        assert_eq!(content.name, "Weekly content draft");
+        assert_eq!(content.role_hint, "marketing");
+        assert_eq!(content.schedule_kind, "weekly");
+        assert_eq!(content.schedule_time, "10:00");
+        assert_eq!(content.schedule_days, &[1]);
+        assert_eq!(
+            content.prompt,
+            "Review available ideas and prepare one post draft for the intended audience. Flag missing sources. Do not publish."
+        );
+        assert_eq!(content.required_terms, &["audience", "draft"]);
+        assert_eq!(
+            content.check_instructions,
+            "Name the audience and provide one draft for review."
+        );
     }
 }
