@@ -30,6 +30,11 @@ pub const VALID_BUDGET_PERIODS: &[&str] = &["day", "month"];
 
 pub const EFFECTIVE_ROW_OVERLAP_SQL: &str = "NOT (u.source = 'imported' AND NULLIF(u.external_session_id, '') IS NOT NULL AND EXISTS (SELECT 1 FROM usage_records m WHERE m.source = 'mbots' AND m.computer_id = u.computer_id AND m.provider_id = u.provider_id AND m.account_id = u.account_id AND m.external_session_id = u.external_session_id))";
 
+/// Temporally bounded variant of `EFFECTIVE_ROW_OVERLAP_SQL` for point-in-time budget
+/// evaluation: an M Bots record that has not yet occurred at `eval_end_ms` cannot suppress
+/// an earlier imported record for the same external session while being excluded itself.
+pub const EFFECTIVE_ROW_OVERLAP_BEFORE_SQL: &str = "NOT (u.source = 'imported' AND NULLIF(u.external_session_id, '') IS NOT NULL AND EXISTS (SELECT 1 FROM usage_records m WHERE m.source = 'mbots' AND m.computer_id = u.computer_id AND m.provider_id = u.provider_id AND m.account_id = u.account_id AND m.external_session_id = u.external_session_id AND m.started_at < ?))";
+
 pub const ROW_TOTAL_TOKENS_SQL: &str = "CASE WHEN u.uncached_input_tokens IS NOT NULL OR u.cache_read_tokens IS NOT NULL OR u.cache_write_tokens IS NOT NULL OR u.output_tokens IS NOT NULL OR (u.provider_id = 'opencode' AND u.reasoning_tokens IS NOT NULL) THEN COALESCE(u.uncached_input_tokens, 0) + COALESCE(u.cache_read_tokens, 0) + COALESCE(u.cache_write_tokens, 0) + COALESCE(u.output_tokens, 0) + CASE WHEN u.provider_id = 'opencode' THEN COALESCE(u.reasoning_tokens, 0) ELSE 0 END ELSE NULL END";
 
 pub const SESSION_TUPLE_SQL: &str = "json_array(u.source, u.computer_id, u.provider_id, COALESCE(u.account_id, ''), CASE WHEN NULLIF(u.external_session_id, '') IS NOT NULL THEN 'external' WHEN NULLIF(u.thread_id, '') IS NOT NULL THEN 'thread' WHEN NULLIF(u.channel_id, '') IS NOT NULL THEN 'channel' WHEN NULLIF(u.automation_run_id, '') IS NOT NULL THEN 'automation' ELSE 'record' END, COALESCE(NULLIF(u.external_session_id, ''), NULLIF(u.thread_id, ''), NULLIF(u.channel_id, ''), NULLIF(u.automation_run_id, ''), u.id))";
@@ -2803,6 +2808,7 @@ pub struct BudgetEvalWatermark {
 pub struct BudgetEvalDecision {
     pub budget_id: String,
     pub period_key: String,
+    pub period_resets_at: i64,
     pub qualifies: bool,
     pub expected_updated_at: i64,
     pub expected_enabled: bool,
@@ -2979,10 +2985,11 @@ fn compute_budget_usage_batch<Tz: TimeZone>(
                     COUNT(*) AS rec_cnt
              FROM usage_records u
              WHERE u.started_at >= ? AND u.started_at < ?
-               AND {EFFECTIVE_ROW_OVERLAP_SQL}"
+               AND {EFFECTIVE_ROW_OVERLAP_BEFORE_SQL}"
         );
         let mut params: Vec<SqlValue> = vec![
             SqlValue::Integer(period.starts_at),
+            SqlValue::Integer(period.eval_end_ms),
             SqlValue::Integer(period.eval_end_ms),
         ];
         if source_mode == "mbots" {
@@ -3369,6 +3376,7 @@ pub fn compute_budget_eval_plan_with_conn_and_tz<Tz: TimeZone>(
         decisions.push(BudgetEvalDecision {
             budget_id: row.id.clone(),
             period_key: period.period_key.clone(),
+            period_resets_at: period.resets_at,
             qualifies,
             expected_updated_at: row.updated_at,
             expected_enabled: row.enabled,
@@ -3397,13 +3405,12 @@ pub fn apply_budget_eval_plan_with_conn(
     }
     let mut summary = BudgetEvalSummary::default();
     for d in &plan.decisions {
-        let enabled_i: i64 = if d.expected_enabled { 1 } else { 0 };
         if d.qualifies {
             let alert_id = Database::generate_prefixed_id("uba");
             let changed = tx
                 .execute(
-                    "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at, acknowledged_at)
-                     SELECT ?1, ?2, ?3, ?4, NULL
+                    "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at, acknowledged_at, verified_at)
+                     SELECT ?1, ?2, ?3, ?4, NULL, ?4
                      WHERE EXISTS (
                          SELECT 1 FROM usage_budgets
                          WHERE id = ?2 AND enabled = 1
@@ -3423,36 +3430,88 @@ pub fn apply_budget_eval_plan_with_conn(
                 .map_err(|_| "Budget check unavailable.".to_string())?;
             if changed > 0 {
                 summary.inserted_count += changed;
-            }
-        } else {
-            // Retire any still-open alert for the current period without deleting its key,
-            // ONLY if the budget still matches the evaluated snapshot and the alert was not
-            // triggered by a newer evaluation (`triggered_at <= now_ms_val`). Because counted
-            // usage satisfies `started_at <= eval_now`, any evaluation excluding newer usage S
-            // necessarily has `now_ms_val < S <= triggered_at`, while future-dated imported
-            // records cannot block legitimate retirement.
-            let retired = tx
-                .execute(
+            } else {
+                // Monotonically advance `verified_at` when a newer evaluation confirms an
+                // already-open warning still qualifies, without altering `triggered_at`,
+                // `acknowledged_at`, or triggering UI refresh loops.
+                tx.execute(
                     "UPDATE usage_budget_alerts
-                     SET acknowledged_at = ?1
+                     SET verified_at = ?1
                      WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
-                       AND triggered_at <= ?1
+                       AND COALESCE(verified_at, triggered_at) < ?1
                        AND EXISTS (
                            SELECT 1 FROM usage_budgets
-                           WHERE id = ?2 AND updated_at = ?4 AND enabled = ?5
-                             AND limit_units = ?6 AND warning_percent = ?7
+                           WHERE id = ?2 AND enabled = 1
+                             AND updated_at = ?4 AND limit_units = ?5 AND warning_percent = ?6
                        )",
                     params![
                         now_ms_val,
                         d.budget_id,
                         d.period_key,
                         d.expected_updated_at,
-                        enabled_i,
                         d.expected_limit_units,
                         d.expected_warning_percent
                     ],
                 )
                 .map_err(|_| "Budget check unavailable.".to_string())?;
+            }
+        } else {
+            // Retire any still-open alert for the current period without deleting its key.
+            // For enabled budgets, refuse retirement if `now_ms_val` is strictly older than any
+            // trusted local-clock evidence in this period: the alert's trigger or last verified
+            // qualification (`triggered_at`, `verified_at`), the budget's own edit (`updated_at`),
+            // or any M Bots (`source = 'mbots'`) attempt later in the same period. External
+            // `source = 'imported'` rows are intentionally excluded so clock-skewed future
+            // imports never block legitimate retirement.
+            let retired = if d.expected_enabled {
+                tx.execute(
+                    "UPDATE usage_budget_alerts
+                     SET acknowledged_at = ?1
+                     WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
+                       AND triggered_at <= ?1
+                       AND COALESCE(verified_at, triggered_at) <= ?1
+                       AND EXISTS (
+                           SELECT 1 FROM usage_budgets
+                           WHERE id = ?2 AND updated_at = ?4 AND enabled = 1
+                             AND limit_units = ?5 AND warning_percent = ?6
+                             AND updated_at <= ?1
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM usage_records
+                           WHERE source = 'mbots' AND started_at > ?1 AND started_at < ?7
+                       )",
+                    params![
+                        now_ms_val,
+                        d.budget_id,
+                        d.period_key,
+                        d.expected_updated_at,
+                        d.expected_limit_units,
+                        d.expected_warning_percent,
+                        d.period_resets_at
+                    ],
+                )
+                .map_err(|_| "Budget check unavailable.".to_string())?
+            } else {
+                tx.execute(
+                    "UPDATE usage_budget_alerts
+                     SET acknowledged_at = MAX(?1, triggered_at)
+                     WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM usage_budgets
+                           WHERE id = ?2 AND updated_at = ?4 AND enabled = 0
+                             AND limit_units = ?5 AND warning_percent = ?6
+                       )",
+                    params![
+                        now_ms_val,
+                        d.budget_id,
+                        d.period_key,
+                        d.expected_updated_at,
+                        d.expected_limit_units,
+                        d.expected_warning_percent
+                    ],
+                )
+                .map_err(|_| "Budget check unavailable.".to_string())?
+            };
             if retired > 0 {
                 summary.retired_count += retired;
             }
@@ -3583,7 +3642,7 @@ pub fn update_usage_budget_with_conn_and_tz<Tz: TimeZone>(
 ) -> Result<BudgetProgress, String> {
     validate_budget_limits(patch.limit_units, patch.warning_percent)?;
     let existing = load_budget_row_by_id(tx, id)?;
-    let next_updated_at = now_ms_val.max(existing.updated_at.saturating_add(1));
+    let next_updated_at = now_ms_val;
     tx.execute(
         "UPDATE usage_budgets
          SET limit_units = ?1, warning_percent = ?2, enabled = ?3, updated_at = ?4
@@ -5477,7 +5536,7 @@ mod tests {
         .unwrap();
 
         // Step 1 on db_a: capture connection change stamp + read-snapshot plan (sees 550 tok -> qualifies = true!).
-        let stamp_before = db_a.capture_writer_change_stamp().unwrap();
+        // Step 1 on db_a: compute read-snapshot plan BEFORE db_b deletes the interior row!
         let stale_plan = db_a
             .with_read_conn(|conn| compute_budget_eval_plan_with_conn(conn, anchor))
             .unwrap();
@@ -5489,54 +5548,51 @@ mod tests {
         let removed = db_b.delete_imported_usage_for_account("sys-codex").unwrap();
         assert_eq!(removed, 1);
 
-        // Step 3 on db_a: BOTH PRAGMA data_version AND apply_budget_eval_plan_with_conn's
-        // database-wide BudgetEvalWatermark MUST reject the stale plan after db_b's interior delete!
-        let (stamp_changed, stale_applied) = db_a
+        // Step 3 on db_a: apply_budget_eval_plan_with_conn's trigger-backed BudgetEvalWatermark
+        // MUST reject the stale plan after db_b's interior delete!
+        let stale_applied = db_a
             .with_write_conn(|conn| {
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(|e| e.to_string())?;
-                let dv_now: i64 = tx
-                    .query_row("PRAGMA data_version", [], |r| r.get(0))
-                    .map_err(|e| e.to_string())?;
-                let tc_now = tx.total_changes();
-                let changed = dv_now != stamp_before.0 || tc_now != stamp_before.1;
                 let applied = apply_budget_eval_plan_with_conn(&tx, &stale_plan, anchor)?;
                 tx.commit().map_err(|e| e.to_string())?;
-                Ok((changed, applied))
+                Ok(applied)
             })
             .unwrap();
         assert!(
-            stamp_changed,
-            "PRAGMA data_version on db_a must detect interior delete committed by db_b"
-        );
-        assert!(
             stale_applied.is_none(),
-            "BudgetEvalWatermark must also reject stale plan after cross-connection interior delete"
+            "BudgetEvalWatermark must reject stale plan after cross-connection interior delete"
         );
         assert_eq!(db_a.count_open_budget_alerts_raw().unwrap(), 0);
 
-        // Verify the settings lookup in BudgetEvalWatermark uses the PK index (O(1), zero scan).
-        let plan_detail = db_a
+        // Verify key watermark/retirement lookups use covering/PK indexes (zero full scans).
+        let (settings_plan, mbots_plan) = db_a
             .with_read_conn(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "EXPLAIN QUERY PLAN SELECT COALESCE(CAST(value AS INTEGER), 0) FROM settings WHERE key = 'usage_ledger_rev'",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map([], |r| r.get::<_, String>(3))
-                    .map_err(|e| e.to_string())?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row.map_err(|e| e.to_string())?);
-                }
-                Ok(out.join(" | "))
+                let explain = |sql: &str| -> Result<String, String> {
+                    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(3))
+                        .map_err(|e| e.to_string())?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        out.push(row.map_err(|e| e.to_string())?);
+                    }
+                    Ok(out.join(" | "))
+                };
+                Ok((
+                    explain("EXPLAIN QUERY PLAN SELECT COALESCE(CAST(value AS INTEGER), 0) FROM settings WHERE key = 'usage_ledger_rev'")?,
+                    explain("EXPLAIN QUERY PLAN SELECT 1 FROM usage_records WHERE source = 'mbots' AND started_at > 1000 AND started_at < 2000")?,
+                ))
             })
             .unwrap();
         assert!(
-            plan_detail.contains("SEARCH settings USING INDEX"),
-            "usage_ledger_rev lookup must use PK index, got: {plan_detail}"
+            settings_plan.contains("SEARCH settings USING INDEX"),
+            "usage_ledger_rev lookup must use PK index, got: {settings_plan}"
+        );
+        assert!(
+            mbots_plan.contains("USING COVERING INDEX idx_usage_records_source_started"),
+            "mbots future-check lookup must use covering index idx_usage_records_source_started, got: {mbots_plan}"
         );
 
         // Running evaluate_usage_budgets on db_a now sees 100 tok (< 400) -> 0 alerts inserted!
@@ -5633,5 +5689,359 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_clock_cannot_retire_existing_warning_across_overlap_edit_import_or_concurrent_messages() {
+        let dir = std::env::temp_dir().join(format!(
+            "mbots-b07-stale-retire-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(&dir.join("mbots.db")).expect("open db");
+        let base = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 15, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let make_rec = |src: &str,
+                        dedup: Option<&str>,
+                        ext: Option<&str>,
+                        provider: &str,
+                        acct: &str,
+                        tok: i64,
+                        started: i64| crate::db::NewUsageRecord {
+            source: src.into(),
+            dedup_key: dedup.map(str::to_string),
+            computer_id: "local".into(),
+            provider_id: provider.into(),
+            account_id: Some(acct.into()),
+            account_name_snapshot: format!("{provider} ({acct})"),
+            model_id: Some("gpt-5".into()),
+            attempt_kind: if src == "imported" { "outside_cli" } else { "chat" }.into(),
+            attempt_number: 1,
+            status: "completed".into(),
+            minion_id: None,
+            minion_name_snapshot: None,
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: None,
+            external_session_id: ext.map(str::to_string),
+            uncached_input_tokens: Some(tok),
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            usage_coverage: "measured".into(),
+            estimated_cost_usd: None,
+            estimated_cache_savings_usd: None,
+            reported_cost_usd: None,
+            pricing_version: None,
+            started_at: started,
+            completed_at: Some(started + 10),
+            duration_ms: Some(10),
+        };
+
+        // ---------------------------------------------------------------------
+        // Case 1 (Review #5 High — Overlap replacement with stale clock):
+        //   t=10: imported 100 tok triggers 80-tok warning (limit 100 @ 80%)
+        //   t=30: matching M Bots session (same external_session_id) supersedes import
+        //   t=40: evaluation keeps warning open
+        //   t=20: delayed evaluation MUST NOT retire warning (both with and without t=40!)
+        //   t=50: warning stays open and is NOT permanently suppressed
+        // ---------------------------------------------------------------------
+        db.insert_imported_usage_record(&make_rec(
+            "imported",
+            Some("ov-imp-1"),
+            Some("sess-overlap-1"),
+            "codex",
+            "sys-codex",
+            100,
+            base + 5_000,
+        ))
+        .unwrap();
+        let bud_overlap = db
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 10_000,
+            )
+            .unwrap();
+        assert!(bud_overlap.active_alert_id.is_some());
+
+        // Matching M Bots usage at t=30 supersedes the imported row.
+        db.insert_usage_record(&make_rec(
+            "mbots",
+            None,
+            Some("sess-overlap-1"),
+            "codex",
+            "sys-codex",
+            100,
+            base + 30_000,
+        ))
+        .unwrap();
+
+        // Even BEFORE t=40 runs, a delayed t=20 evaluation must NOT retire the warning!
+        db.evaluate_usage_budgets(base + 20_000).unwrap();
+        assert_eq!(
+            db.count_open_budget_alerts_raw().unwrap(),
+            1,
+            "delayed t=20 eval before t=40 must not retire overlap-replaced warning"
+        );
+
+        // Now run t=40, then delayed t=20 again, then t=50.
+        db.evaluate_usage_budgets(base + 40_000).unwrap();
+        db.evaluate_usage_budgets(base + 20_000).unwrap();
+        let alerts_t50 = db.list_usage_budget_alerts(base + 50_000).unwrap();
+        assert!(
+            alerts_t50.iter().any(|a| a.budget_id == bud_overlap.id),
+            "overlap-replaced warning must stay open at t=50 after delayed t=20 eval"
+        );
+
+        // ---------------------------------------------------------------------
+        // Case 2 (Review #5 High — Qualifying budget edit after extra M Bots usage, NO imports):
+        //   t=10: mbots 100 tok triggers limit 100 @ 80%
+        //   t=30: mbots 100 tok added (total 200)
+        //   t=35: edit budget to limit 200 @ 80% (threshold 160; still qualifies!)
+        //   t=40: evaluation keeps warning open
+        //   t=20: delayed evaluation sees only 100 tok (< 160) and MUST NOT retire warning!
+        //   t=50: warning stays open!
+        // ---------------------------------------------------------------------
+        db.insert_usage_record(&make_rec(
+            "mbots",
+            None,
+            None,
+            "claude",
+            "sys-claude",
+            100,
+            base + 5_000,
+        ))
+        .unwrap();
+        let bud_edit = db
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "claude".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 10_000,
+            )
+            .unwrap();
+        assert!(bud_edit.active_alert_id.is_some());
+
+        db.insert_usage_record(&make_rec(
+            "mbots",
+            None,
+            None,
+            "claude",
+            "sys-claude",
+            100,
+            base + 30_000,
+        ))
+        .unwrap();
+        let edited = db
+            .update_usage_budget(
+                &bud_edit.id,
+                &BudgetPatch {
+                    limit_units: 200,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 35_000,
+            )
+            .unwrap();
+        assert!(edited.active_alert_id.is_some());
+        db.evaluate_usage_budgets(base + 40_000).unwrap();
+
+        // Delayed eval at t=20 sees only 100 tok (< 160) but MUST NOT retire!
+        db.evaluate_usage_budgets(base + 20_000).unwrap();
+        let alerts_after_edit_stale = db.list_usage_budget_alerts(base + 50_000).unwrap();
+        assert!(
+            alerts_after_edit_stale.iter().any(|a| a.budget_id == bud_edit.id),
+            "qualifying budget edit warning must survive delayed t=20 eval and remain open at t=50"
+        );
+        // Also verify disabling the budget immediately retires the open alert cleanly.
+        db.update_usage_budget(
+            &bud_edit.id,
+            &BudgetPatch {
+                limit_units: 200,
+                warning_percent: 80,
+                enabled: false,
+            },
+            base + 55_000,
+        )
+        .unwrap();
+        let alerts_after_disable = db.list_usage_budget_alerts(base + 55_000).unwrap();
+        assert!(
+            !alerts_after_disable.iter().any(|a| a.budget_id == bud_edit.id),
+            "disabling a budget must retire its open warning immediately"
+        );
+
+        // ---------------------------------------------------------------------
+        // Case 3 (Adversarial — Pure imported replacement, NO M Bots rows, NO budget edit):
+        //   t=10: imported #1 (100 tok) opens warning on opencode all-mode budget
+        //   t=30: imported #2 (100 tok) replaces imported #1
+        //   t=40: evaluation confirms warning still qualifies (advances verified_at=40)
+        //   t=20: delayed evaluation sees 0 tok <= t=20 and MUST NOT retire warning!
+        // ---------------------------------------------------------------------
+        let dir2 = std::env::temp_dir().join(format!(
+            "mbots-b07-pure-imp-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let db_imp = Database::open(&dir2.join("mbots.db")).expect("open db_imp");
+        db_imp
+            .insert_imported_usage_record(&make_rec(
+                "imported",
+                Some("imp-old-1"),
+                None,
+                "opencode",
+                "sys-opencode",
+                100,
+                base + 5_000,
+            ))
+            .unwrap();
+        let bud_imp = db_imp
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "opencode".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 10_000,
+            )
+            .unwrap();
+        assert!(bud_imp.active_alert_id.is_some());
+
+        // Replace imported #1 with imported #2 at t=30 (zero mbots records exist in db_imp!).
+        db_imp
+            .delete_imported_usage_for_account("sys-opencode")
+            .unwrap();
+        db_imp
+            .insert_imported_usage_record(&make_rec(
+                "imported",
+                Some("imp-new-2"),
+                None,
+                "opencode",
+                "sys-opencode",
+                100,
+                base + 30_000,
+            ))
+            .unwrap();
+        db_imp.evaluate_usage_budgets(base + 40_000).unwrap();
+        // Delayed t=20 eval sees 0 tok <= t=20, but verified_at=40 blocks retirement!
+        db_imp.evaluate_usage_budgets(base + 20_000).unwrap();
+        assert_eq!(
+            db_imp.list_usage_budget_alerts(base + 50_000).unwrap().len(),
+            1,
+            "pure imported replacement warning must survive delayed t=20 eval"
+        );
+
+        // Same-millisecond budget edit raising limit above usage MUST still retire cleanly,
+        // even with a future-dated imported row in the same period!
+        db_imp
+            .insert_imported_usage_record(&make_rec(
+                "imported",
+                Some("imp-future-skew"),
+                None,
+                "opencode",
+                "sys-opencode",
+                500,
+                base + 3_600_000,
+            ))
+            .unwrap();
+        db_imp
+            .update_usage_budget(
+                &bud_imp.id,
+                &BudgetPatch {
+                    limit_units: 1000,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 50_000,
+            )
+            .unwrap();
+        assert_eq!(
+            db_imp.list_usage_budget_alerts(base + 50_000).unwrap().len(),
+            0,
+            "raising limit at current clock must retire open alert despite future-dated import"
+        );
+
+        // ---------------------------------------------------------------------
+        // Case 4 (Review #5 Perf observation — Unrelated chat writes must NOT invalidate watermark):
+        //   Set up a minion/thread first, capture a read-snapshot BudgetEvalPlan, then perform
+        //   25 real chat turns (messages + thread/minion preview updates); apply MUST commit on Attempt 1!
+        // ---------------------------------------------------------------------
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion(
+                    "Sales Rep",
+                    "sales",
+                    "bramble",
+                    "sky",
+                    "sales-rep",
+                    100,
+                    Some("codex"),
+                    Some("gpt-5"),
+                    Some("full"),
+                )
+            })
+            .unwrap();
+        let thread = db.create_thread(&minion.id, "Pipeline").unwrap();
+        let plan_before_chat = db
+            .with_read_conn(|conn| compute_budget_eval_plan_with_conn(conn, base + 60_000))
+            .unwrap();
+        for idx in 0..25 {
+            let (_u, a) = db
+                .begin_turn(&thread.id, &format!("Message {idx}"), "codex", Some("gpt-5"))
+                .unwrap();
+            let _ = db
+                .finalize_message(
+                    &a.id,
+                    &format!("Reply {idx}"),
+                    None,
+                    &[],
+                    "completed",
+                    Some("codex"),
+                    Some("gpt-5"),
+                    None,
+                )
+                .unwrap();
+        }
+        let applied_after_chat = db
+            .with_write_conn(|conn| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                let res = apply_budget_eval_plan_with_conn(&tx, &plan_before_chat, base + 60_000)?;
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok(res)
+            })
+            .unwrap();
+        assert!(
+            applied_after_chat.is_some(),
+            "unrelated thread/message writes must NOT invalidate BudgetEvalWatermark"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
