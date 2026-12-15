@@ -4,11 +4,12 @@ use crate::roles::{
 use crate::usage_dashboard::{
     acknowledge_usage_budget_alert_with_conn, apply_budget_eval_plan_with_conn,
     compute_budget_eval_plan_with_conn, create_usage_budget_with_conn,
-    delete_usage_budget_with_conn, evaluate_usage_budgets_for_imported_removal_with_conn,
-    evaluate_usage_budgets_with_conn, list_usage_budget_alerts_with_conn,
-    list_usage_budgets_with_conn, query_usage_dashboard_with_conn, update_usage_budget_with_conn,
-    BudgetAlert, BudgetEvalGate, BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress,
-    ResolvedUsageQuery, UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
+    delete_usage_budget_with_conn, evaluate_usage_budgets_for_imported_removal_targets_with_conn,
+    evaluate_usage_budgets_for_imported_removal_with_conn, evaluate_usage_budgets_with_conn,
+    list_usage_budget_alerts_with_conn, list_usage_budgets_with_conn,
+    query_usage_dashboard_with_conn, update_usage_budget_with_conn, BudgetAlert, BudgetEvalGate,
+    BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress, ResolvedUsageQuery,
+    UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -5073,16 +5074,17 @@ impl Database {
                 )
                 .map_err(|e| format!("Failed to record usage ledger mutation timestamp: {e}"))?;
             }
-            // Authoritatively reconcile any affected open `source_mode = 'all'` budget alerts
-            // inside a SAVEPOINT of this BEGIN IMMEDIATE transaction so genuinely non-qualifying
-            // warnings retire immediately even across clock rollbacks (Review #11 M1), while an
-            // alert-table fault never rolls back the committed imported-history removal.
-            let has_affected_open_alert: bool = tx
+            // Drive the open-alert check from partial index `idx_usage_budget_alerts_open`
+            // (CROSS JOIN enforces left-to-right join order so 0 open alerts terminates in O(1)
+            // without touching budgets or historical acknowledged alerts). Propagate any query
+            // failure into durable pending-reconciliation recovery instead of swallowing it
+            // (Review #12 Low + M1).
+            let affected_check: Result<bool, rusqlite::Error> = tx
                 .query_row(
                     "SELECT EXISTS(
                          SELECT 1
                          FROM usage_budget_alerts a
-                         JOIN usage_budgets b ON b.id = a.budget_id
+                         CROSS JOIN usage_budgets b ON b.id = a.budget_id
                          WHERE a.acknowledged_at IS NULL
                            AND b.enabled = 1
                            AND b.source_mode = 'all'
@@ -5095,28 +5097,68 @@ impl Database {
                     params![account.provider_id, account.id],
                     |r| r.get::<_, i64>(0),
                 )
-                .map(|v| v != 0)
-                .unwrap_or(false);
-            if has_affected_open_alert
-                && tx.execute_batch("SAVEPOINT sp_removal_budget_eval").is_ok()
-            {
-                match evaluate_usage_budgets_for_imported_removal_with_conn(
-                    &tx,
-                    &account.provider_id,
-                    &account.id,
-                    now_ms,
-                ) {
-                    Ok(_) => {
-                        let _ = tx.execute_batch("RELEASE SAVEPOINT sp_removal_budget_eval");
-                    }
-                    Err(_) => {
-                        let _ = tx.execute_batch(
-                            "ROLLBACK TO SAVEPOINT sp_removal_budget_eval;
-                             RELEASE SAVEPOINT sp_removal_budget_eval;",
-                        );
+                .map(|v| v != 0);
+            match affected_check {
+                Ok(false) => {}
+                Ok(true) => {
+                    if tx.execute_batch("SAVEPOINT sp_removal_budget_eval").is_ok() {
+                        match evaluate_usage_budgets_for_imported_removal_with_conn(
+                            &tx,
+                            &account.provider_id,
+                            &account.id,
+                            now_ms,
+                        ) {
+                            Ok(_) => {
+                                let _ = tx.execute_batch("RELEASE SAVEPOINT sp_removal_budget_eval");
+                            }
+                            Err(_) => {
+                                let _ = tx.execute_batch(
+                                    "ROLLBACK TO SAVEPOINT sp_removal_budget_eval;
+                                     RELEASE SAVEPOINT sp_removal_budget_eval;",
+                                );
+                                removal_eval_err = true;
+                            }
+                        }
+                    } else {
                         removal_eval_err = true;
                     }
                 }
+                Err(_) => {
+                    removal_eval_err = true;
+                }
+            }
+            if removal_eval_err {
+                // Persist pending authoritative removal target atomically with the committed
+                // removal so subsequent retry/evaluation reconciles authoritatively even across
+                // clock rollbacks or app restart (Review #12 M1).
+                let existing_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'usage_pending_removal_reconcile'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("Failed to read pending removal reconcile state: {e}"))?;
+                let mut targets: Vec<(String, String, i64)> = existing_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                if let Some(slot) = targets
+                    .iter_mut()
+                    .find(|(p, a, _)| *p == account.provider_id && *a == account.id)
+                {
+                    slot.2 = now_ms;
+                } else {
+                    targets.push((account.provider_id.clone(), account.id.clone(), now_ms));
+                }
+                let serialized = serde_json::to_string(&targets)
+                    .map_err(|e| format!("Failed to serialize pending removal reconcile: {e}"))?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('usage_pending_removal_reconcile', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                    params![serialized],
+                )
+                .map_err(|e| format!("Failed to persist pending removal reconcile state: {e}"))?;
             }
         }
         tx.commit()
@@ -5410,6 +5452,75 @@ impl Database {
         now_ms: i64,
         mut mid_hook: Option<&mut dyn FnMut()>,
     ) -> Result<BudgetEvalSummary, String> {
+        // First drain any durable pending authoritative removal reconciliation left behind by a
+        // prior savepoint fault during imported-history removal (Review #12 M1). O(1) PK lookup
+        // returns None immediately in normal operation without touching the writer lock.
+        let mut pending_summary = BudgetEvalSummary::default();
+        let has_pending_removal: bool = self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'usage_pending_removal_reconcile')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .map_err(|_| "Budget check unavailable.".to_string())
+        })?;
+        if has_pending_removal {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| "Budget check unavailable.".to_string())?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'usage_pending_removal_reconcile'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| "Budget check unavailable.".to_string())?;
+            if let Some(json) = raw {
+                let all_targets: Vec<(String, String, i64)> = serde_json::from_str(&json)
+                    .map_err(|_| "Budget check unavailable.".to_string())?;
+                // Only drain pending removal targets whose committed removal timestamp is
+                // `<= now_ms` so a delayed/older evaluation can never drain a newer removal
+                // prematurely and retire a warning before replacement imports become eligible.
+                let mut ready_targets: Vec<(String, String)> = Vec::new();
+                let mut remaining_targets: Vec<(String, String, i64)> = Vec::new();
+                for (prov, acct, rm_ts) in all_targets {
+                    if rm_ts <= now_ms {
+                        ready_targets.push((prov, acct));
+                    } else {
+                        remaining_targets.push((prov, acct, rm_ts));
+                    }
+                }
+                if !ready_targets.is_empty() {
+                    pending_summary = evaluate_usage_budgets_for_imported_removal_targets_with_conn(
+                        &tx,
+                        &ready_targets,
+                        now_ms,
+                    )?;
+                    if remaining_targets.is_empty() {
+                        tx.execute(
+                            "DELETE FROM settings WHERE key = 'usage_pending_removal_reconcile'",
+                            [],
+                        )
+                        .map_err(|_| "Budget check unavailable.".to_string())?;
+                    } else {
+                        let serialized = serde_json::to_string(&remaining_targets)
+                            .map_err(|_| "Budget check unavailable.".to_string())?;
+                        tx.execute(
+                            "UPDATE settings SET value = ?1 WHERE key = 'usage_pending_removal_reconcile'",
+                            params![serialized],
+                        )
+                        .map_err(|_| "Budget check unavailable.".to_string())?;
+                    }
+                    tx.commit()
+                        .map_err(|_| "Budget check unavailable.".to_string())?;
+                    self.bump_usage_write_rev();
+                }
+            }
+        }
+
         // Compute batched evaluation decisions on a read snapshot first so the writer lock
         // is never held across ledger aggregation scans (M3). Validate the in-process
         // usage revision counter and the O(log N) / trigger-backed `BudgetEvalWatermark`
@@ -5440,10 +5551,10 @@ impl Database {
                 compute_budget_eval_plan_with_conn(conn, eval_now).map(Some)
             })?;
             let Some(plan) = plan else {
-                return Ok(BudgetEvalSummary::default());
+                return Ok(pending_summary);
             };
             if plan.decisions.is_empty() && plan.watermark.open_alerts_count == 0 {
-                return Ok(BudgetEvalSummary::default());
+                return Ok(pending_summary);
             }
             if let Some(ref mut hook) = mid_hook {
                 hook();
@@ -5454,12 +5565,14 @@ impl Database {
                 .map_err(|_| "Budget check unavailable.".to_string())?;
             let rev_now = self.usage_write_rev.load(Ordering::Acquire);
             if rev_now == rev_before {
-                if let Some(summary) = apply_budget_eval_plan_with_conn(&tx, &plan, eval_now)? {
+                if let Some(mut summary) = apply_budget_eval_plan_with_conn(&tx, &plan, eval_now)? {
                     tx.commit()
                         .map_err(|_| "Budget check unavailable.".to_string())?;
                     if summary.inserted_count > 0 || summary.retired_count > 0 {
                         self.bump_usage_write_rev();
                     }
+                    summary.inserted_count += pending_summary.inserted_count;
+                    summary.retired_count += pending_summary.retired_count;
                     return Ok(summary);
                 }
             }
@@ -5536,12 +5649,14 @@ impl Database {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "Budget check unavailable.".to_string())?;
-        let summary = evaluate_usage_budgets_with_conn(&tx, eval_now)?;
+        let mut summary = evaluate_usage_budgets_with_conn(&tx, eval_now)?;
         tx.commit()
             .map_err(|_| "Budget check unavailable.".to_string())?;
         if summary.inserted_count > 0 || summary.retired_count > 0 {
             self.bump_usage_write_rev();
         }
+        summary.inserted_count += pending_summary.inserted_count;
+        summary.retired_count += pending_summary.retired_count;
         Ok(summary)
     }
 
