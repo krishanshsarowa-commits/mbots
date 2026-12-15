@@ -30,6 +30,8 @@ pub const VALID_BUDGET_PERIODS: &[&str] = &["day", "month"];
 
 pub const EFFECTIVE_ROW_OVERLAP_SQL: &str = "NOT (u.source = 'imported' AND NULLIF(u.external_session_id, '') IS NOT NULL AND EXISTS (SELECT 1 FROM usage_records m WHERE m.source = 'mbots' AND m.computer_id = u.computer_id AND m.provider_id = u.provider_id AND m.account_id = u.account_id AND m.external_session_id = u.external_session_id))";
 
+const EFFECTIVE_ROW_OVERLAP_UP_TO_ROWID_SQL: &str = "NOT (u.source = 'imported' AND NULLIF(u.external_session_id, '') IS NOT NULL AND EXISTS (SELECT 1 FROM usage_records m WHERE m.source = 'mbots' AND m.computer_id = u.computer_id AND m.provider_id = u.provider_id AND m.account_id = u.account_id AND m.external_session_id = u.external_session_id AND m.rowid <= ?))";
+
 pub const ROW_TOTAL_TOKENS_SQL: &str = "CASE WHEN u.uncached_input_tokens IS NOT NULL OR u.cache_read_tokens IS NOT NULL OR u.cache_write_tokens IS NOT NULL OR u.output_tokens IS NOT NULL OR (u.provider_id = 'opencode' AND u.reasoning_tokens IS NOT NULL) THEN COALESCE(u.uncached_input_tokens, 0) + COALESCE(u.cache_read_tokens, 0) + COALESCE(u.cache_write_tokens, 0) + COALESCE(u.output_tokens, 0) + CASE WHEN u.provider_id = 'opencode' THEN COALESCE(u.reasoning_tokens, 0) ELSE 0 END ELSE NULL END";
 
 pub const SESSION_TUPLE_SQL: &str = "json_array(u.source, u.computer_id, u.provider_id, COALESCE(u.account_id, ''), CASE WHEN NULLIF(u.external_session_id, '') IS NOT NULL THEN 'external' WHEN NULLIF(u.thread_id, '') IS NOT NULL THEN 'thread' WHEN NULLIF(u.channel_id, '') IS NOT NULL THEN 'channel' WHEN NULLIF(u.automation_run_id, '') IS NOT NULL THEN 'automation' ELSE 'record' END, COALESCE(NULLIF(u.external_session_id, ''), NULLIF(u.thread_id, ''), NULLIF(u.channel_id, ''), NULLIF(u.automation_run_id, ''), u.id))";
@@ -2925,6 +2927,16 @@ fn compute_budget_usage_batch<Tz: TimeZone>(
     rows: &[BudgetRow],
     now_ms_val: i64,
 ) -> Result<HashMap<String, BudgetUsageMetrics>, String> {
+    compute_budget_usage_batch_with_rowid_limit(conn, tz, rows, now_ms_val, None)
+}
+
+fn compute_budget_usage_batch_with_rowid_limit<Tz: TimeZone>(
+    conn: &Connection,
+    tz: &Tz,
+    rows: &[BudgetRow],
+    now_ms_val: i64,
+    max_usage_rowid: Option<i64>,
+) -> Result<HashMap<String, BudgetUsageMetrics>, String> {
     if rows.is_empty() {
         return Ok(HashMap::new());
     }
@@ -2972,6 +2984,11 @@ fn compute_budget_usage_batch<Tz: TimeZone>(
             _ => return Err("Unsupported budget scope.".to_string()),
         };
 
+        let overlap_sql = if max_usage_rowid.is_some() {
+            EFFECTIVE_ROW_OVERLAP_UP_TO_ROWID_SQL
+        } else {
+            EFFECTIVE_ROW_OVERLAP_SQL
+        };
         let mut sql = format!(
             "SELECT {group_col} AS sk,
                     SUM({ROW_TOTAL_TOKENS_SQL}) AS tok_sum,
@@ -2984,12 +3001,17 @@ fn compute_budget_usage_batch<Tz: TimeZone>(
                     COUNT(*) AS rec_cnt
              FROM usage_records u
              WHERE u.started_at >= ? AND u.started_at < ?
-               AND {EFFECTIVE_ROW_OVERLAP_SQL}"
+               AND {overlap_sql}"
         );
         let mut params: Vec<SqlValue> = vec![
             SqlValue::Integer(period.starts_at),
             SqlValue::Integer(period.eval_end_ms),
         ];
+        if let Some(rowid_cap) = max_usage_rowid {
+            params.push(SqlValue::Integer(rowid_cap));
+            sql.push_str(" AND u.rowid <= ?");
+            params.push(SqlValue::Integer(rowid_cap));
+        }
         if source_mode == "mbots" {
             sql.push_str(" AND u.source = 'mbots'");
         }
@@ -3328,7 +3350,7 @@ pub fn compute_budget_eval_plan_with_conn_and_tz<Tz: TimeZone>(
     tz: &Tz,
     now_ms_val: i64,
 ) -> Result<BudgetEvalPlan, String> {
-    compute_budget_eval_plan_filtered_with_conn_and_tz(conn, tz, now_ms_val, None)
+    compute_budget_eval_plan_filtered_with_conn_and_tz(conn, tz, now_ms_val, None, None)
 }
 
 fn compute_budget_eval_plan_filtered_with_conn_and_tz<Tz: TimeZone>(
@@ -3336,6 +3358,7 @@ fn compute_budget_eval_plan_filtered_with_conn_and_tz<Tz: TimeZone>(
     tz: &Tz,
     now_ms_val: i64,
     only_budget_ids: Option<&HashSet<String>>,
+    max_usage_rowid: Option<i64>,
 ) -> Result<BudgetEvalPlan, String> {
     let watermark = capture_budget_eval_watermark(conn)?;
     let mut rows = load_budget_rows(conn)?;
@@ -3364,7 +3387,13 @@ fn compute_budget_eval_plan_filtered_with_conn_and_tz<Tz: TimeZone>(
         })
         .cloned()
         .collect();
-    let batch_metrics = compute_budget_usage_batch(conn, tz, &active_rows, now_ms_val)?;
+    let batch_metrics = compute_budget_usage_batch_with_rowid_limit(
+        conn,
+        tz,
+        &active_rows,
+        now_ms_val,
+        max_usage_rowid,
+    )?;
 
     let mut decisions = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -3427,6 +3456,7 @@ fn apply_budget_eval_plan_inner(
         return Ok(None);
     }
     let mut summary = BudgetEvalSummary::default();
+    let mut inserted_alert_ids: Vec<String> = Vec::new();
     for d in &plan.decisions {
         let is_authoritative_save = authoritative_budget_ids.contains(&d.budget_id);
         if d.qualifies {
@@ -3461,6 +3491,7 @@ fn apply_budget_eval_plan_inner(
                 .map_err(|_| "Budget check unavailable.".to_string())?;
             if changed > 0 {
                 summary.inserted_count += changed;
+                inserted_alert_ids.push(alert_id);
             } else {
                 // Monotonically advance `verified_at` when a newer evaluation confirms an
                 // already-open warning still qualifies, without altering `triggered_at`,
@@ -3622,7 +3653,49 @@ fn apply_budget_eval_plan_inner(
             }
         }
     }
+    if !inserted_alert_ids.is_empty() {
+        record_post_removal_alert_ids_in_tx(tx, &inserted_alert_ids)?;
+    }
     Ok(Some(summary))
+}
+
+fn record_post_removal_alert_ids_in_tx(
+    tx: &Connection,
+    inserted_alert_ids: &[String],
+) -> Result<(), String> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'usage_pending_removal_reconcile'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    let Some(json) = raw else {
+        return Ok(());
+    };
+    let mut state: PendingRemovalReconcileState =
+        serde_json::from_str(&json).map_err(|_| "Budget check unavailable.".to_string())?;
+    if state.fallback_targets.is_empty() {
+        return Ok(());
+    }
+    let mut changed = false;
+    for id in inserted_alert_ids {
+        if !state.excluded_alert_ids.iter().any(|existing| existing == id) {
+            state.excluded_alert_ids.push(id.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        let serialized =
+            serde_json::to_string(&state).map_err(|_| "Budget check unavailable.".to_string())?;
+        tx.execute(
+            "UPDATE settings SET value = ?1 WHERE key = 'usage_pending_removal_reconcile'",
+            params![serialized],
+        )
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    }
+    Ok(())
 }
 
 pub fn evaluate_usage_budgets_with_conn(
@@ -3653,6 +3726,10 @@ pub struct PendingRemovalFallbackTarget {
     pub provider_id: String,
     pub account_id: String,
     pub rm_ts: i64,
+    #[serde(default)]
+    pub cutoff_rowid: Option<i64>,
+    #[serde(default)]
+    pub candidate_alert_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3661,6 +3738,8 @@ pub struct PendingRemovalReconcileState {
     pub retire_alerts: Vec<PendingRemovalRetirement>,
     #[serde(default)]
     pub fallback_targets: Vec<PendingRemovalFallbackTarget>,
+    #[serde(default)]
+    pub excluded_alert_ids: Vec<String>,
 }
 
 /// Read-only computation of open alerts on enabled `source_mode = 'all'` budgets affected by a
@@ -3675,40 +3754,46 @@ pub fn compute_imported_removal_retirements_with_conn(
     account_id: &str,
     now_ms_val: i64,
 ) -> Result<Vec<PendingRemovalRetirement>, String> {
-    compute_imported_removal_retirements_for_targets_with_conn_and_tz(
+    compute_imported_removal_retirements_for_budget_subset(
         conn,
         &Local,
-        &[(provider_id.to_string(), account_id.to_string())],
         now_ms_val,
+        None,
+        None,
+        &HashSet::new(),
+        |r| {
+            r.enabled
+                && r.source_mode == "all"
+                && (r.scope_kind == "workspace"
+                    || (r.scope_kind == "provider" && r.scope_id == provider_id)
+                    || (r.scope_kind == "account" && r.scope_id == account_id))
+        },
     )
 }
 
-fn compute_imported_removal_retirements_for_targets_with_conn_and_tz<Tz: TimeZone>(
+fn compute_imported_removal_retirements_for_budget_subset<Tz, F>(
     conn: &Connection,
     tz: &Tz,
-    targets: &[(String, String)],
-    now_ms_val: i64,
-) -> Result<Vec<PendingRemovalRetirement>, String> {
-    if targets.is_empty() {
-        return Ok(Vec::new());
-    }
+    eval_ts: i64,
+    max_usage_rowid: Option<i64>,
+    candidate_alert_ids: Option<&HashSet<&str>>,
+    excluded_alert_ids: &HashSet<&str>,
+    predicate: F,
+) -> Result<Vec<PendingRemovalRetirement>, String>
+where
+    Tz: TimeZone,
+    F: Fn(&BudgetRow) -> bool,
+{
     let rows = load_budget_rows(conn)?;
-    let day_period = resolve_budget_period_with_tz(tz, "day", now_ms_val)?;
-    let month_period = resolve_budget_period_with_tz(tz, "month", now_ms_val)?;
+    let day_period = resolve_budget_period_with_tz(tz, "day", eval_ts)?;
+    let month_period = resolve_budget_period_with_tz(tz, "month", eval_ts)?;
     let alert_map = load_budget_alert_map(conn, &day_period.period_key, &month_period.period_key)?;
 
     let mut open_affected_ids: HashSet<String> = HashSet::new();
     let mut open_alert_by_budget: HashMap<String, (String, String)> = HashMap::new();
     let mut row_by_id: HashMap<String, &BudgetRow> = HashMap::new();
     for r in &rows {
-        let matches_target = r.enabled
-            && r.source_mode == "all"
-            && targets.iter().any(|(prov, acct)| {
-                r.scope_kind == "workspace"
-                    || (r.scope_kind == "provider" && r.scope_id == *prov)
-                    || (r.scope_kind == "account" && r.scope_id == *acct)
-            });
-        if !matches_target {
+        if !predicate(r) {
             continue;
         }
         let period_key = if r.period == "day" {
@@ -3717,6 +3802,14 @@ fn compute_imported_removal_retirements_for_targets_with_conn_and_tz<Tz: TimeZon
             &month_period.period_key
         };
         if let Some((alert_id, None)) = alert_map.get(&(r.id.clone(), period_key.clone())) {
+            if excluded_alert_ids.contains(alert_id.as_str()) {
+                continue;
+            }
+            if let Some(allowed) = candidate_alert_ids {
+                if !allowed.contains(alert_id.as_str()) {
+                    continue;
+                }
+            }
             open_affected_ids.insert(r.id.clone());
             open_alert_by_budget.insert(r.id.clone(), (alert_id.clone(), period_key.clone()));
             row_by_id.insert(r.id.clone(), r);
@@ -3729,8 +3822,9 @@ fn compute_imported_removal_retirements_for_targets_with_conn_and_tz<Tz: TimeZon
     let plan = compute_budget_eval_plan_filtered_with_conn_and_tz(
         conn,
         tz,
-        now_ms_val,
+        eval_ts,
         Some(&open_affected_ids),
+        max_usage_rowid,
     )?;
     let mut retirements = Vec::new();
     for d in &plan.decisions {
@@ -3746,12 +3840,18 @@ fn compute_imported_removal_retirements_for_targets_with_conn_and_tz<Tz: TimeZon
         let Some(row) = row_by_id.get(&d.budget_id) else {
             continue;
         };
-        if !authoritative_edit_full_period_qualifies(conn, tz, row, now_ms_val)? {
+        if !authoritative_edit_full_period_qualifies_with_rowid_limit(
+            conn,
+            tz,
+            row,
+            eval_ts,
+            max_usage_rowid,
+        )? {
             retirements.push(PendingRemovalRetirement {
                 alert_id: alert_id.clone(),
                 budget_id: d.budget_id.clone(),
                 period_key: d.period_key.clone(),
-                rm_ts: now_ms_val,
+                rm_ts: eval_ts,
             });
         }
     }
@@ -3794,35 +3894,150 @@ pub fn evaluate_usage_budgets_for_imported_removal_with_conn(
     account_id: &str,
     now_ms_val: i64,
 ) -> Result<BudgetEvalSummary, String> {
-    evaluate_usage_budgets_for_imported_removal_targets_with_conn_and_tz(
-        tx,
-        &Local,
-        &[(provider_id.to_string(), account_id.to_string())],
-        now_ms_val,
-    )
-}
-
-/// Authoritatively reconcile ONLY non-qualifying open alerts on `source_mode = 'all'` budgets
-/// affected by one or more committed imported-history removals (fallback path when read-side
-/// removal evaluation failed before alert IDs could be captured).
-pub fn evaluate_usage_budgets_for_imported_removal_targets_with_conn(
-    tx: &Connection,
-    targets: &[(String, String)],
-    now_ms_val: i64,
-) -> Result<BudgetEvalSummary, String> {
-    evaluate_usage_budgets_for_imported_removal_targets_with_conn_and_tz(
-        tx, &Local, targets, now_ms_val,
-    )
-}
-
-fn evaluate_usage_budgets_for_imported_removal_targets_with_conn_and_tz<Tz: TimeZone>(
-    tx: &Connection,
-    tz: &Tz,
-    targets: &[(String, String)],
-    now_ms_val: i64,
-) -> Result<BudgetEvalSummary, String> {
     let retirements =
-        compute_imported_removal_retirements_for_targets_with_conn_and_tz(tx, tz, targets, now_ms_val)?;
+        compute_imported_removal_retirements_with_conn(tx, provider_id, account_id, now_ms_val)?;
+    if retirements.is_empty() {
+        return Ok(BudgetEvalSummary::default());
+    }
+    apply_pending_removal_retirements_with_conn(tx, &retirements)
+}
+
+fn read_setting_i64(conn: &Connection, key: &str) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COALESCE(CAST(value AS INTEGER), 0) FROM settings WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|_| "Budget check unavailable.".to_string())
+    .map(|v| v.unwrap_or(0))
+}
+
+/// Reconcile read-fault fallback removal targets using each removal's committed rowid cutoff and
+/// alert eligibility bounds (`candidate_alert_ids` / `excluded_alert_ids`), so recovery neither
+/// revives old warnings after intervening reimports nor retires warnings created after removal.
+pub fn evaluate_fallback_removal_targets_with_conn(
+    tx: &Connection,
+    targets: &[PendingRemovalFallbackTarget],
+    excluded_alert_ids: &[String],
+    global_mut_ts: i64,
+    now_ms_val: i64,
+) -> Result<BudgetEvalSummary, String> {
+    if targets.is_empty() {
+        return Ok(BudgetEvalSummary::default());
+    }
+    let excluded: HashSet<&str> = excluded_alert_ids.iter().map(String::as_str).collect();
+    let mut retirements: Vec<PendingRemovalRetirement> = Vec::new();
+    let mut seen_alert_ids: HashSet<String> = HashSet::new();
+
+    // 1) Provider & account budgets: evaluate per-target at that removal's own `(rm_ts, cutoff_rowid)`
+    //    unless a newer removal for the same provider/account already committed afterwards.
+    for t in targets {
+        let cand_set: Option<HashSet<&str>> = t
+            .candidate_alert_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect());
+
+        let prov_mut_ts = read_setting_i64(
+            tx,
+            &format!("usage_ledger_last_mutation_ms:provider:{}", t.provider_id),
+        )?;
+        let (prov_eval_ts, prov_rowid_cap) = if prov_mut_ts > t.rm_ts {
+            (now_ms_val, None)
+        } else {
+            (t.rm_ts, t.cutoff_rowid)
+        };
+        for item in compute_imported_removal_retirements_for_budget_subset(
+            tx,
+            &Local,
+            prov_eval_ts,
+            prov_rowid_cap,
+            cand_set.as_ref(),
+            &excluded,
+            |r| {
+                r.enabled
+                    && r.source_mode == "all"
+                    && r.scope_kind == "provider"
+                    && r.scope_id == t.provider_id
+            },
+        )? {
+            if seen_alert_ids.insert(item.alert_id.clone()) {
+                retirements.push(item);
+            }
+        }
+
+        let acct_mut_ts = read_setting_i64(
+            tx,
+            &format!("usage_ledger_last_mutation_ms:account:{}", t.account_id),
+        )?;
+        let (acct_eval_ts, acct_rowid_cap) = if acct_mut_ts > t.rm_ts {
+            (now_ms_val, None)
+        } else {
+            (t.rm_ts, t.cutoff_rowid)
+        };
+        for item in compute_imported_removal_retirements_for_budget_subset(
+            tx,
+            &Local,
+            acct_eval_ts,
+            acct_rowid_cap,
+            cand_set.as_ref(),
+            &excluded,
+            |r| {
+                r.enabled
+                    && r.source_mode == "all"
+                    && r.scope_kind == "account"
+                    && r.scope_id == t.account_id
+            },
+        )? {
+            if seen_alert_ids.insert(item.alert_id.clone()) {
+                retirements.push(item);
+            }
+        }
+    }
+
+    // 2) Workspace budgets (shared across all providers/accounts): use the latest pending
+    //    fallback's `(rm_ts, cutoff_rowid)` unless a newer committed removal updated the global
+    //    removal timestamp afterwards.
+    if let Some(latest_t) = targets
+        .iter()
+        .max_by_key(|t| (t.rm_ts, t.cutoff_rowid.unwrap_or(0)))
+    {
+        let ws_cand_set: Option<HashSet<&str>> = if targets
+            .iter()
+            .all(|t| t.candidate_alert_ids.is_some())
+        {
+            let mut union = HashSet::new();
+            for t in targets {
+                if let Some(ids) = t.candidate_alert_ids.as_ref() {
+                    for id in ids {
+                        union.insert(id.as_str());
+                    }
+                }
+            }
+            Some(union)
+        } else {
+            None
+        };
+        let (ws_eval_ts, ws_rowid_cap) = if global_mut_ts > latest_t.rm_ts {
+            (now_ms_val, None)
+        } else {
+            (latest_t.rm_ts, latest_t.cutoff_rowid)
+        };
+        for item in compute_imported_removal_retirements_for_budget_subset(
+            tx,
+            &Local,
+            ws_eval_ts,
+            ws_rowid_cap,
+            ws_cand_set.as_ref(),
+            &excluded,
+            |r| r.enabled && r.source_mode == "all" && r.scope_kind == "workspace",
+        )? {
+            if seen_alert_ids.insert(item.alert_id.clone()) {
+                retirements.push(item);
+            }
+        }
+    }
+
     if retirements.is_empty() {
         return Ok(BudgetEvalSummary::default());
     }
@@ -3840,6 +4055,16 @@ fn authoritative_edit_full_period_qualifies<Tz: TimeZone>(
     row: &BudgetRow,
     now_ms_val: i64,
 ) -> Result<bool, String> {
+    authoritative_edit_full_period_qualifies_with_rowid_limit(tx, tz, row, now_ms_val, None)
+}
+
+fn authoritative_edit_full_period_qualifies_with_rowid_limit<Tz: TimeZone>(
+    tx: &Connection,
+    tz: &Tz,
+    row: &BudgetRow,
+    now_ms_val: i64,
+    max_usage_rowid: Option<i64>,
+) -> Result<bool, String> {
     let period = resolve_budget_period_with_tz(tz, &row.period, now_ms_val)?;
     let scope_clause = match row.scope_kind.as_str() {
         "workspace" => None,
@@ -3847,6 +4072,11 @@ fn authoritative_edit_full_period_qualifies<Tz: TimeZone>(
         "account" => Some("u.account_id = ?"),
         "bot" => Some("u.minion_id = ?"),
         _ => return Err("Unsupported budget scope.".to_string()),
+    };
+    let overlap_sql = if max_usage_rowid.is_some() {
+        EFFECTIVE_ROW_OVERLAP_UP_TO_ROWID_SQL
+    } else {
+        EFFECTIVE_ROW_OVERLAP_SQL
     };
     let mut sql = format!(
         "SELECT SUM({ROW_TOTAL_TOKENS_SQL}) AS tok_sum,
@@ -3862,7 +4092,7 @@ fn authoritative_edit_full_period_qualifies<Tz: TimeZone>(
                u.source = 'mbots'
                OR (? = 'all' AND u.source = 'imported' AND u.started_at < ?)
            )
-           AND {EFFECTIVE_ROW_OVERLAP_SQL}"
+           AND {overlap_sql}"
     );
     let mut bind_params: Vec<SqlValue> = vec![
         SqlValue::Integer(period.starts_at),
@@ -3870,6 +4100,11 @@ fn authoritative_edit_full_period_qualifies<Tz: TimeZone>(
         SqlValue::Text(row.source_mode.clone()),
         SqlValue::Integer(period.eval_end_ms),
     ];
+    if let Some(rowid_cap) = max_usage_rowid {
+        bind_params.push(SqlValue::Integer(rowid_cap));
+        sql.push_str(" AND u.rowid <= ?");
+        bind_params.push(SqlValue::Integer(rowid_cap));
+    }
     if let Some(clause) = scope_clause {
         sql.push_str(&format!(" AND {clause}"));
         bind_params.push(SqlValue::Text(row.scope_id.clone()));
@@ -3933,8 +4168,13 @@ fn evaluate_usage_budgets_inner<Tz: TimeZone>(
     authoritative_budget_ids: &HashSet<String>,
     only_budget_ids: Option<&HashSet<String>>,
 ) -> Result<BudgetEvalSummary, String> {
-    let mut plan =
-        compute_budget_eval_plan_filtered_with_conn_and_tz(tx, tz, now_ms_val, only_budget_ids)?;
+    let mut plan = compute_budget_eval_plan_filtered_with_conn_and_tz(
+        tx,
+        tz,
+        now_ms_val,
+        only_budget_ids,
+        None,
+    )?;
     if !authoritative_budget_ids.is_empty() {
         for d in plan.decisions.iter_mut() {
             if authoritative_budget_ids.contains(&d.budget_id) && !d.qualifies && d.expected_enabled
@@ -7622,21 +7862,19 @@ mod tests {
         // Variant 4 (Review #12 Medium #1 + #2 + Low — Fault-injection recovery, unrelated-budget
         // isolation, and open-alert index-driven lookup plan):
         let db_r4 = Database::open(&rb_dir_imp_rm_rb.join("v4.db")).expect("open v4");
-        // Verify CROSS JOIN existence check drives from partial index idx_usage_budget_alerts_open.
+        // Verify CROSS JOIN open-alert lookup drives from partial index idx_usage_budget_alerts_open.
         let open_check_plan = db_r4
             .with_read_conn(|conn| {
                 let mut stmt = conn
                     .prepare(
                         "EXPLAIN QUERY PLAN
-                         SELECT EXISTS(
-                             SELECT 1
-                             FROM usage_budget_alerts a
-                             CROSS JOIN usage_budgets b ON b.id = a.budget_id
-                             WHERE a.acknowledged_at IS NULL
-                               AND b.enabled = 1
-                               AND b.source_mode = 'all'
-                               AND (b.scope_kind = 'workspace' OR (b.scope_kind = 'provider' AND b.scope_id = 'codex') OR (b.scope_kind = 'account' AND b.scope_id = 'sys-codex'))
-                         )",
+                         SELECT a.id
+                         FROM usage_budget_alerts a
+                         CROSS JOIN usage_budgets b ON b.id = a.budget_id
+                         WHERE a.acknowledged_at IS NULL
+                           AND b.enabled = 1
+                           AND b.source_mode = 'all'
+                           AND (b.scope_kind = 'workspace' OR (b.scope_kind = 'provider' AND b.scope_id = 'codex') OR (b.scope_kind = 'account' AND b.scope_id = 'sys-codex'))",
                     )
                     .map_err(|e| e.to_string())?;
                 let rows = stmt
@@ -7897,6 +8135,202 @@ mod tests {
         assert_eq!(db_r5.count_open_budget_alerts_raw().unwrap(), 0);
         assert!(db_r5.budget_gate().last_error().is_none());
 
+        // Variant 5b (Read-fault fallback path + reimport BEFORE recovery must ALSO retire the
+        // original warning without reviving it, via committed `cutoff_rowid`):
+        let db_r5b = Database::open(&rb_dir_imp_rm_rb.join("v5b.db")).expect("open v5b");
+        db_r5b
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v5b-imp-1"), None, "codex", "sys-codex", 100, base + 15_000),
+                base + 20_000,
+            )
+            .unwrap();
+        let v5b_ws = db_r5b
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "workspace".into(),
+                    scope_id: "".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 20_000,
+            )
+            .unwrap();
+        let v5b_codex = db_r5b
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 20_000,
+            )
+            .unwrap();
+        assert!(v5b_ws.active_alert_id.is_some());
+        assert!(v5b_codex.active_alert_id.is_some());
+        db_r5b.evaluate_usage_budgets(base + 80_000).unwrap();
+        // Simulate read-fault removal at rolled-back t=30: delete Codex imported row while alert
+        // updates are blocked, persist fallback_targets with the exact post-delete cutoff_rowid,
+        // then reimport 100 Codex tokens at t=40 BEFORE the fault clears!
+        db_r5b
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER fail_v5b_alerts BEFORE UPDATE ON usage_budget_alerts
+                     BEGIN SELECT RAISE(ABORT, 'injected fault'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            db_r5b
+                .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+                .unwrap(),
+            1
+        );
+        let cutoff_v5b: i64 = db_r5b
+            .with_read_conn(|conn| {
+                conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM usage_records", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let fb_v5b_json = serde_json::to_string(&PendingRemovalReconcileState {
+            retire_alerts: Vec::new(),
+            fallback_targets: vec![PendingRemovalFallbackTarget {
+                provider_id: "codex".into(),
+                account_id: "sys-codex".into(),
+                rm_ts: base + 30_000,
+                cutoff_rowid: Some(cutoff_v5b),
+                candidate_alert_ids: None,
+            }],
+            excluded_alert_ids: Vec::new(),
+        })
+        .unwrap();
+        db_r5b
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('usage_pending_removal_reconcile', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                    params![fb_v5b_json],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Reimport 100 Codex tokens at t=40 while fault is STILL active (rowid > cutoff_v5b).
+        db_r5b
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v5b-imp-2"), None, "codex", "sys-codex", 100, base + 35_000),
+                base + 40_000,
+            )
+            .unwrap();
+        db_r5b
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v5b_alerts", [])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Recovery at t=41 MUST still retire both original warnings via cutoff_rowid!
+        let v5b_alerts = db_r5b.list_usage_budget_alerts(base + 41_000).unwrap();
+        assert!(
+            v5b_alerts.is_empty(),
+            "Variant 5b (read-fault + reimport before recovery): must retire pre-removal warnings via cutoff_rowid, got: {v5b_alerts:?}"
+        );
+        assert_eq!(db_r5b.count_open_budget_alerts_raw().unwrap(), 0);
+
+        // Variant 5c (Read-fault fallback path must NEVER retire a brand-new warning created AFTER
+        // the removal — both when drained before create_usage_budget AND when deferred across a
+        // newer removal and tracked via excluded_alert_ids):
+        let db_r5c = Database::open(&rb_dir_imp_rm_rb.join("v5c.db")).expect("open v5c");
+        db_r5c
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v5c-imp-1"), None, "codex", "sys-codex", 100, base + 15_000),
+                base + 20_000,
+            )
+            .unwrap();
+        assert_eq!(
+            db_r5c
+                .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+                .unwrap(),
+            1
+        );
+        let cutoff_v5c: i64 = db_r5c
+            .with_read_conn(|conn| {
+                conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM usage_records", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        // 5c-1: Deferred fallback (newer rm_ts=50 pending) while a brand-new budget opens a new
+        // warning at t=35 from a t=34 reimport -> excluded_alert_ids protects the new warning when
+        // recovery later drains at t=51!
+        db_r5c
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v5c-imp-2"), None, "codex", "sys-codex", 100, base + 34_000),
+                base + 34_000,
+            )
+            .unwrap();
+        let fb_v5c_json = serde_json::to_string(&PendingRemovalReconcileState {
+            retire_alerts: Vec::new(),
+            fallback_targets: vec![PendingRemovalFallbackTarget {
+                provider_id: "codex".into(),
+                account_id: "sys-codex".into(),
+                rm_ts: base + 50_000,
+                cutoff_rowid: Some(cutoff_v5c),
+                candidate_alert_ids: None,
+            }],
+            excluded_alert_ids: Vec::new(),
+        })
+        .unwrap();
+        db_r5c
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('usage_pending_removal_reconcile', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                    params![fb_v5c_json],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let v5c_new_bud = db_r5c
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 35_000,
+            )
+            .unwrap();
+        assert!(v5c_new_bud.active_alert_id.is_some());
+        // Recovery at t=51 drains the deferred fallback target -> MUST NOT retire v5c_new_bud's warning!
+        let v5c_alerts = db_r5c.list_usage_budget_alerts(base + 51_000).unwrap();
+        assert_eq!(
+            v5c_alerts.len(),
+            1,
+            "Variant 5c: fallback recovery must never retire a warning created after the removal"
+        );
+        assert_eq!(v5c_alerts[0].budget_id, v5c_new_bud.id);
+
         // Variant 6 (Review #13 Medium #2 — Overlapping pending removals + delayed evaluation at
         // t=35 must NEVER prematurely retire a shared workspace warning, across BOTH exact
         // alert-update fault recovery AND fallback-target recovery):
@@ -8055,6 +8489,14 @@ mod tests {
                 .unwrap(),
             1
         );
+        let cutoff_oc_6b: i64 = db_r6b
+            .with_read_conn(|conn| {
+                conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM usage_records", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
         db_r6b
             .insert_imported_usage_record_at(
                 &make_rec("imported", Some("v6b-claude"), None, "claude", "sys-claude", 100, base + 40_000),
@@ -8067,6 +8509,14 @@ mod tests {
                 .unwrap(),
             1
         );
+        let cutoff_codex_6b: i64 = db_r6b
+            .with_read_conn(|conn| {
+                conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM usage_records", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
         let fb_json = serde_json::to_string(&PendingRemovalReconcileState {
             retire_alerts: Vec::new(),
             fallback_targets: vec![
@@ -8074,13 +8524,18 @@ mod tests {
                     provider_id: "opencode".into(),
                     account_id: "sys-opencode".into(),
                     rm_ts: base + 30_000,
+                    cutoff_rowid: Some(cutoff_oc_6b),
+                    candidate_alert_ids: None,
                 },
                 PendingRemovalFallbackTarget {
                     provider_id: "codex".into(),
                     account_id: "sys-codex".into(),
                     rm_ts: base + 50_000,
+                    cutoff_rowid: Some(cutoff_codex_6b),
+                    candidate_alert_ids: None,
                 },
             ],
+            excluded_alert_ids: Vec::new(),
         })
         .unwrap();
         db_r6b
@@ -8118,7 +8573,10 @@ mod tests {
                 provider_id: "opencode".into(),
                 account_id: "sys-opencode".into(),
                 rm_ts: base + 30_000,
+                cutoff_rowid: Some(cutoff_oc_6b),
+                candidate_alert_ids: None,
             }],
+            excluded_alert_ids: Vec::new(),
         })
         .unwrap();
         db_r6b
