@@ -106,6 +106,8 @@ describe('B.06 Local usage records and optional provider history', () => {
     fireEvent.click(usageRailBtn);
 
     const usageMain = await screen.findByRole('main', { name: 'Usage' });
+    // Expand Activity ledger disclosure to inspect recorded attempts
+    fireEvent.click(await within(usageMain).findByRole('button', { name: /activity ledger/i }));
     await waitFor(() => {
       expect(within(usageMain).getByText('Delegation')).toBeInTheDocument();
       expect(within(usageMain).getByText('Synthesis')).toBeInTheDocument();
@@ -116,7 +118,8 @@ describe('B.06 Local usage records and optional provider history', () => {
     expect(usageMain.textContent).not.toContain('PRIVATE_PROMPT_TOKEN_XYZ');
     expect(usageMain.textContent).not.toMatch(/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|mbots\.db/);
 
-    // 4. Enable outside history for Codex (System) and import overlapping history twice.
+    // 4. Expand Outside history disclosure, enable for Codex (System), and import overlapping history twice.
+    fireEvent.click(within(usageMain).getByRole('button', { name: /outside history/i }));
     fireEvent.click(
       within(usageMain).getByRole('button', { name: /allow outside history for codex \(system\)/i }),
     );
@@ -134,14 +137,17 @@ describe('B.06 Local usage records and optional provider history', () => {
       expect(within(usageMain).getByText(/imported 0 · skipped \d+ already in m bots · skipped 2 duplicates/i)).toBeInTheDocument();
     });
 
-    // Antigravity clearly reports no local history file and supports quota refresh.
+    // Antigravity clearly reports no local history file and supports quota refresh (visible in toast & Limits tab).
     expect(within(usageMain).getByText(/no local history file/i)).toBeInTheDocument();
     fireEvent.click(
       within(usageMain).getByRole('button', { name: /check quota for antigravity \(system\)/i }),
     );
+    const usageTabs = within(usageMain).getByRole('tablist', { name: /usage sections/i });
+    fireEvent.click(within(usageTabs).getByRole('tab', { name: 'Limits' }));
     await waitFor(() => {
       expect(within(usageMain).getByText(/sign in to antigravity/i)).toBeInTheDocument();
     });
+    fireEvent.click(within(usageTabs).getByRole('tab', { name: 'Tokens' }));
 
     // 5. Disable outside history access and remove imported data -> M Bots records survive intact!
     fireEvent.click(

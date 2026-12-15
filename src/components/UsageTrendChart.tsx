@@ -1,52 +1,111 @@
-import { useCallback, useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactElement } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type KeyboardEvent,
+  type ReactElement,
+} from 'react';
+import type { CliProviderId } from '../lib/api';
 import {
   formatMicrosUsd,
   formatTokensCount,
-  type UsageChartMetric,
   type UsageDayPoint,
+  type UsageProviderSeries,
 } from '../lib/usageApi';
+import { getProviderStrokeStyle } from '../lib/usageSeriesStyles';
+import { PROVIDER_LABELS } from '../stores/providersStore';
+import type { UsageCostBasis } from '../stores/usageStore';
 import { cn } from '../ui';
+
+function ProviderLineSwatch({ providerId }: { providerId: CliProviderId }): ReactElement {
+  const style = getProviderStrokeStyle(providerId);
+  return (
+    <svg
+      width="18"
+      height="8"
+      viewBox="0 0 18 8"
+      aria-hidden="true"
+      className="shrink-0 overflow-visible"
+    >
+      <line
+        x1="0"
+        y1="4"
+        x2="18"
+        y2="4"
+        stroke={style.stroke}
+        strokeWidth={style.strokeWidth}
+        strokeDasharray={style.dashArray}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
 
 export interface UsageTrendChartProps {
   days: UsageDayPoint[];
-  metric: UsageChartMetric;
+  providerSeries: UsageProviderSeries[];
+  mode: 'tokens' | 'cost';
+  costBasis: UsageCostBasis;
+  showAttempts: boolean;
   activeDay: string | null;
-  onMetricChange: (metric: UsageChartMetric) => void;
+  onToggleAttempts: (show: boolean) => void;
   onSelectDay: (dayKey: string | null) => void;
 }
 
-const CHART_HEIGHT = 176;
-const CHART_TOP = 14;
+const CHART_HEIGHT = 186;
+const CHART_TOP = 16;
 const CHART_BOTTOM = 26;
 const PLOT_HEIGHT = CHART_HEIGHT - CHART_TOP - CHART_BOTTOM;
 
-function formatCompactAxis(metric: UsageChartMetric, val: number): string {
-  if (val <= 0) return metric === 'cost' ? '$0' : '0';
-  if (metric === 'cost') {
+function formatCompactAxis(kind: 'tokens' | 'cost' | 'attempts', val: number): string {
+  if (val <= 0) return kind === 'cost' ? '$0' : '0';
+  if (kind === 'cost') {
     const usd = val / 1_000_000;
     if (usd >= 100) return `$${Math.round(usd)}`;
     if (usd >= 1) return `$${usd.toFixed(usd % 1 === 0 ? 0 : 2)}`;
     return `$${usd.toFixed(3)}`;
   }
+  if (val >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(1)}B`;
   if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`;
   if (val >= 1_000) return `${(val / 1_000).toFixed(val >= 10_000 ? 0 : 1)}k`;
   return String(Math.round(val));
 }
 
+function pointValueForDay(
+  d: UsageDayPoint,
+  kind: 'tokens' | 'cost' | 'attempts',
+  costBasis: UsageCostBasis,
+): number | null {
+  if (kind === 'attempts') {
+    return d.totals.attempts;
+  }
+  if (kind === 'tokens') {
+    return d.totals.totalTokens.knownCount > 0 ? d.totals.totalTokens.value : null;
+  }
+  const metric =
+    costBasis === 'estimated' ? d.totals.estimatedCostMicros : d.totals.reportedCostMicros;
+  return metric.knownCount > 0 ? metric.value : null;
+}
+
 export function UsageTrendChart({
   days,
-  metric,
+  providerSeries,
+  mode,
+  costBasis,
+  showAttempts,
   activeDay,
-  onMetricChange,
+  onToggleAttempts,
   onSelectDay,
 }: UsageTrendChartProps): ReactElement {
   const uid = useId();
-  const hatchId = `mbots-hatch-${uid.replace(/:/g, '')}`;
   const partialHatchId = `mbots-partial-${uid.replace(/:/g, '')}`;
   const titleId = `mbots-chart-title-${uid.replace(/:/g, '')}`;
   const descId = `mbots-chart-desc-${uid.replace(/:/g, '')}`;
 
   const [focusedIdx, setFocusedIdx] = useState<number>(() => Math.max(0, days.length - 1));
+  const activeKind: 'tokens' | 'cost' | 'attempts' = showAttempts ? 'attempts' : mode;
 
   useEffect(() => {
     if (activeDay) {
@@ -66,23 +125,28 @@ export function UsageTrendChart({
   const safeIdx = days.length > 0 ? Math.min(Math.max(0, focusedIdx), days.length - 1) : -1;
   const focusedDay = safeIdx >= 0 ? days[safeIdx] : null;
 
+  const alignedSeries = useMemo(
+    () => providerSeries.filter((s) => s.days.length === days.length),
+    [providerSeries, days.length],
+  );
+
   const maxValue = useMemo(() => {
     let max = 0;
-    for (const d of days) {
-      if (metric === 'tokens') {
-        max = Math.max(max, d.totals.totalTokens.value ?? 0);
-      } else if (metric === 'attempts') {
-        max = Math.max(max, d.totals.attempts);
-      } else {
-        max = Math.max(
-          max,
-          d.totals.estimatedCostMicros.value ?? 0,
-          d.totals.reportedCostMicros.value ?? 0,
-        );
+    if (alignedSeries.length > 0) {
+      for (const s of alignedSeries) {
+        for (const d of s.days) {
+          const val = pointValueForDay(d, activeKind, costBasis);
+          if (val !== null && val > max) max = val;
+        }
+      }
+    } else {
+      for (const d of days) {
+        const val = pointValueForDay(d, activeKind, costBasis);
+        if (val !== null && val > max) max = val;
       }
     }
     return max;
-  }, [days, metric]);
+  }, [alignedSeries, days, activeKind, costBasis]);
 
   const hasAnyData = useMemo(() => days.some((d) => d.totals.attempts > 0), [days]);
 
@@ -117,100 +181,85 @@ export function UsageTrendChart({
     [days.length, focusedDay, activeDay, onSelectDay],
   );
 
-  // Responsive SVG geometry (fixed coordinate width so 90d never overflows horizontally)
-  const plotLeft = 46;
+  const plotLeft = 48;
   const plotWidth = 640;
-  const totalWidth = plotLeft + plotWidth + 12;
+  const totalWidth = plotLeft + plotWidth + 14;
   const slotWidth = days.length > 0 ? plotWidth / days.length : plotWidth;
-  const labelStride = days.length <= 8 ? 1 : days.length <= 31 ? 5 : 14;
-
+  const xForIndex = (idx: number): number =>
+    days.length <= 1 ? plotLeft + plotWidth / 2 : plotLeft + idx * slotWidth + slotWidth / 2;
   const yForValue = (val: number): number => {
     if (maxValue <= 0 || val <= 0) return CHART_TOP + PLOT_HEIGHT;
     const ratio = Math.min(1, val / maxValue);
-    return CHART_TOP + PLOT_HEIGHT - Math.max(2, ratio * PLOT_HEIGHT);
+    return CHART_TOP + PLOT_HEIGHT - Math.max(1.5, ratio * PLOT_HEIGHT);
   };
+  const labelStride = days.length <= 8 ? 1 : days.length <= 31 ? 5 : 14;
+
+  const heading = showAttempts
+    ? 'Daily recorded attempts'
+    : mode === 'tokens'
+      ? 'Daily processed tokens'
+      : costBasis === 'estimated'
+        ? 'Daily estimated spend'
+        : 'Daily reported charges';
+
+  const subtitle = showAttempts
+    ? 'Attempts per local calendar day, including retries and backup failovers.'
+    : mode === 'tokens'
+      ? 'Known processed tokens per provider and local day. Unknown days break the line.'
+      : costBasis === 'estimated'
+        ? 'Estimated USD per provider. Provider-reported charges remain separate in the table below.'
+        : 'Provider-reported USD per provider. Estimated prices remain separate in the table below.';
 
   return (
     <figure
       aria-label="Daily usage trend"
-      className="rounded-xl border border-border-subtle bg-surface p-4 space-y-3"
+      className="rounded-xl border border-border-subtle bg-surface p-4 flex flex-col justify-between gap-3 h-full"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <figcaption className="text-sm font-semibold text-fg-primary">
-            Daily trend
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <figcaption className="font-mono text-sm font-semibold text-fg-primary">
+            {heading}
           </figcaption>
-          <p className="text-2xs text-fg-muted">
-            {metric === 'cost'
-              ? 'Estimated prices (solid) and provider-reported charges (hatched) stay separate on one USD scale.'
-              : metric === 'tokens'
-                ? 'Measured tokens per local calendar day. Days with unknown tokens appear as gaps.'
-                : 'Total recorded attempts per local calendar day, including retries and backup failovers.'}
-          </p>
+          <p className="mt-0.5 text-2xs text-fg-muted">{subtitle}</p>
         </div>
 
-        <div
-          role="group"
-          aria-label="Chart measure"
-          className="inline-flex rounded-full border border-border-subtle bg-canvas p-0.5"
-        >
-          {(
-            [
-              { id: 'tokens', label: 'Tokens' },
-              { id: 'cost', label: 'Cost' },
-              { id: 'attempts', label: 'Attempts' },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              aria-pressed={metric === item.id}
-              onClick={() => onMetricChange(item.id)}
-              className={cn(
-                'rounded-full px-3 py-1 text-xs font-medium transition-colors duration-fast',
-                metric === item.id
-                  ? 'bg-accent text-accent-fg'
-                  : 'text-fg-secondary hover:text-fg-primary',
-              )}
-            >
-              {item.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          {alignedSeries.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-fg-secondary">
+              {alignedSeries.map((s) => (
+                <span key={s.providerId} className="inline-flex items-center gap-1.5">
+                  <ProviderLineSwatch providerId={s.providerId} />
+                  <span>{PROVIDER_LABELS[s.providerId]}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            aria-pressed={showAttempts}
+            onClick={() => onToggleAttempts(!showAttempts)}
+            className={cn(
+              'rounded-md border px-2 py-1 font-mono text-[11px] font-medium transition-colors duration-fast',
+              showAttempts
+                ? 'border-border-strong bg-accent text-accent-fg'
+                : 'border-border-subtle bg-canvas text-fg-secondary hover:text-fg-primary',
+            )}
+          >
+            Attempts
+          </button>
         </div>
       </div>
 
-      {/* Text legend */}
+      {/* Focused day readout + partial day key */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-secondary">
-        <div className="flex flex-wrap items-center gap-3">
-          {metric === 'cost' ? (
-            <>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block h-2.5 w-2.5 rounded-sm bg-fg-primary" aria-hidden="true" />
-                <span>Estimated USD</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span
-                  className="inline-block h-2.5 w-2.5 rounded-sm border border-fg-primary"
-                  style={{
-                    backgroundImage:
-                      'repeating-linear-gradient(45deg, currentColor 0, currentColor 1px, transparent 1px, transparent 3px)',
-                  }}
-                  aria-hidden="true"
-                />
-                <span>Reported USD</span>
-              </span>
-            </>
-          ) : (
-            <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block h-2.5 w-2.5 rounded-sm bg-fg-primary" aria-hidden="true" />
-              <span>{metric === 'tokens' ? 'Measured tokens' : 'Recorded attempts'}</span>
-            </span>
-          )}
-          <span className="inline-flex items-center gap-1.5 text-fg-muted">
-            <span className="inline-block h-2.5 w-2.5 rounded-sm border border-dashed border-border-strong" aria-hidden="true" />
-            <span>Partial day</span>
-          </span>
-        </div>
+        <span className="inline-flex items-center gap-1.5 text-fg-muted">
+          <span
+            className="inline-block h-2.5 w-2.5 rounded-sm border border-dashed border-border-strong"
+            aria-hidden="true"
+          />
+          <span>Partial day</span>
+        </span>
 
         {focusedDay ? (
           <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-fg-primary">
@@ -220,18 +269,18 @@ export function UsageTrendChart({
             </span>
             {focusedDay.totals.attempts === 0 ? (
               <span className="text-fg-muted">No activity</span>
-            ) : metric === 'tokens' ? (
-              <span>
-                {focusedDay.totals.totalTokens.knownCount > 0
-                  ? `${formatTokensCount(focusedDay.totals.totalTokens.value)} tok (${focusedDay.totals.totalTokens.knownCount}/${focusedDay.totals.attempts})`
-                  : `Unknown tokens (${focusedDay.totals.attempts} attempts)`}
-              </span>
-            ) : metric === 'attempts' ? (
+            ) : showAttempts ? (
               <span>
                 {focusedDay.totals.attempts}{' '}
                 {focusedDay.totals.attempts === 1 ? 'attempt' : 'attempts'} ·{' '}
                 {focusedDay.totals.sessions}{' '}
                 {focusedDay.totals.sessions === 1 ? 'session' : 'sessions'}
+              </span>
+            ) : mode === 'tokens' ? (
+              <span>
+                {focusedDay.totals.totalTokens.knownCount > 0
+                  ? `${formatTokensCount(focusedDay.totals.totalTokens.value)} tok (${focusedDay.totals.totalTokens.knownCount}/${focusedDay.totals.attempts})`
+                  : `Unknown tokens (${focusedDay.totals.attempts} attempts)`}
               </span>
             ) : (
               <span>
@@ -258,27 +307,27 @@ export function UsageTrendChart({
         ) : null}
       </div>
 
-      {/* Keyboard-navigable SVG chart with labelled HTML options outside <svg> (M8) */}
+      {/* Keyboard-navigable multi-series SVG chart */}
       <div
         role="listbox"
         tabIndex={0}
-        aria-label="Inspect daily usage bars (use Left, Right, Home, End, and Enter)"
+        aria-label="Inspect daily usage trend (use Left, Right, Home, End, and Enter)"
         aria-activedescendant={focusedDay ? `${uid}-day-${focusedDay.dayKey}` : undefined}
         onKeyDown={handleSelectorKeyDown}
         className="relative w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas p-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        {/* Labelled screen-reader options outside the visual SVG image role */}
+        {/* Labelled screen-reader options outside the visual SVG */}
         <div className="sr-only">
           {days.map((d) => {
             const isSelected = activeDay === d.dayKey;
             const summary =
               d.totals.attempts === 0
                 ? 'No activity'
-                : metric === 'cost'
-                  ? `Estimated ${d.totals.estimatedCostMicros.knownCount > 0 ? formatMicrosUsd(d.totals.estimatedCostMicros.value) : 'Unknown'} (${d.totals.estimatedCostMicros.knownCount}/${d.totals.attempts}), Reported ${d.totals.reportedCostMicros.knownCount > 0 ? formatMicrosUsd(d.totals.reportedCostMicros.value) : 'Unknown'} (${d.totals.reportedCostMicros.knownCount}/${d.totals.attempts})`
-                  : metric === 'tokens'
-                    ? `${d.totals.totalTokens.knownCount > 0 ? `${formatTokensCount(d.totals.totalTokens.value)} tokens` : 'Tokens unknown'} (${d.totals.measuredCount} measured, ${d.totals.partialCount} partial, ${d.totals.unknownCount} unknown of ${d.totals.attempts})`
-                    : `${d.totals.attempts} attempts`;
+                : showAttempts
+                  ? `${d.totals.attempts} attempts`
+                  : mode === 'cost'
+                    ? `Estimated ${d.totals.estimatedCostMicros.knownCount > 0 ? formatMicrosUsd(d.totals.estimatedCostMicros.value) : 'Unknown'} (${d.totals.estimatedCostMicros.knownCount}/${d.totals.attempts}), Reported ${d.totals.reportedCostMicros.knownCount > 0 ? formatMicrosUsd(d.totals.reportedCostMicros.value) : 'Unknown'} (${d.totals.reportedCostMicros.knownCount}/${d.totals.attempts})`
+                    : `${d.totals.totalTokens.knownCount > 0 ? `${formatTokensCount(d.totals.totalTokens.value)} tokens` : 'Tokens unknown'} (${d.totals.measuredCount} measured, ${d.totals.partialCount} partial, ${d.totals.unknownCount} unknown of ${d.totals.attempts})`;
             return (
               <div
                 key={d.dayKey}
@@ -298,29 +347,14 @@ export function UsageTrendChart({
           role="img"
           aria-labelledby={`${titleId} ${descId}`}
         >
-          <title id={titleId}>
-            {metric === 'cost'
-              ? 'Daily estimated and reported cost chart'
-              : metric === 'tokens'
-                ? 'Daily measured tokens chart'
-                : 'Daily recorded attempts chart'}
-          </title>
+          <title id={titleId}>{heading}</title>
           <desc id={descId}>
             {hasAnyData
-              ? `${days.length} local calendar days shown with maximum ${formatCompactAxis(metric, maxValue)}.`
+              ? `${days.length} local calendar days across ${alignedSeries.length || 1} series, maximum ${formatCompactAxis(activeKind, maxValue)}.`
               : 'No recorded activity in the active filter selection.'}
           </desc>
 
           <defs>
-            <pattern
-              id={hatchId}
-              width="5"
-              height="5"
-              patternUnits="userSpaceOnUse"
-              patternTransform="rotate(45)"
-            >
-              <line x1="0" y1="0" x2="0" y2="5" stroke="currentColor" strokeWidth="1.8" />
-            </pattern>
             <pattern
               id={partialHatchId}
               width="4"
@@ -341,7 +375,7 @@ export function UsageTrendChart({
           </defs>
 
           {/* Horizontal reference grid lines */}
-          {[0, 0.5, 1].map((step) => {
+          {[0, 0.33, 0.67, 1].map((step) => {
             const y = CHART_TOP + PLOT_HEIGHT - step * PLOT_HEIGHT;
             const axisVal = maxValue * step;
             return (
@@ -364,45 +398,19 @@ export function UsageTrendChart({
                   fillOpacity="0.58"
                   fontFamily="var(--font-mono, monospace)"
                 >
-                  {formatCompactAxis(metric, axisVal)}
+                  {formatCompactAxis(activeKind, axisVal)}
                 </text>
               </g>
             );
           })}
 
-          {/* Day slots */}
+          {/* Day hit columns, partial hatching, and x-axis labels */}
           {days.map((d, idx) => {
             const x0 = plotLeft + idx * slotWidth;
             const isSelected = activeDay === d.dayKey;
             const isFocused = idx === safeIdx;
-            const pad = Math.min(4, slotWidth * 0.14);
-            const innerW = Math.max(2, slotWidth - pad * 2);
-            const barW = Math.min(28, innerW);
-            const barX = x0 + (slotWidth - barW) / 2;
-            const pairW = Math.min(34, innerW);
-            const pairX = x0 + (slotWidth - pairW) / 2;
-            const subW = Math.max(1.5, pairW * 0.46);
-
-            const estVal = d.totals.estimatedCostMicros.value;
-            const repVal = d.totals.reportedCostMicros.value;
-            const singleVal =
-              metric === 'tokens'
-                ? d.totals.totalTokens.value
-                : metric === 'attempts'
-                  ? d.totals.attempts > 0
-                    ? d.totals.attempts
-                    : null
-                  : null;
-            const isUnknownGap =
-              d.totals.attempts > 0 &&
-              ((metric === 'tokens' && d.totals.totalTokens.knownCount === 0) ||
-                (metric === 'cost' &&
-                  d.totals.estimatedCostMicros.knownCount === 0 &&
-                  d.totals.reportedCostMicros.knownCount === 0));
-
             const showTick =
               idx === 0 || idx === days.length - 1 || idx % labelStride === 0;
-
             return (
               <g
                 key={d.dayKey}
@@ -413,7 +421,6 @@ export function UsageTrendChart({
                 }}
                 className="cursor-pointer"
               >
-                {/* Invisible hit column + subtle focus/selection highlight */}
                 <rect
                   x={x0}
                   y={CHART_TOP}
@@ -422,71 +429,19 @@ export function UsageTrendChart({
                   fill="currentColor"
                   fillOpacity={isSelected ? 0.12 : isFocused ? 0.06 : 0}
                 />
-
                 {d.isPartial ? (
                   <rect
-                    x={x0 + pad * 0.5}
+                    x={x0 + 1}
                     y={CHART_TOP}
-                    width={Math.max(2, slotWidth - pad)}
+                    width={Math.max(2, slotWidth - 2)}
                     height={PLOT_HEIGHT}
                     fill={`url(#${partialHatchId})`}
                     fillOpacity="0.22"
                   />
                 ) : null}
-
-                {isUnknownGap ? (
-                  <rect
-                    x={barX}
-                    y={CHART_TOP + PLOT_HEIGHT - 8}
-                    width={barW}
-                    height={8}
-                    rx={1.5}
-                    fill="none"
-                    stroke="currentColor"
-                    strokeOpacity="0.45"
-                    strokeDasharray="2 2"
-                  />
-                ) : metric === 'cost' ? (
-                  <>
-                    {estVal !== null && estVal > 0 ? (
-                      <rect
-                        x={pairX}
-                        y={yForValue(estVal)}
-                        width={subW}
-                        height={CHART_TOP + PLOT_HEIGHT - yForValue(estVal)}
-                        rx={1.5}
-                        fill="currentColor"
-                        fillOpacity={isSelected || isFocused ? 1 : 0.85}
-                      />
-                    ) : null}
-                    {repVal !== null && repVal > 0 ? (
-                      <rect
-                        x={pairX + pairW * 0.52}
-                        y={yForValue(repVal)}
-                        width={subW}
-                        height={CHART_TOP + PLOT_HEIGHT - yForValue(repVal)}
-                        rx={1.5}
-                        fill={`url(#${hatchId})`}
-                        stroke="currentColor"
-                        strokeWidth="1"
-                      />
-                    ) : null}
-                  </>
-                ) : singleVal !== null && singleVal > 0 ? (
-                  <rect
-                    x={barX}
-                    y={yForValue(singleVal)}
-                    width={barW}
-                    height={CHART_TOP + PLOT_HEIGHT - yForValue(singleVal)}
-                    rx={Math.min(3, barW / 2)}
-                    fill="currentColor"
-                    fillOpacity={isSelected || isFocused ? 1 : 0.82}
-                  />
-                ) : null}
-
                 {showTick ? (
                   <text
-                    x={x0 + slotWidth / 2}
+                    x={xForIndex(idx)}
                     y={CHART_HEIGHT - 8}
                     textAnchor="middle"
                     fontSize="9"
@@ -501,10 +456,95 @@ export function UsageTrendChart({
               </g>
             );
           })}
+
+          {/* Multi-series provider lines (missing measurements break paths cleanly; isolated points get markers) */}
+          {alignedSeries.map((series) => {
+            const style = getProviderStrokeStyle(series.providerId);
+            const segments: Array<Array<{ x: number; y: number; idx: number; val: number }>> = [];
+            let current: Array<{ x: number; y: number; idx: number; val: number }> = [];
+
+            for (let i = 0; i < series.days.length; i += 1) {
+              const dp = series.days[i]!;
+              // Days with attempts === 0 in active series sit at baseline 0 only if no unknown gap;
+              // days with attempts > 0 and unknown measurement MUST break the line!
+              let val: number | null;
+              if (activeKind === 'attempts') {
+                val = dp.totals.attempts;
+              } else if (dp.totals.attempts === 0) {
+                val = 0;
+              } else {
+                val = pointValueForDay(dp, activeKind, costBasis);
+              }
+              if (val === null) {
+                if (current.length > 0) {
+                  segments.push(current);
+                  current = [];
+                }
+              } else {
+                current.push({ x: xForIndex(i), y: yForValue(val), idx: i, val });
+              }
+            }
+            if (current.length > 0) segments.push(current);
+
+            return (
+              <g key={series.providerId} className="pointer-events-none">
+                {segments.map((seg, sIdx) => {
+                  if (seg.length === 1) {
+                    const pt = seg[0]!;
+                    return (
+                      <circle
+                        key={`${series.providerId}-pt-${sIdx}`}
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={3.2}
+                        fill={style.stroke}
+                      />
+                    );
+                  }
+                  const dPath = seg
+                    .map((pt, j) => `${j === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`)
+                    .join(' ');
+                  return (
+                    <path
+                      key={`${series.providerId}-seg-${sIdx}`}
+                      d={dPath}
+                      fill="none"
+                      stroke={style.stroke}
+                      strokeWidth={style.strokeWidth}
+                      strokeDasharray={style.dashArray}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  );
+                })}
+                {/* Highlight active/focused day marker for non-null known values */}
+                {safeIdx >= 0 && series.days[safeIdx] ? (() => {
+                  const dp = series.days[safeIdx]!;
+                  const v =
+                    activeKind === 'attempts'
+                      ? dp.totals.attempts
+                      : dp.totals.attempts === 0
+                        ? null
+                        : pointValueForDay(dp, activeKind, costBasis);
+                  if (v === null) return null;
+                  return (
+                    <circle
+                      cx={xForIndex(safeIdx)}
+                      cy={yForValue(v)}
+                      r={3.5}
+                      fill={style.stroke}
+                      stroke="var(--bg-canvas)"
+                      strokeWidth="1.5"
+                    />
+                  );
+                })() : null}
+              </g>
+            );
+          })}
         </svg>
       </div>
 
-      {/* Equivalent accessible HTML day table */}
+      {/* Equivalent accessible HTML day table (keeps Estimated & Reported side-by-side simultaneously!) */}
       <details className="rounded-lg border border-border-subtle bg-canvas">
         <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-fg-secondary hover:text-fg-primary">
           Daily values table ({days.length} {days.length === 1 ? 'day' : 'days'})
@@ -516,9 +556,9 @@ export function UsageTrendChart({
                 <th className="px-3 py-1.5 font-medium">Day</th>
                 <th className="px-2 py-1.5 font-medium text-right">Attempts</th>
                 <th className="px-2 py-1.5 font-medium text-right">Coverage</th>
-                <th className="px-2 py-1.5 font-medium text-right">Measured tokens</th>
-                <th className="px-2 py-1.5 font-medium text-right">Estimated</th>
-                <th className="px-3 py-1.5 font-medium text-right">Reported</th>
+                <th className="px-2 py-1.5 font-medium text-right">Processed tokens</th>
+                <th className="px-2 py-1.5 font-medium text-right">Estimated USD</th>
+                <th className="px-3 py-1.5 font-medium text-right">Reported USD</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle font-mono text-[11px]">
@@ -551,9 +591,7 @@ export function UsageTrendChart({
                     <td className="px-2 py-1.5 text-right">
                       {d.totals.attempts === 0 ? 'No activity' : d.totals.attempts}
                     </td>
-                    <td className="px-2 py-1.5 text-right text-fg-muted">
-                      {coverageText}
-                    </td>
+                    <td className="px-2 py-1.5 text-right text-fg-muted">{coverageText}</td>
                     <td className="px-2 py-1.5 text-right">
                       {d.totals.attempts === 0
                         ? '—'

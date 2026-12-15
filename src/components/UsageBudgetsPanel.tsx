@@ -18,7 +18,7 @@ import {
 import { useMinionsStore } from '../stores/minionsStore';
 import { PROVIDER_LABELS } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
-import { Button, Modal, cn } from '../ui';
+import { Button, LedMeter, Modal, cn } from '../ui';
 
 export interface UsageBudgetsPanelProps {
   budgets: BudgetProgress[];
@@ -317,13 +317,23 @@ export function UsageBudgetsPanel({
         <div className="space-y-2.5">
           {budgets.map((b) => {
             const badge = statusBadge(b.status);
-            const pct =
+            const rawPct =
               b.usedUnits !== null && b.limitUnits > 0
-                ? Math.min(100, Math.round((b.usedUnits / b.limitUnits) * 1000) / 10)
-                : 0;
+                ? Math.round((b.usedUnits / b.limitUnits) * 1000) / 10
+                : null;
             const partialCount = b.partialCount ?? 0;
             const incomplete =
               b.recordCount > 0 && (b.knownCount < b.recordCount || partialCount > 0);
+            const meterTone =
+              b.status === 'disabled' || b.status === 'unavailable'
+                ? 'muted'
+                : b.status === 'exceeded' || b.status === 'warning'
+                  ? 'alert'
+                  : 'neutral';
+            const usedSummary =
+              rawPct !== null
+                ? `${Math.round(rawPct)}% used (${formatBudgetUnits(b.metric, b.usedUnits)} of ${formatBudgetUnits(b.metric, b.limitUnits)})`
+                : 'Unknown — no known measurements yet';
             return (
               <article
                 key={b.id}
@@ -392,19 +402,16 @@ export function UsageBudgetsPanel({
                   </div>
                 </div>
 
-                {/* Progress bar with threshold marker */}
-                <div className="space-y-1">
-                  <div className="relative h-2 w-full rounded-full bg-subtle overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-fg-primary"
-                      style={{ width: `${b.usedUnits === null ? 0 : pct}%` }}
-                    />
-                    <div
-                      aria-hidden="true"
-                      className="absolute top-0 bottom-0 w-0.5 bg-canvas"
-                      style={{ left: `${b.warningPercent}%` }}
-                    />
-                  </div>
+                {/* LED dot-matrix budget bar (used %, distinct from remaining quota) with warning threshold mark */}
+                <div className="space-y-1.5">
+                  <LedMeter
+                    label={`${b.label} budget used`}
+                    percent={rawPct}
+                    valueText={usedSummary}
+                    thresholdPercent={b.warningPercent}
+                    tone={meterTone}
+                    compact
+                  />
                   <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-fg-secondary">
                     <span>
                       Used:{' '}
@@ -412,6 +419,7 @@ export function UsageBudgetsPanel({
                         {formatBudgetUnits(b.metric, b.usedUnits)}
                       </strong>{' '}
                       / {formatBudgetUnits(b.metric, b.limitUnits)}
+                      {rawPct !== null ? ` (${Math.round(rawPct)}% used)` : ''}
                     </span>
                     <span>
                       {b.overageUnits > 0

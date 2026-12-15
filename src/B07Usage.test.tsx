@@ -132,30 +132,30 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     fireEvent.click(screen.getByRole('button', { name: /usage — open usage and history/i }));
     const usageMain = await screen.findByRole('main', { name: 'Usage' });
 
-    // Wait for dashboard + lazy chart + lazy budgets panel.
+    // Wait for dashboard + lazy trend chart on the default Tokens tab.
     await within(usageMain).findByRole('figure', { name: /daily usage trend/i });
-    await within(usageMain).findByRole('region', { name: /budgets and warnings/i });
 
-    // Switch ranges (24h shows 1 attempt, 7d shows 2 attempts).
-    fireEvent.click(within(usageMain).getByRole('button', { name: '24h' }));
+    // Switch ranges (Past 24h shows 1 attempt, 7 days shows 2 attempts).
+    fireEvent.click(within(usageMain).getByRole('button', { name: 'Past 24h' }));
     await waitFor(() => {
-      expect(within(usageMain).getByRole('button', { name: '24h' })).toHaveAttribute(
+      expect(within(usageMain).getByRole('button', { name: 'Past 24h' })).toHaveAttribute(
         'aria-pressed',
         'true',
       );
       expect(within(usageMain).getByText('M Bots 1 · Imported 0')).toBeInTheDocument();
     });
-    fireEvent.click(within(usageMain).getByRole('button', { name: '7d' }));
+    fireEvent.click(within(usageMain).getByRole('button', { name: '7 days' }));
     await waitFor(() => {
       expect(within(usageMain).getByText('M Bots 2 · Imported 0')).toBeInTheDocument();
     });
 
-    // Switch chart measure to Cost & navigate keyboard day listbox + Escape clears active day.
-    fireEvent.click(within(usageMain).getByRole('button', { name: 'Cost' }));
-    expect(within(usageMain).getByText(/Estimated USD/i)).toBeInTheDocument();
-    expect(within(usageMain).getByText(/Reported USD/i)).toBeInTheDocument();
+    // Switch to Cost tab & navigate keyboard day listbox + Escape clears active day.
+    const usageTabs = within(usageMain).getByRole('tablist', { name: /usage sections/i });
+    fireEvent.click(within(usageTabs).getByRole('tab', { name: 'Cost' }));
+    expect(within(usageMain).getAllByText(/Estimated USD/i).length).toBeGreaterThan(0);
+    expect(within(usageMain).getAllByText(/Reported USD/i).length).toBeGreaterThan(0);
 
-    const dayListbox = within(usageMain).getByRole('listbox', { name: /inspect daily usage bars/i });
+    const dayListbox = within(usageMain).getByRole('listbox', { name: /inspect daily usage/i });
     fireEvent.keyDown(dayListbox, { key: 'End' });
     fireEvent.keyDown(dayListbox, { key: 'Enter' });
     await waitFor(() => {
@@ -168,16 +168,16 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     // Usage view must stay open after Escape closed the active chart day!
     expect(screen.getByRole('main', { name: 'Usage' })).toBeInTheDocument();
 
-    // Multi-select filter by Provider = Codex, test Escape closes only dropdown (M8), verify removable chip and Clear all.
-    const providerTrigger = within(usageMain).getByRole('button', { name: /^Filter by Provider$/i });
+    // Multi-select filter by Providers = Codex, test Escape closes only dropdown (M8), verify removable chip and Clear all.
+    const providerTrigger = within(usageMain).getByRole('button', { name: /^Filter by Providers$/i });
     fireEvent.click(providerTrigger);
-    const providerMenu = within(usageMain).getByRole('region', { name: /provider filter options/i });
+    const providerMenu = within(usageMain).getByRole('region', { name: /providers filter options/i });
     fireEvent.keyDown(providerMenu, { key: 'Escape' });
-    expect(within(usageMain).queryByRole('region', { name: /provider filter options/i })).not.toBeInTheDocument();
+    expect(within(usageMain).queryByRole('region', { name: /providers filter options/i })).not.toBeInTheDocument();
     expect(screen.getByRole('main', { name: 'Usage' })).toBeInTheDocument();
 
     fireEvent.click(providerTrigger);
-    const reopenedMenu = within(usageMain).getByRole('region', { name: /provider filter options/i });
+    const reopenedMenu = within(usageMain).getByRole('region', { name: /providers filter options/i });
     fireEvent.click(within(reopenedMenu).getByLabelText(/codex/i));
     await waitFor(() => {
       expect(within(usageMain).getByRole('button', { name: /remove provider: codex/i })).toBeInTheDocument();
@@ -202,8 +202,9 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     });
     fireEvent.click(within(usageMain).getByRole('button', { name: /clear all/i }));
 
-    // Create a warn-only monthly token budget (limit 400 @ 80% = 320 tokens) -> immediately crosses because workspace has 900 tokens!
-    const addBudgetBtn = within(usageMain).getByRole('button', { name: /add budget/i });
+    // Open Limits tab before creating a warn-only monthly token budget (limit 400 @ 80% = 320 tokens)
+    fireEvent.click(within(usageTabs).getByRole('tab', { name: 'Limits' }));
+    const addBudgetBtn = await within(usageMain).findByRole('button', { name: /add budget/i });
     fireEvent.click(addBudgetBtn);
     const modal = await screen.findByRole('dialog');
 
@@ -341,6 +342,10 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     fireEvent.click(screen.getByRole('button', { name: /usage — open usage and history/i }));
     const usageMain = await screen.findByRole('main', { name: 'Usage' });
 
+    // Open Limits tab before checking Subscription limits and Budgets.
+    const tablist = await within(usageMain).findByRole('tablist', { name: /usage sections/i });
+    fireEvent.click(within(tablist).getByRole('tab', { name: 'Limits' }));
+
     // Medium #5: undated available reading shows percentage AND observation time unavailable + note.
     const limits = await within(usageMain).findByRole('region', { name: /subscription limits/i });
     expect(within(limits).getByText(/42% used.*observation time unavailable/i)).toBeInTheDocument();
@@ -356,7 +361,7 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
       .spyOn(usageApi, 'listUsageBudgetAlerts')
       .mockRejectedValue(new Error('Budget check unavailable.'));
 
-    fireEvent.click(within(usageMain).getByRole('button', { name: /add budget/i }));
+    fireEvent.click(await within(usageMain).findByRole('button', { name: /add budget/i }));
     const dlg = await screen.findByRole('dialog');
     fireEvent.change(within(dlg).getByLabelText(/budget limit \(usd\)/i), {
       target: { value: '15.00' },

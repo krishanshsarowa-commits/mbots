@@ -51,6 +51,8 @@ export function defaultDashboardQuery(): DashboardQuery {
 export type FacetField = FacetPageRequest['field'];
 export type FacetSearchMap = Partial<Record<FacetField, string>>;
 export type FacetLoadingMap = Partial<Record<FacetField, boolean>>;
+export type UsageTab = 'cost' | 'tokens' | 'limits';
+export type UsageCostBasis = 'estimated' | 'reported';
 
 interface UsageState {
   // B.06 overview state (retained for compatibility & standalone overview tests)
@@ -62,7 +64,9 @@ interface UsageState {
   busyAccountIds: Record<string, boolean>;
   lastImportResultByAccountId: Record<string, HistoryImportResult>;
 
-  // B.07 dashboard, trends, budgets & warnings state
+  // B.07 / B.07.5 dashboard, tabs, trends, budgets & warnings state
+  activeTab: UsageTab;
+  costBasis: UsageCostBasis;
   query: DashboardQuery;
   metric: UsageChartMetric;
   dashboard: UsageDashboard | null;
@@ -112,6 +116,8 @@ interface UsageState {
   setActiveDay: (dayKey: string | null) => Promise<void>;
   setGroupBy: (groupBy: UsageGroupBy) => Promise<void>;
   setMetric: (metric: UsageChartMetric) => void;
+  setActiveTab: (tab: UsageTab) => void;
+  setCostBasis: (basis: UsageCostBasis) => void;
   loadMoreRecords: () => Promise<void>;
   loadMoreGroups: () => Promise<void>;
   loadFacetOptions: (req: FacetPageRequest) => Promise<void>;
@@ -221,6 +227,8 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   busyAccountIds: {},
   lastImportResultByAccountId: {},
 
+  activeTab: 'tokens',
+  costBasis: 'estimated',
   query: defaultDashboardQuery(),
   metric: 'tokens',
   dashboard: null,
@@ -541,6 +549,8 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   },
 
   setMetric: (metric) => set({ metric }),
+  setActiveTab: (activeTab) => set({ activeTab }),
+  setCostBasis: (costBasis) => set({ costBasis }),
 
   loadMoreRecords: async () => {
     const cur = get();
@@ -1068,6 +1078,8 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       loaded: false,
       busyAccountIds: {},
       lastImportResultByAccountId: {},
+      activeTab: 'tokens',
+      costBasis: 'estimated',
       query: defaultDashboardQuery(),
       metric: 'tokens',
       dashboard: null,
