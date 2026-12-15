@@ -1674,7 +1674,7 @@ function collapseBrowserQuotas(
         usedPercent,
         remainingPercent,
         resetsAt: win.resetsAt,
-        capturedAt: win.capturedAt,
+        capturedAt: win.capturedAt > 0 ? win.capturedAt : null,
         note,
         members,
       });

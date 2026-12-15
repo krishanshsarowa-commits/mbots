@@ -1,6 +1,7 @@
 import {
   lazy,
   Suspense,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -54,6 +55,7 @@ const UsageBudgetsPanel = lazy(() =>
 export interface UsageDashboardPanelProps {
   dashboard: UsageDashboard | null;
   trendDays: UsageDayPoint[];
+  activeFacetSearch?: { field: FacetPageRequest['field']; search: string } | null;
   loading: boolean;
   error: string | null;
   range: UsageRange;
@@ -129,6 +131,8 @@ interface FilterPickerProps {
   label: string;
   facet: UsageFacetList;
   selected: string[];
+  activeSearch?: string;
+  loading?: boolean;
   onToggle: (encodedVal: string) => void;
   onLoadFacetOptions?: (req: FacetPageRequest) => void;
 }
@@ -138,11 +142,13 @@ function FilterDropdown({
   label,
   facet,
   selected,
+  activeSearch = '',
+  loading = false,
   onToggle,
   onLoadFacetOptions,
 }: FilterPickerProps): ReactElement {
   const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(activeSearch);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const selectedSet = useMemo(() => new Set(selected), [selected]);
   const count = selected.length;
@@ -150,8 +156,20 @@ function FilterDropdown({
     onLoadFacetOptions && (facet.hasMore || facet.totalOptions > 10 || search.length > 0),
   );
 
+  useEffect(() => {
+    setSearch((prev) => (prev.trim() === activeSearch ? prev : activeSearch));
+  }, [activeSearch]);
+
+  const clearSearchIfNeeded = () => {
+    if (search.trim().length > 0 || activeSearch.length > 0) {
+      setSearch('');
+      onLoadFacetOptions?.({ field, search: null, offset: 0 });
+    }
+  };
+
   const closeAndRestoreFocus = () => {
     setOpen(false);
+    clearSearchIfNeeded();
     requestAnimationFrame(() => triggerRef.current?.focus());
   };
 
@@ -171,7 +189,12 @@ function FilterDropdown({
         type="button"
         aria-expanded={open}
         aria-label={`Filter by ${label}${count > 0 ? ` (${count} selected)` : ''}`}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          setOpen((wasOpen) => {
+            if (wasOpen) clearSearchIfNeeded();
+            return !wasOpen;
+          });
+        }}
         className={cn(
           'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors duration-fast',
           count > 0
@@ -256,14 +279,15 @@ function FilterDropdown({
               {facet.hasMore && onLoadFacetOptions ? (
                 <button
                   type="button"
+                  disabled={loading}
                   onClick={() =>
                     onLoadFacetOptions({
                       field,
-                      search: search.trim() || null,
+                      search: activeSearch || null,
                       offset: facet.options.length,
                     })
                   }
-                  className="w-full rounded-lg border border-border-subtle bg-canvas px-2 py-1 text-[11px] font-medium text-fg-primary hover:bg-hover"
+                  className="w-full rounded-lg border border-border-subtle bg-canvas px-2 py-1 text-[11px] font-medium text-fg-primary hover:bg-hover disabled:opacity-50 disabled:pointer-events-none"
                 >
                   Load more ({facet.options.length} of {facet.totalOptions})
                 </button>
@@ -279,6 +303,7 @@ function FilterDropdown({
 export function UsageDashboardPanel({
   dashboard,
   trendDays,
+  activeFacetSearch = null,
   loading,
   error,
   range,
@@ -590,6 +615,8 @@ export function UsageDashboardPanel({
               label="Provider"
               facet={dashboard.facets.providers}
               selected={filters.providerIds}
+              activeSearch={activeFacetSearch?.field === 'provider' ? activeFacetSearch.search : ''}
+              loading={loading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -603,6 +630,8 @@ export function UsageDashboardPanel({
               label="Account"
               facet={dashboard.facets.accounts}
               selected={filters.accountIds.map(encodeNullable)}
+              activeSearch={activeFacetSearch?.field === 'account' ? activeFacetSearch.search : ''}
+              loading={loading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -616,6 +645,8 @@ export function UsageDashboardPanel({
               label="Model"
               facet={dashboard.facets.models}
               selected={filters.modelIds.map(encodeNullable)}
+              activeSearch={activeFacetSearch?.field === 'model' ? activeFacetSearch.search : ''}
+              loading={loading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -629,6 +660,8 @@ export function UsageDashboardPanel({
               label="Bot"
               facet={dashboard.facets.bots}
               selected={filters.minionIds.map(encodeNullable)}
+              activeSearch={activeFacetSearch?.field === 'bot' ? activeFacetSearch.search : ''}
+              loading={loading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -642,6 +675,8 @@ export function UsageDashboardPanel({
               label="Computer"
               facet={dashboard.facets.computers}
               selected={filters.computerIds}
+              activeSearch={activeFacetSearch?.field === 'computer' ? activeFacetSearch.search : ''}
+              loading={loading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -655,6 +690,8 @@ export function UsageDashboardPanel({
               label="Source"
               facet={dashboard.facets.sources}
               selected={filters.sources}
+              activeSearch={activeFacetSearch?.field === 'source' ? activeFacetSearch.search : ''}
+              loading={loading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -906,7 +943,7 @@ export function UsageDashboardPanel({
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={loadingMoreGroups}
+                  disabled={loading || loadingMoreGroups}
                   onClick={onLoadMoreGroups}
                 >
                   {loadingMoreGroups
@@ -938,7 +975,8 @@ export function UsageDashboardPanel({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             {limits.map((lim: CollapsedQuotaLimit) => {
               const resetText = formatResetTime(lim.resetsAt);
-              const checkedText = lim.capturedAt ? formatRelativeTime(lim.capturedAt) : null;
+              const checkedText =
+                lim.capturedAt && lim.capturedAt > 0 ? formatRelativeTime(lim.capturedAt) : null;
               const isMultiComputer =
                 lim.sharedVerified && new Set(lim.members.map((m) => m.computerId)).size > 1;
               return (
@@ -991,8 +1029,11 @@ export function UsageDashboardPanel({
                       <p className="font-mono text-[11px] text-fg-secondary">
                         {Math.round(lim.usedPercent)}% used
                         {resetText ? ` · resets ${resetText}` : ''}
-                        {checkedText ? ` · checked ${checkedText}` : ''}
+                        {checkedText ? ` · checked ${checkedText}` : ' · observation time unavailable'}
                       </p>
+                      {lim.note ? (
+                        <p className="text-[11px] text-fg-muted">{plainText(lim.note)}</p>
+                      ) : null}
                     </div>
                   ) : (
                     <p className="text-[11px] text-fg-muted">

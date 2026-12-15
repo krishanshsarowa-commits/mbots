@@ -2469,7 +2469,7 @@ pub fn collapse_quota_windows_with_conn(
                 used_percent,
                 remaining_percent,
                 resets_at: win.resets_at,
-                captured_at: Some(win.captured_at),
+                captured_at: (win.captured_at > 0).then_some(win.captured_at),
                 note,
                 members: members.clone(),
             });
@@ -2782,11 +2782,93 @@ struct BudgetUsageMetrics {
     record_count: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetEvalWatermark {
+    pub records_count: i64,
+    pub records_max_rowid: i64,
+    pub records_max_created_at: i64,
+    pub budgets_count: i64,
+    pub budgets_max_updated_at: i64,
+    pub budgets_sum_limits: i64,
+    pub budgets_sum_flags: i64,
+    pub alerts_count: i64,
+    pub open_alerts_count: i64,
+    pub alerts_max_triggered_at: i64,
+    pub minions_count: i64,
+    pub accounts_count: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct BudgetEvalDecision {
     pub budget_id: String,
     pub period_key: String,
     pub qualifies: bool,
+    pub expected_updated_at: i64,
+    pub expected_enabled: bool,
+    pub expected_limit_units: i64,
+    pub expected_warning_percent: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BudgetEvalPlan {
+    pub watermark: BudgetEvalWatermark,
+    pub decisions: Vec<BudgetEvalDecision>,
+}
+
+pub fn capture_budget_eval_watermark(conn: &Connection) -> Result<BudgetEvalWatermark, String> {
+    let (records_count, records_max_rowid, records_max_created_at): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(created_at), 0)
+             FROM usage_records",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    let (budgets_count, budgets_max_updated_at, budgets_sum_limits, budgets_sum_flags): (
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0),
+                    COALESCE(SUM(limit_units), 0),
+                    COALESCE(SUM(warning_percent * 2 + enabled), 0)
+             FROM usage_budgets",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    let (alerts_count, open_alerts_count, alerts_max_triggered_at): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN acknowledged_at IS NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(MAX(triggered_at), 0)
+             FROM usage_budget_alerts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    let minions_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM minions", [], |r| r.get(0))
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    let accounts_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM provider_accounts", [], |r| r.get(0))
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    Ok(BudgetEvalWatermark {
+        records_count,
+        records_max_rowid,
+        records_max_created_at,
+        budgets_count,
+        budgets_max_updated_at,
+        budgets_sum_limits,
+        budgets_sum_flags,
+        alerts_count,
+        open_alerts_count,
+        alerts_max_triggered_at,
+        minions_count,
+        accounts_count,
+    })
 }
 
 fn budget_qualifies_for_warning(
@@ -3209,7 +3291,7 @@ fn load_live_accounts_by_id(conn: &Connection) -> Result<HashMap<String, String>
 pub fn compute_budget_eval_plan_with_conn(
     conn: &Connection,
     now_ms_val: i64,
-) -> Result<Vec<BudgetEvalDecision>, String> {
+) -> Result<BudgetEvalPlan, String> {
     compute_budget_eval_plan_with_conn_and_tz(conn, &Local, now_ms_val)
 }
 
@@ -3217,10 +3299,14 @@ pub fn compute_budget_eval_plan_with_conn_and_tz<Tz: TimeZone>(
     conn: &Connection,
     tz: &Tz,
     now_ms_val: i64,
-) -> Result<Vec<BudgetEvalDecision>, String> {
+) -> Result<BudgetEvalPlan, String> {
+    let watermark = capture_budget_eval_watermark(conn)?;
     let rows = load_budget_rows(conn)?;
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BudgetEvalPlan {
+            watermark,
+            decisions: Vec::new(),
+        });
     }
     let live_bots = load_live_minion_names(conn)?;
     let live_accounts_by_id = load_live_accounts_by_id(conn)?;
@@ -3259,27 +3345,54 @@ pub fn compute_budget_eval_plan_with_conn_and_tz<Tz: TimeZone>(
             budget_id: row.id.clone(),
             period_key: period.period_key.clone(),
             qualifies,
+            expected_updated_at: row.updated_at,
+            expected_enabled: row.enabled,
+            expected_limit_units: row.limit_units,
+            expected_warning_percent: row.warning_percent,
         });
     }
-    Ok(decisions)
+    Ok(BudgetEvalPlan {
+        watermark,
+        decisions,
+    })
 }
 
+/// Apply a previously computed budget evaluation plan only if the database watermark
+/// and per-budget state still match the originating snapshot. Returns `Ok(None)` if
+/// a concurrent write invalidated the snapshot so the caller can recompute safely.
 pub fn apply_budget_eval_plan_with_conn(
     tx: &Connection,
-    decisions: &[BudgetEvalDecision],
+    plan: &BudgetEvalPlan,
     now_ms_val: i64,
-) -> Result<BudgetEvalSummary, String> {
+) -> Result<Option<BudgetEvalSummary>, String> {
+    let current = capture_budget_eval_watermark(tx)?;
+    if current != plan.watermark {
+        return Ok(None);
+    }
     let mut summary = BudgetEvalSummary::default();
-    for d in decisions {
+    for d in &plan.decisions {
+        let enabled_i: i64 = if d.expected_enabled { 1 } else { 0 };
         if d.qualifies {
             let alert_id = Database::generate_prefixed_id("uba");
             let changed = tx
                 .execute(
                     "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at, acknowledged_at)
                      SELECT ?1, ?2, ?3, ?4, NULL
-                     WHERE EXISTS (SELECT 1 FROM usage_budgets WHERE id = ?2 AND enabled = 1)
+                     WHERE EXISTS (
+                         SELECT 1 FROM usage_budgets
+                         WHERE id = ?2 AND enabled = 1
+                           AND updated_at = ?5 AND limit_units = ?6 AND warning_percent = ?7
+                     )
                      ON CONFLICT(budget_id, period_key) DO NOTHING",
-                    params![alert_id, d.budget_id, d.period_key, now_ms_val],
+                    params![
+                        alert_id,
+                        d.budget_id,
+                        d.period_key,
+                        now_ms_val,
+                        d.expected_updated_at,
+                        d.expected_limit_units,
+                        d.expected_warning_percent
+                    ],
                 )
                 .map_err(|_| "Budget check unavailable.".to_string())?;
             if changed > 0 {
@@ -3287,13 +3400,26 @@ pub fn apply_budget_eval_plan_with_conn(
             }
         } else {
             // Retire any still-open alert for the current period without deleting its key,
-            // so re-enabling or re-importing does not re-notify in the same period.
+            // only if the budget row still matches the evaluated snapshot.
             let retired = tx
                 .execute(
                     "UPDATE usage_budget_alerts
                      SET acknowledged_at = ?1
-                     WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL",
-                    params![now_ms_val, d.budget_id, d.period_key],
+                     WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM usage_budgets
+                           WHERE id = ?2 AND updated_at = ?4 AND enabled = ?5
+                             AND limit_units = ?6 AND warning_percent = ?7
+                       )",
+                    params![
+                        now_ms_val,
+                        d.budget_id,
+                        d.period_key,
+                        d.expected_updated_at,
+                        enabled_i,
+                        d.expected_limit_units,
+                        d.expected_warning_percent
+                    ],
                 )
                 .map_err(|_| "Budget check unavailable.".to_string())?;
             if retired > 0 {
@@ -3301,7 +3427,14 @@ pub fn apply_budget_eval_plan_with_conn(
             }
         }
     }
-    Ok(summary)
+    Ok(Some(summary))
+}
+
+pub fn evaluate_usage_budgets_with_conn(
+    tx: &Connection,
+    now_ms_val: i64,
+) -> Result<BudgetEvalSummary, String> {
+    evaluate_usage_budgets_with_conn_and_tz(tx, &Local, now_ms_val)
 }
 
 pub fn evaluate_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
@@ -3309,8 +3442,8 @@ pub fn evaluate_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
     tz: &Tz,
     now_ms_val: i64,
 ) -> Result<BudgetEvalSummary, String> {
-    let decisions = compute_budget_eval_plan_with_conn_and_tz(tx, tz, now_ms_val)?;
-    apply_budget_eval_plan_with_conn(tx, &decisions, now_ms_val)
+    let plan = compute_budget_eval_plan_with_conn_and_tz(tx, tz, now_ms_val)?;
+    Ok(apply_budget_eval_plan_with_conn(tx, &plan, now_ms_val)?.unwrap_or_default())
 }
 
 pub fn list_usage_budgets_with_conn(
@@ -3419,6 +3552,7 @@ pub fn update_usage_budget_with_conn_and_tz<Tz: TimeZone>(
 ) -> Result<BudgetProgress, String> {
     validate_budget_limits(patch.limit_units, patch.warning_percent)?;
     let existing = load_budget_row_by_id(tx, id)?;
+    let next_updated_at = now_ms_val.max(existing.updated_at.saturating_add(1));
     tx.execute(
         "UPDATE usage_budgets
          SET limit_units = ?1, warning_percent = ?2, enabled = ?3, updated_at = ?4
@@ -3427,7 +3561,7 @@ pub fn update_usage_budget_with_conn_and_tz<Tz: TimeZone>(
             patch.limit_units,
             patch.warning_percent,
             if patch.enabled { 1i64 } else { 0i64 },
-            now_ms_val,
+            next_updated_at,
             existing.id
         ],
     )
@@ -4744,6 +4878,40 @@ mod tests {
             .unwrap();
         assert_eq!(latest.captured_at, 5007);
         assert_eq!(latest.used_percent, Some(82.0));
+
+        // 4. Undated available snapshot on an account without prior dated snapshots preserves note
+        // and reports captured_at = None on CollapsedQuotaLimit (Medium #5).
+        db.replace_provider_quota_snapshots_if_newer(
+            "sys-claude",
+            &[NewQuotaSnapshot {
+                vendor_account_fingerprint: None,
+                plan_label: Some("Pro".into()),
+                window_label: "5-hour window".into(),
+                used_percent: Some(33.0),
+                resets_at: Some(9_000_000_000_000),
+                status: "available".into(),
+                note: Some("Limit observation time unavailable — refresh quota to verify.".into()),
+                captured_at: 0,
+            }],
+            false,
+        )
+        .unwrap();
+        let dash = db
+            .query_usage_dashboard(
+                &resolve_usage_window_with_tz(&Utc, &empty_query("7d"), 5_000_000_000_000)
+                    .unwrap(),
+            )
+            .unwrap();
+        let undated_lim = dash
+            .limits
+            .iter()
+            .find(|l| l.provider_id == "claude" && l.status == "available")
+            .expect("undated available limit");
+        assert_eq!(undated_lim.captured_at, None);
+        assert_eq!(
+            undated_lim.note.as_deref(),
+            Some("Limit observation time unavailable — refresh quota to verify.")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4948,6 +5116,161 @@ mod tests {
         let recovered = db.list_usage_budget_alerts(anchor).unwrap();
         assert_eq!(recovered.len(), 1);
         assert!(db.budget_gate().last_error().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_budget_eval_cannot_retire_warning_from_concurrent_edit_or_new_usage() {
+        let dir = std::env::temp_dir().join(format!("mbots-b07-stale-eval-{}", Database::generate_prefixed_id("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = std::sync::Arc::new(Database::open(&dir.join("mbots.db")).expect("open db"));
+        let anchor = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 15, 11, 59, 59)
+            .unwrap()
+            .timestamp_millis()
+            + 999;
+
+        // Seed 600 tokens today.
+        db.insert_usage_record(&crate::db::NewUsageRecord {
+            source: "mbots".into(),
+            dedup_key: None,
+            computer_id: "local".into(),
+            provider_id: "codex".into(),
+            account_id: Some("sys-codex".into()),
+            account_name_snapshot: "Codex (System)".into(),
+            model_id: Some("gpt-5".into()),
+            attempt_kind: "chat".into(),
+            attempt_number: 1,
+            status: "completed".into(),
+            minion_id: None,
+            minion_name_snapshot: None,
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: None,
+            external_session_id: Some("sess-stale-1".into()),
+            uncached_input_tokens: Some(400),
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(200),
+            reasoning_tokens: Some(0),
+            usage_coverage: "measured".into(),
+            estimated_cost_usd: None,
+            estimated_cache_savings_usd: None,
+            reported_cost_usd: None,
+            pricing_version: None,
+            started_at: anchor - 10_000,
+            completed_at: Some(anchor - 9_000),
+            duration_ms: Some(1000),
+        })
+        .unwrap();
+
+        // Create a daily budget above current usage (limit 2000 @ 80% = 1600 > 600 -> does NOT qualify).
+        let bud = db
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "workspace".into(),
+                    scope_id: "".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 2000,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                anchor,
+            )
+            .unwrap();
+        assert_eq!(db.count_open_budget_alerts_raw().unwrap(), 0);
+
+        // 1. Deterministic stale-plan race: capture read-snapshot plan BEFORE budget edit (qualifies = false).
+        let stale_plan = db
+            .with_read_conn(|conn| compute_budget_eval_plan_with_conn(conn, anchor))
+            .unwrap();
+        assert_eq!(stale_plan.decisions.len(), 1);
+        assert!(!stale_plan.decisions[0].qualifies);
+
+        // Concurrent budget edit in the SAME millisecond lowers limit to 700 @ 80% (560 <= 600 -> opens alert!).
+        let updated = db
+            .update_usage_budget(
+                &bud.id,
+                &BudgetPatch {
+                    limit_units: 700,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                anchor,
+            )
+            .unwrap();
+        assert!(updated.active_alert_id.is_some());
+        assert_eq!(db.count_open_budget_alerts_raw().unwrap(), 1);
+
+        // Applying the stale plan MUST reject cleanly (Ok(None)) and MUST NOT retire the newly opened warning!
+        let applied = db
+            .with_write_conn(|conn| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                let res = apply_budget_eval_plan_with_conn(&tx, &stale_plan, anchor)?;
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok(res)
+            })
+            .unwrap();
+        assert!(applied.is_none(), "stale plan must not apply after concurrent budget edit");
+        assert_eq!(db.count_open_budget_alerts_raw().unwrap(), 1);
+
+        // Subsequent evaluation keeps the warning open!
+        db.evaluate_usage_budgets(anchor).unwrap();
+        assert_eq!(db.list_usage_budget_alerts(anchor).unwrap().len(), 1);
+
+        // 2. Real multi-threaded race: thread A repeatedly calls evaluate_usage_budgets while thread B
+        // creates a fresh budget above usage then immediately lowers it below usage!
+        for i in 0..15 {
+            let b = db
+                .create_usage_budget(
+                    &BudgetInput {
+                        scope_kind: "provider".into(),
+                        scope_id: "codex".into(),
+                        source_mode: "mbots".into(),
+                        metric: "tokens".into(),
+                        period: "day".into(),
+                        limit_units: 5000,
+                        warning_percent: 80,
+                        enabled: true,
+                    },
+                    anchor + i,
+                )
+                .unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let db_eval = std::sync::Arc::clone(&db);
+            let b_eval = std::sync::Arc::clone(&barrier);
+            let t = std::thread::spawn(move || {
+                b_eval.wait();
+                for _ in 0..5 {
+                    let _ = db_eval.evaluate_usage_budgets(anchor + i);
+                }
+            });
+            barrier.wait();
+            db.update_usage_budget(
+                &b.id,
+                &BudgetPatch {
+                    limit_units: 700,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                anchor + i,
+            )
+            .unwrap();
+            t.join().unwrap();
+
+            let alerts = db.list_usage_budget_alerts(anchor + i).unwrap();
+            assert!(
+                alerts.iter().any(|a| a.budget_id == b.id),
+                "concurrent evaluation must never permanently suppress warning for {}",
+                b.id
+            );
+            db.delete_usage_budget(&b.id).unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

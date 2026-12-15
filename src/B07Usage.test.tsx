@@ -294,4 +294,78 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     });
     expect(spy).toHaveBeenCalledTimes(2);
   });
+
+  it('renders undated quota uncertainty notes and closes the budget modal cleanly when post-save alert refresh fails (M4 & M5)', async () => {
+    await useRolesStore.getState().loadRoles();
+    await useProvidersStore.getState().hydrateProviders();
+    const bot = await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'sky',
+    });
+    useMinionsStore.getState().selectMinion(bot.id);
+
+    // Seed an undated available quota snapshot (capturedAt: 0) with an uncertainty note.
+    const db = browserRuntime.readBrowserDb();
+    browserRuntime.writeBrowserDb({
+      ...db,
+      usageState: {
+        records: [],
+        consentByAccountId: {},
+        quotaByAccountId: {
+          'sys-codex': [
+            {
+              id: 'q-undated',
+              computerId: 'local',
+              providerId: 'codex',
+              accountId: 'sys-codex',
+              vendorAccountFingerprint: null,
+              planLabel: 'Plus',
+              windowLabel: '5-hour window',
+              usedPercent: 42,
+              resetsAt: Date.now() + 3600_000,
+              status: 'available',
+              note: 'Limit observation time unavailable — refresh quota to verify.',
+              capturedAt: 0,
+            },
+          ],
+        },
+        budgets: [],
+        budgetAlerts: [],
+      },
+    });
+
+    render(<App />);
+    await screen.findByRole('textbox', { name: /message bramble/i });
+    fireEvent.click(screen.getByRole('button', { name: /usage — open usage and history/i }));
+    const usageMain = await screen.findByRole('main', { name: 'Usage' });
+
+    // Medium #5: undated available reading shows percentage AND observation time unavailable + note.
+    const limits = await within(usageMain).findByRole('region', { name: /subscription limits/i });
+    expect(within(limits).getByText(/42% used.*observation time unavailable/i)).toBeInTheDocument();
+    expect(
+      within(limits).getByText(/Limit observation time unavailable — refresh quota to verify/i),
+    ).toBeInTheDocument();
+
+    // Medium #4: if alert refresh fails after budget creation commits, modal STILL closes,
+    // budget appears in list, alertsError banner renders, and no duplicate budget is created.
+    const realListAlerts = usageApi.listUsageBudgetAlerts;
+    vi.spyOn(usageApi, 'listUsageBudgetAlerts')
+      .mockRejectedValueOnce(new Error('Budget check unavailable.'))
+      .mockImplementation(() => realListAlerts());
+
+    fireEvent.click(within(usageMain).getByRole('button', { name: /add budget/i }));
+    const dlg = await screen.findByRole('dialog');
+    fireEvent.change(within(dlg).getByLabelText(/budget limit \(usd\)/i), {
+      target: { value: '15.00' },
+    });
+    fireEvent.click(within(dlg).getByRole('button', { name: /save budget/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(within(usageMain).getByText(/Budget check unavailable/i)).toBeInTheDocument();
+    expect(useUsageStore.getState().budgets).toHaveLength(1);
+  });
 });

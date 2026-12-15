@@ -82,6 +82,7 @@ export function UsageView({
 }: UsageViewProps): ReactElement {
   const dashboard = useUsageStore((s) => s.dashboard);
   const trendDays = useUsageStore((s) => s.trendDays);
+  const activeFacetSearch = useUsageStore((s) => s.activeFacetSearch);
   const query = useUsageStore((s) => s.query);
   const metric = useUsageStore((s) => s.metric);
   const dashboardLoading = useUsageStore((s) => s.dashboardLoading);
@@ -599,6 +600,7 @@ export function UsageView({
               <UsageDashboardPanel
                 dashboard={dashboard}
                 trendDays={trendDays}
+                activeFacetSearch={activeFacetSearch}
                 loading={dashboardLoading}
                 error={dashboardError}
                 range={query.range}
@@ -824,7 +826,7 @@ export function UsageView({
                       <Button
                         variant="secondary"
                         size="sm"
-                        disabled={loadingMoreRecords}
+                        disabled={dashboardLoading || loadingMoreRecords}
                         onClick={() =>
                           void loadMoreRecords().catch((e) => showToast(formatApiError(e)))
                         }

@@ -62,6 +62,7 @@ interface UsageState {
   metric: UsageChartMetric;
   dashboard: UsageDashboard | null;
   trendDays: UsageDayPoint[];
+  activeFacetSearch: { field: FacetPageRequest['field']; search: string } | null;
   dashboardLoading: boolean;
   dashboardError: string | null;
   loadingMoreRecords: boolean;
@@ -116,11 +117,27 @@ interface UsageState {
 
 let overviewSeq = 0;
 let dashboardSeq = 0;
+let dashboardSnapshotSeq = 0;
+let dashboardSnapshotQuery: DashboardQuery | null = null;
+let trendSnapshotKey = '';
+let trendSnapshotAsOfMs: number | null = null;
 let recordsPageSeq = 0;
 let groupsPageSeq = 0;
 let facetPageSeq = 0;
 let budgetsSeq = 0;
 let alertsSeq = 0;
+
+function makeTrendKey(range: UsageRange, filters: DashboardFilters): string {
+  return JSON.stringify({
+    range,
+    providerIds: filters.providerIds,
+    accountIds: filters.accountIds,
+    modelIds: filters.modelIds,
+    minionIds: filters.minionIds,
+    computerIds: filters.computerIds,
+    sources: filters.sources,
+  });
+}
 
 const FACET_FIELD_TO_KEY = {
   provider: 'providers',
@@ -149,6 +166,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   metric: 'tokens',
   dashboard: null,
   trendDays: [],
+  activeFacetSearch: null,
   dashboardLoading: false,
   dashboardError: null,
   loadingMoreRecords: false,
@@ -212,15 +230,22 @@ export const useUsageStore = create<UsageState>((set, get) => ({
 
   loadDashboard: async (patch) => {
     const seq = ++dashboardSeq;
-    // Invalidate in-flight pagination/facet requests and clear superseded loading flags (M1).
+    // Invalidate in-flight pagination/facet requests and clear superseded loading flags (M1/H2).
     recordsPageSeq += 1;
     groupsPageSeq += 1;
     facetPageSeq += 1;
     const prev = get();
+    const activeSearch = prev.activeFacetSearch;
     const nextQuery: DashboardQuery = {
       ...prev.query,
       ...patch,
       filters: patch?.filters ?? prev.query.filters,
+      facetPage:
+        patch && 'facetPage' in patch
+          ? (patch.facetPage ?? null)
+          : activeSearch
+            ? { field: activeSearch.field, search: activeSearch.search, offset: 0 }
+            : null,
       cursor: patch && 'cursor' in patch ? (patch.cursor ?? null) : null,
       groupOffset: patch && 'groupOffset' in patch ? (patch.groupOffset ?? 0) : 0,
       asOfMs: patch && 'asOfMs' in patch ? (patch.asOfMs ?? null) : null,
@@ -242,17 +267,101 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       loadingMoreGroups: false,
     });
     try {
-      const dash = await getUsageDashboard(nextQuery);
-      if (seq === dashboardSeq) {
-        set((s) => ({
-          dashboard: dash,
-          trendDays: nextQuery.day ? s.trendDays : dash.days,
+      const nextTrendKey = makeTrendKey(nextQuery.range, nextQuery.filters);
+      const canReuseTrend =
+        Boolean(nextQuery.day) &&
+        nextTrendKey === trendSnapshotKey &&
+        nextQuery.asOfMs !== null &&
+        nextQuery.asOfMs === trendSnapshotAsOfMs &&
+        prev.trendDays.some((d) => d.dayKey === nextQuery.day);
+
+      if (!nextQuery.day) {
+        const dash = await getUsageDashboard(nextQuery);
+        if (seq === dashboardSeq) {
+          dashboardSnapshotSeq = seq;
+          dashboardSnapshotQuery = { ...nextQuery, asOfMs: dash.window.asOfMs };
+          trendSnapshotKey = nextTrendKey;
+          trendSnapshotAsOfMs = dash.window.asOfMs;
+          set({
+            dashboard: dash,
+            trendDays: dash.days,
+            dashboardLoading: false,
+            dashboardError: null,
+            loaded: true,
+          });
+        }
+        return dash;
+      }
+
+      if (canReuseTrend) {
+        const dash = await getUsageDashboard(nextQuery);
+        if (seq === dashboardSeq) {
+          dashboardSnapshotSeq = seq;
+          dashboardSnapshotQuery = { ...nextQuery, asOfMs: dash.window.asOfMs };
+          set((s) => ({
+            dashboard: dash,
+            trendDays: s.trendDays,
+            dashboardLoading: false,
+            dashboardError: null,
+            loaded: true,
+          }));
+        }
+        return dash;
+      }
+
+      // Active day is set while filters/range/anchor changed or rolled over: recompute
+      // range-wide trend first so the chart stays consistent and aged-out days clear cleanly (M3).
+      const trendDash = await getUsageDashboard({
+        ...nextQuery,
+        day: null,
+        cursor: null,
+        groupOffset: 0,
+      });
+      if (seq !== dashboardSeq) {
+        return trendDash;
+      }
+
+      const dayStillInWindow = trendDash.days.some((d) => d.dayKey === nextQuery.day);
+      if (!dayStillInWindow) {
+        const rolledQuery: DashboardQuery = {
+          ...nextQuery,
+          day: null,
+          asOfMs: trendDash.window.asOfMs,
+        };
+        dashboardSnapshotSeq = seq;
+        dashboardSnapshotQuery = rolledQuery;
+        trendSnapshotKey = nextTrendKey;
+        trendSnapshotAsOfMs = trendDash.window.asOfMs;
+        set({
+          query: { ...nextQuery, day: null },
+          dashboard: trendDash,
+          trendDays: trendDash.days,
           dashboardLoading: false,
           dashboardError: null,
           loaded: true,
-        }));
+        });
+        return trendDash;
       }
-      return dash;
+
+      const anchoredDayQuery: DashboardQuery = {
+        ...nextQuery,
+        asOfMs: trendDash.window.asOfMs,
+      };
+      const dayDash = await getUsageDashboard(anchoredDayQuery);
+      if (seq === dashboardSeq) {
+        dashboardSnapshotSeq = seq;
+        dashboardSnapshotQuery = anchoredDayQuery;
+        trendSnapshotKey = nextTrendKey;
+        trendSnapshotAsOfMs = trendDash.window.asOfMs;
+        set({
+          dashboard: dayDash,
+          trendDays: trendDash.days,
+          dashboardLoading: false,
+          dashboardError: null,
+          loaded: true,
+        });
+      }
+      return dayDash;
     } catch (err) {
       if (seq === dashboardSeq) {
         set({ dashboardLoading: false, dashboardError: formatErr(err) });
@@ -262,7 +371,15 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   },
 
   setRange: async (range) => {
-    await get().loadDashboard({ range, day: null, cursor: null, groupOffset: 0, asOfMs: null });
+    set({ activeFacetSearch: null });
+    await get().loadDashboard({
+      range,
+      day: null,
+      facetPage: null,
+      cursor: null,
+      groupOffset: 0,
+      asOfMs: null,
+    });
   },
 
   setFilters: async (filters, options) => {
@@ -277,8 +394,10 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   },
 
   clearFilters: async () => {
+    set({ activeFacetSearch: null });
     await get().loadDashboard({
       filters: emptyDashboardFilters(),
+      facetPage: null,
       day: null,
       cursor: null,
       groupOffset: 0,
@@ -310,19 +429,34 @@ export const useUsageStore = create<UsageState>((set, get) => ({
 
   loadMoreRecords: async () => {
     const cur = get();
-    if (!cur.dashboard?.nextCursor || cur.loadingMoreRecords) return;
-    const baseDashSeq = dashboardSeq;
+    // Block pagination while a replacement dashboard query is in flight or failed, and bind
+    // every page strictly to the snapshot query that produced cur.dashboard (H2).
+    if (
+      !cur.dashboard?.nextCursor ||
+      cur.loadingMoreRecords ||
+      cur.dashboardLoading ||
+      dashboardSnapshotSeq !== dashboardSeq ||
+      !dashboardSnapshotQuery
+    ) {
+      return;
+    }
+    const originSnapSeq = dashboardSnapshotSeq;
+    const originQuery = dashboardSnapshotQuery;
     const pageSeq = ++recordsPageSeq;
     const anchor = cur.dashboard.window.asOfMs;
     const cursor = cur.dashboard.nextCursor;
     set({ loadingMoreRecords: true, dashboardError: null });
     try {
       const page = await getUsageDashboard({
-        ...cur.query,
+        ...originQuery,
         cursor,
         asOfMs: anchor,
       });
-      if (baseDashSeq === dashboardSeq && pageSeq === recordsPageSeq) {
+      if (
+        originSnapSeq === dashboardSnapshotSeq &&
+        originSnapSeq === dashboardSeq &&
+        pageSeq === recordsPageSeq
+      ) {
         set((s) => {
           if (!s.dashboard) return { loadingMoreRecords: false };
           const seen = new Set(s.dashboard.records.map((r) => r.id));
@@ -344,7 +478,11 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         });
       }
     } catch (err) {
-      if (baseDashSeq === dashboardSeq && pageSeq === recordsPageSeq) {
+      if (
+        originSnapSeq === dashboardSnapshotSeq &&
+        originSnapSeq === dashboardSeq &&
+        pageSeq === recordsPageSeq
+      ) {
         set({ loadingMoreRecords: false, dashboardError: formatErr(err) });
       }
       throw err;
@@ -353,19 +491,32 @@ export const useUsageStore = create<UsageState>((set, get) => ({
 
   loadMoreGroups: async () => {
     const cur = get();
-    if (!cur.dashboard || cur.loadingMoreGroups) return;
+    if (
+      !cur.dashboard ||
+      cur.loadingMoreGroups ||
+      cur.dashboardLoading ||
+      dashboardSnapshotSeq !== dashboardSeq ||
+      !dashboardSnapshotQuery
+    ) {
+      return;
+    }
     if (cur.dashboard.groups.length >= cur.dashboard.groupCount) return;
-    const baseDashSeq = dashboardSeq;
+    const originSnapSeq = dashboardSnapshotSeq;
+    const originQuery = dashboardSnapshotQuery;
     const pageSeq = ++groupsPageSeq;
     const nextOffset = cur.dashboard.groups.length;
     set({ loadingMoreGroups: true, dashboardError: null });
     try {
       const page = await getUsageDashboard({
-        ...cur.query,
+        ...originQuery,
         groupOffset: nextOffset,
         asOfMs: cur.dashboard.window.asOfMs,
       });
-      if (baseDashSeq === dashboardSeq && pageSeq === groupsPageSeq) {
+      if (
+        originSnapSeq === dashboardSnapshotSeq &&
+        originSnapSeq === dashboardSeq &&
+        pageSeq === groupsPageSeq
+      ) {
         set((s) => {
           if (!s.dashboard) return { loadingMoreGroups: false };
           const seen = new Set(s.dashboard.groups.map((g) => g.key));
@@ -387,7 +538,11 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         });
       }
     } catch (err) {
-      if (baseDashSeq === dashboardSeq && pageSeq === groupsPageSeq) {
+      if (
+        originSnapSeq === dashboardSnapshotSeq &&
+        originSnapSeq === dashboardSeq &&
+        pageSeq === groupsPageSeq
+      ) {
         set({ loadingMoreGroups: false, dashboardError: formatErr(err) });
       }
       throw err;
@@ -396,18 +551,54 @@ export const useUsageStore = create<UsageState>((set, get) => ({
 
   loadFacetOptions: async (req) => {
     const cur = get();
-    const baseDashSeq = dashboardSeq;
+    const cleanSearch = req.search?.trim() ? req.search.trim() : null;
+    const nextActiveSearch = cleanSearch
+      ? { field: req.field, search: cleanSearch }
+      : cur.activeFacetSearch?.field === req.field
+        ? null
+        : cur.activeFacetSearch;
+    set({ activeFacetSearch: nextActiveSearch });
+
+    const isAppend = (req.offset ?? 0) > 0;
+    if (
+      !cur.dashboard ||
+      cur.dashboardLoading ||
+      dashboardSnapshotSeq !== dashboardSeq ||
+      !dashboardSnapshotQuery
+    ) {
+      // Do not append against a transitioning snapshot; if this is a fresh search (offset 0),
+      // trigger a consistent dashboard reload carrying activeFacetSearch.
+      if (!isAppend) {
+        await get().loadDashboard({
+          facetPage: nextActiveSearch
+            ? { field: nextActiveSearch.field, search: nextActiveSearch.search, offset: 0 }
+            : null,
+          asOfMs: cur.dashboard?.window.asOfMs ?? null,
+        });
+      }
+      return;
+    }
+
+    const originSnapSeq = dashboardSnapshotSeq;
+    const originQuery = dashboardSnapshotQuery;
     const fSeq = ++facetPageSeq;
     const facetKey = FACET_FIELD_TO_KEY[req.field];
     try {
       const res = await getUsageDashboard({
-        ...cur.query,
-        facetPage: req,
-        asOfMs: cur.dashboard?.window.asOfMs ?? null,
+        ...originQuery,
+        facetPage: {
+          field: req.field,
+          search: cleanSearch,
+          offset: req.offset ?? 0,
+        },
+        asOfMs: cur.dashboard.window.asOfMs,
       });
-      if (baseDashSeq === dashboardSeq && fSeq === facetPageSeq) {
+      if (
+        originSnapSeq === dashboardSnapshotSeq &&
+        originSnapSeq === dashboardSeq &&
+        fSeq === facetPageSeq
+      ) {
         const incoming = res.facets[facetKey];
-        const isAppend = (req.offset ?? 0) > 0;
         set((s) => {
           if (!s.dashboard) return {};
           const prevList = s.dashboard.facets[facetKey];
@@ -439,7 +630,11 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         });
       }
     } catch (err) {
-      if (baseDashSeq === dashboardSeq && fSeq === facetPageSeq) {
+      if (
+        originSnapSeq === dashboardSnapshotSeq &&
+        originSnapSeq === dashboardSeq &&
+        fSeq === facetPageSeq
+      ) {
         set({ dashboardError: formatErr(err) });
       }
       throw err;
@@ -467,13 +662,25 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     const saved = id
       ? await updateUsageBudget(id, patch!)
       : await createUsageBudget(input!);
-    await Promise.all([get().loadBudgets(), get().loadAlerts()]);
+    // Mutation committed — apply saved budget immediately and keep post-mutation refresh
+    // errors isolated to budgetsError/alertsError so a committed save never looks failed (M4).
+    set((s) => ({
+      budgets: id
+        ? s.budgets.map((b) => (b.id === saved.id ? saved : b))
+        : [saved, ...s.budgets.filter((b) => b.id !== saved.id)],
+      budgetsLoaded: true,
+    }));
+    await Promise.allSettled([get().loadBudgets(), get().loadAlerts()]);
     return saved;
   },
 
   deleteBudget: async (id) => {
     await deleteUsageBudget(id);
-    await Promise.all([get().loadBudgets(), get().loadAlerts()]);
+    set((s) => ({
+      budgets: s.budgets.filter((b) => b.id !== id),
+      alerts: s.alerts.filter((a) => a.budgetId !== id),
+    }));
+    await Promise.allSettled([get().loadBudgets(), get().loadAlerts()]);
   },
 
   loadAlerts: async () => {
@@ -495,7 +702,10 @@ export const useUsageStore = create<UsageState>((set, get) => ({
 
   acknowledgeAlert: async (id) => {
     await acknowledgeUsageBudgetAlert(id);
-    await Promise.all([get().loadAlerts(), get().loadBudgets()]);
+    set((s) => ({
+      alerts: s.alerts.filter((a) => a.id !== id),
+    }));
+    await Promise.allSettled([get().loadAlerts(), get().loadBudgets()]);
   },
 
   refreshAll: async () => {
@@ -619,6 +829,10 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   reset: () => {
     overviewSeq += 1;
     dashboardSeq += 1;
+    dashboardSnapshotSeq = 0;
+    dashboardSnapshotQuery = null;
+    trendSnapshotKey = '';
+    trendSnapshotAsOfMs = null;
     recordsPageSeq += 1;
     groupsPageSeq += 1;
     facetPageSeq += 1;
@@ -636,6 +850,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       metric: 'tokens',
       dashboard: null,
       trendDays: [],
+      activeFacetSearch: null,
       dashboardLoading: false,
       dashboardError: null,
       loadingMoreRecords: false,

@@ -4,10 +4,11 @@ use crate::roles::{
 use crate::usage_dashboard::{
     acknowledge_usage_budget_alert_with_conn, apply_budget_eval_plan_with_conn,
     compute_budget_eval_plan_with_conn, create_usage_budget_with_conn,
-    delete_usage_budget_with_conn, list_usage_budget_alerts_with_conn,
-    list_usage_budgets_with_conn, query_usage_dashboard_with_conn, update_usage_budget_with_conn,
-    BudgetAlert, BudgetEvalGate, BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress,
-    ResolvedUsageQuery, UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
+    delete_usage_budget_with_conn, evaluate_usage_budgets_with_conn,
+    list_usage_budget_alerts_with_conn, list_usage_budgets_with_conn,
+    query_usage_dashboard_with_conn, update_usage_budget_with_conn, BudgetAlert, BudgetEvalGate,
+    BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress, ResolvedUsageQuery,
+    UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -5174,30 +5175,51 @@ impl Database {
 
     pub fn evaluate_usage_budgets(&self, now_ms: i64) -> Result<BudgetEvalSummary, String> {
         // Compute batched evaluation decisions on a read snapshot first so the writer lock
-        // is never held across ledger aggregation scans (M3).
-        let plan = self.with_read_conn(|conn| {
-            let needs_work: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM usage_budgets WHERE enabled = 1)
-                         OR EXISTS(SELECT 1 FROM usage_budget_alerts WHERE acknowledged_at IS NULL)",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|v| v != 0)
-                .map_err(|_| "Budget check unavailable.".to_string())?;
-            if !needs_work {
-                return Ok(Vec::new());
+        // is never held across ledger aggregation scans (M3). Revalidate the snapshot
+        // watermark inside the writer transaction before applying so stale evaluations
+        // can never insert or permanently retire warnings from concurrent writes.
+        for _attempt in 0..3 {
+            let plan = self.with_read_conn(|conn| {
+                let needs_work: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM usage_budgets WHERE enabled = 1)
+                             OR EXISTS(SELECT 1 FROM usage_budget_alerts WHERE acknowledged_at IS NULL)",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)
+                    .map_err(|_| "Budget check unavailable.".to_string())?;
+                if !needs_work {
+                    return Ok(None);
+                }
+                compute_budget_eval_plan_with_conn(conn, now_ms).map(Some)
+            })?;
+            let Some(plan) = plan else {
+                return Ok(BudgetEvalSummary::default());
+            };
+            if plan.decisions.is_empty() && plan.watermark.open_alerts_count == 0 {
+                return Ok(BudgetEvalSummary::default());
             }
-            compute_budget_eval_plan_with_conn(conn, now_ms)
-        })?;
-        if plan.is_empty() {
-            return Ok(BudgetEvalSummary::default());
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| "Budget check unavailable.".to_string())?;
+            if let Some(summary) = apply_budget_eval_plan_with_conn(&tx, &plan, now_ms)? {
+                tx.commit()
+                    .map_err(|_| "Budget check unavailable.".to_string())?;
+                return Ok(summary);
+            }
+            // Concurrent write detected: drop tx & writer lock and recompute from a fresh snapshot.
+            drop(tx);
+            drop(conn);
         }
+
+        // Under sustained concurrent contention, converge atomically inside the writer transaction.
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "Budget check unavailable.".to_string())?;
-        let summary = apply_budget_eval_plan_with_conn(&tx, &plan, now_ms)?;
+        let summary = evaluate_usage_budgets_with_conn(&tx, now_ms)?;
         tx.commit()
             .map_err(|_| "Budget check unavailable.".to_string())?;
         Ok(summary)

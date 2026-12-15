@@ -675,26 +675,37 @@ describe('browserUsage (B.07 parity, persistence, shared limits & budgets)', () 
     expect(formatMicrosUsd(0)).toBe('$0.00');
   });
 
-  it('aborts browser import if consent is revoked during account discovery without re-enabling access (H1)', async () => {
+  it('aborts browser import if consent is revoked after initial consent read without re-enabling access (H1)', async () => {
     await browserSetProviderHistoryAccess(browserRuntime, 'sys-codex', true);
-    let releaseDetect!: () => void;
+    let releaseSecondDetect!: () => void;
+    let secondCallStarted!: () => void;
+    const secondCallReady = new Promise<void>((res) => {
+      secondCallStarted = res;
+    });
     const origDetect = browserProviders.browserDetectProviderAccounts;
-    vi.spyOn(browserProviders, 'browserDetectProviderAccounts').mockImplementationOnce(
+    let calls = 0;
+    vi.spyOn(browserProviders, 'browserDetectProviderAccounts').mockImplementation(
       async (rt, comp) => {
-        await new Promise<void>((res) => {
-          releaseDetect = res;
-        });
+        calls += 1;
+        // Let call #1 (getLiveAccountsMap) finish so browserImportProviderHistory captures preState
+        // with enabled === true; pause call #2 (buildAccessRows) and revoke consent mid-flight.
+        if (calls === 2) {
+          secondCallStarted();
+          await new Promise<void>((res) => {
+            releaseSecondDetect = res;
+          });
+        }
         return origDetect(rt, comp);
       },
     );
 
     const importPromise = browserImportProviderHistory(browserRuntime, 'sys-codex');
-    // Wait a tick for import to suspend inside account discovery, then revoke consent.
-    await Promise.resolve();
+    await secondCallReady;
     await browserSetProviderHistoryAccess(browserRuntime, 'sys-codex', false);
-    releaseDetect();
+    releaseSecondDetect();
 
     await expect(importPromise).rejects.toThrow(/outside history access/i);
+    expect(calls).toBeGreaterThanOrEqual(2);
     const db = browserRuntime.readBrowserDb();
     expect(db.usageState?.consentByAccountId['sys-codex']?.enabled).toBe(false);
     expect((db.usageState?.records ?? []).filter((r) => r.source === 'imported')).toHaveLength(0);

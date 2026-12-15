@@ -233,18 +233,238 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
     expect(useUsageStore.getState().dashboard?.facets.models.options[0]?.value).toBe('gpt-5');
     expect(useUsageStore.getState().dashboard?.facets.bots.options[0]?.value).toBe('b-keep');
 
-    // Drill-down setFilters with keepDay preserves active day and anchor (H3).
+    // Drill-down setFilters with keepDay recomputes range-wide trend for new filters AND preserves active day/anchor (H3/M3).
+    const activeDayKey = withCursor.days[withCursor.days.length - 1]!.dayKey;
     useUsageStore.setState((s) => ({
-      query: { ...s.query, day: '2026-12-15' },
+      query: { ...s.query, day: activeDayKey },
     }));
     vi.restoreAllMocks();
-    const spy = vi.spyOn(usageApi, 'getUsageDashboard').mockResolvedValueOnce(withCursor);
+    const filteredTrendDash: usageApi.UsageDashboard = {
+      ...withCursor,
+      days: withCursor.days.map((d) =>
+        d.dayKey === activeDayKey
+          ? { ...d, totals: { ...d.totals, attempts: 2 } }
+          : { ...d, totals: { ...d.totals, attempts: 0 } },
+      ),
+    };
+    const spy = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockResolvedValueOnce(filteredTrendDash)
+      .mockResolvedValueOnce(withCursor);
     await useUsageStore.getState().setFilters(
       { ...usageApi.emptyDashboardFilters(), providerIds: ['codex'] },
       { keepDay: true, keepAnchor: true },
     );
-    expect(spy).toHaveBeenCalledWith(
-      expect.objectContaining({ day: '2026-12-15', asOfMs: withCursor.window.asOfMs }),
+    expect(spy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ day: null, asOfMs: withCursor.window.asOfMs }),
     );
+    expect(spy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ day: activeDayKey, asOfMs: withCursor.window.asOfMs }),
+    );
+    expect(
+      useUsageStore.getState().trendDays.find((d) => d.dayKey === activeDayKey)?.totals.attempts,
+    ).toBe(2);
+  });
+
+  it('blocks pagination during transitioning or failed replacement dashboard queries and binds pages to originating snapshot (H2)', async () => {
+    const baseDash = await usageApi.getUsageDashboard({
+      range: '7d',
+      filters: usageApi.emptyDashboardFilters(),
+      groupBy: 'model',
+    });
+    const page1Dash: usageApi.UsageDashboard = {
+      ...baseDash,
+      records: [
+        {
+          id: 'rec-old-1',
+          source: 'mbots',
+          computerId: 'local',
+          computerLabel: 'This computer',
+          providerId: 'codex',
+          accountId: 'sys-codex',
+          accountNameSnapshot: 'Codex (System)',
+          modelId: 'gpt-5',
+          attemptKind: 'chat',
+          attemptNumber: 1,
+          status: 'completed',
+          minionId: null,
+          minionNameSnapshot: null,
+          uncachedInputTokens: 10,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 10,
+          reasoningTokens: 0,
+          totalTokens: 20,
+          usageCoverage: 'measured',
+          estimatedCostMicros: 100,
+          estimatedCacheSavingsMicros: null,
+          reportedCostMicros: null,
+          pricingVersion: '2026-12-v1',
+          startedAt: 1000,
+          completedAt: 1100,
+          durationMs: 100,
+        },
+      ],
+      nextCursor: { startedAt: 1000, id: 'rec-old-1' },
+      groups: [
+        {
+          key: 'g1',
+          filterValue: 'gpt-5',
+          label: 'gpt-5',
+          secondaryLabel: 'Codex',
+          providerId: 'codex',
+          computerId: null,
+          isUnknown: false,
+          isUnavailable: false,
+          totals: baseDash.totals,
+        },
+      ],
+      groupCount: 2,
+    };
+
+    let resolveReplacement!: (val: usageApi.UsageDashboard) => void;
+    const replacementDash: usageApi.UsageDashboard = {
+      ...baseDash,
+      records: [],
+      nextCursor: null,
+      groups: [],
+      groupCount: 0,
+    };
+    const spy = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockResolvedValueOnce(page1Dash)
+      .mockReturnValueOnce(new Promise((res) => { resolveReplacement = res; }))
+      .mockRejectedValueOnce(new Error('temporary read failure'));
+
+    await useUsageStore.getState().loadDashboard({ range: '30d' });
+    expect(useUsageStore.getState().dashboard?.nextCursor).toEqual({ startedAt: 1000, id: 'rec-old-1' });
+
+    // Start replacement query (range: '24h') and try to paginate while it is in-flight -> MUST be blocked!
+    const pReplace = useUsageStore.getState().setRange('24h');
+    await useUsageStore.getState().loadMoreRecords();
+    await useUsageStore.getState().loadMoreGroups();
+    expect(spy).toHaveBeenCalledTimes(2); // Only initial + replacement, zero pagination calls!
+
+    resolveReplacement(replacementDash);
+    await pReplace;
+    expect(useUsageStore.getState().dashboard?.records).toHaveLength(0);
+
+    // Also verify pagination stays blocked if a replacement query fails while previous dashboard stays rendered.
+    vi.restoreAllMocks();
+    const spy2 = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockResolvedValueOnce(page1Dash)
+      .mockRejectedValueOnce(new Error('db busy'));
+    await useUsageStore.getState().loadDashboard({ range: '30d' });
+    await expect(useUsageStore.getState().setRange('24h')).rejects.toThrow(/db busy/i);
+    await useUsageStore.getState().loadMoreRecords();
+    await useUsageStore.getState().loadMoreGroups();
+    expect(spy2).toHaveBeenCalledTimes(2); // Zero pagination calls against mismatched snapshot!
+  });
+
+  it('clears aged-out active day automatically on midnight rollover refresh (M3)', async () => {
+    const baseDash = await usageApi.getUsageDashboard({
+      range: '24h',
+      filters: usageApi.emptyDashboardFilters(),
+      groupBy: 'model',
+    });
+    const oldDayKey = '2026-12-01';
+    useUsageStore.setState({
+      dashboard: baseDash,
+      trendDays: baseDash.days,
+      query: { ...useUsageStore.getState().query, range: '24h', day: oldDayKey },
+    });
+
+    const spy = vi.spyOn(usageApi, 'getUsageDashboard').mockResolvedValueOnce(baseDash);
+    await useUsageStore.getState().loadDashboard({ asOfMs: null });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(useUsageStore.getState().query.day).toBeNull();
+    expect(useUsageStore.getState().trendDays).toEqual(baseDash.days);
+  });
+
+  it('preserves committed budget save when post-mutation alert refresh fails (M4)', async () => {
+    vi.spyOn(usageApi, 'listUsageBudgetAlerts').mockRejectedValueOnce(
+      new Error('Budget check unavailable.'),
+    );
+    const saved = await useUsageStore.getState().saveBudget({
+      input: {
+        scopeKind: 'workspace',
+        scopeId: '',
+        sourceMode: 'mbots',
+        metric: 'estimated_usd',
+        period: 'month',
+        limitUnits: 10_000_000,
+        warningPercent: 80,
+        enabled: true,
+      },
+    });
+    expect(saved.id).toBeTruthy();
+    expect(useUsageStore.getState().budgets.some((b) => b.id === saved.id)).toBe(true);
+    expect(useUsageStore.getState().alertsError).toBe('Budget check unavailable.');
+  });
+
+  it('retains active facet search across filter selection so Load more uses the searched offset (M6)', async () => {
+    const baseDash = await usageApi.getUsageDashboard({
+      range: '90d',
+      filters: usageApi.emptyDashboardFilters(),
+      groupBy: 'model',
+    });
+    const searchedDash: usageApi.UsageDashboard = {
+      ...baseDash,
+      facets: {
+        ...baseDash.facets,
+        models: {
+          options: [
+            { value: 'gpt-4.1', label: 'gpt-4.1', secondaryLabel: 'Codex', count: 2, isUnknown: false },
+          ],
+          hasMore: true,
+          totalOptions: 2,
+        },
+      },
+    };
+    const nextPageDash: usageApi.UsageDashboard = {
+      ...baseDash,
+      facets: {
+        ...baseDash.facets,
+        models: {
+          options: [
+            { value: 'gpt-5', label: 'gpt-5', secondaryLabel: 'Codex', count: 5, isUnknown: false },
+          ],
+          hasMore: false,
+          totalOptions: 2,
+        },
+      },
+    };
+    const spy = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockResolvedValueOnce(baseDash)
+      .mockResolvedValueOnce(searchedDash)
+      .mockResolvedValueOnce(searchedDash)
+      .mockResolvedValueOnce(nextPageDash);
+
+    await useUsageStore.getState().loadDashboard({ range: '90d' });
+    await useUsageStore.getState().loadFacetOptions({ field: 'model', search: 'gpt', offset: 0 });
+    expect(useUsageStore.getState().activeFacetSearch).toEqual({ field: 'model', search: 'gpt' });
+
+    // Selecting a filter must preserve the active facet search in the refreshed dashboard query!
+    await useUsageStore.getState().setFilters({
+      ...usageApi.emptyDashboardFilters(),
+      modelIds: ['gpt-4.1'],
+    });
+    expect(spy).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        facetPage: { field: 'model', search: 'gpt', offset: 0 },
+      }),
+    );
+
+    // Subsequent Load more appends page 2 using the exact searched length (1)!
+    await useUsageStore.getState().loadFacetOptions({ field: 'model', search: 'gpt', offset: 1 });
+    expect(useUsageStore.getState().dashboard?.facets.models.options.map((o) => o.value)).toEqual([
+      'gpt-4.1',
+      'gpt-5',
+    ]);
   });
 });
