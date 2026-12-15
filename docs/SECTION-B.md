@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md) and [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md) approved · 15 December 2026**
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md) and [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md) approved · 15 December 2026** · [Approved B.07.5 plan](buckets/V2-B07.5-PLAN.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Approve the follow-up **B.07.5** Nothing OS UI/UX, custom Provider/Model/Effort picker, 3-tab Usage/Limits redesign, and mini-flow Schedule templates plan before starting implementation (preserving B.08–B.20 roadmap numbering). The B7 merge and private preview remain separate decisions.
+**Next decision** — Approve the **B.07.5** checkpoint ([approved plan](buckets/V2-B07.5-PLAN.md)) after implementation and independent review before starting B.08. The B7 merge and private preview remain separate decisions.
