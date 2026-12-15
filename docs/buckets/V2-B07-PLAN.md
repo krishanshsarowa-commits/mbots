@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.07 · Usage dashboard, budgets and alerts
 
-**Proposed for owner approval · 15 December 2026** · [Section B](../SECTION-B.md) · [Approved B.06 Usage records](V2-B06-CHECKPOINT.md) · [Builder checklist](../superpowers/plans/2026-12-15-usage-dashboard-spend-limits.md)
+**Approved for implementation · 15 December 2026** · [Section B](../SECTION-B.md) · [Approved B.06 Usage records](V2-B06-CHECKPOINT.md) · [Builder checklist](../superpowers/plans/2026-12-15-usage-dashboard-spend-limits.md)
 
 **Owner decision** — Can you explain what yesterday’s work cost, trace an unexpected increase to the sessions behind it, see how much of a shared subscription remains and get one useful warning before your chosen budget runs out?
 
