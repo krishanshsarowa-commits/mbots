@@ -10,6 +10,13 @@ import type { BrowserUsageState } from './browserUsage';
 
 export type PermissionLevel = 'full' | 'auto_edits' | 'ask';
 export type CliProviderId = 'codex' | 'claude' | 'opencode' | 'antigravity';
+export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface BotChoice {
+  accountId: string | null;
+  modelId: string | null;
+  reasoningEffort: ReasoningEffort | null;
+}
 
 export interface Role {
   id: string;
@@ -36,6 +43,7 @@ export interface Minion {
   providerId: CliProviderId | null;
   providerAccountId?: string | null;
   modelId: string | null;
+  reasoningEffort?: ReasoningEffort | null;
   backupProviderId: CliProviderId | null;
   backupProviderAccountId?: string | null;
   backupModelId: string | null;
@@ -405,6 +413,7 @@ export interface CreateMinionInput {
   characterId: MinionCharacterId;
   paletteId: MinionPaletteId;
   instructions?: string;
+  choice?: BotChoice | null;
 }
 
 export interface UpdateMinionInput {
@@ -1264,6 +1273,7 @@ function readBrowserDb(): BrowserDbState {
               providerId: m.providerId ?? null,
               providerAccountId: m.providerAccountId ?? (m.providerId ? `sys-${m.providerId}` : null),
               modelId: m.modelId ?? null,
+              reasoningEffort: m.reasoningEffort ?? null,
               backupProviderId: m.backupProviderId ?? null,
               backupProviderAccountId:
                 m.backupProviderAccountId ??
@@ -1501,13 +1511,40 @@ export async function createMinion(input: CreateMinionInput): Promise<Minion> {
   if (isTauriEnvironment()) {
     return invoke<Minion>('create_minion', { input });
   }
+  const resolvedChoice = input.choice
+    ? (await import('./browserProviders')).browserValidatePrimaryChoice(
+        browserRuntime,
+        input.choice.accountId,
+        input.choice.modelId,
+        input.choice.reasoningEffort,
+      )
+    : {
+        providerId: null,
+        accountId: null,
+        modelId: null,
+        reasoningEffort: null,
+      };
   const draft = { ...readBrowserDb() };
-  const result = createMinionInDraft(draft, input);
-  writeBrowserDb(draft);
+  const result = createMinionInDraft(draft, input, resolvedChoice);
+  writeBrowserDbStrict(draft);
   return result;
 }
 
-function createMinionInDraft(db: BrowserDbState, input: CreateMinionInput): Minion {
+function createMinionInDraft(
+  db: BrowserDbState,
+  input: CreateMinionInput,
+  resolvedChoice: {
+    providerId: CliProviderId | null;
+    accountId: string | null;
+    modelId: string | null;
+    reasoningEffort: ReasoningEffort | null;
+  } = {
+    providerId: null,
+    accountId: null,
+    modelId: null,
+    reasoningEffort: null,
+  },
+): Minion {
   const name = input.name.trim();
   if (!name) throw new Error('Minion name is required.');
   if (Array.from(name).length > 40) throw new Error('Minion name must be 40 characters or fewer.');
@@ -1537,9 +1574,10 @@ function createMinionInDraft(db: BrowserDbState, input: CreateMinionInput): Mini
     folder,
     pinnedAt: null,
     managerId: null,
-    providerId: null,
-    providerAccountId: null,
-    modelId: null,
+    providerId: resolvedChoice.providerId,
+    providerAccountId: resolvedChoice.accountId,
+    modelId: resolvedChoice.modelId,
+    reasoningEffort: resolvedChoice.reasoningEffort,
     backupProviderId: null,
     backupProviderAccountId: null,
     backupModelId: null,
@@ -1843,9 +1881,10 @@ export async function setMinionProvider(
     providerId,
     providerAccountId: providerId ? `sys-${providerId}` : null,
     modelId: modelId?.trim() ? modelId.trim() : null,
+    reasoningEffort: null,
     updatedAt: Date.now(),
   };
-  writeBrowserDb({
+  writeBrowserDbStrict({
     ...db,
     minions: db.minions.map((m) => (m.id === id ? updated : m)),
   });
@@ -1856,12 +1895,18 @@ export async function setMinionProviderAccount(
   id: string,
   accountId: string | null,
   modelId: string | null,
+  reasoningEffort: ReasoningEffort | null = null,
 ): Promise<Minion> {
   if (isTauriEnvironment()) {
-    return invoke<Minion>('set_minion_provider_account', { id, accountId, modelId });
+    return invoke<Minion>('set_minion_provider_account', {
+      id,
+      accountId,
+      modelId,
+      reasoningEffort,
+    });
   }
   const { browserSetMinionProviderAccount } = await import('./browserProviders');
-  return browserSetMinionProviderAccount(browserRuntime, id, accountId, modelId);
+  return browserSetMinionProviderAccount(browserRuntime, id, accountId, modelId, reasoningEffort);
 }
 
 export async function setMinionBackupProvider(

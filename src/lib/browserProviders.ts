@@ -9,6 +9,7 @@ import type {
   ProviderAccount,
   ProviderAccountStatus,
   ProviderCapabilities,
+  ReasoningEffort,
   UpdateProviderAccountInput,
 } from './api';
 import { getSetting, setSetting } from './tauri';
@@ -556,7 +557,9 @@ export async function browserDeleteProviderAccount(
     if (!clearPrimary && !clearBackup) return m;
     return {
       ...m,
-      ...(clearPrimary ? { providerAccountId: null, providerId: null, modelId: null } : {}),
+      ...(clearPrimary
+        ? { providerAccountId: null, providerId: null, modelId: null, reasoningEffort: null }
+        : {}),
       ...(clearBackup
         ? { backupProviderAccountId: null, backupProviderId: null, backupModelId: null }
         : {}),
@@ -848,42 +851,137 @@ export function browserSetSimulatedAccountIssue(
   });
 }
 
+const PROVIDER_EFFORT_ALLOWLIST: Record<CliProviderId, readonly ReasoningEffort[]> = {
+  codex: ['low', 'medium', 'high', 'xhigh'],
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  opencode: ['low', 'medium', 'high', 'xhigh', 'max'],
+  antigravity: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+};
+
+function validateOpencodeModelSyntax(model: string): void {
+  if (/[\x00-\x1f\x7f]/.test(model) || model.length > 120) {
+    throw new Error('Enter a valid OpenCode model name.');
+  }
+  const parts = model.split('#');
+  if (parts.length > 2) {
+    throw new Error("OpenCode model name cannot contain more than one '#' variant separator.");
+  }
+  if (parts.length === 2) {
+    const [base, variant] = parts;
+    if (!base || !variant || base.startsWith('-') || variant.startsWith('-')) {
+      throw new Error(
+        'OpenCode model variant must include both a base model and a valid variant name.',
+      );
+    }
+  }
+}
+
+export function browserValidatePrimaryChoice(
+  runtime: BrowserRuntime,
+  accountId: string | null,
+  modelId: string | null,
+  reasoningEffort: ReasoningEffort | null = null,
+): {
+  providerId: CliProviderId | null;
+  accountId: string | null;
+  modelId: string | null;
+  reasoningEffort: ReasoningEffort | null;
+} {
+  const cleanModel = validateOptionalModel(modelId);
+  const trimmedAccount = accountId?.trim() || null;
+  if (!trimmedAccount) {
+    if (reasoningEffort !== null && reasoningEffort !== undefined) {
+      throw new Error(
+        'Pin a specific AI account to customise effort. App default always uses Default effort.',
+      );
+    }
+    return {
+      providerId: null,
+      accountId: null,
+      modelId: cleanModel,
+      reasoningEffort: null,
+    };
+  }
+
+  const accounts = ensureAccounts(runtime);
+  const acct = accounts.find((a) => a.id === trimmedAccount);
+  if (!acct) throw new Error(`AI provider account '${accountId}' was not found.`);
+  if (!acct.enabled) {
+    throw new Error(
+      `'${acct.name}' is disabled. Re-enable it in AI Providers before assigning it.`,
+    );
+  }
+  const providerId = acct.providerId as CliProviderId;
+  if (providerId === 'opencode' && cleanModel) {
+    validateOpencodeModelSyntax(cleanModel);
+  }
+  const cleanEffort: ReasoningEffort | null = reasoningEffort ?? null;
+  if (cleanEffort !== null) {
+    const allowed = PROVIDER_EFFORT_ALLOWLIST[providerId] ?? [];
+    if (!allowed.includes(cleanEffort)) {
+      throw new Error(
+        `Effort '${cleanEffort}' is not supported by ${PROVIDER_META[providerId]?.name ?? providerId}.`,
+      );
+    }
+    if (providerId === 'opencode') {
+      if (!cleanModel) {
+        throw new Error('Choose a specific OpenCode model before setting an effort override.');
+      }
+      if (cleanModel.includes('#')) {
+        throw new Error(
+          'This OpenCode model already specifies an explicit variant. Keep Effort on Default or choose the base model.',
+        );
+      }
+      if (cleanModel.length + 1 + cleanEffort.length > 120) {
+        throw new Error('Composed OpenCode model and variant exceeds the 120-character limit.');
+      }
+    }
+  }
+  return {
+    providerId,
+    accountId: acct.id,
+    modelId: cleanModel,
+    reasoningEffort: cleanEffort,
+  };
+}
+
 export function browserSetMinionProviderAccount(
   runtime: BrowserRuntime,
   minionId: string,
   accountId: string | null,
   modelId: string | null,
+  reasoningEffort: ReasoningEffort | null = null,
 ): Minion {
   const db = runtime.readBrowserDb();
   const existing = db.minions.find((m) => m.id === minionId);
   if (!existing) throw new Error('Minion was not found.');
-  const cleanModel = validateOptionalModel(modelId);
-  let nextAccountId: string | null = null;
-  let nextProviderId: CliProviderId | null = null;
-
-  if (accountId?.trim()) {
-    const accounts = ensureAccounts(runtime);
-    const acct = accounts.find((a) => a.id === accountId.trim());
-    if (!acct) throw new Error(`AI provider account '${accountId}' was not found.`);
-    if (!acct.enabled) {
-      throw new Error(
-        `'${acct.name}' is disabled. Re-enable it in AI Providers before assigning it.`,
-      );
-    }
-    nextAccountId = acct.id;
-    nextProviderId = acct.providerId as CliProviderId;
-  }
+  const validated = browserValidatePrimaryChoice(runtime, accountId, modelId, reasoningEffort);
 
   const updated: Minion = {
     ...existing,
-    providerId: nextProviderId,
-    providerAccountId: nextAccountId,
-    modelId: cleanModel,
+    providerId: validated.providerId,
+    providerAccountId: validated.accountId,
+    modelId: validated.modelId,
+    reasoningEffort: validated.reasoningEffort,
     updatedAt: Date.now(),
   };
-  runtime.writeBrowserDb({
+  let nextThreadsByMinion = db.threadsByMinionId;
+  if ((existing.providerAccountId ?? null) !== validated.accountId) {
+    const currentThreads = db.threadsByMinionId[minionId] ?? [];
+    nextThreadsByMinion = {
+      ...db.threadsByMinionId,
+      [minionId]: currentThreads.map((t) => ({
+        ...t,
+        cliProvider: null,
+        cliAccountId: null,
+        cliSessionId: null,
+      })),
+    };
+  }
+  runtime.writeBrowserDbStrict({
     ...db,
     minions: db.minions.map((m) => (m.id === minionId ? updated : m)),
+    threadsByMinionId: nextThreadsByMinion,
   });
   return updated;
 }

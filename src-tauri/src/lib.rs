@@ -156,6 +156,8 @@ struct CreateMinionInput {
     character_id: String,
     palette_id: String,
     instructions: Option<String>,
+    #[serde(default)]
+    choice: Option<db::BotChoice>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -393,7 +395,7 @@ fn create_minion(
     db: tauri::State<'_, Arc<Database>>,
     workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
 ) -> Result<Minion, String> {
-    service::create_minion_impl(
+    service::create_minion_with_choice_impl(
         &db,
         &workspace,
         &input.name,
@@ -401,6 +403,7 @@ fn create_minion(
         &input.character_id,
         &input.palette_id,
         input.instructions.as_deref(),
+        input.choice.as_ref(),
     )
 }
 
@@ -445,9 +448,15 @@ fn set_minion_provider_account(
     id: String,
     account_id: Option<String>,
     model_id: Option<String>,
+    reasoning_effort: Option<db::ReasoningEffort>,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Minion, String> {
-    db.set_minion_provider_account(&id, account_id.as_deref(), model_id.as_deref())
+    db.set_minion_provider_account(
+        &id,
+        account_id.as_deref(),
+        model_id.as_deref(),
+        reasoning_effort,
+    )
 }
 
 #[tauri::command]

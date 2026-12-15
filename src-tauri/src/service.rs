@@ -1,4 +1,4 @@
-use crate::db::{validate_minion_fields, Database, HireTransaction, Minion};
+use crate::db::{validate_minion_fields, BotChoice, Database, HireTransaction, Minion};
 use crate::workspace::{MinionInstructions, MinionMetadata, RunLogEntry, WorkspaceRoot};
 use std::path::{Path, PathBuf};
 
@@ -57,8 +57,41 @@ pub fn create_minion_impl(
     palette_id: &str,
     instructions: Option<&str>,
 ) -> Result<Minion, String> {
+    create_minion_with_choice_impl(
+        db,
+        workspace,
+        name,
+        role_id,
+        character_id,
+        palette_id,
+        instructions,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_minion_with_choice_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    name: &str,
+    role_id: &str,
+    character_id: &str,
+    palette_id: &str,
+    instructions: Option<&str>,
+    choice: Option<&BotChoice>,
+) -> Result<Minion, String> {
     with_hire(db, |tx, dirs| {
-        create_in_transaction(tx, dirs, workspace, name, role_id, character_id, palette_id, instructions)
+        create_in_transaction_with_choice(
+            tx,
+            dirs,
+            workspace,
+            name,
+            role_id,
+            character_id,
+            palette_id,
+            instructions,
+            choice,
+        )
     })
 }
 
@@ -90,6 +123,31 @@ pub(crate) fn create_in_transaction(
     palette_id: &str,
     instructions: Option<&str>,
 ) -> Result<Minion, String> {
+    create_in_transaction_with_choice(
+        db,
+        created_dirs,
+        workspace,
+        name,
+        role_id,
+        character_id,
+        palette_id,
+        instructions,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_in_transaction_with_choice(
+    db: &HireTransaction<'_>,
+    created_dirs: &mut Vec<PathBuf>,
+    workspace: &WorkspaceRoot,
+    name: &str,
+    role_id: &str,
+    character_id: &str,
+    palette_id: &str,
+    instructions: Option<&str>,
+    choice: Option<&BotChoice>,
+) -> Result<Minion, String> {
     let (clean_name, clean_char, clean_palette) =
         validate_minion_fields(name, character_id, palette_id)?;
     let role = db.get_role(role_id)?;
@@ -115,15 +173,14 @@ pub(crate) fn create_in_transaction(
         &folder, &metadata, &role.purpose, instructions_body, created_dirs,
     )?;
 
-    db.insert_minion(
+    db.insert_minion_with_choice(
         &clean_name,
         &role.id,
         &clean_char,
         &clean_palette,
         &folder,
         created_at,
-        None,
-        None,
+        choice,
         None,
     )
 }
@@ -830,5 +887,87 @@ mod tests {
         drop(reopened);
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hire_choice_rolls_back_with_workspace() {
+        let env = TestEnv::new("hire-choice-rollback");
+        let work = env
+            .db
+            .create_provider_account(
+                crate::db::LOCAL_COMPUTER_ID,
+                "codex",
+                "Codex Isolated",
+                Some("gpt-5"),
+                None,
+            )
+            .expect("create isolated account");
+
+        // 1. Valid hire with explicit isolated account + model + effort persists atomically (no sys-* substitution).
+        let hired = create_minion_with_choice_impl(
+            &env.db,
+            &env.workspace,
+            "Atlas",
+            "sales",
+            "bramble",
+            "sky",
+            None,
+            Some(&BotChoice {
+                account_id: Some(work.id.clone()),
+                model_id: Some("gpt-5".into()),
+                reasoning_effort: Some(crate::db::ReasoningEffort::High),
+            }),
+        )
+        .expect("hire with choice");
+        assert_eq!(hired.provider_account_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(hired.provider_id.as_deref(), Some("codex"));
+        assert_eq!(hired.model_id.as_deref(), Some("gpt-5"));
+        assert_eq!(hired.reasoning_effort, Some(crate::db::ReasoningEffort::High));
+        let atlas_dir = env.workspace.resolve_minion_dir(&hired.folder).unwrap();
+        assert!(atlas_dir.is_dir());
+
+        // 2. Invalid/disabled account fails after workspace creation -> DB row rolled back AND only newly created folder removed!
+        env.db
+            .set_provider_account_enabled(&work.id, false)
+            .expect("disable account");
+        let err = create_minion_with_choice_impl(
+            &env.db,
+            &env.workspace,
+            "RollbackBot",
+            "sales",
+            "mochi",
+            "mint",
+            None,
+            Some(&BotChoice {
+                account_id: Some(work.id.clone()),
+                model_id: Some("gpt-5".into()),
+                reasoning_effort: Some(crate::db::ReasoningEffort::Low),
+            }),
+        )
+        .unwrap_err();
+        assert!(err.to_lowercase().contains("disabled"));
+        assert_eq!(env.db.list_minions().unwrap().len(), 1);
+        assert!(!env.workspace.resolve_minion_dir("rollbackbot").unwrap().exists());
+        assert!(atlas_dir.is_dir(), "existing workspace folder must remain untouched");
+
+        // 3. Missing account also rolls back folder and DB cleanly.
+        assert!(create_minion_with_choice_impl(
+            &env.db,
+            &env.workspace,
+            "GhostBot",
+            "sales",
+            "kip",
+            "amber",
+            None,
+            Some(&BotChoice {
+                account_id: Some("acct-missing".into()),
+                model_id: None,
+                reasoning_effort: None,
+            }),
+        )
+        .is_err());
+        assert_eq!(env.db.list_minions().unwrap().len(), 1);
+        assert!(!env.workspace.resolve_minion_dir("ghostbot").unwrap().exists());
+        assert!(atlas_dir.is_dir());
     }
 }

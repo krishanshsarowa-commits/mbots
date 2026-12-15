@@ -19,6 +19,7 @@ import {
   type Minion,
   type MinionInstructions,
   type PermissionLevel,
+  type ReasoningEffort,
   type UpdateMinionInput,
 } from '../lib/api';
 import { useBotActivityStore } from './botActivityStore';
@@ -42,6 +43,7 @@ export interface MinionsState {
     id: string,
     accountId: string | null,
     modelId: string | null,
+    reasoningEffort?: ReasoningEffort | null,
   ) => Promise<Minion>;
   setBackupProvider: (
     id: string,
@@ -125,10 +127,10 @@ export const useMinionsStore = create<MinionsState>((set) => ({
     return updated;
   },
 
-  setProviderAccount: async (id, accountId, modelId) => {
-    const updated = await apiSetMinionProviderAccount(id, accountId, modelId);
+  setProviderAccount: async (id, accountId, modelId, reasoningEffort = null) => {
+    const updated = await apiSetMinionProviderAccount(id, accountId, modelId, reasoningEffort);
     set((state) => ({
-      minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
+      minions: state.minions.map((m) => (m.id === id && updated.id === id ? updated : m)),
     }));
     return updated;
   },

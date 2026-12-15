@@ -2385,7 +2385,7 @@ esac
             .create_provider_account("local", "codex", "Codex · Work", Some("gpt-5.4-mini"), None)
             .unwrap();
         let minion_work = db
-            .set_minion_provider_account(&minion.id, Some(&work.id), None)
+            .set_minion_provider_account(&minion.id, Some(&work.id), None, None)
             .unwrap();
         let resolved = resolve_minion_account(&db, None, &minion_work, None).unwrap();
         assert_eq!(resolved.account_id.as_deref(), Some(work.id.as_str()));

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 11;
+pub const LATEST_SCHEMA_VERSION: u32 = 12;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -219,6 +219,67 @@ pub struct ProviderAccount {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub fn allowed_for_provider(provider_id: &str) -> &'static [Self] {
+        match provider_id {
+            "codex" => &[Self::Low, Self::Medium, Self::High, Self::Xhigh],
+            "claude" => &[Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max],
+            "opencode" => &[Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max],
+            "antigravity" => &[
+                Self::None,
+                Self::Low,
+                Self::Medium,
+                Self::High,
+                Self::Xhigh,
+                Self::Max,
+            ],
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChoice {
+    pub account_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Minion {
@@ -233,6 +294,7 @@ pub struct Minion {
     pub provider_id: Option<String>,
     pub provider_account_id: Option<String>,
     pub model_id: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub backup_provider_id: Option<String>,
     pub backup_provider_account_id: Option<String>,
     pub backup_model_id: Option<String>,
@@ -821,6 +883,112 @@ pub fn validate_optional_model(model: Option<&str>) -> Result<Option<String>, St
     }
 }
 
+pub fn validate_opencode_model_syntax(model: &str) -> Result<(), String> {
+    if model.chars().any(char::is_control) || model.len() > 120 {
+        return Err("Enter a valid OpenCode model name.".to_string());
+    }
+    let hash_count = model.matches('#').count();
+    if hash_count > 1 {
+        return Err("OpenCode model name cannot contain more than one '#' variant separator.".to_string());
+    }
+    if let Some((base, variant)) = model.split_once('#') {
+        if base.is_empty() || variant.is_empty() || base.starts_with('-') || variant.starts_with('-') {
+            return Err("OpenCode model variant must include both a base model and a valid variant name.".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn provider_label_for_error(provider_id: &str) -> &'static str {
+    match provider_id {
+        "codex" => "Codex",
+        "claude" => "Claude Code",
+        "opencode" => "OpenCode",
+        "antigravity" => "Antigravity",
+        _ => "this provider",
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidatedPrimaryChoice {
+    pub provider_id: Option<String>,
+    pub account_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+pub fn validate_primary_choice_with_conn(
+    conn: &Connection,
+    account_id: Option<&str>,
+    model_id: Option<&str>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Result<ValidatedPrimaryChoice, String> {
+    let clean_model = validate_optional_model(model_id)?;
+    let trimmed_account = account_id.map(str::trim).filter(|s| !s.is_empty());
+    let Some(aid) = trimmed_account else {
+        if reasoning_effort.is_some() {
+            return Err(
+                "Pin a specific AI account to customise effort. App default always uses Default effort."
+                    .to_string(),
+            );
+        }
+        return Ok(ValidatedPrimaryChoice {
+            provider_id: None,
+            account_id: None,
+            model_id: clean_model,
+            reasoning_effort: None,
+        });
+    };
+
+    let acct = get_provider_account_with_conn(conn, aid)?;
+    if !acct.enabled {
+        return Err(format!(
+            "'{}' is disabled. Re-enable it in AI Providers before assigning it.",
+            acct.name
+        ));
+    }
+    if acct.provider_id == "opencode" {
+        if let Some(ref m) = clean_model {
+            validate_opencode_model_syntax(m)?;
+        }
+    }
+    if let Some(effort) = reasoning_effort {
+        if !ReasoningEffort::allowed_for_provider(&acct.provider_id).contains(&effort) {
+            return Err(format!(
+                "Effort '{}' is not supported by {}.",
+                effort.as_str(),
+                provider_label_for_error(&acct.provider_id)
+            ));
+        }
+        if acct.provider_id == "opencode" {
+            let Some(ref base) = clean_model else {
+                return Err(
+                    "Choose a specific OpenCode model before setting an effort override."
+                        .to_string(),
+                );
+            };
+            if base.contains('#') {
+                return Err(
+                    "This OpenCode model already specifies an explicit variant. Keep Effort on Default or choose the base model."
+                        .to_string(),
+                );
+            }
+            if base.len() + 1 + effort.as_str().len() > 120 {
+                return Err(
+                    "Composed OpenCode model and variant exceeds the 120-character limit."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(ValidatedPrimaryChoice {
+        provider_id: Some(acct.provider_id),
+        account_id: Some(acct.id),
+        model_id: clean_model,
+        reasoning_effort,
+    })
+}
+
 pub fn validate_thread_title(title: &str) -> Result<String, String> {
     let trimmed = title.trim();
     if trimmed.is_empty() {
@@ -968,7 +1136,8 @@ impl HireTransaction<'_> {
                 "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
                         manager_id, provider_id, provider_account_id, model_id,
                         backup_provider_id, backup_provider_account_id, backup_model_id,
-                        permission_level, last_message_preview, last_message_at, created_at, updated_at
+                        permission_level, last_message_preview, last_message_at, created_at, updated_at,
+                        reasoning_effort
                  FROM minions
                  ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
             )
@@ -1013,6 +1182,7 @@ impl HireTransaction<'_> {
         Ok(set)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn insert_minion(
         &self,
@@ -1026,10 +1196,43 @@ impl HireTransaction<'_> {
         model_id: Option<&str>,
         permission_level: Option<&str>,
     ) -> Result<Minion, String> {
+        let clean_provider = validate_optional_provider(provider_id)?;
+        let account_id = clean_provider.as_deref().map(system_account_id);
+        let choice = if account_id.is_some() || model_id.is_some() {
+            Some(BotChoice {
+                account_id,
+                model_id: model_id.map(str::to_string),
+                reasoning_effort: None,
+            })
+        } else {
+            None
+        };
+        self.insert_minion_with_choice(
+            name,
+            role_id,
+            character_id,
+            palette_id,
+            folder,
+            created_at,
+            choice.as_ref(),
+            permission_level,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_minion_with_choice(
+        &self,
+        name: &str,
+        role_id: &str,
+        character_id: &str,
+        palette_id: &str,
+        folder: &str,
+        created_at: i64,
+        choice: Option<&BotChoice>,
+        permission_level: Option<&str>,
+    ) -> Result<Minion, String> {
         let (name, character_id, palette_id) =
             validate_minion_fields(name, character_id, palette_id)?;
-        let clean_provider = validate_optional_provider(provider_id)?;
-        let clean_model = validate_optional_model(model_id)?;
         let clean_permission = match permission_level {
             Some(lvl) => validate_permission_level(lvl)?,
             None => DEFAULT_PERMISSION_LEVEL.to_string(),
@@ -1039,14 +1242,30 @@ impl HireTransaction<'_> {
         // Ensure role exists
         let _ = get_role_with_conn(conn, role_id)?;
 
+        let validated = match choice {
+            Some(c) => validate_primary_choice_with_conn(
+                conn,
+                c.account_id.as_deref(),
+                c.model_id.as_deref(),
+                c.reasoning_effort,
+            )?,
+            None => ValidatedPrimaryChoice::default(),
+        };
+        let ValidatedPrimaryChoice {
+            provider_id: clean_provider,
+            account_id: clean_provider_account,
+            model_id: clean_model,
+            reasoning_effort: clean_effort,
+        } = validated;
+
         let id = generate_id();
         let main_thread_id = generate_id();
-        let clean_provider_account = clean_provider.as_deref().map(system_account_id);
+        let effort_str = clean_effort.map(|e| e.as_str());
         conn.execute(
             "INSERT INTO minions (id, name, role_id, character_id, palette_id, folder, pinned_at,
-                                  manager_id, provider_id, provider_account_id, model_id, permission_level,
-                                  last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?11)",
+                                  manager_id, provider_id, provider_account_id, model_id, reasoning_effort,
+                                  permission_level, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?12)",
             params![
                 id,
                 name,
@@ -1057,6 +1276,7 @@ impl HireTransaction<'_> {
                 clean_provider,
                 clean_provider_account,
                 clean_model,
+                effort_str,
                 clean_permission,
                 created_at
             ],
@@ -1082,6 +1302,7 @@ impl HireTransaction<'_> {
             provider_id: clean_provider,
             provider_account_id: clean_provider_account,
             model_id: clean_model,
+            reasoning_effort: clean_effort,
             backup_provider_id: None,
             backup_provider_account_id: None,
             backup_model_id: None,
@@ -1711,7 +1932,7 @@ impl Database {
 
         tx.execute(
             "UPDATE minions
-             SET provider_account_id = NULL, provider_id = NULL, model_id = NULL, updated_at = ?1
+             SET provider_account_id = NULL, provider_id = NULL, model_id = NULL, reasoning_effort = NULL, updated_at = ?1
              WHERE provider_account_id = ?2",
             params![now, id],
         )
@@ -2137,6 +2358,7 @@ impl Database {
             provider_id: existing.provider_id,
             provider_account_id: existing.provider_account_id,
             model_id: existing.model_id,
+            reasoning_effort: existing.reasoning_effort,
             backup_provider_id: existing.backup_provider_id,
             backup_provider_account_id: existing.backup_provider_account_id,
             backup_model_id: existing.backup_model_id,
@@ -2175,7 +2397,7 @@ impl Database {
     ) -> Result<Minion, String> {
         let clean_provider = validate_optional_provider(provider_id)?;
         let clean_account_id = clean_provider.as_deref().map(system_account_id);
-        self.set_minion_provider_account(id, clean_account_id.as_deref(), model_id)
+        self.set_minion_provider_account(id, clean_account_id.as_deref(), model_id, None)
     }
 
     pub fn set_minion_provider_account(
@@ -2183,32 +2405,32 @@ impl Database {
         id: &str,
         account_id: Option<&str>,
         model_id: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<Minion, String> {
-        let clean_model = validate_optional_model(model_id)?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let existing = get_minion_with_conn(&tx, id)?;
-        let (clean_account_id, clean_provider_id) =
-            match account_id.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(aid) => {
-                    let acct = get_provider_account_with_conn(&tx, aid)?;
-                    if !acct.enabled {
-                        return Err(format!(
-                            "'{}' is disabled. Re-enable it in AI Providers before assigning it.",
-                            acct.name
-                        ));
-                    }
-                    (Some(acct.id), Some(acct.provider_id))
-                }
-                None => (None, None),
-            };
+        let ValidatedPrimaryChoice {
+            provider_id: clean_provider_id,
+            account_id: clean_account_id,
+            model_id: clean_model,
+            reasoning_effort: clean_effort,
+        } = validate_primary_choice_with_conn(&tx, account_id, model_id, reasoning_effort)?;
         let now = now_unix_ms();
+        let effort_str = clean_effort.map(|e| e.as_str());
 
         tx.execute(
             "UPDATE minions
-             SET provider_id = ?1, provider_account_id = ?2, model_id = ?3, updated_at = ?4
-             WHERE id = ?5",
-            params![clean_provider_id, clean_account_id, clean_model, now, id],
+             SET provider_id = ?1, provider_account_id = ?2, model_id = ?3, reasoning_effort = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                clean_provider_id,
+                clean_account_id,
+                clean_model,
+                effort_str,
+                now,
+                id
+            ],
         )
         .map_err(|e| format!("Failed to update minion AI account: {e}"))?;
 
@@ -2224,6 +2446,7 @@ impl Database {
             provider_id: clean_provider_id,
             provider_account_id: clean_account_id,
             model_id: clean_model,
+            reasoning_effort: clean_effort,
             updated_at: now,
             ..existing
         })
@@ -2326,7 +2549,8 @@ impl Database {
                 "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
                         manager_id, provider_id, provider_account_id, model_id,
                         backup_provider_id, backup_provider_account_id, backup_model_id,
-                        permission_level, last_message_preview, last_message_at, created_at, updated_at
+                        permission_level, last_message_preview, last_message_at, created_at, updated_at,
+                        reasoning_effort
                  FROM minions
                  WHERE manager_id = ?1
                  ORDER BY created_at DESC, rowid DESC",
@@ -6877,6 +7101,17 @@ fn map_provider_account_row(row: &rusqlite::Row<'_>) -> Result<ProviderAccount, 
 }
 
 fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
+    let raw_effort: Option<String> = row.get(19)?;
+    let reasoning_effort = match raw_effort {
+        None => None,
+        Some(ref s) => Some(ReasoningEffort::parse_str(s).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                19,
+                rusqlite::types::Type::Text,
+                format!("Invalid reasoning_effort '{s}'").into(),
+            )
+        })?),
+    };
     Ok(Minion {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -6889,6 +7124,7 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
         provider_id: row.get(8)?,
         provider_account_id: row.get(9)?,
         model_id: row.get(10)?,
+        reasoning_effort,
         backup_provider_id: row.get(11)?,
         backup_provider_account_id: row.get(12)?,
         backup_model_id: row.get(13)?,
@@ -7023,7 +7259,8 @@ fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
         "SELECT id, name, role_id, character_id, palette_id, folder, pinned_at,
                 manager_id, provider_id, provider_account_id, model_id,
                 backup_provider_id, backup_provider_account_id, backup_model_id,
-                permission_level, last_message_preview, last_message_at, created_at, updated_at
+                permission_level, last_message_preview, last_message_at, created_at, updated_at,
+                reasoning_effort
          FROM minions
          WHERE id = ?1",
         params![id],
@@ -8016,6 +8253,26 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 11: {e}"))?;
     }
 
+    if version < 12 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 12: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 12: {e}"))?;
+        if version < 12 {
+            tx.execute_batch(
+                "ALTER TABLE minions ADD COLUMN reasoning_effort TEXT
+                   CHECK (reasoning_effort IS NULL OR reasoning_effort IN
+                     ('none','low','medium','high','xhigh','max'));
+                 PRAGMA user_version = 12;",
+            )
+            .map_err(|e| format!("failed to apply migration 12 schema: {e}"))?;
+            version = 12;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 12: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -8318,6 +8575,7 @@ mod tests {
             .execute_batch(
                 "DROP TABLE delegations; DROP TABLE channel_members; DROP TABLE channel_messages;
              DROP TABLE channels; DROP INDEX idx_minions_manager_id;
+             ALTER TABLE minions DROP COLUMN reasoning_effort;
              ALTER TABLE minions DROP COLUMN manager_id; PRAGMA user_version = 3;",
             )
             .unwrap();
@@ -8514,6 +8772,7 @@ mod tests {
                 "DROP TABLE action_approvals;
                  DROP TABLE minion_app_permissions;
                  DROP TABLE connected_apps;
+                 ALTER TABLE minions DROP COLUMN reasoning_effort;
                  PRAGMA user_version = 4;",
             )
             .unwrap();
@@ -8632,6 +8891,7 @@ mod tests {
             .execute_batch(
                 "DROP TABLE browser_workflows;
                  DROP TABLE minion_browser_settings;
+                 ALTER TABLE minions DROP COLUMN reasoning_effort;
                  PRAGMA user_version = 5;",
             )
             .unwrap();
@@ -8729,7 +8989,10 @@ mod tests {
                 params![serde_json::to_string(&legacy).unwrap(), wf.id],
             )
             .unwrap();
-            conn.execute_batch("PRAGMA user_version=6;").unwrap();
+            conn.execute_batch(
+                "ALTER TABLE minions DROP COLUMN reasoning_effort; PRAGMA user_version=6;",
+            )
+            .unwrap();
         }
         drop(db);
         let db = Database::open(&path).unwrap();
@@ -8794,6 +9057,7 @@ mod tests {
         db.set_minion_browser_settings(&minion.id, "read_only", true, "").unwrap();
         db.lock_conn().unwrap().execute_batch(
             "DROP TABLE automation_runs; DROP TABLE automations;
+             ALTER TABLE minions DROP COLUMN reasoning_effort;
              ALTER TABLE minions DROP COLUMN backup_model_id;
              ALTER TABLE minions DROP COLUMN backup_provider_id;
              PRAGMA user_version = 7;").unwrap();
@@ -8941,6 +9205,7 @@ mod tests {
                  DROP INDEX IF EXISTS idx_minions_provider_account;
                  DROP INDEX IF EXISTS idx_minions_backup_provider_account;
                  ALTER TABLE threads DROP COLUMN cli_account_id;
+                 ALTER TABLE minions DROP COLUMN reasoning_effort;
                  ALTER TABLE minions DROP COLUMN backup_provider_account_id;
                  ALTER TABLE minions DROP COLUMN provider_account_id;
                  DROP TABLE provider_accounts;
@@ -9033,7 +9298,7 @@ mod tests {
 
         // Assign isolated account to minion and bind thread session to it.
         let assigned = db
-            .set_minion_provider_account(&minion.id, Some(&work.id), Some("gpt-5.4-mini"))
+            .set_minion_provider_account(&minion.id, Some(&work.id), Some("gpt-5.4-mini"), None)
             .unwrap();
         let switched = db.get_thread(&thread.id).unwrap();
         assert!(switched.cli_session_id.is_none());
@@ -9078,7 +9343,7 @@ mod tests {
         let disabled = db.set_provider_account_enabled(&work.id, false).unwrap();
         assert!(!disabled.enabled);
         assert!(db
-            .set_minion_provider_account(&minion.id, Some(&work.id), None)
+            .set_minion_provider_account(&minion.id, Some(&work.id), None, None)
             .is_err());
 
         // A failed filesystem cleanup must not unlink the account or its bots.
@@ -9142,7 +9407,7 @@ mod tests {
                 )
             })
             .unwrap();
-        db.set_minion_provider_account(&minion.id, Some(&work.id), Some("gpt-5"))
+        db.set_minion_provider_account(&minion.id, Some(&work.id), Some("gpt-5"), None)
             .unwrap();
 
         {
@@ -9154,6 +9419,7 @@ mod tests {
                  DROP TABLE IF EXISTS provider_quota_snapshots;
                  DROP TABLE IF EXISTS provider_history_access;
                  DROP TABLE IF EXISTS usage_records;
+                 ALTER TABLE minions DROP COLUMN reasoning_effort;
                  PRAGMA user_version = 9;
                  PRAGMA foreign_keys = ON;",
             )
@@ -9463,6 +9729,7 @@ mod tests {
                  DROP INDEX IF EXISTS idx_usage_records_provider_time;
                  DROP INDEX IF EXISTS idx_usage_records_computer_time;
                  DROP INDEX IF EXISTS idx_usage_records_model_time;
+                 ALTER TABLE minions DROP COLUMN reasoning_effort;
                  PRAGMA user_version = 10;
                  PRAGMA foreign_keys = ON;",
             )
@@ -9471,16 +9738,16 @@ mod tests {
         drop(db);
         std::fs::copy(&path, &backup_path).unwrap();
 
-        // Concurrent opens racing Migration 10 -> 11 both succeed cleanly.
+        // Concurrent opens racing Migration 10 -> LATEST both succeed cleanly.
         let p1 = path.clone();
         let p2 = path.clone();
         let h1 = std::thread::spawn(move || Database::open(&p1).unwrap().schema_version().unwrap());
         let h2 = std::thread::spawn(move || Database::open(&p2).unwrap().schema_version().unwrap());
-        assert_eq!(h1.join().unwrap(), 11);
-        assert_eq!(h2.join().unwrap(), 11);
+        assert_eq!(h1.join().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(h2.join().unwrap(), LATEST_SCHEMA_VERSION);
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 11);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(db.list_usage_records(None, None, 10).unwrap().len(), 1);
 
         // Enforce SQLite CHECK & FK constraints directly.
@@ -9561,5 +9828,190 @@ mod tests {
         let restored = Database::open(&backup_path).unwrap();
         assert_eq!(restored.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(restored.list_usage_records(None, None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_11_to_12_preserves_primary_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots-v11-upgrade.db");
+        let backup_path = dir.path().join("mbots-v11-backup.db");
+
+        // Fresh DB migrates cleanly to version 12.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 12);
+        let work = db
+            .create_provider_account(
+                LOCAL_COMPUTER_ID,
+                "codex",
+                "Codex Work",
+                Some("gpt-5"),
+                None,
+            )
+            .unwrap();
+        let personal = db
+            .create_provider_account(
+                LOCAL_COMPUTER_ID,
+                "codex",
+                "Codex Personal",
+                Some("gpt-5.4-mini"),
+                None,
+            )
+            .unwrap();
+        let legacy_bot = db
+            .hire_transaction(|tx| {
+                tx.insert_minion_with_choice(
+                    "Legacy",
+                    "sales",
+                    "bramble",
+                    "sky",
+                    "legacy",
+                    100,
+                    Some(&BotChoice {
+                        account_id: Some(work.id.clone()),
+                        model_id: Some("gpt-5".into()),
+                        reasoning_effort: None,
+                    }),
+                    Some("full"),
+                )
+            })
+            .unwrap();
+        assert_eq!(legacy_bot.provider_account_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(legacy_bot.reasoning_effort, None);
+
+        // Downgrade cleanly to schema 11 by dropping reasoning_effort, back up, then upgrade concurrently.
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE minions DROP COLUMN reasoning_effort;
+                 PRAGMA user_version = 11;",
+            )
+            .unwrap();
+        }
+        drop(db);
+        std::fs::copy(&path, &backup_path).unwrap();
+
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let h1 = std::thread::spawn(move || Database::open(&p1).unwrap().schema_version().unwrap());
+        let h2 = std::thread::spawn(move || Database::open(&p2).unwrap().schema_version().unwrap());
+        assert_eq!(h1.join().unwrap(), 12);
+        assert_eq!(h2.join().unwrap(), 12);
+
+        // Repeated open is idempotent and preserves existing rows with NULL reasoning_effort.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 12);
+        let loaded = db.get_minion(&legacy_bot.id).unwrap();
+        assert_eq!(loaded.provider_account_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(loaded.model_id.as_deref(), Some("gpt-5"));
+        assert_eq!(loaded.reasoning_effort, None);
+
+        // CHECK constraint rejects invalid reasoning_effort directly in SQLite.
+        {
+            let conn = db.lock_conn().unwrap();
+            assert!(conn
+                .execute(
+                    "UPDATE minions SET reasoning_effort = 'turbo' WHERE id = ?1",
+                    params![legacy_bot.id],
+                )
+                .is_err());
+        }
+
+        // Version 13 future schema is rejected cleanly.
+        let future_path = dir.path().join("mbots-v13.db");
+        {
+            let c = Connection::open(&future_path).unwrap();
+            c.execute_batch("PRAGMA user_version = 13;").unwrap();
+        }
+        assert!(Database::open(&future_path).is_err());
+
+        // Assign two same-provider accounts with effort, preserve across unrelated edits, and keep backup independent.
+        let with_effort = db
+            .set_minion_provider_account(
+                &legacy_bot.id,
+                Some(&work.id),
+                Some("gpt-5"),
+                Some(ReasoningEffort::High),
+            )
+            .unwrap();
+        assert_eq!(with_effort.provider_account_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(with_effort.reasoning_effort, Some(ReasoningEffort::High));
+
+        // Backup remains independent.
+        let with_backup = db
+            .set_minion_backup_provider_account(&legacy_bot.id, Some(&personal.id), Some("gpt-5.4-mini"))
+            .unwrap();
+        assert_eq!(with_backup.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            with_backup.backup_provider_account_id.as_deref(),
+            Some(personal.id.as_str())
+        );
+
+        // Unrelated edit preserves reasoning_effort.
+        let renamed = db
+            .update_minion(&legacy_bot.id, "Legacy Renamed", "sales", "bramble", "sky")
+            .unwrap();
+        assert_eq!(renamed.reasoning_effort, Some(ReasoningEffort::High));
+
+        // App default with non-default effort is rejected.
+        assert!(db
+            .set_minion_provider_account(&legacy_bot.id, None, None, Some(ReasoningEffort::Low))
+            .is_err());
+
+        // Unsupported effort for Codex ('max' / 'none') is rejected.
+        assert!(db
+            .set_minion_provider_account(&legacy_bot.id, Some(&work.id), Some("gpt-5"), Some(ReasoningEffort::Max))
+            .is_err());
+        assert!(db
+            .set_minion_provider_account(&legacy_bot.id, Some(&work.id), Some("gpt-5"), Some(ReasoningEffort::None))
+            .is_err());
+
+        // Switching to second same-provider account clears previous thread session and applies new effort.
+        let thread = db.list_threads(&legacy_bot.id).unwrap().remove(0);
+        db.update_thread_account_session(&thread.id, Some("codex"), Some(&work.id), Some("sess-w1"))
+            .unwrap();
+        let switched = db
+            .set_minion_provider_account(
+                &legacy_bot.id,
+                Some(&personal.id),
+                Some("gpt-5.4-mini"),
+                Some(ReasoningEffort::Medium),
+            )
+            .unwrap();
+        assert_eq!(switched.provider_account_id.as_deref(), Some(personal.id.as_str()));
+        assert_eq!(switched.reasoning_effort, Some(ReasoningEffort::Medium));
+        let refreshed_thread = db.list_threads(&legacy_bot.id).unwrap().remove(0);
+        assert_eq!(refreshed_thread.cli_session_id, None);
+        assert_eq!(refreshed_thread.cli_account_id, None);
+
+        // Account removal clears provider, model, AND reasoning_effort while leaving other accounts intact.
+        db.delete_provider_account(&personal.id).unwrap();
+        let after_del = db.get_minion(&legacy_bot.id).unwrap();
+        assert_eq!(after_del.provider_account_id, None);
+        assert_eq!(after_del.model_id, None);
+        assert_eq!(after_del.reasoning_effort, None);
+
+        // Legacy set_minion_provider clears stale effort on reassignment.
+        db.set_minion_provider_account(
+            &legacy_bot.id,
+            Some(&work.id),
+            Some("gpt-5"),
+            Some(ReasoningEffort::Xhigh),
+        )
+        .unwrap();
+        let after_legacy = db
+            .set_minion_provider(&legacy_bot.id, Some("codex"), None)
+            .unwrap();
+        assert_eq!(after_legacy.reasoning_effort, None);
+
+        // Disabled account is rejected cleanly.
+        db.set_provider_account_enabled(&work.id, false).unwrap();
+        assert!(db
+            .set_minion_provider_account(&legacy_bot.id, Some(&work.id), None, Some(ReasoningEffort::Low))
+            .is_err());
+
+        // Reopen backup copy cleanly to verify v11 -> v12 upgrade from untouched snapshot.
+        let restored = Database::open(&backup_path).unwrap();
+        assert_eq!(restored.schema_version().unwrap(), 12);
+        assert_eq!(restored.get_minion(&legacy_bot.id).unwrap().reasoning_effort, None);
     }
 }
