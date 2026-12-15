@@ -349,11 +349,12 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     ).toBeInTheDocument();
 
     // Medium #4: if alert refresh fails after budget creation commits, modal STILL closes,
-    // budget appears in list, alertsError banner renders, and no duplicate budget is created.
+    // budget appears in list, alertsError banner renders stably across live refresh events,
+    // and Retry clears the error once reads recover without creating duplicate budgets.
     const realListAlerts = usageApi.listUsageBudgetAlerts;
-    vi.spyOn(usageApi, 'listUsageBudgetAlerts')
-      .mockRejectedValueOnce(new Error('Budget check unavailable.'))
-      .mockImplementation(() => realListAlerts());
+    const alertsSpy = vi
+      .spyOn(usageApi, 'listUsageBudgetAlerts')
+      .mockRejectedValue(new Error('Budget check unavailable.'));
 
     fireEvent.click(within(usageMain).getByRole('button', { name: /add budget/i }));
     const dlg = await screen.findByRole('dialog');
@@ -365,7 +366,14 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
-    expect(within(usageMain).getByText(/Budget check unavailable/i)).toBeInTheDocument();
+    expect(await within(usageMain).findByText(/Budget check unavailable/i)).toBeInTheDocument();
+    expect(useUsageStore.getState().budgets).toHaveLength(1);
+
+    alertsSpy.mockImplementation(() => realListAlerts());
+    fireEvent.click(within(usageMain).getByRole('button', { name: /^Retry$/i }));
+    await waitFor(() => {
+      expect(within(usageMain).queryByText(/Budget check unavailable/i)).not.toBeInTheDocument();
+    });
     expect(useUsageStore.getState().budgets).toHaveLength(1);
   });
 });

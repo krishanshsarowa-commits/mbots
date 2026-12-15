@@ -886,6 +886,7 @@ pub struct Database {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
     budget_gate: BudgetEvalGate,
+    usage_write_rev: AtomicU64,
 }
 
 pub(crate) struct HireTransaction<'a>(&'a Connection);
@@ -1240,6 +1241,7 @@ impl Database {
             .map_err(|e| format!("Cannot begin hire: {e}"))?;
         let result = work(&HireTransaction(&tx))?;
         tx.commit().map_err(|e| format!("Cannot save hire: {e}"))?;
+        self.bump_usage_write_rev();
         Ok(result)
     }
 
@@ -1256,6 +1258,7 @@ impl Database {
             conn: Mutex::new(conn),
             path: Some(path.to_path_buf()),
             budget_gate: BudgetEvalGate::default(),
+            usage_write_rev: AtomicU64::new(0),
         })
     }
 
@@ -1269,7 +1272,12 @@ impl Database {
             conn: Mutex::new(conn),
             path: None,
             budget_gate: BudgetEvalGate::default(),
+            usage_write_rev: AtomicU64::new(0),
         })
+    }
+
+    fn bump_usage_write_rev(&self) {
+        self.usage_write_rev.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn budget_gate(&self) -> &BudgetEvalGate {
@@ -1307,7 +1315,9 @@ impl Database {
         F: FnOnce(&mut Connection) -> Result<T, String>,
     {
         let mut conn = self.lock_conn()?;
-        work(&mut conn)
+        let res = work(&mut conn);
+        self.bump_usage_write_rev();
+        res
     }
 
     #[cfg(test)]
@@ -1484,6 +1494,7 @@ impl Database {
             ],
         )
         .map_err(|e| format!("Failed to create provider account: {e}"))?;
+        self.bump_usage_write_rev();
 
         Ok(ProviderAccount {
             id,
@@ -1560,6 +1571,7 @@ impl Database {
 
         tx.commit()
             .map_err(|e| format!("Failed to save provider account update: {e}"))?;
+        self.bump_usage_write_rev();
 
         Ok(ProviderAccount {
             name: clean_name,
@@ -1781,6 +1793,7 @@ impl Database {
         cleanup(&existing)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit account removal: {e}"))?;
+        self.bump_usage_write_rev();
         Ok(existing)
     }
 
@@ -2328,6 +2341,7 @@ impl Database {
         let existing = get_minion_with_conn(&conn, id)?;
         conn.execute("DELETE FROM minions WHERE id = ?1", params![id])
             .map_err(|e| format!("Failed to remove minion from database: {e}"))?;
+        self.bump_usage_write_rev();
         Ok(existing)
     }
 
@@ -4548,6 +4562,7 @@ impl Database {
             ],
         )
         .map_err(|e| format!("Failed to record usage attempt: {e}"))?;
+        self.bump_usage_write_rev();
         get_usage_record_with_conn(&conn, &id)
     }
 
@@ -4629,6 +4644,7 @@ impl Database {
         if affected == 0 {
             return Ok(ImportedInsertOutcome::Duplicate);
         }
+        self.bump_usage_write_rev();
         Ok(ImportedInsertOutcome::Inserted(Box::new(
             get_usage_record_with_conn(&conn, &id)?,
         )))
@@ -4946,6 +4962,9 @@ impl Database {
         .map_err(|e| format!("Failed to reset history import metadata: {e}"))?;
         tx.commit()
             .map_err(|e| format!("Failed to commit imported usage removal: {e}"))?;
+        if removed > 0 {
+            self.bump_usage_write_rev();
+        }
         Ok(removed)
     }
 
@@ -5137,6 +5156,7 @@ impl Database {
         let progress = create_usage_budget_with_conn(&tx, input, now_ms)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit usage budget: {e}"))?;
+        self.bump_usage_write_rev();
         drop(conn);
         self.emit_usage_changed();
         Ok(progress)
@@ -5155,6 +5175,7 @@ impl Database {
         let progress = update_usage_budget_with_conn(&tx, id, patch, now_ms)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit usage budget update: {e}"))?;
+        self.bump_usage_write_rev();
         drop(conn);
         self.emit_usage_changed();
         Ok(progress)
@@ -5168,6 +5189,7 @@ impl Database {
         delete_usage_budget_with_conn(&tx, id)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit budget deletion: {e}"))?;
+        self.bump_usage_write_rev();
         drop(conn);
         self.emit_usage_changed();
         Ok(())
@@ -5175,10 +5197,18 @@ impl Database {
 
     pub fn evaluate_usage_budgets(&self, now_ms: i64) -> Result<BudgetEvalSummary, String> {
         // Compute batched evaluation decisions on a read snapshot first so the writer lock
-        // is never held across ledger aggregation scans (M3). Revalidate the snapshot
-        // watermark inside the writer transaction before applying so stale evaluations
-        // can never insert or permanently retire warnings from concurrent writes.
-        for _attempt in 0..3 {
+        // is never held across ledger aggregation scans (M3). Validate both the in-process
+        // revision counter and O(log N) indexed boundary watermark inside BEGIN IMMEDIATE,
+        // refreshing the evaluation clock on retry so stale evaluations can never suppress
+        // newer warnings or full-scan usage_records under the writer lock.
+        let start_wall = now_unix_ms();
+        let mut eval_now = now_ms;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                let elapsed = now_unix_ms().saturating_sub(start_wall);
+                eval_now = eval_now.max(now_ms.saturating_add(elapsed));
+            }
+            let rev_before = self.usage_write_rev.load(Ordering::Acquire);
             let plan = self.with_read_conn(|conn| {
                 let needs_work: bool = conn
                     .query_row(
@@ -5192,7 +5222,7 @@ impl Database {
                 if !needs_work {
                     return Ok(None);
                 }
-                compute_budget_eval_plan_with_conn(conn, now_ms).map(Some)
+                compute_budget_eval_plan_with_conn(conn, eval_now).map(Some)
             })?;
             let Some(plan) = plan else {
                 return Ok(BudgetEvalSummary::default());
@@ -5204,24 +5234,54 @@ impl Database {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| "Budget check unavailable.".to_string())?;
-            if let Some(summary) = apply_budget_eval_plan_with_conn(&tx, &plan, now_ms)? {
-                tx.commit()
-                    .map_err(|_| "Budget check unavailable.".to_string())?;
-                return Ok(summary);
+            let rev_now = self.usage_write_rev.load(Ordering::Acquire);
+            if rev_now == rev_before {
+                if let Some(summary) = apply_budget_eval_plan_with_conn(&tx, &plan, eval_now)? {
+                    tx.commit()
+                        .map_err(|_| "Budget check unavailable.".to_string())?;
+                    if summary.inserted_count > 0 || summary.retired_count > 0 {
+                        self.bump_usage_write_rev();
+                    }
+                    return Ok(summary);
+                }
             }
-            // Concurrent write detected: drop tx & writer lock and recompute from a fresh snapshot.
+            // Concurrent write detected: inspect latest alert/record timestamps within the
+            // current period (O(log N) indexed seeks) so retry never uses a stale clock.
+            let max_alert_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(triggered_at), 0) FROM usage_budget_alerts
+                     WHERE triggered_at < ?1",
+                    params![plan.max_period_resets_at],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let max_rec_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(started_at), 0) FROM usage_records
+                     WHERE started_at < ?1",
+                    params![plan.max_period_resets_at],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            eval_now = eval_now.max(max_alert_ts).max(max_rec_ts);
             drop(tx);
             drop(conn);
         }
 
-        // Under sustained concurrent contention, converge atomically inside the writer transaction.
+        // Under sustained concurrent contention, converge atomically inside the writer transaction
+        // with the refreshed evaluation clock.
+        let elapsed = now_unix_ms().saturating_sub(start_wall);
+        eval_now = eval_now.max(now_ms.saturating_add(elapsed));
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "Budget check unavailable.".to_string())?;
-        let summary = evaluate_usage_budgets_with_conn(&tx, now_ms)?;
+        let summary = evaluate_usage_budgets_with_conn(&tx, eval_now)?;
         tx.commit()
             .map_err(|_| "Budget check unavailable.".to_string())?;
+        if summary.inserted_count > 0 || summary.retired_count > 0 {
+            self.bump_usage_write_rev();
+        }
         Ok(summary)
     }
 
@@ -5248,6 +5308,9 @@ impl Database {
         let changed = acknowledge_usage_budget_alert_with_conn(&tx, id, now_ms)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit warning dismissal: {e}"))?;
+        if changed {
+            self.bump_usage_write_rev();
+        }
         drop(conn);
         self.emit_usage_changed();
         Ok(changed)

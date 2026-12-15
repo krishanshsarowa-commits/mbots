@@ -467,4 +467,64 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
       'gpt-5',
     ]);
   });
+
+  it('blocks facet Load more appends while a replacement search is in flight so searches never mix (Review #3 M2)', async () => {
+    const baseDash = await usageApi.getUsageDashboard({
+      range: '90d',
+      filters: usageApi.emptyDashboardFilters(),
+      groupBy: 'model',
+    });
+    const unsearchedDash: usageApi.UsageDashboard = {
+      ...baseDash,
+      facets: {
+        ...baseDash.facets,
+        models: {
+          options: [
+            { value: 'claude-opus-4', label: 'claude-opus-4', secondaryLabel: 'Claude', count: 5, isUnknown: false },
+            { value: 'claude-sonnet-4', label: 'claude-sonnet-4', secondaryLabel: 'Claude', count: 4, isUnknown: false },
+          ],
+          hasMore: true,
+          totalOptions: 60,
+        },
+      },
+    };
+    const searchedGptDash: usageApi.UsageDashboard = {
+      ...baseDash,
+      facets: {
+        ...baseDash.facets,
+        models: {
+          options: [
+            { value: 'gpt-5', label: 'gpt-5', secondaryLabel: 'Codex', count: 9, isUnknown: false },
+          ],
+          hasMore: true,
+          totalOptions: 12,
+        },
+      },
+    };
+    let resolveSearch!: (val: usageApi.UsageDashboard) => void;
+    const spy = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockResolvedValueOnce(unsearchedDash)
+      .mockReturnValueOnce(new Promise((res) => { resolveSearch = res; }));
+
+    await useUsageStore.getState().loadDashboard({ range: '90d' });
+    expect(useUsageStore.getState().appliedFacetSearch).toBeNull();
+
+    // Start replacement search for 'gpt' (offset 0, in flight).
+    const pSearch = useUsageStore.getState().loadFacetOptions({ field: 'model', search: 'gpt', offset: 0 });
+    expect(useUsageStore.getState().facetLoading).toBe(true);
+    expect(useUsageStore.getState().appliedFacetSearch).toBeNull();
+
+    // Clicking Load more before the replacement search finishes MUST be blocked and MUST NOT cancel pSearch!
+    await useUsageStore.getState().loadFacetOptions({ field: 'model', search: 'gpt', offset: 2 });
+    expect(spy).toHaveBeenCalledTimes(2); // Only initial + offset 0 search!
+
+    resolveSearch(searchedGptDash);
+    await pSearch;
+    expect(useUsageStore.getState().facetLoading).toBe(false);
+    expect(useUsageStore.getState().appliedFacetSearch).toEqual({ field: 'model', search: 'gpt' });
+    expect(useUsageStore.getState().dashboard?.facets.models.options.map((o) => o.value)).toEqual([
+      'gpt-5',
+    ]);
+  });
 });
