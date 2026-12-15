@@ -11,6 +11,7 @@ mod secrets;
 mod service;
 mod team;
 mod usage;
+mod usage_dashboard;
 mod workspace;
 
 use browser::{
@@ -62,8 +63,13 @@ use team::{
     UsageRunTag, CHANNEL_EVENT_NAME, TEAM_DELEGATION_EVENT_NAME,
 };
 use usage::{
-    build_usage_overview, import_provider_history_for_account, refresh_provider_quota_for_account,
-    remove_imported_history_for_account, HistoryImportResult, RemoveImportedResult, UsageOverview,
+    build_usage_overview, import_provider_history_for_account, now_ms,
+    refresh_provider_quota_for_account, remove_imported_history_for_account, HistoryImportResult,
+    RemoveImportedResult, UsageOverview,
+};
+use usage_dashboard::{
+    resolve_usage_window, BudgetAlert, BudgetInput, BudgetPatch, BudgetProgress, DashboardQuery,
+    UsageDashboard,
 };
 use roles::Role;
 use serde::{Deserialize, Serialize};
@@ -244,6 +250,7 @@ struct ChatStreamEvent {
 fn report_ready(
     app: tauri::AppHandle,
     state: tauri::State<'_, StartupState>,
+    db: tauri::State<'_, Arc<Database>>,
 ) -> Result<u64, String> {
     let (startup_ms, first_call) = state.record_once()?;
 
@@ -256,6 +263,9 @@ fn report_ready(
         }
         if std::env::var("MBOTS_PERF_EXIT").as_deref() == Ok("1") {
             app.exit(0);
+        } else {
+            db.budget_gate()
+                .flush_after_ready(Arc::clone(db.inner()), app.clone());
         }
     }
 
@@ -2415,6 +2425,88 @@ async fn refresh_provider_quota(
     .map_err(|_| "Quota refresh task interrupted.".to_string())?
 }
 
+#[tauri::command]
+async fn get_usage_dashboard(
+    query: DashboardQuery,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<UsageDashboard, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolved = resolve_usage_window(&query, now_ms())?;
+        db.query_usage_dashboard(&resolved)
+    })
+    .await
+    .map_err(|_| "Usage dashboard query interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn list_usage_budgets(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<BudgetProgress>, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || db.list_usage_budgets(now_ms()))
+        .await
+        .map_err(|_| "Usage budgets query interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn create_usage_budget(
+    input: BudgetInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<BudgetProgress, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || db.create_usage_budget(&input, now_ms()))
+        .await
+        .map_err(|_| "Budget save interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn update_usage_budget(
+    id: String,
+    patch: BudgetPatch,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<BudgetProgress, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || db.update_usage_budget(&id, &patch, now_ms()))
+        .await
+        .map_err(|_| "Budget update interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn delete_usage_budget(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || db.delete_usage_budget(&id))
+        .await
+        .map_err(|_| "Budget deletion interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn list_usage_budget_alerts(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<BudgetAlert>, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || db.list_usage_budget_alerts(now_ms()))
+        .await
+        .map_err(|_| "Budget warnings query interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn acknowledge_usage_budget_alert(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        db.acknowledge_usage_budget_alert(&id, now_ms())?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Budget warning dismissal interrupted.".to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -2466,6 +2558,8 @@ pub fn run(started_at: Instant) {
             }
 
             let db_arc = Arc::new(database);
+            // Defer background budget evaluations until native report_ready() completes.
+            db_arc.budget_gate().set_ready(false);
             let ws_arc = Arc::new(workspace_root);
             let accounts_root_arc = Arc::new(ProviderAccountsRoot::new(app_data_dir.clone()));
             let runtime_arc = Arc::new(ChatRuntime::new());
@@ -2609,7 +2703,14 @@ pub fn run(started_at: Instant) {
             set_provider_history_access,
             import_provider_history,
             remove_imported_provider_history,
-            refresh_provider_quota
+            refresh_provider_quota,
+            get_usage_dashboard,
+            list_usage_budgets,
+            create_usage_budget,
+            update_usage_budget,
+            delete_usage_budget,
+            list_usage_budget_alerts,
+            acknowledge_usage_budget_alert
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

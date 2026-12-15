@@ -6,6 +6,7 @@ import { MINION_CHARACTERS, MINION_PALETTE_IDS, type MinionCharacterId, type Min
 import type { RoleTone } from '../ui';
 import { isTauriEnvironment } from './tauri';
 import type { BrowserProviderAccountRecord } from './browserProviders';
+import type { BrowserUsageState } from './browserUsage';
 
 export type PermissionLevel = 'full' | 'auto_edits' | 'ask';
 export type CliProviderId = 'codex' | 'claude' | 'opencode' | 'antigravity';
@@ -989,6 +990,7 @@ interface BrowserDbState {
   automationRuns: AutomationRun[];
   autostartEnabled: boolean;
   providerAccounts?: BrowserProviderAccountRecord[];
+  usageState?: BrowserUsageState;
 }
 
 const STORAGE_KEY = 'mbots:browser-db:v2';
@@ -1289,6 +1291,7 @@ function readBrowserDb(): BrowserDbState {
             automationRuns: parsed.automationRuns ?? [],
             autostartEnabled: parsed.autostartEnabled ?? false,
             providerAccounts: parsed.providerAccounts,
+            usageState: parsed.usageState,
           };
           return memoryFallback;
         }
@@ -1312,6 +1315,19 @@ function writeBrowserDb(state: BrowserDbState): void {
       // Ignore quota / privacy errors in browser fallback
     }
   }
+}
+
+function writeBrowserDbStrict(state: BrowserDbState): void {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      throw new Error(
+        'Could not save usage data to browser storage. Storage may be full or restricted.',
+      );
+    }
+  }
+  memoryFallback = state;
 }
 
 export function resetBrowserApiState(): void {
@@ -2231,7 +2247,7 @@ export async function listMessages(
 }
 
 export const browserRuntime = {
-  browserActiveTimers, readBrowserDb, writeBrowserDb, randomHexId, detectCliProviders, slugifyName,
+  browserActiveTimers, readBrowserDb, writeBrowserDb, writeBrowserDbStrict, randomHexId, detectCliProviders, slugifyName,
   emitBrowserChatEvent, emitBrowserDelegationEvent, emitBrowserChannelEvent,
   emitBrowserApprovalEvent, emitBrowserUiEvent, emitBrowserAutomationEvent,
   browserPendingApprovalResolvers, makePreviewSnippet,

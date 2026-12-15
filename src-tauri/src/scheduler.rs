@@ -2010,12 +2010,29 @@ cat >/dev/null
 if [ ! -f "{0}" ]; then
   echo 1 > "{0}"
   printf '{{"type":"text","part":{{"text":"Quick update: team check ran fine."}}}}\n'
+  printf '{{"type":"step_finish","part":{{"id":"p1","tokens":{{"input":60,"output":40,"reasoning":0,"cache":{{"read":0,"write":0}}}}}}}}\n'
 else
   printf '{{"type":"text","part":{{"text":"Morning brief: Cash balance is $48,200 and 2 overdue invoices total $2,400."}}}}\n'
+  printf '{{"type":"step_finish","part":{{"id":"p2","tokens":{{"input":60,"output":40,"reasoning":0,"cache":{{"read":0,"write":0}}}}}}}}\n'
 fi
 "#,
             counter_file.display()
         );
+        let sched_bud = db
+            .create_usage_budget(
+                &crate::usage_dashboard::BudgetInput {
+                    scope_kind: "bot".into(),
+                    scope_id: minion.id.clone(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                crate::usage::now_ms(),
+            )
+            .unwrap();
         std::fs::write(&backup_script, script).unwrap();
         std::fs::set_permissions(&backup_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -2087,6 +2104,10 @@ fi
         assert!(run_usage
             .iter()
             .any(|r| r.attempt_kind == "schedule_retry" && r.attempt_number == 3));
+        // Verify B.07 scheduler write hook fired Mochi's budget warning automatically without opening Usage.
+        let sched_alerts = db.list_usage_budget_alerts(crate::usage::now_ms()).unwrap();
+        assert_eq!(sched_alerts.len(), 1);
+        assert_eq!(sched_alerts[0].budget_id, sched_bud.id);
 
         // Persistent misses are failures, even after a single draft-only retry.
         std::fs::write(

@@ -173,6 +173,9 @@ export function App() {
   const providersReturnFocusRef = useRef<HTMLElement | null>(null);
   const usageReturnView = useRef<'briefing' | 'automations' | 'apps' | 'providers' | null>(null);
   const usageReturnFocusRef = useRef<HTMLElement | null>(null);
+  const usageReturnFromBriefingLinkRef = useRef(false);
+  const [usageFocusSection, setUsageFocusSection] = useState<'budgets' | null>(null);
+  const [briefingRestoreUsageFocus, setBriefingRestoreUsageFocus] = useState(false);
   const [profileId, setProfileId] = useState<string | null>(null);
   const [profileTab, setProfileTab] = useState<'instructions' | 'apps' | 'browser' | 'automations'>('instructions');
   const closeProfile = useCallback(() => {
@@ -216,10 +219,28 @@ export function App() {
     usageReturnView.current = workspaceView;
     usageReturnFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    usageReturnFromBriefingLinkRef.current = false;
+    setUsageFocusSection(null);
     setWorkspaceView('usage');
   }, [workspaceView]);
+  const openUsageFromBriefing = useCallback(() => {
+    usageReturnView.current = 'briefing';
+    usageReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    usageReturnFromBriefingLinkRef.current = true;
+    setUsageFocusSection('budgets');
+    setWorkspaceView('usage');
+  }, []);
   const closeUsageWorkspace = useCallback(() => {
-    setWorkspaceView(usageReturnView.current);
+    const returnTo = usageReturnView.current;
+    const fromBriefingLink = usageReturnFromBriefingLinkRef.current;
+    usageReturnFromBriefingLinkRef.current = false;
+    setUsageFocusSection(null);
+    setWorkspaceView(returnTo);
+    if (returnTo === 'briefing' && fromBriefingLink) {
+      setBriefingRestoreUsageFocus(true);
+      return;
+    }
     requestAnimationFrame(() => {
       const target = usageReturnFocusRef.current;
       if (target && document.contains(target)) {
@@ -485,6 +506,9 @@ export function App() {
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
           <MorningBriefingView
             onOpenAutomations={() => setWorkspaceView('automations')}
+            onOpenUsage={openUsageFromBriefing}
+            restoreUsageFocus={briefingRestoreUsageFocus}
+            onUsageFocusRestored={() => setBriefingRestoreUsageFocus(false)}
             onOpenMinionChat={openMinionChat}
             onReviewApprovalInChat={openApprovalConversation}
             onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
@@ -514,6 +538,8 @@ export function App() {
           <UsageView
             onClose={closeUsageWorkspace}
             onOpenProviders={openProvidersWorkspace}
+            focusSection={usageFocusSection}
+            onHandledFocusSection={() => setUsageFocusSection(null)}
           />
         </Suspense>
       ) : selectedChannel ? (

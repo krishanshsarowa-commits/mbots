@@ -556,7 +556,11 @@ export async function runAutomationNow(
     }
     emitBrowserAutomationEvent({ kind: 'run_updated', run: finished });
     void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
+      const doneAt = finished.completedAt ?? Date.now();
       if (useBackupPreview && backupAcct) {
+        const primaryStart = Math.min(finished.startedAt, doneAt);
+        const primaryEnd = Math.min(primaryStart + Math.max(1, Math.floor((doneAt - primaryStart) / 2)), doneAt);
+        const failoverStart = Math.min(primaryEnd, doneAt);
         recordBrowserUsageAttempt(runtime, {
           providerId: primaryProvider,
           accountId: primaryResolved?.accountId ?? minion.providerAccountId ?? `sys-${primaryProvider}`,
@@ -572,8 +576,8 @@ export async function runAutomationNow(
           uncachedInputTokens: null,
           cacheReadTokens: null,
           outputTokens: null,
-          startedAt: finished.startedAt,
-          completedAt: finished.startedAt + 350,
+          startedAt: primaryStart,
+          completedAt: primaryEnd,
         });
         recordBrowserUsageAttempt(runtime, {
           providerId: backupAcct.providerId,
@@ -587,8 +591,8 @@ export async function runAutomationNow(
           minionName: minion.name,
           threadId: finished.threadId,
           automationRunId: finished.id,
-          startedAt: finished.startedAt + 400,
-          completedAt: finished.completedAt ?? Date.now(),
+          startedAt: failoverStart,
+          completedAt: doneAt,
         });
       } else {
         recordBrowserUsageAttempt(runtime, {

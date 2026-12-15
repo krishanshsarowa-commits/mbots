@@ -1966,7 +1966,28 @@ case "$input" in
     printf '{"type":"text_delta","text":"[[delegate to=\\"Mochi\\"]]Check launch budget[[/delegate]]\\n[[delegate to=\\"Bramble\\"]]Prepare outreach list[[/delegate]]"}\n'
     ;;
 esac
+printf '{"type":"result","subtype":"success","usage":{"input_tokens":40,"output_tokens":20}}\n'
 "#;
+        // Create a workspace daily token budget before delegation to prove write hooks fire automatically.
+        let team_bud = db
+            .create_usage_budget(
+                &crate::usage_dashboard::BudgetInput {
+                    scope_kind: "workspace".into(),
+                    scope_id: "".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                crate::usage::now_ms(),
+            )
+            .unwrap();
+        assert!(db
+            .list_usage_budget_alerts(crate::usage::now_ms())
+            .unwrap()
+            .is_empty());
         std::fs::write(&script_path, script).unwrap();
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::env::set_var("MBOTS_CLI_ANTIGRAVITY", &script_path);
@@ -2046,6 +2067,10 @@ esac
                 .count(),
             1
         );
+        // Verify B.07 write hook fired the workspace budget warning automatically without opening Usage.
+        let team_alerts = db.list_usage_budget_alerts(crate::usage::now_ms()).unwrap();
+        assert_eq!(team_alerts.len(), 1);
+        assert_eq!(team_alerts[0].budget_id, team_bud.id);
 
         let _ = std::fs::remove_dir_all(root);
     }

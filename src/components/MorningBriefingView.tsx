@@ -26,11 +26,17 @@ const ActionApprovalCard = lazy(() =>
 const MarkdownContent = lazy(() =>
   import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
 );
+const UsageWarningLink = lazy(() =>
+  import('./UsageWarningLink').then((m) => ({ default: m.UsageWarningLink })),
+);
 
 export type ReviewInChatResult = { ok: true } | { ok: false; message: string };
 
 export interface MorningBriefingViewProps {
   onOpenAutomations: () => void;
+  onOpenUsage?: () => void;
+  restoreUsageFocus?: boolean;
+  onUsageFocusRestored?: () => void;
   onOpenMinionChat: (minionId: string, threadId?: string) => void | Promise<ReviewInChatResult>;
   onReviewApprovalInChat?: (approval: ActionApproval, signal: AbortSignal) => Promise<ReviewInChatResult>;
   onManageApprovalPermissions?: (approval: ActionApproval) => void;
@@ -66,6 +72,9 @@ function padCount(n: number): string {
 
 export function MorningBriefingView({
   onOpenAutomations,
+  onOpenUsage,
+  restoreUsageFocus = false,
+  onUsageFocusRestored,
   onOpenMinionChat,
   onReviewApprovalInChat,
   onManageApprovalPermissions,
@@ -91,6 +100,7 @@ export function MorningBriefingView({
   const [generating, setGenerating] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [rerunningId, setRerunningId] = useState<string | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
   // A slow lookup must never take over the owner's next destination.
   const reviewRequest = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => reviewRequest.current?.abort(), []);
@@ -303,7 +313,12 @@ export function MorningBriefingView({
         <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
           <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
-              <h1 className="inline-flex items-center text-fg-primary">
+              <h1
+                ref={headingRef}
+                tabIndex={-1}
+                data-briefing-heading="true"
+                className="inline-flex items-center text-fg-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-border-strong rounded"
+              >
                 <DotText
                   text="BRIEFING"
                   label={briefing?.greeting ?? 'Morning Briefing'}
@@ -469,6 +484,21 @@ export function MorningBriefingView({
                 </Suspense>
               </div>
             </section>
+          ) : null}
+
+          {onOpenUsage ? (
+            <Suspense fallback={null}>
+              <UsageWarningLink
+                onOpenUsageBudgets={onOpenUsage}
+                restoreFocus={restoreUsageFocus}
+                onFocusSettled={(focusedLink) => {
+                  if (!focusedLink) {
+                    headingRef.current?.focus();
+                  }
+                  onUsageFocusRestored?.();
+                }}
+              />
+            </Suspense>
           ) : null}
 
           {digestRun && digestRun.status !== 'completed' ? (

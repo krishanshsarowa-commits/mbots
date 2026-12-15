@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useState, type ReactElement } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactElement,
+} from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -19,20 +27,29 @@ import {
 import { formatApiError, type CliProviderId } from '../lib/api';
 import { plainText } from '../lib/ownerText';
 import { formatRelativeTime } from '../lib/starterPrompts';
-import type {
-  AttemptKind,
-  ProviderHistoryAccess,
-  ProviderQuotaSnapshot,
-  UsageRecord,
+import {
+  formatMicrosUsd,
+  formatTokensCount,
+  subscribeUsageChanged,
+  type AttemptKind,
+  type ProviderHistoryAccess,
+  type UsageBreakdownRow,
+  type UsageLedgerRow,
 } from '../lib/usageApi';
 import { PROVIDER_LABELS } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
 import { useUsageStore } from '../stores/usageStore';
 import { Button, DotText, IconButton, Modal, cn } from '../ui';
 
+const loadUsageDashboardPanel = () =>
+  import('./UsageDashboardPanel').then((m) => ({ default: m.UsageDashboardPanel }));
+const UsageDashboardPanel = lazy(loadUsageDashboardPanel);
+
 export interface UsageViewProps {
   onClose?: () => void;
   onOpenProviders?: () => void;
+  focusSection?: 'budgets' | null;
+  onHandledFocusSection?: () => void;
 }
 
 const ATTEMPT_LABELS: Record<AttemptKind, string> = {
@@ -48,32 +65,6 @@ const ATTEMPT_LABELS: Record<AttemptKind, string> = {
   outside_cli: 'Outside history',
 };
 
-function formatTokens(value: number | null | undefined): string {
-  if (value === null || value === undefined) return 'Unknown';
-  return new Intl.NumberFormat().format(value);
-}
-
-function formatUsd(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return 'Unknown';
-  if (value === 0) return '$0.00';
-  if (value < 0.01) return `$${value.toFixed(4)}`;
-  return `$${value.toFixed(2)}`;
-}
-
-function formatResetTime(ts: number | null): string | null {
-  if (!ts) return null;
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-    }).format(new Date(ts));
-  } catch {
-    return null;
-  }
-}
-
 function supportsLocalHistory(providerId: CliProviderId): boolean {
   return providerId !== 'antigravity';
 }
@@ -82,13 +73,43 @@ function supportsQuotaCheck(providerId: CliProviderId): boolean {
   return providerId === 'codex' || providerId === 'antigravity';
 }
 
-export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactElement {
-  const overview = useUsageStore((s) => s.overview);
+export function UsageView({
+  onClose,
+  onOpenProviders,
+  focusSection,
+  onHandledFocusSection,
+}: UsageViewProps): ReactElement {
+  const dashboard = useUsageStore((s) => s.dashboard);
+  const trendDays = useUsageStore((s) => s.trendDays);
+  const query = useUsageStore((s) => s.query);
+  const metric = useUsageStore((s) => s.metric);
+  const dashboardLoading = useUsageStore((s) => s.dashboardLoading);
+  const dashboardError = useUsageStore((s) => s.dashboardError);
+  const loadingMoreRecords = useUsageStore((s) => s.loadingMoreRecords);
+  const loadingMoreGroups = useUsageStore((s) => s.loadingMoreGroups);
+  const budgets = useUsageStore((s) => s.budgets);
+  const budgetsLoading = useUsageStore((s) => s.budgetsLoading);
+  const budgetsError = useUsageStore((s) => s.budgetsError);
+  const alerts = useUsageStore((s) => s.alerts);
   const sourceFilter = useUsageStore((s) => s.sourceFilter);
   const accountFilter = useUsageStore((s) => s.accountFilter);
-  const loading = useUsageStore((s) => s.loading);
   const busyAccountIds = useUsageStore((s) => s.busyAccountIds);
-  const loadOverview = useUsageStore((s) => s.loadOverview);
+
+  const loadDashboard = useUsageStore((s) => s.loadDashboard);
+  const setRange = useUsageStore((s) => s.setRange);
+  const setFilters = useUsageStore((s) => s.setFilters);
+  const clearFilters = useUsageStore((s) => s.clearFilters);
+  const setActiveDay = useUsageStore((s) => s.setActiveDay);
+  const setGroupBy = useUsageStore((s) => s.setGroupBy);
+  const setMetric = useUsageStore((s) => s.setMetric);
+  const loadMoreRecords = useUsageStore((s) => s.loadMoreRecords);
+  const loadMoreGroups = useUsageStore((s) => s.loadMoreGroups);
+  const loadBudgets = useUsageStore((s) => s.loadBudgets);
+  const saveBudget = useUsageStore((s) => s.saveBudget);
+  const deleteBudget = useUsageStore((s) => s.deleteBudget);
+  const loadAlerts = useUsageStore((s) => s.loadAlerts);
+  const acknowledgeAlert = useUsageStore((s) => s.acknowledgeAlert);
+  const refreshAll = useUsageStore((s) => s.refreshAll);
   const setSourceFilter = useUsageStore((s) => s.setSourceFilter);
   const setAccountFilter = useUsageStore((s) => s.setAccountFilter);
   const toggleHistoryAccess = useUsageStore((s) => s.toggleHistoryAccess);
@@ -103,14 +124,66 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
   const [removingAccount, setRemovingAccount] = useState<ProviderHistoryAccess | null>(null);
   const [removingBusy, setRemovingBusy] = useState(false);
 
+  const budgetsSectionRef = useRef<HTMLElement | null>(null);
+  const [budgetsSectionNode, setBudgetsSectionNode] = useState<HTMLElement | null>(null);
+  const attachBudgetsSectionRef = useCallback((node: HTMLElement | null) => {
+    budgetsSectionRef.current = node;
+    setBudgetsSectionNode(node);
+  }, []);
+  const ledgerSectionRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
-    void loadOverview().catch((err) => showToast(formatApiError(err)));
-  }, [loadOverview, showToast]);
+    void loadUsageDashboardPanel();
+    void import('./UsageTrendChart');
+    void import('./UsageBudgetsPanel');
+    void loadDashboard().catch((err) => showToast(formatApiError(err)));
+    void loadBudgets().catch(() => {});
+    void loadAlerts().catch(() => {});
+  }, [loadDashboard, loadBudgets, loadAlerts, showToast]);
+
+  // Live refresh on committed backend/browser usage changes while Usage is open.
+  useEffect(() => {
+    let active = true;
+    let unsub: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (!active) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        if (!active) return;
+        const st = useUsageStore.getState();
+        if (Object.keys(st.busyAccountIds).length > 0) return;
+        void loadDashboard().catch(() => {});
+        void loadBudgets().catch(() => {});
+        void loadAlerts().catch(() => {});
+      }, 20);
+    };
+    void subscribeUsageChanged(scheduleRefresh).then((fn) => {
+      if (!active) fn();
+      else unsub = fn;
+    });
+    return () => {
+      active = false;
+      if (timer !== null) clearTimeout(timer);
+      unsub?.();
+    };
+  }, [loadDashboard, loadBudgets, loadAlerts]);
+
+  useEffect(() => {
+    if (focusSection !== 'budgets' || !budgetsSectionNode) return;
+    const frame = requestAnimationFrame(() => {
+      budgetsSectionNode.scrollIntoView?.({ behavior: 'auto', block: 'start' });
+      budgetsSectionNode.focus();
+      onHandledFocusSection?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusSection, budgetsSectionNode, onHandledFocusSection]);
 
   useEffect(() => {
     if (!onClose) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (removingAccount || document.querySelector('[role="dialog"]')) return;
       event.preventDefault();
       onClose();
@@ -119,19 +192,9 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, removingAccount]);
 
-  const quotasByAccountId = useMemo(() => {
-    const map = new Map<string, ProviderQuotaSnapshot[]>();
-    for (const snap of overview?.quotaSnapshots ?? []) {
-      const list = map.get(snap.accountId) ?? [];
-      list.push(snap);
-      map.set(snap.accountId, list);
-    }
-    return map;
-  }, [overview]);
-
   const handleRefresh = async () => {
     try {
-      await loadOverview();
+      await refreshAll();
       showToast('Usage records refreshed');
     } catch (err) {
       showToast(formatApiError(err));
@@ -191,13 +254,46 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
     }
   };
 
-  const mbots = overview?.mbotsTotals;
-  const imported = overview?.importedTotals;
-  const combined = overview?.combinedTotals;
-  const accessList = overview?.historyAccess ?? [];
-  const records = overview?.records ?? [];
-  const activeTotals =
-    sourceFilter === 'mbots' ? mbots : sourceFilter === 'imported' ? imported : combined;
+  const handleDrillDownGroup = useCallback(
+    (row: UsageBreakdownRow) => {
+      const dim = query.groupBy ?? 'model';
+      if (dim === 'day') {
+        void setActiveDay(row.filterValue).catch((e) => showToast(formatApiError(e)));
+      } else if (dim === 'model') {
+        void setFilters({
+          ...query.filters,
+          providerIds: row.providerId ? [row.providerId] : query.filters.providerIds,
+          modelIds: [row.filterValue],
+        }).catch((e) => showToast(formatApiError(e)));
+      } else if (dim === 'bot') {
+        void setFilters({
+          ...query.filters,
+          minionIds: [row.filterValue],
+        }).catch((e) => showToast(formatApiError(e)));
+      } else if (dim === 'account') {
+        void setFilters({
+          ...query.filters,
+          accountIds: [row.filterValue],
+        }).catch((e) => showToast(formatApiError(e)));
+      }
+      requestAnimationFrame(() => {
+        ledgerSectionRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'start' });
+      });
+    },
+    [query.filters, query.groupBy, setActiveDay, setFilters, showToast],
+  );
+
+  const focusBudgets = useCallback(() => {
+    budgetsSectionRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'start' });
+    budgetsSectionRef.current?.focus();
+  }, []);
+
+  const accessList = dashboard?.historyAccess ?? [];
+  const records = dashboard?.records ?? [];
+  const totalAttempts = dashboard?.totals.attempts ?? 0;
+  const mbotsCount = dashboard?.bySource.mbots.attempts ?? 0;
+  const importedCount = dashboard?.bySource.imported.attempts ?? 0;
+  const computerFacets = dashboard?.facets.computers.options ?? [];
 
   return (
     <div className="flex flex-1 min-w-0 h-full overflow-hidden bg-canvas">
@@ -209,19 +305,73 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
         >
           <div>
             <p className="px-2 pb-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
-              Computer
+              Computers
             </p>
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-border-strong bg-surface px-3 py-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Laptop className="h-3.5 w-3.5 shrink-0 text-fg-primary" aria-hidden="true" />
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-fg-primary truncate">This computer</p>
-                  <p className="text-[11px] text-fg-muted truncate">
-                    {combined?.recordCount ?? 0} {(combined?.recordCount ?? 0) === 1 ? 'record' : 'records'}
-                  </p>
+            <div className="space-y-1">
+              {computerFacets.length <= 1 ? (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-border-strong bg-surface px-3 py-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Laptop className="h-3.5 w-3.5 shrink-0 text-fg-primary" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-fg-primary truncate">This computer</p>
+                      <p className="text-[11px] text-fg-muted truncate">
+                        {totalAttempts} {totalAttempts === 1 ? 'record' : 'records'}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-fg-primary" aria-hidden="true" />
                 </div>
-              </div>
-              <span className="h-2 w-2 shrink-0 rounded-full bg-fg-primary" aria-hidden="true" />
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    aria-pressed={query.filters.computerIds.length === 0}
+                    onClick={() =>
+                      void setFilters({ ...query.filters, computerIds: [] }).catch((e) =>
+                        showToast(formatApiError(e)),
+                      )
+                    }
+                    className={cn(
+                      'w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors duration-fast',
+                      query.filters.computerIds.length === 0
+                        ? 'border border-border-strong bg-surface font-semibold text-fg-primary'
+                        : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+                    )}
+                  >
+                    <span className="truncate">All computers</span>
+                    <span className="font-mono text-[10px] text-fg-muted">
+                      {computerFacets.length}
+                    </span>
+                  </button>
+                  {computerFacets.map((comp) => {
+                    const val = comp.value ?? 'local';
+                    const active =
+                      query.filters.computerIds.length === 1 &&
+                      query.filters.computerIds[0] === val;
+                    return (
+                      <button
+                        key={val}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() =>
+                          void setFilters({ ...query.filters, computerIds: [val] }).catch((e) =>
+                            showToast(formatApiError(e)),
+                          )
+                        }
+                        className={cn(
+                          'w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors duration-fast',
+                          active
+                            ? 'border border-border-strong bg-surface font-semibold text-fg-primary'
+                            : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+                        )}
+                      >
+                        <span className="truncate">{comp.label}</span>
+                        <span className="font-mono text-[10px] text-fg-muted">{comp.count}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              )}
             </div>
           </div>
 
@@ -236,19 +386,19 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                     id: 'all',
                     label: 'All records',
                     desc: 'M Bots + imported',
-                    count: combined?.recordCount ?? 0,
+                    count: totalAttempts,
                   },
                   {
                     id: 'mbots',
                     label: 'M Bots only',
                     desc: 'Local attempt log',
-                    count: mbots?.recordCount ?? 0,
+                    count: mbotsCount,
                   },
                   {
                     id: 'imported',
                     label: 'Outside imported',
                     desc: 'Opt-in CLI history',
-                    count: imported?.recordCount ?? 0,
+                    count: importedCount,
                   },
                 ] as const
               ).map((item) => {
@@ -258,7 +408,9 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                     key={item.id}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => void setSourceFilter(item.id).catch((e) => showToast(formatApiError(e)))}
+                    onClick={() =>
+                      void setSourceFilter(item.id).catch((e) => showToast(formatApiError(e)))
+                    }
                     className={cn(
                       'w-full rounded-xl px-3 py-2 text-left transition-colors duration-fast border',
                       active
@@ -287,7 +439,9 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
               <button
                 type="button"
                 aria-pressed={accountFilter === null}
-                onClick={() => void setAccountFilter(null).catch((e) => showToast(formatApiError(e)))}
+                onClick={() =>
+                  void setAccountFilter(null).catch((e) => showToast(formatApiError(e)))
+                }
                 className={cn(
                   'w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors duration-fast',
                   accountFilter === null
@@ -307,7 +461,9 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                     type="button"
                     aria-pressed={active}
                     onClick={() =>
-                      void setAccountFilter(acct.accountId).catch((e) => showToast(formatApiError(e)))
+                      void setAccountFilter(acct.accountId).catch((e) =>
+                        showToast(formatApiError(e)),
+                      )
                     }
                     className={cn(
                       'w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors duration-fast',
@@ -346,7 +502,7 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                 <DotText text="USAGE" label="Usage" height={17} />
               </h1>
               <p className="text-xs text-fg-muted truncate">
-                This computer · Local attempt ledger &amp; optional provider history
+                Dashboard, budgets, subscription limits &amp; optional provider history
               </p>
             </div>
           </div>
@@ -362,9 +518,12 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
               variant="secondary"
               size="sm"
               onClick={() => void handleRefresh()}
-              disabled={loading}
+              disabled={dashboardLoading}
             >
-              <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} aria-hidden="true" />
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', dashboardLoading && 'motion-safe:animate-spin')}
+                aria-hidden="true"
+              />
               <span>Refresh</span>
             </Button>
           </div>
@@ -372,263 +531,61 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
 
         <div className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-4 min-[900px]:px-6 py-5">
           <div className="max-w-4xl mx-auto space-y-6">
-            {/* Reconciliation summary cards */}
-            <section aria-label="Usage totals" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-              <div className="rounded-xl border border-border-subtle bg-surface p-3.5">
-                <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
-                  M Bots attempts
-                </p>
-                <p className="mt-1.5 text-2xl font-semibold tracking-tight text-fg-primary font-mono">
-                  {mbots?.recordCount ?? 0}
-                </p>
-                <p className="mt-1 text-2xs text-fg-secondary">
-                  {mbots?.sessionCount ?? 0} {(mbots?.sessionCount ?? 0) === 1 ? 'session' : 'sessions'} ·{' '}
-                  {mbots?.retryCount ?? 0} {(mbots?.retryCount ?? 0) === 1 ? 'retry' : 'retries'} ·{' '}
-                  {mbots?.failoverCount ?? 0} {(mbots?.failoverCount ?? 0) === 1 ? 'fallback' : 'fallbacks'}
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-border-subtle bg-surface p-3.5">
-                <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
-                  Outside imported
-                </p>
-                <p className="mt-1.5 text-2xl font-semibold tracking-tight text-fg-primary font-mono">
-                  {imported?.recordCount ?? 0}
-                </p>
-                <p className="mt-1 text-2xs text-fg-secondary">
-                  {imported?.sessionCount ?? 0} outside{' '}
-                  {(imported?.sessionCount ?? 0) === 1 ? 'session' : 'sessions'} · kept separate
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-border-subtle bg-surface p-3.5">
-                <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
-                  Measured tokens
-                </p>
-                <p className="mt-1.5 text-lg font-semibold tracking-tight text-fg-primary font-mono">
-                  {formatTokens(
-                    (activeTotals?.uncachedInputTokens ?? 0) +
-                      (activeTotals?.cacheReadTokens ?? 0) +
-                      (activeTotals?.cacheWriteTokens ?? 0) +
-                      (activeTotals?.outputTokens ?? 0),
-                  )}
-                </p>
-                <p className="mt-1 text-2xs text-fg-secondary">
-                  In {formatTokens(activeTotals?.uncachedInputTokens ?? 0)} · Cache{' '}
-                  {formatTokens(activeTotals?.cacheReadTokens ?? 0)}
-                  {(activeTotals?.cacheWriteTokens ?? 0) > 0
-                    ? ` · Write ${formatTokens(activeTotals?.cacheWriteTokens ?? 0)}`
-                    : ''}{' '}
-                  · Out {formatTokens(activeTotals?.outputTokens ?? 0)}
-                </p>
-                <p className="mt-0.5 text-[11px] text-fg-muted">
-                  {activeTotals?.measuredCount ?? 0} measured · {activeTotals?.unknownCount ?? 0} unknown
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-border-subtle bg-surface p-3.5">
-                <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
-                  Cost &amp; cache savings
-                </p>
-                <div className="mt-1.5 space-y-0.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-fg-secondary">Estimated</span>
-                    <span className="font-mono font-semibold text-fg-primary">
-                      {formatUsd(activeTotals?.estimatedCostUsd)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-fg-secondary">Reported</span>
-                    <span className="font-mono font-semibold text-fg-primary">
-                      {formatUsd(activeTotals?.reportedCostUsd)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-fg-muted">Est. cache saved</span>
-                    <span className="font-mono text-fg-secondary">
-                      {activeTotals?.estimatedCacheSavingsUsd !== null &&
-                      activeTotals?.estimatedCacheSavingsUsd !== undefined
-                        ? formatUsd(activeTotals.estimatedCacheSavingsUsd)
-                        : '—'}
-                    </span>
-                  </div>
+            {/* B.07 Dashboard: warnings, range, 6 filters, KPIs, trend chart, breakdowns, limits, budgets */}
+            <Suspense
+              fallback={
+                <div className="rounded-xl border border-border-subtle bg-surface p-6 text-xs text-fg-muted">
+                  Loading usage dashboard…
                 </div>
-              </div>
-            </section>
+              }
+            >
+              <UsageDashboardPanel
+                dashboard={dashboard}
+                trendDays={trendDays}
+                loading={dashboardLoading}
+                error={dashboardError}
+                range={query.range}
+                filters={query.filters}
+                activeDay={query.day ?? null}
+                groupBy={query.groupBy ?? 'model'}
+                metric={metric}
+                loadingMoreGroups={loadingMoreGroups}
+                budgets={budgets}
+                budgetsLoading={budgetsLoading}
+                budgetsError={budgetsError}
+                alerts={alerts}
+                budgetsSectionRef={attachBudgetsSectionRef}
+                onRangeChange={(r) => void setRange(r).catch((e) => showToast(formatApiError(e)))}
+                onFiltersChange={(f) =>
+                  void setFilters(f).catch((e) => showToast(formatApiError(e)))
+                }
+                onClearFilters={() => void clearFilters().catch((e) => showToast(formatApiError(e)))}
+                onSelectDay={(dk) =>
+                  void setActiveDay(dk).catch((e) => showToast(formatApiError(e)))
+                }
+                onGroupByChange={(g) =>
+                  void setGroupBy(g).catch((e) => showToast(formatApiError(e)))
+                }
+                onMetricChange={setMetric}
+                onDrillDownGroup={handleDrillDownGroup}
+                onLoadMoreGroups={() =>
+                  void loadMoreGroups().catch((e) => showToast(formatApiError(e)))
+                }
+                onSaveBudget={saveBudget}
+                onDeleteBudget={deleteBudget}
+                onAcknowledgeAlert={acknowledgeAlert}
+                onFocusBudgets={focusBudgets}
+                onRetryDashboard={() =>
+                  void loadDashboard().catch((e) => showToast(formatApiError(e)))
+                }
+                onRetryBudgets={() =>
+                  void loadBudgets().catch((e) => showToast(formatApiError(e)))
+                }
+              />
+            </Suspense>
 
-            {/* Opt-in outside history sources & quota refresh */}
-            <section aria-label="Outside history sources" className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold text-fg-primary">
-                    Optional outside provider history
-                  </h2>
-                  <p className="text-xs text-fg-muted">
-                    Off by default per account. Imports read only tokens, models, timestamps, session IDs, and quota limits — never prompts, replies, or credentials.
-                  </p>
-                </div>
-                <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface px-2.5 py-1 text-2xs font-medium text-fg-secondary">
-                  <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  <span>Read-only · Overlap safe</span>
-                </span>
-              </div>
-
-              <div className="space-y-2.5">
-                {accessList.map((row) => {
-                  const busy = Boolean(busyAccountIds[row.accountId]);
-                  const canImport = supportsLocalHistory(row.providerId);
-                  const canQuota = supportsQuotaCheck(row.providerId);
-                  const accountQuotas = quotasByAccountId.get(row.accountId) ?? [];
-
-                  return (
-                    <article
-                      key={row.accountId}
-                      className="rounded-xl border border-border-subtle bg-surface p-3.5 space-y-2.5"
-                    >
-                      <div className="flex flex-col min-[900px]:flex-row min-[900px]:items-center min-[900px]:justify-between gap-2.5">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="text-sm font-semibold text-fg-primary truncate">
-                              {row.accountName}
-                            </h3>
-                            <span className="rounded-full bg-subtle px-2 py-0.5 text-[11px] font-medium text-fg-secondary">
-                              {PROVIDER_LABELS[row.providerId]}
-                            </span>
-                            {!canImport ? (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-muted">
-                                <Info className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                <span>No local history file</span>
-                              </span>
-                            ) : row.enabled ? (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface px-2 py-0.5 text-2xs font-medium text-fg-primary">
-                                <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                <span>History access on</span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-muted">
-                                <XCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                <span>History access off</span>
-                              </span>
-                            )}
-                          </div>
-
-                          <p className="mt-1 text-xs text-fg-secondary">
-                            {row.mbotsRecordCount} M Bots {row.mbotsRecordCount === 1 ? 'record' : 'records'} ·{' '}
-                            {row.importedRecordCount} imported outside{' '}
-                            {row.importedRecordCount === 1 ? 'record' : 'records'}
-                            {row.lastImportAt ? ` · Last refreshed ${formatRelativeTime(row.lastImportAt)}` : ''}
-                          </p>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                          {canImport ? (
-                            <>
-                              <Button
-                                variant={row.enabled ? 'secondary' : 'primary'}
-                                size="sm"
-                                disabled={busy}
-                                aria-label={
-                                  row.enabled
-                                    ? `Turn off outside history for ${row.accountName}`
-                                    : `Allow outside history for ${row.accountName}`
-                                }
-                                onClick={() => void handleToggleAccess(row)}
-                              >
-                                {busy ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                                ) : null}
-                                <span>{row.enabled ? 'Turn off access' : 'Allow history'}</span>
-                              </Button>
-                              {row.enabled ? (
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  disabled={busy}
-                                  aria-label={`Import outside history for ${row.accountName}`}
-                                  onClick={() => void handleImport(row)}
-                                >
-                                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span>Import history</span>
-                                </Button>
-                              ) : null}
-                            </>
-                          ) : null}
-
-                          {canQuota ? (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={busy}
-                              aria-label={`Check quota for ${row.accountName}`}
-                              onClick={() => void handleRefreshQuota(row)}
-                            >
-                              <Gauge className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Check quota</span>
-                            </Button>
-                          ) : null}
-
-                          {row.importedRecordCount > 0 ? (
-                            <Button
-                              variant="dangerGhost"
-                              size="sm"
-                              disabled={busy}
-                              aria-label={`Remove imported history for ${row.accountName}`}
-                              onClick={() => setRemovingAccount(row)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Remove imported</span>
-                            </Button>
-                          ) : null}
-                        </div>
-                      </div>
-
-                      {!canImport ? (
-                        <p className="text-xs text-fg-muted">
-                          Antigravity does not store local per-turn token logs. M Bots still records its own Antigravity turns locally and can check remaining account quota when signed in.
-                        </p>
-                      ) : row.lastImportNote ? (
-                        <div className="rounded-lg border border-border-subtle bg-canvas px-3 py-2 text-xs text-fg-secondary">
-                          {plainText(row.lastImportNote)}
-                        </div>
-                      ) : null}
-
-                      {accountQuotas.length > 0 ? (
-                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                          {accountQuotas.map((q) => {
-                            const resetLabel = formatResetTime(q.resetsAt);
-                            return (
-                              <span
-                                key={q.id}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-canvas px-2.5 py-1 text-[11px] text-fg-secondary"
-                              >
-                                <Gauge className="h-3 w-3 shrink-0 text-fg-muted" aria-hidden="true" />
-                                <span className="font-medium text-fg-primary">
-                                  {q.planLabel ? `${q.planLabel} · ` : ''}
-                                  {q.windowLabel}
-                                </span>
-                                {q.status === 'available' && q.usedPercent !== null ? (
-                                  <span className="font-mono">
-                                    {Math.round(q.usedPercent)}% used
-                                    {resetLabel ? ` · resets ${resetLabel}` : ''}
-                                  </span>
-                                ) : (
-                                  <span className="text-fg-muted">
-                                    {plainText(q.note ?? 'Unknown')}
-                                  </span>
-                                )}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* Usage ledger */}
-            <section aria-label="Usage ledger" className="space-y-3">
+            {/* Usage ledger (matching records with cursor pagination) */}
+            <section ref={ledgerSectionRef} aria-label="Usage ledger" className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-fg-primary">
@@ -639,7 +596,10 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                   </p>
                 </div>
                 <span className="font-mono text-2xs text-fg-muted">
-                  Pricing table {overview?.pricingVersion ?? '2026-12-v1'}
+                  {records.length < totalAttempts
+                    ? `Showing ${records.length} of ${totalAttempts} · `
+                    : ''}
+                  Pricing table {dashboard?.pricingVersion ?? '2026-12-v1'}
                 </span>
               </div>
 
@@ -648,12 +608,12 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                   <Activity className="mx-auto h-5 w-5 text-fg-muted" aria-hidden="true" />
                   <p className="text-sm font-semibold text-fg-primary">No usage records yet</p>
                   <p className="text-xs text-fg-secondary max-w-md mx-auto">
-                    Send a message, run a delegation or schedule, or allow outside history above to see reconciled usage records here.
+                    Send a message, run a delegation or schedule, adjust your date range or filters, or allow outside history below to see reconciled usage records here.
                   </p>
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {records.map((rec: UsageRecord) => {
+                  {records.map((rec: UsageLedgerRow) => {
                     const isImported = rec.source === 'imported';
                     const isFailover = rec.attemptKind === 'schedule_failover';
                     const isRetry = rec.attemptNumber > 1 || rec.attemptKind === 'schedule_retry';
@@ -693,6 +653,11 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                                 {rec.minionNameSnapshot}
                               </span>
                             ) : null}
+                            {rec.computerId !== 'local' ? (
+                              <span className="rounded-full bg-subtle px-2 py-0.5 text-[10px] text-fg-secondary">
+                                {rec.computerLabel}
+                              </span>
+                            ) : null}
                           </div>
 
                           <span className="font-mono text-[11px] text-fg-muted shrink-0">
@@ -726,21 +691,27 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                               </span>
                             ) : (
                               <span className="text-fg-secondary">
-                                In {formatTokens(rec.uncachedInputTokens)}
-                                {rec.cacheReadTokens ? ` · Cache ${formatTokens(rec.cacheReadTokens)}` : ''}
-                                {rec.cacheWriteTokens ? ` · Write ${formatTokens(rec.cacheWriteTokens)}` : ''}
-                                {' · '}Out {formatTokens(rec.outputTokens)}
-                                {rec.reasoningTokens ? ` · Reason ${formatTokens(rec.reasoningTokens)}` : ''}
+                                In {formatTokensCount(rec.uncachedInputTokens)}
+                                {rec.cacheReadTokens
+                                  ? ` · Cache ${formatTokensCount(rec.cacheReadTokens)}`
+                                  : ''}
+                                {rec.cacheWriteTokens
+                                  ? ` · Write ${formatTokensCount(rec.cacheWriteTokens)}`
+                                  : ''}
+                                {' · '}Out {formatTokensCount(rec.outputTokens)}
+                                {rec.reasoningTokens
+                                  ? ` · Reason ${formatTokensCount(rec.reasoningTokens)}`
+                                  : ''}
                               </span>
                             )}
-                            {rec.estimatedCostUsd !== null ? (
+                            {rec.estimatedCostMicros !== null ? (
                               <span className="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 text-fg-primary">
-                                Est. {formatUsd(rec.estimatedCostUsd)}
+                                Est. {formatMicrosUsd(rec.estimatedCostMicros)}
                               </span>
                             ) : null}
-                            {rec.reportedCostUsd !== null ? (
+                            {rec.reportedCostMicros !== null ? (
                               <span className="rounded border border-border-strong bg-subtle px-1.5 py-0.5 text-fg-primary">
-                                Reported {formatUsd(rec.reportedCostUsd)}
+                                Reported {formatMicrosUsd(rec.reportedCostMicros)}
                               </span>
                             ) : null}
                           </div>
@@ -748,44 +719,199 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
                       </article>
                     );
                   })}
+
+                  {dashboard?.nextCursor ? (
+                    <div className="pt-2 text-center">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={loadingMoreRecords}
+                        onClick={() =>
+                          void loadMoreRecords().catch((e) => showToast(formatApiError(e)))
+                        }
+                      >
+                        {loadingMoreRecords
+                          ? 'Loading more records…'
+                          : `Load more records (${records.length} of ${totalAttempts})`}
+                      </Button>
+                    </div>
+                  ) : null}
                 </div>
               )}
             </section>
 
-            <div className="flex items-center gap-2 rounded-xl border border-border-subtle bg-surface px-3.5 py-2.5 text-xs text-fg-muted">
-              <Database className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                Daily charts, 24 h / 7 d / 30 d / 90 d filters, model breakdowns, and budget alerts build on this ledger in the next milestone.
-              </span>
-            </div>
+            {/* Opt-in outside history sources & quota refresh (all-time counts kept independent of chart dates) */}
+            <section aria-label="Outside history sources" className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-fg-primary">
+                    Optional outside provider history
+                  </h2>
+                  <p className="text-xs text-fg-muted">
+                    Off by default per account on this computer. All-time record counts stay independent of the date range above. Imports read only tokens, models, timestamps, session IDs, and quota limits — never prompts, replies, or credentials.
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface px-2.5 py-1 text-2xs font-medium text-fg-secondary">
+                  <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>Read-only · Overlap safe</span>
+                </span>
+              </div>
+
+              <div className="space-y-2.5">
+                {accessList.map((row) => {
+                  const busy = Boolean(busyAccountIds[row.accountId]);
+                  const canImport = supportsLocalHistory(row.providerId);
+                  const canQuota = supportsQuotaCheck(row.providerId);
+
+                  return (
+                    <article
+                      key={row.accountId}
+                      className="rounded-xl border border-border-subtle bg-surface p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-col min-[900px]:flex-row min-[900px]:items-center min-[900px]:justify-between gap-2.5">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-sm font-semibold text-fg-primary truncate">
+                              {row.accountName}
+                            </h3>
+                            <span className="rounded-full bg-subtle px-2 py-0.5 text-[11px] font-medium text-fg-secondary">
+                              {PROVIDER_LABELS[row.providerId]}
+                            </span>
+                            {!canImport ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-muted">
+                                <Info className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>No local history file</span>
+                              </span>
+                            ) : row.enabled ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface px-2 py-0.5 text-2xs font-medium text-fg-primary">
+                                <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>History access on</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-muted">
+                                <XCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>History access off</span>
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 text-xs text-fg-secondary">
+                            {row.mbotsRecordCount} all-time M Bots{' '}
+                            {row.mbotsRecordCount === 1 ? 'record' : 'records'} ·{' '}
+                            {row.importedRecordCount} imported outside{' '}
+                            {row.importedRecordCount === 1 ? 'record' : 'records'}
+                            {row.lastImportAt
+                              ? ` · Last refreshed ${formatRelativeTime(row.lastImportAt)}`
+                              : ''}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {canImport ? (
+                            <Button
+                              variant={row.enabled ? 'secondary' : 'primary'}
+                              size="sm"
+                              disabled={busy}
+                              aria-label={
+                                row.enabled
+                                  ? `Turn off outside history for ${row.accountName}`
+                                  : `Allow outside history for ${row.accountName}`
+                              }
+                              onClick={() => void handleToggleAccess(row)}
+                            >
+                              {busy ? (
+                                <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                              ) : null}
+                              <span>{row.enabled ? 'Turn off access' : 'Allow history'}</span>
+                            </Button>
+                          ) : null}
+
+                          {canImport && row.enabled ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
+                              aria-label={`Import outside history for ${row.accountName}`}
+                              onClick={() => void handleImport(row)}
+                            >
+                              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Import history</span>
+                            </Button>
+                          ) : null}
+
+                          {canQuota ? (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy}
+                              aria-label={`Check quota for ${row.accountName}`}
+                              onClick={() => void handleRefreshQuota(row)}
+                            >
+                              <Gauge className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Check quota</span>
+                            </Button>
+                          ) : null}
+
+                          {row.importedRecordCount > 0 ? (
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              disabled={busy}
+                              aria-label={`Remove imported history for ${row.accountName}`}
+                              onClick={() => setRemovingAccount(row)}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Remove imported</span>
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {!canImport ? (
+                        <p className="text-xs text-fg-muted">
+                          Antigravity does not store local per-turn token logs. M Bots still records its own Antigravity turns locally and can check remaining account quota when signed in.
+                        </p>
+                      ) : null}
+
+                      {row.lastImportNote ? (
+                        <div className="rounded-lg border border-border-subtle bg-canvas px-3 py-2 text-xs text-fg-secondary">
+                          {plainText(row.lastImportNote)}
+                        </div>
+                      ) : null}
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
           </div>
         </div>
       </main>
 
-      {/* Non-destructive imported history removal confirmation */}
+      {/* Non-destructive Remove Imported confirmation modal */}
       <Modal
         open={Boolean(removingAccount)}
         onClose={() => {
           if (!removingBusy) setRemovingAccount(null);
         }}
-        title={removingAccount ? `Remove imported history for ${removingAccount.accountName}?` : 'Remove imported history'}
-        description="This removes only outside imported records. Every M Bots attempt record stays intact."
-        size="sm"
+        title={
+          removingAccount ? `Remove imported history for ${removingAccount.accountName}?` : ''
+        }
+        description="This removes all imported outside records for this account across every date range. Every M Bots attempt record stays intact."
+        size="md"
         footer={
           <>
             <Button
               variant="ghost"
               size="sm"
-              disabled={removingBusy}
               onClick={() => setRemovingAccount(null)}
+              disabled={removingBusy}
             >
               Cancel
             </Button>
             <Button
               variant="danger"
               size="sm"
-              disabled={removingBusy}
               onClick={() => void handleConfirmRemove()}
+              disabled={removingBusy}
             >
               {removingBusy ? 'Removing…' : 'Remove imported records'}
             </Button>
@@ -793,18 +919,28 @@ export function UsageView({ onClose, onOpenProviders }: UsageViewProps): ReactEl
         }
       >
         {removingAccount ? (
-          <div className="space-y-2 text-sm text-fg-secondary">
+          <div className="space-y-3 text-xs text-fg-secondary">
             <p>
-              <strong className="font-semibold text-fg-primary">
+              <strong className="text-fg-primary">
                 {removingAccount.importedRecordCount} imported outside{' '}
                 {removingAccount.importedRecordCount === 1 ? 'record' : 'records'}
               </strong>{' '}
-              will be removed from M Bots. Your provider’s own files on this computer are never modified.
+              will be removed from M Bots. Your provider’s own files on this computer are never
+              modified.
             </p>
-            <p className="rounded-lg border border-border-subtle bg-subtle px-3 py-2 text-xs text-fg-primary">
+            <p className="rounded-lg border border-border-subtle bg-subtle px-3 py-2 text-fg-primary">
               All <strong>{removingAccount.mbotsRecordCount} M Bots local records</strong> for{' '}
               {removingAccount.accountName} remain untouched.
             </p>
+            {removingAccount.enabled ? (
+              <p className="text-2xs text-fg-muted flex items-center gap-1.5">
+                <Database className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Outside history access is still on. Turn off access first if you don’t plan to
+                  re-import.
+                </span>
+              </p>
+            ) : null}
           </div>
         ) : null}
       </Modal>

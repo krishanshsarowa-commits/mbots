@@ -109,4 +109,75 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
     expect(useUsageStore.getState().overview?.mbotsTotals.recordCount).toBe(7);
     expect(spy).toHaveBeenCalledTimes(2);
   });
+
+  it('discards out-of-order dashboard responses and stale rejections while resetting cursors on filter changes', async () => {
+    let resolveFirst!: (val: usageApi.UsageDashboard) => void;
+    let rejectStale!: (err: Error) => void;
+    const realDash = await usageApi.getUsageDashboard({
+      range: '7d',
+      filters: usageApi.emptyDashboardFilters(),
+      groupBy: 'model',
+    });
+    const newerDash: usageApi.UsageDashboard = {
+      ...realDash,
+      totals: { ...realDash.totals, attempts: 11 },
+      nextCursor: { startedAt: 1000, id: 'c-1' },
+    };
+
+    vi.spyOn(usageApi, 'getUsageDashboard')
+      .mockReturnValueOnce(new Promise((res) => { resolveFirst = res; }))
+      .mockResolvedValueOnce(newerDash)
+      .mockReturnValueOnce(new Promise((_, rej) => { rejectStale = rej; }))
+      .mockResolvedValueOnce({ ...realDash, totals: { ...realDash.totals, attempts: 4 } });
+
+    const p1 = useUsageStore.getState().loadDashboard({ range: '30d' });
+    const p2 = useUsageStore.getState().loadDashboard({ range: '7d' });
+    await p2;
+    expect(useUsageStore.getState().dashboard?.totals.attempts).toBe(11);
+
+    // Late older response must NOT overwrite newer dashboard.
+    resolveFirst({ ...realDash, totals: { ...realDash.totals, attempts: 99 } });
+    await p1;
+    expect(useUsageStore.getState().dashboard?.totals.attempts).toBe(11);
+
+    // Stale rejection must NOT overwrite newer success or populate dashboardError.
+    const p3 = useUsageStore.getState().loadDashboard({ range: '90d' });
+    const p4 = useUsageStore.getState().setRange('24h');
+    await p4;
+    expect(useUsageStore.getState().dashboard?.totals.attempts).toBe(4);
+    expect(useUsageStore.getState().query.cursor).toBeNull();
+
+    rejectStale(new Error('stale network timeout'));
+    await expect(p3).rejects.toThrow(/stale network timeout/i);
+    expect(useUsageStore.getState().dashboard?.totals.attempts).toBe(4);
+    expect(useUsageStore.getState().dashboardError).toBeNull();
+  });
+
+  it('refreshes dashboard, budgets and alerts on source import/removal when dashboard is active', async () => {
+    await useUsageStore.getState().loadDashboard();
+    await useUsageStore.getState().loadBudgets();
+    await useUsageStore.getState().loadAlerts();
+
+    await useUsageStore.getState().saveBudget({
+      input: {
+        scopeKind: 'workspace',
+        scopeId: '',
+        sourceMode: 'all',
+        metric: 'tokens',
+        period: 'month',
+        limitUnits: 100,
+        warningPercent: 50,
+        enabled: true,
+      },
+    });
+    expect(useUsageStore.getState().alerts).toHaveLength(0);
+
+    await useUsageStore.getState().toggleHistoryAccess('sys-codex', true);
+    await useUsageStore.getState().runHistoryImport('sys-codex');
+    expect(useUsageStore.getState().dashboard?.totals.attempts).toBeGreaterThanOrEqual(2);
+    expect(useUsageStore.getState().alerts.length).toBeGreaterThanOrEqual(1);
+
+    await useUsageStore.getState().removeImportedHistory('sys-codex');
+    expect(useUsageStore.getState().dashboard?.totals.attempts).toBe(0);
+  });
 });

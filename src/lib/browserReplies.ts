@@ -602,6 +602,7 @@ export async function browserSendMessage(
       });
       void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
         if (hasDelegations) {
+          const midAt = Math.min(now + Math.max(1, Math.floor((finishedAt - now) / 2)), finishedAt);
           recordBrowserUsageAttempt(runtime, {
             providerId: readyProvider.id,
             accountId: resolvedAccount.accountId,
@@ -618,7 +619,7 @@ export async function browserSendMessage(
             cacheReadTokens: 1200,
             outputTokens: 115,
             startedAt: now,
-            completedAt: now + 300,
+            completedAt: midAt,
           });
           recordBrowserUsageAttempt(runtime, {
             providerId: readyProvider.id,
@@ -635,7 +636,7 @@ export async function browserSendMessage(
             uncachedInputTokens: 480,
             cacheReadTokens: 1850,
             outputTokens: 230,
-            startedAt: now + 350,
+            startedAt: midAt,
             completedAt: finishedAt,
           });
         } else {

@@ -1,17 +1,25 @@
 use crate::roles::{
     find_builtin_role, is_builtin_role_modified, validate_role_fields, Role, BUILTIN_ROLES,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::usage_dashboard::{
+    acknowledge_usage_budget_alert_with_conn, create_usage_budget_with_conn,
+    delete_usage_budget_with_conn, evaluate_usage_budgets_with_conn,
+    list_usage_budget_alerts_with_conn, list_usage_budgets_with_conn,
+    query_usage_dashboard_with_conn, update_usage_budget_with_conn, BudgetAlert, BudgetEvalGate,
+    BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress, ResolvedUsageQuery,
+    UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
+};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 10;
+pub const LATEST_SCHEMA_VERSION: u32 = 11;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -874,6 +882,8 @@ pub fn preview_snippet(text: &str) -> String {
 
 pub struct Database {
     conn: Mutex<Connection>,
+    path: Option<PathBuf>,
+    budget_gate: BudgetEvalGate,
 }
 
 pub(crate) struct HireTransaction<'a>(&'a Connection);
@@ -1242,6 +1252,8 @@ impl Database {
         run_migrations(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path: Some(path.to_path_buf()),
+            budget_gate: BudgetEvalGate::default(),
         })
     }
 
@@ -1253,7 +1265,55 @@ impl Database {
         run_migrations(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path: None,
+            budget_gate: BudgetEvalGate::default(),
         })
+    }
+
+    pub(crate) fn budget_gate(&self) -> &BudgetEvalGate {
+        &self.budget_gate
+    }
+
+    pub(crate) fn generate_prefixed_id(prefix: &str) -> String {
+        format!("{prefix}-{}", generate_id())
+    }
+
+    pub(crate) fn with_read_conn<T, F>(&self, work: F) -> Result<T, String>
+    where
+        F: FnOnce(&Connection) -> Result<T, String>,
+    {
+        if let Some(ref db_path) = self.path {
+            let conn = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("failed to open read-only SQLite connection: {e}"))?;
+            let _ = conn.busy_timeout(Duration::from_secs(5));
+            let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;");
+            let _ = conn.execute_batch("BEGIN DEFERRED");
+            let res = work(&conn);
+            let _ = conn.execute_batch("ROLLBACK");
+            return res;
+        }
+        let conn = self.lock_conn()?;
+        work(&conn)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_write_conn<T, F>(&self, work: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, String>,
+    {
+        let mut conn = self.lock_conn()?;
+        work(&mut conn)
+    }
+
+    pub fn request_budget_evaluation(&self) {
+        self.budget_gate.trigger_for_db(self);
+    }
+
+    pub fn emit_usage_changed(&self) {
+        self.budget_gate.emit_usage_changed();
     }
 
     #[cfg(test)]
@@ -4587,8 +4647,19 @@ impl Database {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn list_usage_records(
         &self,
+        source_filter: Option<&str>,
+        account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UsageRecord>, String> {
+        self.list_usage_records_for_computer(None, source_filter, account_id, limit)
+    }
+
+    pub fn list_usage_records_for_computer(
+        &self,
+        computer_id: Option<&str>,
         source_filter: Option<&str>,
         account_id: Option<&str>,
         limit: usize,
@@ -4599,33 +4670,50 @@ impl Database {
             }
         }
         let cap = limit.clamp(1, 500) as i64;
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, source, dedup_key, computer_id, provider_id, account_id,
-                        account_name_snapshot, model_id, attempt_kind, attempt_number,
-                        status, minion_id, minion_name_snapshot, thread_id, channel_id,
-                        automation_run_id, external_session_id,
-                        uncached_input_tokens, cache_read_tokens, cache_write_tokens,
-                        output_tokens, reasoning_tokens, usage_coverage,
-                        estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
-                        pricing_version, started_at, completed_at, duration_ms, created_at
-                 FROM usage_records
-                 WHERE (?1 IS NULL OR source = ?1)
-                   AND (?2 IS NULL OR account_id = ?2)
-                 ORDER BY started_at DESC, rowid DESC
-                 LIMIT ?3",
-            )
-            .map_err(|e| format!("Failed to prepare usage record query: {e}"))?;
-        let rows = stmt
-            .query_map(params![source_filter, account_id, cap], map_usage_record_row)
-            .map_err(|e| format!("Failed to list usage records: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Failed to collect usage records: {e}"))
+        let sql = format!(
+            "SELECT u.id, u.source, u.dedup_key, u.computer_id, u.provider_id, u.account_id,
+                    u.account_name_snapshot, u.model_id, u.attempt_kind, u.attempt_number,
+                    u.status, u.minion_id, u.minion_name_snapshot, u.thread_id, u.channel_id,
+                    u.automation_run_id, u.external_session_id,
+                    u.uncached_input_tokens, u.cache_read_tokens, u.cache_write_tokens,
+                    u.output_tokens, u.reasoning_tokens, u.usage_coverage,
+                    u.estimated_cost_usd, u.estimated_cache_savings_usd, u.reported_cost_usd,
+                    u.pricing_version, u.started_at, u.completed_at, u.duration_ms, u.created_at
+             FROM usage_records u
+             WHERE (?1 IS NULL OR u.computer_id = ?1)
+               AND (?2 IS NULL OR u.source = ?2)
+               AND (?3 IS NULL OR u.account_id = ?3)
+               AND {EFFECTIVE_ROW_OVERLAP_SQL}
+             ORDER BY u.started_at DESC, u.id DESC
+             LIMIT ?4"
+        );
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| format!("Failed to prepare usage record query: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![computer_id, source_filter, account_id, cap],
+                    map_usage_record_row,
+                )
+                .map_err(|e| format!("Failed to list usage records: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to collect usage records: {e}"))
+        })
     }
 
+    #[cfg(test)]
     pub fn get_usage_bucket_totals(
         &self,
+        source_filter: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Result<UsageBucketTotals, String> {
+        self.get_usage_bucket_totals_for_computer(None, source_filter, account_id)
+    }
+
+    pub fn get_usage_bucket_totals_for_computer(
+        &self,
+        computer_id: Option<&str>,
         source_filter: Option<&str>,
         account_id: Option<&str>,
     ) -> Result<UsageBucketTotals, String> {
@@ -4634,107 +4722,85 @@ impl Database {
                 return Err("Unsupported usage source filter.".to_string());
             }
         }
-        let conn = self.lock_conn()?;
-        conn.query_row(
+        let sql = format!(
             "SELECT
                 COUNT(*),
-                COUNT(DISTINCT COALESCE(
-                    NULLIF(external_session_id, ''),
-                    NULLIF(thread_id, ''),
-                    NULLIF(channel_id, ''),
-                    NULLIF(automation_run_id, ''),
-                    id
+                COUNT(DISTINCT json_array(
+                    u.source,
+                    u.computer_id,
+                    u.provider_id,
+                    COALESCE(u.account_id, ''),
+                    CASE
+                        WHEN NULLIF(u.external_session_id, '') IS NOT NULL THEN 'external'
+                        WHEN NULLIF(u.thread_id, '') IS NOT NULL THEN 'thread'
+                        WHEN NULLIF(u.channel_id, '') IS NOT NULL THEN 'channel'
+                        WHEN NULLIF(u.automation_run_id, '') IS NOT NULL THEN 'automation'
+                        ELSE 'record'
+                    END,
+                    COALESCE(
+                        NULLIF(u.external_session_id, ''),
+                        NULLIF(u.thread_id, ''),
+                        NULLIF(u.channel_id, ''),
+                        NULLIF(u.automation_run_id, ''),
+                        u.id
+                    )
                 )),
-                COALESCE(SUM(CASE WHEN attempt_number > 1 OR attempt_kind = 'schedule_retry' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN attempt_kind = 'schedule_failover' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN usage_coverage = 'measured' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN usage_coverage = 'partial' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN usage_coverage = 'unknown' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(COALESCE(uncached_input_tokens, 0)), 0),
-                COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
-                COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0),
-                COALESCE(SUM(COALESCE(output_tokens, 0)), 0),
-                COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0),
-                CASE WHEN COUNT(estimated_cost_usd) > 0 THEN SUM(estimated_cost_usd) ELSE NULL END,
-                CASE WHEN COUNT(estimated_cache_savings_usd) > 0 THEN SUM(estimated_cache_savings_usd) ELSE NULL END,
-                CASE WHEN COUNT(reported_cost_usd) > 0 THEN SUM(reported_cost_usd) ELSE NULL END,
-                COUNT(estimated_cost_usd),
-                COUNT(reported_cost_usd)
-             FROM usage_records
-             WHERE (?1 IS NULL OR source = ?1)
-               AND (?2 IS NULL OR account_id = ?2)",
-            params![source_filter, account_id],
-            |row| {
-                Ok(UsageBucketTotals {
-                    record_count: row.get(0)?,
-                    session_count: row.get(1)?,
-                    retry_count: row.get(2)?,
-                    failover_count: row.get(3)?,
-                    measured_count: row.get(4)?,
-                    partial_count: row.get(5)?,
-                    unknown_count: row.get(6)?,
-                    uncached_input_tokens: row.get(7)?,
-                    cache_read_tokens: row.get(8)?,
-                    cache_write_tokens: row.get(9)?,
-                    output_tokens: row.get(10)?,
-                    reasoning_tokens: row.get(11)?,
-                    estimated_cost_usd: row.get(12)?,
-                    estimated_cache_savings_usd: row.get(13)?,
-                    reported_cost_usd: row.get(14)?,
-                    estimated_cost_count: row.get(15)?,
-                    reported_cost_count: row.get(16)?,
-                })
-            },
-        )
-        .map_err(|e| format!("Failed to summarize usage records: {e}"))
+                COALESCE(SUM(CASE WHEN u.attempt_number > 1 OR u.attempt_kind = 'schedule_retry' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN u.attempt_kind = 'schedule_failover' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN u.usage_coverage = 'measured' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN u.usage_coverage = 'partial' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN u.usage_coverage = 'unknown' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(COALESCE(u.uncached_input_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(u.cache_read_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(u.cache_write_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(u.output_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(u.reasoning_tokens, 0)), 0),
+                CASE WHEN COUNT(u.estimated_cost_usd) > 0 THEN SUM(u.estimated_cost_usd) ELSE NULL END,
+                CASE WHEN COUNT(u.estimated_cache_savings_usd) > 0 THEN SUM(u.estimated_cache_savings_usd) ELSE NULL END,
+                CASE WHEN COUNT(u.reported_cost_usd) > 0 THEN SUM(u.reported_cost_usd) ELSE NULL END,
+                COUNT(u.estimated_cost_usd),
+                COUNT(u.reported_cost_usd)
+             FROM usage_records u
+             WHERE (?1 IS NULL OR u.computer_id = ?1)
+               AND (?2 IS NULL OR u.source = ?2)
+               AND (?3 IS NULL OR u.account_id = ?3)
+               AND {EFFECTIVE_ROW_OVERLAP_SQL}"
+        );
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                &sql,
+                params![computer_id, source_filter, account_id],
+                |row| {
+                    Ok(UsageBucketTotals {
+                        record_count: row.get(0)?,
+                        session_count: row.get(1)?,
+                        retry_count: row.get(2)?,
+                        failover_count: row.get(3)?,
+                        measured_count: row.get(4)?,
+                        partial_count: row.get(5)?,
+                        unknown_count: row.get(6)?,
+                        uncached_input_tokens: row.get(7)?,
+                        cache_read_tokens: row.get(8)?,
+                        cache_write_tokens: row.get(9)?,
+                        output_tokens: row.get(10)?,
+                        reasoning_tokens: row.get(11)?,
+                        estimated_cost_usd: row.get(12)?,
+                        estimated_cache_savings_usd: row.get(13)?,
+                        reported_cost_usd: row.get(14)?,
+                        estimated_cost_count: row.get(15)?,
+                        reported_cost_count: row.get(16)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("Failed to summarize usage records: {e}"))
+        })
     }
 
     pub fn list_provider_history_access(
         &self,
         computer_id: Option<&str>,
     ) -> Result<Vec<ProviderHistoryAccess>, String> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT
-                    pa.computer_id,
-                    pa.id,
-                    pa.provider_id,
-                    pa.name,
-                    pa.profile_kind,
-                    pa.enabled,
-                    COALESCE(pha.enabled, 0),
-                    pha.consent_granted_at,
-                    pha.last_import_at,
-                    pha.last_import_status,
-                    pha.last_import_note,
-                    COALESCE(pha.last_added_count, 0),
-                    COALESCE(pha.last_skipped_duplicate_count, 0),
-                    COALESCE(pha.last_skipped_overlap_count, 0),
-                    (SELECT COUNT(*) FROM usage_records ur WHERE ur.account_id = pa.id AND ur.source = 'imported'),
-                    (SELECT COUNT(*) FROM usage_records ur WHERE ur.account_id = pa.id AND ur.source = 'mbots'),
-                    COALESCE(pha.updated_at, pa.updated_at)
-                 FROM provider_accounts pa
-                 LEFT JOIN provider_history_access pha
-                   ON pha.computer_id = pa.computer_id AND pha.account_id = pa.id
-                 WHERE (?1 IS NULL OR pa.computer_id = ?1)
-                 ORDER BY
-                    CASE pa.provider_id
-                        WHEN 'codex' THEN 0
-                        WHEN 'claude' THEN 1
-                        WHEN 'opencode' THEN 2
-                        WHEN 'antigravity' THEN 3
-                        ELSE 4
-                    END ASC,
-                    CASE pa.profile_kind WHEN 'system' THEN 0 ELSE 1 END ASC,
-                    pa.created_at ASC",
-            )
-            .map_err(|e| format!("Failed to query provider history access: {e}"))?;
-        let rows = stmt
-            .query_map(params![computer_id], map_provider_history_access_row)
-            .map_err(|e| format!("Failed to read provider history access: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Failed to collect provider history access: {e}"))
+        self.with_read_conn(|conn| list_provider_history_access_with_conn(conn, computer_id))
     }
 
     pub fn get_provider_history_access(
@@ -4935,25 +5001,180 @@ impl Database {
         Ok(inserted)
     }
 
+    pub fn replace_provider_quota_snapshots_if_newer(
+        &self,
+        account_id: &str,
+        snapshots: &[NewQuotaSnapshot],
+    ) -> Result<Vec<ProviderQuotaSnapshot>, String> {
+        let incoming_ts = snapshots.iter().map(|s| s.captured_at).max().unwrap_or(0);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin quota update: {e}"))?;
+        let account = get_provider_account_with_conn(&tx, account_id)?;
+        let existing_max: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(captured_at) FROM provider_quota_snapshots
+                 WHERE computer_id = ?1 AND account_id = ?2 AND status = 'available'",
+                params![account.computer_id, account.id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed to check existing quota timestamp: {e}"))?;
+        if let Some(prev_ts) = existing_max {
+            if incoming_ts < prev_ts {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, computer_id, account_id, provider_id, vendor_account_fingerprint,
+                                plan_label, window_label, used_percent, resets_at, status, note, captured_at
+                         FROM provider_quota_snapshots
+                         WHERE computer_id = ?1 AND account_id = ?2
+                         ORDER BY captured_at DESC, window_label ASC",
+                    )
+                    .map_err(|e| format!("Failed to read existing quota snapshots: {e}"))?;
+                let rows = stmt
+                    .query_map(
+                        params![account.computer_id, account.id],
+                        map_provider_quota_snapshot_row,
+                    )
+                    .map_err(|e| format!("Failed to collect existing quota snapshots: {e}"))?;
+                let kept = rows
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to read existing quota snapshot: {e}"))?;
+                return Ok(kept);
+            }
+        }
+        drop(tx);
+        drop(conn);
+        self.replace_provider_quota_snapshots(account_id, snapshots)
+    }
+
     pub fn list_provider_quota_snapshots(
         &self,
         computer_id: Option<&str>,
     ) -> Result<Vec<ProviderQuotaSnapshot>, String> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, computer_id, account_id, provider_id, vendor_account_fingerprint,
-                        plan_label, window_label, used_percent, resets_at, status, note, captured_at
-                 FROM provider_quota_snapshots
-                 WHERE (?1 IS NULL OR computer_id = ?1)
-                 ORDER BY captured_at DESC, window_label ASC",
-            )
-            .map_err(|e| format!("Failed to prepare quota query: {e}"))?;
-        let rows = stmt
-            .query_map(params![computer_id], map_provider_quota_snapshot_row)
-            .map_err(|e| format!("Failed to load quota snapshots: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Failed to collect quota snapshots: {e}"))
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, computer_id, account_id, provider_id, vendor_account_fingerprint,
+                            plan_label, window_label, used_percent, resets_at, status, note, captured_at
+                     FROM provider_quota_snapshots
+                     WHERE (?1 IS NULL OR computer_id = ?1)
+                     ORDER BY captured_at DESC, window_label ASC",
+                )
+                .map_err(|e| format!("Failed to prepare quota query: {e}"))?;
+            let rows = stmt
+                .query_map(params![computer_id], map_provider_quota_snapshot_row)
+                .map_err(|e| format!("Failed to load quota snapshots: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to collect quota snapshots: {e}"))
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // B.07 · Usage dashboard analytics, budgets & once-per-period warnings
+    // -------------------------------------------------------------------------
+
+    pub fn query_usage_dashboard(
+        &self,
+        resolved: &ResolvedUsageQuery,
+    ) -> Result<UsageDashboard, String> {
+        let eval_err = self.budget_gate.last_error();
+        self.with_read_conn(|conn| query_usage_dashboard_with_conn(conn, resolved, eval_err))
+    }
+
+    pub fn list_usage_budgets(&self, now_ms: i64) -> Result<Vec<BudgetProgress>, String> {
+        self.with_read_conn(|conn| list_usage_budgets_with_conn(conn, now_ms))
+    }
+
+    pub fn create_usage_budget(
+        &self,
+        input: &BudgetInput,
+        now_ms: i64,
+    ) -> Result<BudgetProgress, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin budget creation: {e}"))?;
+        let progress = create_usage_budget_with_conn(&tx, input, now_ms)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit usage budget: {e}"))?;
+        drop(conn);
+        self.emit_usage_changed();
+        Ok(progress)
+    }
+
+    pub fn update_usage_budget(
+        &self,
+        id: &str,
+        patch: &BudgetPatch,
+        now_ms: i64,
+    ) -> Result<BudgetProgress, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin budget update: {e}"))?;
+        let progress = update_usage_budget_with_conn(&tx, id, patch, now_ms)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit usage budget update: {e}"))?;
+        drop(conn);
+        self.emit_usage_changed();
+        Ok(progress)
+    }
+
+    pub fn delete_usage_budget(&self, id: &str) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin budget deletion: {e}"))?;
+        delete_usage_budget_with_conn(&tx, id)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit budget deletion: {e}"))?;
+        drop(conn);
+        self.emit_usage_changed();
+        Ok(())
+    }
+
+    pub fn evaluate_usage_budgets(&self, now_ms: i64) -> Result<BudgetEvalSummary, String> {
+        let mut conn = self.lock_conn()?;
+        let has_any: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM usage_budgets)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|v| v != 0)
+            .map_err(|e| format!("Failed to check usage budgets: {e}"))?;
+        if !has_any {
+            return Ok(BudgetEvalSummary::default());
+        }
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin budget evaluation: {e}"))?;
+        let summary = evaluate_usage_budgets_with_conn(&tx, now_ms)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit budget evaluation: {e}"))?;
+        Ok(summary)
+    }
+
+    pub fn list_usage_budget_alerts(&self, now_ms: i64) -> Result<Vec<BudgetAlert>, String> {
+        // Reconcile current period on open/resume so crash/clock rollovers never leave stale warnings.
+        let _ = self.evaluate_usage_budgets(now_ms);
+        self.with_read_conn(|conn| list_usage_budget_alerts_with_conn(conn, now_ms))
+    }
+
+    pub fn acknowledge_usage_budget_alert(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin warning dismissal: {e}"))?;
+        let changed = acknowledge_usage_budget_alert_with_conn(&tx, id, now_ms)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit warning dismissal: {e}"))?;
+        drop(conn);
+        self.emit_usage_changed();
+        Ok(changed)
     }
 }
 
@@ -5116,6 +5337,53 @@ fn map_provider_history_access_row(
     })
 }
 
+pub(crate) fn list_provider_history_access_with_conn(
+    conn: &Connection,
+    computer_id: Option<&str>,
+) -> Result<Vec<ProviderHistoryAccess>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                pa.computer_id,
+                pa.id,
+                pa.provider_id,
+                pa.name,
+                pa.profile_kind,
+                pa.enabled,
+                COALESCE(pha.enabled, 0),
+                pha.consent_granted_at,
+                pha.last_import_at,
+                pha.last_import_status,
+                pha.last_import_note,
+                COALESCE(pha.last_added_count, 0),
+                COALESCE(pha.last_skipped_duplicate_count, 0),
+                COALESCE(pha.last_skipped_overlap_count, 0),
+                (SELECT COUNT(*) FROM usage_records ur WHERE ur.computer_id = pa.computer_id AND ur.account_id = pa.id AND ur.source = 'imported'),
+                (SELECT COUNT(*) FROM usage_records ur WHERE ur.computer_id = pa.computer_id AND ur.account_id = pa.id AND ur.source = 'mbots'),
+                COALESCE(pha.updated_at, pa.updated_at)
+             FROM provider_accounts pa
+             LEFT JOIN provider_history_access pha
+               ON pha.computer_id = pa.computer_id AND pha.account_id = pa.id
+             WHERE (?1 IS NULL OR pa.computer_id = ?1)
+             ORDER BY
+                CASE pa.provider_id
+                    WHEN 'codex' THEN 0
+                    WHEN 'claude' THEN 1
+                    WHEN 'opencode' THEN 2
+                    WHEN 'antigravity' THEN 3
+                    ELSE 4
+                END ASC,
+                CASE pa.profile_kind WHEN 'system' THEN 0 ELSE 1 END ASC,
+                pa.created_at ASC",
+        )
+        .map_err(|e| format!("Failed to query provider history access: {e}"))?;
+    let rows = stmt
+        .query_map(params![computer_id], map_provider_history_access_row)
+        .map_err(|e| format!("Failed to read provider history access: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to collect provider history access: {e}"))
+}
+
 fn get_provider_history_access_with_conn(
     conn: &Connection,
     account_id: &str,
@@ -5136,8 +5404,8 @@ fn get_provider_history_access_with_conn(
             COALESCE(pha.last_added_count, 0),
             COALESCE(pha.last_skipped_duplicate_count, 0),
             COALESCE(pha.last_skipped_overlap_count, 0),
-            (SELECT COUNT(*) FROM usage_records ur WHERE ur.account_id = pa.id AND ur.source = 'imported'),
-            (SELECT COUNT(*) FROM usage_records ur WHERE ur.account_id = pa.id AND ur.source = 'mbots'),
+            (SELECT COUNT(*) FROM usage_records ur WHERE ur.computer_id = pa.computer_id AND ur.account_id = pa.id AND ur.source = 'imported'),
+            (SELECT COUNT(*) FROM usage_records ur WHERE ur.computer_id = pa.computer_id AND ur.account_id = pa.id AND ur.source = 'mbots'),
             COALESCE(pha.updated_at, pa.updated_at)
          FROM provider_accounts pa
          LEFT JOIN provider_history_access pha
@@ -6801,6 +7069,60 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 10: {e}"))?;
     }
 
+    if version < 11 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 11: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 11: {e}"))?;
+        if version < 11 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS usage_budgets (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     scope_kind TEXT NOT NULL CHECK (scope_kind IN ('workspace','provider','account','bot')),
+                     scope_id TEXT NOT NULL,
+                     source_mode TEXT NOT NULL DEFAULT 'mbots' CHECK (source_mode IN ('mbots','all')),
+                     metric TEXT NOT NULL CHECK (metric IN ('tokens','estimated_usd','reported_usd')),
+                     period TEXT NOT NULL CHECK (period IN ('day','month')),
+                     limit_units INTEGER NOT NULL CHECK (typeof(limit_units)='integer' AND limit_units BETWEEN 1 AND 9007199254740991),
+                     warning_percent INTEGER NOT NULL DEFAULT 80 CHECK (typeof(warning_percent)='integer' AND warning_percent BETWEEN 1 AND 100),
+                     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     CHECK ((scope_kind='workspace' AND scope_id='') OR
+                            (scope_kind<>'workspace' AND length(trim(scope_id)) BETWEEN 1 AND 120))
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_usage_budgets_enabled_scope
+                     ON usage_budgets(enabled, scope_kind, scope_id);
+                 CREATE TABLE IF NOT EXISTS usage_budget_alerts (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     budget_id TEXT NOT NULL REFERENCES usage_budgets(id) ON DELETE CASCADE,
+                     period_key TEXT NOT NULL,
+                     triggered_at INTEGER NOT NULL,
+                     acknowledged_at INTEGER,
+                     UNIQUE (budget_id, period_key)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_usage_budget_alerts_open
+                     ON usage_budget_alerts(period_key, triggered_at DESC) WHERE acknowledged_at IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_account_time
+                     ON usage_records(account_id, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_bot_time
+                     ON usage_records(minion_id, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_provider_time
+                     ON usage_records(provider_id, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_computer_time
+                     ON usage_records(computer_id, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_model_time
+                     ON usage_records(model_id, started_at DESC);
+                 PRAGMA user_version = 11;",
+            )
+            .map_err(|e| format!("failed to apply migration 11 schema: {e}"))?;
+            version = 11;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 11: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -7718,6 +8040,11 @@ mod tests {
             let conn = db.lock_conn().unwrap();
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
+                 DROP TABLE IF EXISTS usage_budget_alerts;
+                 DROP TABLE IF EXISTS usage_budgets;
+                 DROP TABLE IF EXISTS provider_quota_snapshots;
+                 DROP TABLE IF EXISTS provider_history_access;
+                 DROP TABLE IF EXISTS usage_records;
                  DROP INDEX IF EXISTS idx_minions_provider_account;
                  DROP INDEX IF EXISTS idx_minions_backup_provider_account;
                  ALTER TABLE threads DROP COLUMN cli_account_id;
@@ -7929,6 +8256,8 @@ mod tests {
             let conn = db.lock_conn().unwrap();
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
+                 DROP TABLE IF EXISTS usage_budget_alerts;
+                 DROP TABLE IF EXISTS usage_budgets;
                  DROP TABLE IF EXISTS provider_quota_snapshots;
                  DROP TABLE IF EXISTS provider_history_access;
                  DROP TABLE IF EXISTS usage_records;
@@ -7941,7 +8270,7 @@ mod tests {
         std::fs::copy(&path, &backup_path).unwrap();
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(db.get_minion(&minion.id).unwrap().provider_account_id.as_deref(), Some(work.id.as_str()));
 
         // All accounts start with outside history access OFF by default.
@@ -8170,7 +8499,174 @@ mod tests {
 
         // Backup copy opens & upgrades cleanly as well.
         let backup_db = Database::open(&backup_path).unwrap();
-        assert_eq!(backup_db.schema_version().unwrap(), 10);
+        assert_eq!(backup_db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(backup_db.get_minion(&minion.id).unwrap().name, "Bramble");
+    }
+
+    #[test]
+    fn migration_10_to_11_constraints_cascade_concurrent_and_future_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots-v10-upgrade.db");
+        let backup_path = dir.path().join("mbots-v10-backup.db");
+
+        // Build populated DB, downgrade cleanly to schema 10, back it up, then upgrade concurrently.
+        let db = Database::open(&path).unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion(
+                    "Sales",
+                    "sales",
+                    "bramble",
+                    "sky",
+                    "sales",
+                    100,
+                    Some("codex"),
+                    Some("gpt-5"),
+                    Some("full"),
+                )
+            })
+            .unwrap();
+        db.insert_usage_record(&NewUsageRecord {
+            source: "mbots".into(),
+            dedup_key: None,
+            computer_id: LOCAL_COMPUTER_ID.into(),
+            provider_id: "codex".into(),
+            account_id: Some("sys-codex".into()),
+            account_name_snapshot: "Codex (System)".into(),
+            model_id: Some("gpt-5".into()),
+            attempt_kind: "chat".into(),
+            attempt_number: 1,
+            status: "completed".into(),
+            minion_id: Some(minion.id.clone()),
+            minion_name_snapshot: Some(minion.name.clone()),
+            thread_id: Some("thr-10".into()),
+            channel_id: None,
+            automation_run_id: None,
+            external_session_id: Some("sess-10".into()),
+            uncached_input_tokens: Some(100),
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(50),
+            reasoning_tokens: Some(0),
+            usage_coverage: "measured".into(),
+            estimated_cost_usd: Some(1.0),
+            estimated_cache_savings_usd: None,
+            reported_cost_usd: None,
+            pricing_version: Some("2026-12-v1".into()),
+            started_at: 10_000,
+            completed_at: Some(11_000),
+            duration_ms: Some(1_000),
+        })
+        .unwrap();
+
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DROP TABLE IF EXISTS usage_budget_alerts;
+                 DROP TABLE IF EXISTS usage_budgets;
+                 DROP INDEX IF EXISTS idx_usage_records_account_time;
+                 DROP INDEX IF EXISTS idx_usage_records_bot_time;
+                 DROP INDEX IF EXISTS idx_usage_records_provider_time;
+                 DROP INDEX IF EXISTS idx_usage_records_computer_time;
+                 DROP INDEX IF EXISTS idx_usage_records_model_time;
+                 PRAGMA user_version = 10;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        }
+        drop(db);
+        std::fs::copy(&path, &backup_path).unwrap();
+
+        // Concurrent opens racing Migration 10 -> 11 both succeed cleanly.
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let h1 = std::thread::spawn(move || Database::open(&p1).unwrap().schema_version().unwrap());
+        let h2 = std::thread::spawn(move || Database::open(&p2).unwrap().schema_version().unwrap());
+        assert_eq!(h1.join().unwrap(), 11);
+        assert_eq!(h2.join().unwrap(), 11);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 11);
+        assert_eq!(db.list_usage_records(None, None, 10).unwrap().len(), 1);
+
+        // Enforce SQLite CHECK & FK constraints directly.
+        {
+            let conn = db.lock_conn().unwrap();
+            // Invalid workspace with non-empty scope_id must fail.
+            assert!(conn
+                .execute(
+                    "INSERT INTO usage_budgets (id, scope_kind, scope_id, source_mode, metric, period, limit_units, warning_percent, enabled, created_at, updated_at)
+                     VALUES ('bud-bad-1', 'workspace', 'extra', 'mbots', 'tokens', 'day', 100, 80, 1, 1, 1)",
+                    [],
+                )
+                .is_err());
+            // Invalid limit_units = 0 and warning_percent = 101 must fail.
+            assert!(conn
+                .execute(
+                    "INSERT INTO usage_budgets (id, scope_kind, scope_id, source_mode, metric, period, limit_units, warning_percent, enabled, created_at, updated_at)
+                     VALUES ('bud-bad-2', 'workspace', '', 'mbots', 'tokens', 'day', 0, 80, 1, 1, 1)",
+                    [],
+                )
+                .is_err());
+            assert!(conn
+                .execute(
+                    "INSERT INTO usage_budgets (id, scope_kind, scope_id, source_mode, metric, period, limit_units, warning_percent, enabled, created_at, updated_at)
+                     VALUES ('bud-bad-3', 'workspace', '', 'mbots', 'tokens', 'day', 100, 101, 1, 1, 1)",
+                    [],
+                )
+                .is_err());
+            // Orphan alert referencing nonexistent budget must fail FK check.
+            assert!(conn
+                .execute(
+                    "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at)
+                     VALUES ('uba-orphan', 'bud-missing', 'day:2026-12-15', 100)",
+                    [],
+                )
+                .is_err());
+            // Valid budget + unique period_key + cascade deletion leaves usage_records intact.
+            conn.execute(
+                "INSERT INTO usage_budgets (id, scope_kind, scope_id, source_mode, metric, period, limit_units, warning_percent, enabled, created_at, updated_at)
+                 VALUES ('bud-ok', 'bot', ?1, 'mbots', 'tokens', 'day', 100, 80, 1, 1, 1)",
+                params![minion.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at)
+                 VALUES ('uba-1', 'bud-ok', 'day:2026-12-15', 100)",
+                [],
+            )
+            .unwrap();
+            assert!(conn
+                .execute(
+                    "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at)
+                     VALUES ('uba-2', 'bud-ok', 'day:2026-12-15', 200)",
+                    [],
+                )
+                .is_err());
+            conn.execute("DELETE FROM usage_budgets WHERE id = 'bud-ok'", [])
+                .unwrap();
+            let remaining_alerts: i64 = conn
+                .query_row("SELECT COUNT(*) FROM usage_budget_alerts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining_alerts, 0);
+            let remaining_usage: i64 = conn
+                .query_row("SELECT COUNT(*) FROM usage_records", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining_usage, 1);
+        }
+
+        // Future schema version is rejected cleanly.
+        let future_path = dir.path().join("mbots-v99.db");
+        {
+            let c = Connection::open(&future_path).unwrap();
+            c.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        assert!(Database::open(&future_path).is_err());
+
+        // Backup copy opens & upgrades cleanly as well.
+        let restored = Database::open(&backup_path).unwrap();
+        assert_eq!(restored.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(restored.list_usage_records(None, None, 10).unwrap().len(), 1);
     }
 }

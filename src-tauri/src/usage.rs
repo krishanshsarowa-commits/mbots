@@ -46,6 +46,8 @@ pub struct HistoryImportResult {
     pub added_count: i64,
     pub skipped_duplicate_count: i64,
     pub skipped_overlap_count: i64,
+    #[serde(default)]
+    pub skipped_undated_count: i64,
     pub scanned_files: i64,
     pub access: ProviderHistoryAccess,
 }
@@ -287,8 +289,10 @@ pub fn record_mbots_attempt(
 
     if let (Some(account_id), Some(ref rl)) = (ctx.account_id.as_deref(), &outcome.usage.rate_limits)
     {
-        let _ = persist_rate_limits(db, account_id, rl, completed_at);
+        let _ = persist_rate_limits_if_newer(db, account_id, rl, completed_at);
     }
+    db.request_budget_evaluation();
+    db.emit_usage_changed();
     Ok(rec)
 }
 
@@ -300,12 +304,13 @@ pub fn build_usage_overview(
     limit: usize,
 ) -> Result<UsageOverview, String> {
     let comp = computer_id.unwrap_or(LOCAL_COMPUTER_ID);
-    let mbots_totals = db.get_usage_bucket_totals(Some("mbots"), account_id)?;
-    let imported_totals = db.get_usage_bucket_totals(Some("imported"), account_id)?;
-    let combined_totals = db.get_usage_bucket_totals(None, account_id)?;
+    let mbots_totals = db.get_usage_bucket_totals_for_computer(Some(comp), Some("mbots"), account_id)?;
+    let imported_totals =
+        db.get_usage_bucket_totals_for_computer(Some(comp), Some("imported"), account_id)?;
+    let combined_totals = db.get_usage_bucket_totals_for_computer(Some(comp), None, account_id)?;
     let history_access = db.list_provider_history_access(Some(comp))?;
     let quota_snapshots = db.list_provider_quota_snapshots(Some(comp))?;
-    let records = db.list_usage_records(source_filter, account_id, limit)?;
+    let records = db.list_usage_records_for_computer(Some(comp), source_filter, account_id, limit)?;
     Ok(UsageOverview {
         computer_id: comp.to_string(),
         pricing_version: PRICING_VERSION.to_string(),
@@ -351,6 +356,7 @@ pub fn import_provider_history_for_account(
             added_count: 0,
             skipped_duplicate_count: 0,
             skipped_overlap_count: 0,
+            skipped_undated_count: 0,
             scanned_files: 0,
             access: updated,
         });
@@ -374,6 +380,7 @@ pub fn import_provider_history_for_account(
             added_count: 0,
             skipped_duplicate_count: 0,
             skipped_overlap_count: 0,
+            skipped_undated_count: 0,
             scanned_files: 0,
             access: updated,
         });
@@ -382,24 +389,46 @@ pub fn import_provider_history_for_account(
     let canonical_root = fs::canonicalize(&storage_root)
         .map_err(|e| format!("Cannot verify provider history folder: {e}"))?;
 
-    let stats = match provider {
+    let stats_res = match provider {
         CliProviderId::Codex => {
-            import_codex_sessions(db, &account, &canonical_root, &mbots_sessions)?
+            import_codex_sessions(db, &account, &canonical_root, &mbots_sessions)
         }
         CliProviderId::Opencode => {
-            import_opencode_db(db, &account, &canonical_root, &mbots_sessions)?
+            import_opencode_db(db, &account, &canonical_root, &mbots_sessions)
         }
         CliProviderId::Claude => {
-            import_claude_sessions(db, &account, &canonical_root, &mbots_sessions)?
+            import_claude_sessions(db, &account, &canonical_root, &mbots_sessions)
         }
         CliProviderId::Antigravity => unreachable!(),
     };
+    let stats = match stats_res {
+        Ok(s) => s,
+        Err(err) => {
+            // Partial inserts committed before an error must still trigger budget evaluation.
+            db.request_budget_evaluation();
+            db.emit_usage_changed();
+            return Err(err);
+        }
+    };
 
-    let note = if stats.added == 0 && stats.skipped_duplicate == 0 && stats.skipped_overlap == 0 {
+    let note = if stats.added == 0
+        && stats.skipped_duplicate == 0
+        && stats.skipped_overlap == 0
+        && stats.skipped_undated == 0
+    {
         format!(
             "Checked {} — no outside {} usage entries found.",
             plural_files(stats.scanned_files),
             provider.display_name()
+        )
+    } else if stats.skipped_undated > 0 {
+        format!(
+            "Imported {} · skipped {} already in M Bots · skipped {} duplicate{} · skipped {} undated.",
+            stats.added,
+            stats.skipped_overlap,
+            stats.skipped_duplicate,
+            if stats.skipped_duplicate == 1 { "" } else { "s" },
+            stats.skipped_undated
         )
     } else {
         format!(
@@ -419,7 +448,12 @@ pub fn import_provider_history_for_account(
         stats.skipped_overlap,
     )?;
     if let Some(rl) = stats.latest_rate_limits {
-        let _ = persist_rate_limits(db, &account.id, &rl, now_ms());
+        let obs_ts = stats.latest_rate_limits_ts.unwrap_or_else(now_ms);
+        let _ = persist_rate_limits_if_newer(db, &account.id, &rl, obs_ts);
+    }
+    if stats.added > 0 {
+        db.request_budget_evaluation();
+        db.emit_usage_changed();
     }
 
     Ok(HistoryImportResult {
@@ -431,6 +465,7 @@ pub fn import_provider_history_for_account(
         added_count: stats.added,
         skipped_duplicate_count: stats.skipped_duplicate,
         skipped_overlap_count: stats.skipped_overlap,
+        skipped_undated_count: stats.skipped_undated,
         scanned_files: stats.scanned_files,
         access: updated,
     })
@@ -442,6 +477,10 @@ pub fn remove_imported_history_for_account(
 ) -> Result<RemoveImportedResult, String> {
     let removed_count = db.delete_imported_usage_for_account(account_id)?;
     let access = db.get_provider_history_access(account_id)?;
+    if removed_count > 0 {
+        db.request_budget_evaluation();
+        db.emit_usage_changed();
+    }
     Ok(RemoveImportedResult {
         account_id: account_id.to_string(),
         removed_count,
@@ -521,7 +560,9 @@ pub fn refresh_provider_quota_for_account(
                     captured_at,
                 }],
             };
-            db.replace_provider_quota_snapshots(account_id, &snapshots)
+            let saved = db.replace_provider_quota_snapshots(account_id, &snapshots)?;
+            db.emit_usage_changed();
+            Ok(saved)
         }
         CliProviderId::Codex => {
             let access = db.get_provider_history_access(account_id)?;
@@ -531,8 +572,15 @@ pub fn refresh_provider_quota_for_account(
                     reject_if_symlink(&root, "Codex history directory")?;
                     let canonical = fs::canonicalize(&root)
                         .map_err(|e| format!("Cannot verify Codex folder: {e}"))?;
-                    if let Some(rl) = scan_latest_codex_rate_limits(&canonical)? {
-                        return persist_rate_limits(db, account_id, &rl, captured_at);
+                    if let Some((rl, obs_ts)) = scan_latest_codex_rate_limits(&canonical)? {
+                        let saved = persist_rate_limits_if_newer(
+                            db,
+                            account_id,
+                            &rl,
+                            obs_ts.unwrap_or(captured_at),
+                        )?;
+                        db.emit_usage_changed();
+                        return Ok(saved);
                     }
                 }
             }
@@ -544,7 +592,7 @@ pub fn refresh_provider_quota_for_account(
             if !existing.is_empty() {
                 return Ok(existing);
             }
-            db.replace_provider_quota_snapshots(
+            let saved = db.replace_provider_quota_snapshots(
                 account_id,
                 &[NewQuotaSnapshot {
                     vendor_account_fingerprint: None,
@@ -560,28 +608,34 @@ pub fn refresh_provider_quota_for_account(
                     }),
                     captured_at,
                 }],
-            )
+            )?;
+            db.emit_usage_changed();
+            Ok(saved)
         }
-        CliProviderId::Claude | CliProviderId::Opencode => db.replace_provider_quota_snapshots(
-            account_id,
-            &[NewQuotaSnapshot {
-                vendor_account_fingerprint: None,
-                plan_label: None,
-                window_label: "Subscription limits".into(),
-                used_percent: None,
-                resets_at: None,
-                status: "unknown".into(),
-                note: Some(format!(
-                    "{} does not report remaining quota limits locally.",
-                    provider.display_name()
-                )),
-                captured_at,
-            }],
-        ),
+        CliProviderId::Claude | CliProviderId::Opencode => {
+            let saved = db.replace_provider_quota_snapshots(
+                account_id,
+                &[NewQuotaSnapshot {
+                    vendor_account_fingerprint: None,
+                    plan_label: None,
+                    window_label: "Subscription limits".into(),
+                    used_percent: None,
+                    resets_at: None,
+                    status: "unknown".into(),
+                    note: Some(format!(
+                        "{} does not report remaining quota limits locally.",
+                        provider.display_name()
+                    )),
+                    captured_at,
+                }],
+            )?;
+            db.emit_usage_changed();
+            Ok(saved)
+        }
     }
 }
 
-fn persist_rate_limits(
+fn persist_rate_limits_if_newer(
     db: &Database,
     account_id: &str,
     rl: &CliRateLimits,
@@ -604,7 +658,7 @@ fn persist_rate_limits(
             captured_at,
         })
         .collect();
-    db.replace_provider_quota_snapshots(account_id, &snaps)
+    db.replace_provider_quota_snapshots_if_newer(account_id, &snaps)
 }
 
 #[derive(Default)]
@@ -612,8 +666,10 @@ struct ImportStats {
     added: i64,
     skipped_duplicate: i64,
     skipped_overlap: i64,
+    skipped_undated: i64,
     scanned_files: i64,
     latest_rate_limits: Option<CliRateLimits>,
+    latest_rate_limits_ts: Option<i64>,
 }
 
 fn resolve_history_storage_root(
@@ -795,7 +851,7 @@ fn import_codex_sessions(
                 continue;
             };
             let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-            let line_ts = parse_iso_or_ms_timestamp(val.get("timestamp")).unwrap_or_else(now_ms);
+            let line_ts_opt = parse_iso_or_ms_timestamp(val.get("timestamp"));
             let payload = val.get("payload");
 
             match kind {
@@ -841,9 +897,15 @@ fn import_codex_sessions(
                         .get("rate_limits")
                         .and_then(|v| parse_codex_rate_limits_value(v, vendor_fp.clone()))
                     {
-                        if line_ts >= newest_rl_ts {
-                            newest_rl_ts = line_ts;
+                        if let Some(ts) = line_ts_opt {
+                            if ts >= newest_rl_ts {
+                                newest_rl_ts = ts;
+                                stats.latest_rate_limits = Some(rl);
+                                stats.latest_rate_limits_ts = Some(ts);
+                            }
+                        } else if stats.latest_rate_limits.is_none() {
                             stats.latest_rate_limits = Some(rl);
+                            stats.latest_rate_limits_ts = None;
                         }
                     }
                     let Some(info) = p.get("info") else {
@@ -870,7 +932,12 @@ fn import_codex_sessions(
                     if parsed.coverage() == "unknown" {
                         continue;
                     }
+                    // Keep event_seq stable for subsequent rows even when an undated entry is skipped.
                     event_seq += 1;
+                    let Some(line_ts) = line_ts_opt else {
+                        stats.skipped_undated += 1;
+                        continue;
+                    };
                     let sid = session_id.clone().unwrap_or_else(|| {
                         file_path
                             .file_stem()
@@ -940,8 +1007,12 @@ fn import_codex_sessions(
     Ok(stats)
 }
 
-fn scan_latest_codex_rate_limits(root: &Path) -> Result<Option<CliRateLimits>, String> {
+fn scan_latest_codex_rate_limits(
+    root: &Path,
+) -> Result<Option<(CliRateLimits, Option<i64>)>, String> {
     let files = collect_jsonl_files(root, "sessions")?;
+    let mut best: Option<(CliRateLimits, Option<i64>)> = None;
+    let mut best_ts: i64 = -1;
     for file_path in files.into_iter().take(12) {
         let Ok(canon) = fs::canonicalize(&file_path) else {
             continue;
@@ -955,7 +1026,6 @@ fn scan_latest_codex_rate_limits(root: &Path) -> Result<Option<CliRateLimits>, S
         let mut reader = BufReader::new(file);
         let mut line_buf = Vec::new();
         let mut vendor_fp: Option<String> = None;
-        let mut found: Option<CliRateLimits> = None;
         loop {
             line_buf.clear();
             match reader
@@ -983,19 +1053,24 @@ fn scan_latest_codex_rate_limits(root: &Path) -> Result<Option<CliRateLimits>, S
             } else if kind == "event_msg"
                 && val.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
             {
+                let line_ts = parse_iso_or_ms_timestamp(val.get("timestamp"));
                 if let Some(rl) = val
                     .pointer("/payload/rate_limits")
                     .and_then(|v| parse_codex_rate_limits_value(v, vendor_fp.clone()))
                 {
-                    found = Some(rl);
+                    if let Some(ts) = line_ts {
+                        if ts >= best_ts {
+                            best_ts = ts;
+                            best = Some((rl, Some(ts)));
+                        }
+                    } else if best.is_none() {
+                        best = Some((rl, None));
+                    }
                 }
             }
         }
-        if found.is_some() {
-            return Ok(found);
-        }
     }
-    Ok(None)
+    Ok(best)
 }
 
 fn import_opencode_db(
@@ -1137,7 +1212,12 @@ fn import_opencode_db(
         let started = val
             .pointer("/time/created")
             .and_then(Value::as_i64)
-            .unwrap_or(time_created);
+            .filter(|v| *v > 0)
+            .or_else(|| (time_created > 0).then_some(time_created));
+        let Some(started) = started else {
+            stats.skipped_undated += 1;
+            continue;
+        };
         let completed = val
             .pointer("/time/completed")
             .and_then(Value::as_i64)
@@ -1328,7 +1408,10 @@ fn import_claude_sessions(
                 .or_else(|| val.get("total_cost_usd"))
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v >= 0.0);
-            let ts = parse_iso_or_ms_timestamp(val.get("timestamp")).unwrap_or_else(now_ms);
+            let Some(ts) = parse_iso_or_ms_timestamp(val.get("timestamp")) else {
+                stats.skipped_undated += 1;
+                continue;
+            };
 
             if let Some(existing) = collapsed.get_mut(&key) {
                 if output.unwrap_or(0) >= existing.output.unwrap_or(0) {
