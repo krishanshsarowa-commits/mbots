@@ -1,0 +1,116 @@
+{
+  "host": "Linux Mint x64 · Intel Core i5-7300U · 7.6 GiB RAM",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes (MiB). Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "For each build, seed an isolated 50-bot workspace with strictly scrubbed HOME/XDG/CLI directories before taking five cold launch readings. Read the app process tree at eight seconds, then use a fresh seeded workspace for a separate 24-second settled reading after provider probes exit. Warm switching uses 20 samples after six warmups in offline Chromium and ends one frame after the composer is ready. Ten alternating paired cold-start launches compare B.06 and B.07 back-to-back on identically seeded temporary workspaces.",
+  "b06": {
+    "commit": "be1b5b3",
+    "sha256": "30257eed045c7c077e61fa4f992b55936beab4aea438c4e0ef00690578d22e4f",
+    "main_js_gzip_bytes": 107742,
+    "installers_mb": {
+      "appimage": 81.9,
+      "deb": 4.61
+    },
+    "timestamp": "2026-12-15T09:37:50.903Z",
+    "startup": {
+      "runs": [1586, 1650, 1599, 1639, 1647],
+      "median_ms": 1639
+    },
+    "switch_ms": {
+      "median": 33.2,
+      "p95": 36.3
+    },
+    "idle_8s": {
+      "pss_mb": 905.82,
+      "app_only_pss_mb": 256.09,
+      "rss_mb": 1133.34,
+      "private_dirty_mb": 571.48,
+      "note": "Includes active background opencode/agy CLI provider probes at 8s; settled 24s reflects the app process tree alone.",
+      "processes": [
+        { "name": "mbots-b06", "pss_mb": 76.82 },
+        { "name": "WebKitNetworkPr", "pss_mb": 18.67 },
+        { "name": "WebKitWebProces", "pss_mb": 160.6 },
+        { "name": "opencode", "pss_mb": 53.83 },
+        { "name": "agy", "pss_mb": 208.88 },
+        { "name": "opencode", "pss_mb": 387.04 }
+      ]
+    },
+    "idle_24s": {
+      "timestamp": "2026-12-15T09:37:50.903Z",
+      "pss_mb": 250.77,
+      "rss_mb": 408.48,
+      "private_dirty_mb": 104.89,
+      "processes": [
+        { "name": "mbots-b06", "pss_mb": 75.87 },
+        { "name": "WebKitNetworkPr", "pss_mb": 18.63 },
+        { "name": "WebKitWebProces", "pss_mb": 156.27 }
+      ]
+    }
+  },
+  "b07": {
+    "commit": "37368993eb68ff5e9c14e6c7d376493bd33c0426",
+    "sha256": "70fafa5fa9c61d5954f43c8bf6ac58406a3d5f2c43e25b654685d9b5a9201fb1",
+    "main_js_gzip_bytes": 108133,
+    "installers_mb": {
+      "appimage": 82.09,
+      "deb": 4.82
+    },
+    "installers_bytes": {
+      "appimage": 86075896,
+      "deb": 5049550
+    },
+    "binary_bytes": 10553752,
+    "timestamp": "2026-12-15T12:38:59.118Z",
+    "startup": {
+      "runs": [1755, 1463, 1835, 1878, 1701],
+      "median_ms": 1755
+    },
+    "switch_ms": {
+      "median": 33.4,
+      "p95": 40.1
+    },
+    "idle_8s": {
+      "pss_mb": 614.88,
+      "app_only_pss_mb": 258.64,
+      "rss_mb": 874.84,
+      "private_dirty_mb": 330.05,
+      "note": "Includes active background opencode/agy CLI provider probes at 8s; settled 24s reflects the app process tree alone.",
+      "processes": [
+        { "name": "mbots", "pss_mb": 77.08 },
+        { "name": "WebKitNetworkPr", "pss_mb": 19.2 },
+        { "name": "WebKitWebProces", "pss_mb": 162.36 },
+        { "name": "agy", "pss_mb": 177.07 },
+        { "name": "opencode", "pss_mb": 57.46 },
+        { "name": "opencode", "pss_mb": 121.71 }
+      ]
+    },
+    "idle_24s": {
+      "timestamp": "2026-12-15T12:38:59.118Z",
+      "pss_mb": 256.69,
+      "rss_mb": 416.48,
+      "private_dirty_mb": 107.32,
+      "processes": [
+        { "name": "mbots", "pss_mb": 77.01 },
+        { "name": "WebKitNetworkPr", "pss_mb": 19.31 },
+        { "name": "WebKitWebProces", "pss_mb": 160.37 }
+      ]
+    }
+  },
+  "paired": {
+    "method": "Ten pairs on separate, identically seeded temporary 50-bot workspaces, alternating which executable launches first. Times use the native readiness signal.",
+    "pairs_ms": [
+      { "first": "baseline", "baseline": 1361, "candidate": 1447 },
+      { "first": "candidate", "candidate": 1418, "baseline": 1691 },
+      { "first": "baseline", "baseline": 1411, "candidate": 1481 },
+      { "first": "candidate", "candidate": 1581, "baseline": 1712 },
+      { "first": "baseline", "baseline": 1502, "candidate": 1554 },
+      { "first": "candidate", "candidate": 1497, "baseline": 1727 },
+      { "first": "baseline", "baseline": 1851, "candidate": 1379 },
+      { "first": "candidate", "candidate": 1875, "baseline": 1523 },
+      { "first": "baseline", "baseline": 1624, "candidate": 1556 },
+      { "first": "candidate", "candidate": 1722, "baseline": 1753 }
+    ],
+    "baseline_median_ms": 1657.5,
+    "candidate_median_ms": 1525.5
+  }
+}

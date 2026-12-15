@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.07 Usage Dashboard, Budgets &amp; Alerts review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:220px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:34px 1fr 64px;align-items:center;gap:6px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="overview" data-note="Usage dashboard on 7d range: attempts &amp; sessions (with inferred session count and excluded overlap), measured/partial/unknown token coverage, separate estimated cost vs reported charges, and keyboard-accessible daily trend chart.">01 · Usage dashboard</option>
+<option value="cost" data-note="Switching the trend metric to Cost keeps estimated USD (solid) and provider-reported charges (hatched) distinct on a single scale with an accessible data-table toggle.">02 · Estimated vs reported</option>
+<option value="filtered" data-note="Multi-select filters across Provider, Account, Model, Bot, Computer, and Source narrow KPIs, daily trend, grouped breakdowns, and cursor-paginated ledger rows together.">03 · Filtered breakdown</option>
+<option value="limits" data-note="Subscription limits collapse accounts sharing a verified provider fingerprint into one remaining allowance window, label unverified/unknown providers honestly, and flag elapsed windows as Expired.">04 · Subscription limits</option>
+<option value="budget" data-note="Add usage budget dialog supports Workspace, Provider, Account, or Bot scopes, M Bots-only (default) or All sources, Tokens/Estimated USD/Reported USD measures, and Daily or Monthly local calendar periods.">05 · Add budget modal</option>
+<option value="warning" data-note="Crossing a budget threshold surfaces one warn-only in-app warning per calendar period (never pausing runs or changing models) with known-subtotal coverage and one-click dismissal.">06 · Budget warning</option>
+<option value="briefing" data-note="Active budget warnings also appear as a calm, non-blocking handoff card inside Morning Briefing linking directly back to the Usage Budgets section while preserving chat drafts.">07 · Briefing handoff</option>
+<option value="setup" data-note="First run with no providers or usage yet renders zero counts and honest Unknown values for estimated and reported spend instead of fabricated numbers.">08 · First run</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="overview-dark-1100" width="1100" height="720" alt="Usage dashboard overview, dark theme at 1100 pixels" src="captures/overview-dark-1100.png">
+<img hidden id="overview-dark-760" width="760" height="520" alt="Usage dashboard overview, dark theme at 760 pixels" src="captures/overview-dark-760.png">
+<img hidden id="overview-light-1100" width="1100" height="720" alt="Usage dashboard overview, light theme at 1100 pixels" src="captures/overview-light-1100.png">
+<img hidden id="overview-light-760" width="760" height="520" alt="Usage dashboard overview, light theme at 760 pixels" src="captures/overview-light-760.png">
+<img hidden id="cost-dark-1100" width="1100" height="720" alt="Estimated vs reported cost trend, dark theme at 1100 pixels" src="captures/cost-dark-1100.png">
+<img hidden id="cost-dark-760" width="760" height="520" alt="Estimated vs reported cost trend, dark theme at 760 pixels" src="captures/cost-dark-760.png">
+<img hidden id="cost-light-1100" width="1100" height="720" alt="Estimated vs reported cost trend, light theme at 1100 pixels" src="captures/cost-light-1100.png">
+<img hidden id="cost-light-760" width="760" height="520" alt="Estimated vs reported cost trend, light theme at 760 pixels" src="captures/cost-light-760.png">
+<img hidden id="filtered-dark-1100" width="1100" height="720" alt="Multi-select filtered usage breakdown, dark theme at 1100 pixels" src="captures/filtered-dark-1100.png">
+<img hidden id="filtered-dark-760" width="760" height="520" alt="Multi-select filtered usage breakdown, dark theme at 760 pixels" src="captures/filtered-dark-760.png">
+<img hidden id="filtered-light-1100" width="1100" height="720" alt="Multi-select filtered usage breakdown, light theme at 1100 pixels" src="captures/filtered-light-1100.png">
+<img hidden id="filtered-light-760" width="760" height="520" alt="Multi-select filtered usage breakdown, light theme at 760 pixels" src="captures/filtered-light-760.png">
+<img hidden id="limits-dark-1100" width="1100" height="720" alt="Subscription limits and shared account collapse, dark theme at 1100 pixels" src="captures/limits-dark-1100.png">
+<img hidden id="limits-dark-760" width="760" height="520" alt="Subscription limits and shared account collapse, dark theme at 760 pixels" src="captures/limits-dark-760.png">
+<img hidden id="limits-light-1100" width="1100" height="720" alt="Subscription limits and shared account collapse, light theme at 1100 pixels" src="captures/limits-light-1100.png">
+<img hidden id="limits-light-760" width="760" height="520" alt="Subscription limits and shared account collapse, light theme at 760 pixels" src="captures/limits-light-760.png">
+<img hidden id="budget-dark-1100" width="1100" height="720" alt="Add usage budget dialog, dark theme at 1100 pixels" src="captures/budget-dark-1100.png">
+<img hidden id="budget-dark-760" width="760" height="520" alt="Add usage budget dialog, dark theme at 760 pixels" src="captures/budget-dark-760.png">
+<img hidden id="budget-light-1100" width="1100" height="720" alt="Add usage budget dialog, light theme at 1100 pixels" src="captures/budget-light-1100.png">
+<img hidden id="budget-light-760" width="760" height="520" alt="Add usage budget dialog, light theme at 760 pixels" src="captures/budget-light-760.png">
+<img hidden id="warning-dark-1100" width="1100" height="720" alt="Budget warning banner and progress, dark theme at 1100 pixels" src="captures/warning-dark-1100.png">
+<img hidden id="warning-dark-760" width="760" height="520" alt="Budget warning banner and progress, dark theme at 760 pixels" src="captures/warning-dark-760.png">
+<img hidden id="warning-light-1100" width="1100" height="720" alt="Budget warning banner and progress, light theme at 1100 pixels" src="captures/warning-light-1100.png">
+<img hidden id="warning-light-760" width="760" height="520" alt="Budget warning banner and progress, light theme at 760 pixels" src="captures/warning-light-760.png">
+<img hidden id="briefing-dark-1100" width="1100" height="720" alt="Morning Briefing budget warning handoff, dark theme at 1100 pixels" src="captures/briefing-dark-1100.png">
+<img hidden id="briefing-dark-760" width="760" height="520" alt="Morning Briefing budget warning handoff, dark theme at 760 pixels" src="captures/briefing-dark-760.png">
+<img hidden id="briefing-light-1100" width="1100" height="720" alt="Morning Briefing budget warning handoff, light theme at 1100 pixels" src="captures/briefing-light-1100.png">
+<img hidden id="briefing-light-760" width="760" height="520" alt="Morning Briefing budget warning handoff, light theme at 760 pixels" src="captures/briefing-light-760.png">
+<img hidden id="setup-dark-1100" width="1100" height="720" alt="First run empty usage dashboard, dark theme at 1100 pixels" src="captures/setup-dark-1100.png">
+<img hidden id="setup-dark-760" width="760" height="520" alt="First run empty usage dashboard, dark theme at 760 pixels" src="captures/setup-dark-760.png">
+<img hidden id="setup-light-1100" width="1100" height="720" alt="First run empty usage dashboard, light theme at 1100 pixels" src="captures/setup-light-1100.png">
+<img hidden id="setup-light-760" width="760" height="520" alt="First run empty usage dashboard, light theme at 760 pixels" src="captures/setup-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Linux · 50 bots (B.06 vs B.07)</summary><div class="metrics"><div><h3>Paired cold start · 10 pairs</h3><div class="line"><span>B.06</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>1,658 ms</b></div><div class="line"><span>B.07</span><div class="track" aria-hidden="true"><span style="width:92.04%"></span></div><b>1,526 ms</b></div></div><div><h3>Settled memory · 24 s</h3><div class="line"><span>B.06</span><div class="track" aria-hidden="true"><span style="width:97.69%"></span></div><b>250.8 MB</b></div><div class="line"><span>B.07</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>256.7 MB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.06</span><div class="track" aria-hidden="true"><span style="width:99.40%"></span></div><b>33.2 ms</b></div><div class="line"><span>B.07</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.4 ms</b></div></div><div><h3>Main JS · gzip</h3><div class="line"><span>B.06</span><div class="track" aria-hidden="true"><span style="width:99.64%"></span></div><b>107.7 kB</b></div><div class="line"><span>B.07</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>108.1 kB</b></div></div></div><p>Lower is faster or uses less memory. Each chart has its own scale. Memory counts the app’s share of shared pages (PSS) on the same ThinkPad T470 (i5-7300U, 7.6 GiB RAM) after provider probes exit.</p></details><details><summary>About this walkthrough</summary><p>Offline captures of the desktop app on approved commit 3736899 with reduced motion. Multi-computer usage, shared subscription fingerprints, spend limits, once-per-period warnings, and Morning Briefing handoff are simulated without touching real CLI files. The first-run example starts with no team or providers.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>
