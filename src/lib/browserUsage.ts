@@ -37,6 +37,7 @@ import {
   type UsageFacetOption,
   type UsageLedgerRow,
   type UsageOverview,
+  type UsageProviderSeries,
   type UsageRecord,
   type UsageSource,
 } from './usageApi';
@@ -51,6 +52,12 @@ const VALID_RANGES = new Set(['24h', '7d', '30d', '90d']);
 const VALID_GROUP_BY = new Set(['model', 'day', 'bot', 'account']);
 const VALID_SOURCES = new Set(['mbots', 'imported']);
 const VALID_PROVIDERS = new Set(['codex', 'claude', 'opencode', 'antigravity']);
+const SUPPORTED_PROVIDER_ORDER: readonly CliProviderId[] = [
+  'codex',
+  'claude',
+  'opencode',
+  'antigravity',
+];
 const VALID_SCOPES = new Set(['workspace', 'provider', 'account', 'bot']);
 const VALID_SOURCE_MODES = new Set(['mbots', 'all']);
 const VALID_METRICS = new Set(['tokens', 'estimated_usd', 'reported_usd']);
@@ -1874,6 +1881,22 @@ export async function browserGetUsageDashboard(
     ),
   }));
 
+  const providerSeries: UsageProviderSeries[] = [];
+  for (const providerId of SUPPORTED_PROVIDER_ORDER) {
+    const provRows = filtered.filter((r) => r.providerId === providerId);
+    if (provRows.length === 0) continue;
+    providerSeries.push({
+      providerId,
+      totals: aggregateRecords(provRows),
+      days: selectedDays.map((d) => ({
+        ...d,
+        totals: aggregateRecords(
+          provRows.filter((r) => r.startedAt >= d.startsAt && r.startedAt < d.endsAt),
+        ),
+      })),
+    });
+  }
+
   // Breakdowns
   let allGroups: UsageBreakdownRow[] = [];
   if (groupBy === 'day') {
@@ -2312,6 +2335,7 @@ export async function browserGetUsageDashboard(
     totals,
     bySource,
     days,
+    providerSeries,
     groups,
     groupCount,
     facets,

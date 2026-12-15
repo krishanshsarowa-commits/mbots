@@ -613,4 +613,98 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
       'gpt-5-mini',
     ]);
   });
+
+  it('keeps trendProviderSeries paired with trendDays across day drill-down, scope changes, and stale responses (B.07.5 Task 6)', async () => {
+    recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'codex',
+      accountId: 'sys-codex',
+      accountName: 'Codex (System)',
+      modelId: 'gpt-5',
+      attemptKind: 'chat',
+      status: 'completed',
+      minionId: 'm-1',
+      minionName: 'Bramble',
+      uncachedInputTokens: 300,
+      cacheReadTokens: 100,
+      outputTokens: 100,
+      startedAt: Date.now() - 2 * 86_400_000,
+    });
+    recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'claude',
+      accountId: 'sys-claude',
+      accountName: 'Claude Code (System)',
+      modelId: 'sonnet',
+      attemptKind: 'chat',
+      status: 'completed',
+      minionId: 'm-2',
+      minionName: 'Mochi',
+      uncachedInputTokens: 200,
+      cacheReadTokens: 0,
+      outputTokens: 50,
+      startedAt: Date.now() - 3_600_000,
+    });
+
+    await useUsageStore.getState().loadDashboard({ range: '7d' });
+    const fullDays = useUsageStore.getState().trendDays;
+    const fullSeries = useUsageStore.getState().trendProviderSeries;
+    expect(fullDays.length).toBe(7);
+    expect(fullSeries.map((s) => s.providerId)).toEqual(['codex', 'claude']);
+    expect(fullSeries.every((s) => s.days.length === fullDays.length)).toBe(true);
+
+    // Drill down into today -> dashboard narrows to 1 day, while trendDays & trendProviderSeries stay paired on 7d!
+    const todayKey = fullDays[fullDays.length - 1]!.dayKey;
+    await useUsageStore.getState().setActiveDay(todayKey);
+    expect(useUsageStore.getState().dashboard?.days).toHaveLength(1);
+    expect(useUsageStore.getState().dashboard?.providerSeries.map((s) => s.providerId)).toEqual([
+      'claude',
+    ]);
+    expect(useUsageStore.getState().trendDays).toHaveLength(7);
+    expect(useUsageStore.getState().trendProviderSeries.map((s) => s.providerId)).toEqual([
+      'codex',
+      'claude',
+    ]);
+
+    // Change filter scope to codex only -> BOTH trendDays and trendProviderSeries refresh atomically!
+    await useUsageStore.getState().setFilters({
+      ...usageApi.emptyDashboardFilters(),
+      providerIds: ['codex'],
+    });
+    expect(useUsageStore.getState().trendProviderSeries.map((s) => s.providerId)).toEqual([
+      'codex',
+    ]);
+
+    // Delayed older response must never overwrite trendProviderSeries from a newer scope!
+    const snapCodex = useUsageStore.getState().dashboard!;
+    let resolveStale!: (v: usageApi.UsageDashboard) => void;
+    const claudeDash: usageApi.UsageDashboard = {
+      ...snapCodex,
+      providerSeries: [
+        {
+          providerId: 'claude',
+          totals: snapCodex.totals,
+          days: snapCodex.days,
+        },
+      ],
+    };
+    vi.spyOn(usageApi, 'getUsageDashboard')
+      .mockReturnValueOnce(new Promise((res) => { resolveStale = res; }))
+      .mockResolvedValueOnce(claudeDash);
+
+    const pStale = useUsageStore.getState().setRange('30d');
+    const pFresh = useUsageStore.getState().setRange('24h');
+    await pFresh;
+    expect(useUsageStore.getState().trendProviderSeries.map((s) => s.providerId)).toEqual([
+      'claude',
+    ]);
+
+    resolveStale(snapCodex);
+    await pStale;
+    expect(useUsageStore.getState().trendProviderSeries.map((s) => s.providerId)).toEqual([
+      'claude',
+    ]);
+
+    useUsageStore.getState().reset();
+    expect(useUsageStore.getState().trendDays).toEqual([]);
+    expect(useUsageStore.getState().trendProviderSeries).toEqual([]);
+  });
 });

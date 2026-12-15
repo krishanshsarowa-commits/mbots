@@ -235,6 +235,12 @@ export interface UsageDayPoint {
   totals: UsageAggregateTotals;
 }
 
+export interface UsageProviderSeries {
+  providerId: CliProviderId;
+  totals: UsageAggregateTotals;
+  days: UsageDayPoint[];
+}
+
 export interface UsageBreakdownRow {
   key: string;
   filterValue: string | null;
@@ -329,6 +335,7 @@ export interface UsageDashboard {
   totals: UsageAggregateTotals;
   bySource: SourceSplitTotals;
   days: UsageDayPoint[];
+  providerSeries: UsageProviderSeries[];
   groups: UsageBreakdownRow[];
   groupCount: number;
   facets: UsageDashboardFacets;

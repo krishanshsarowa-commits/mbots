@@ -400,6 +400,14 @@ pub struct UsageDayPoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UsageProviderSeries {
+    pub provider_id: String,
+    pub totals: UsageAggregateTotals,
+    pub days: Vec<UsageDayPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageBreakdownRow {
     pub key: String,
     pub filter_value: Option<String>,
@@ -508,6 +516,7 @@ pub struct UsageDashboard {
     pub totals: UsageAggregateTotals,
     pub by_source: SourceSplitTotals,
     pub days: Vec<UsageDayPoint>,
+    pub provider_series: Vec<UsageProviderSeries>,
     pub groups: Vec<UsageBreakdownRow>,
     pub group_count: i64,
     pub facets: UsageDashboardFacets,
@@ -1473,6 +1482,97 @@ pub fn usage_days_with_conn(
             totals: by_day.remove(&d.day_key).unwrap_or_default(),
         })
         .collect())
+}
+
+const SUPPORTED_PROVIDER_ORDER: &[&str] = &["codex", "claude", "opencode", "antigravity"];
+
+pub fn usage_provider_series_with_conn(
+    conn: &Connection,
+    resolved: &ResolvedUsageQuery,
+) -> Result<Vec<UsageProviderSeries>, String> {
+    let (cte, params) = build_filtered_cte(&resolved.days, &resolved.filters, true);
+    let cols = aggregate_select_columns();
+
+    // 1. Bounded grouping by provider (full scope — preserves distinct sessions across midnight).
+    let totals_sql = format!(
+        "{cte} SELECT u.provider_id, {cols} FROM filtered u GROUP BY u.provider_id"
+    );
+    let mut totals_stmt = conn
+        .prepare(&totals_sql)
+        .map_err(|e| format!("Failed to prepare provider series totals query: {e}"))?;
+    let mut totals_rows = totals_stmt
+        .query(params_from_iter(params.iter()))
+        .map_err(|e| format!("Failed to execute provider series totals query: {e}"))?;
+    let mut totals_by_provider: HashMap<String, UsageAggregateTotals> = HashMap::new();
+    while let Some(row) = totals_rows
+        .next()
+        .map_err(|e| format!("Failed to read provider series totals row: {e}"))?
+    {
+        let pid: String = row
+            .get(0)
+            .map_err(|e| format!("Failed to read provider series provider_id: {e}"))?;
+        let agg = read_aggregate_totals(row, 1)?;
+        totals_by_provider.insert(pid, agg);
+    }
+
+    if totals_by_provider.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 2. Bounded grouping by (provider_id, day_key) aligned to resolved.days.
+    let days_sql = format!(
+        "{cte} SELECT u.provider_id, u.day_key, {cols} FROM filtered u GROUP BY u.provider_id, u.day_key ORDER BY u.provider_id ASC, u.day_key ASC"
+    );
+    let mut days_stmt = conn
+        .prepare(&days_sql)
+        .map_err(|e| format!("Failed to prepare provider daily series query: {e}"))?;
+    let mut days_rows = days_stmt
+        .query(params_from_iter(params.iter()))
+        .map_err(|e| format!("Failed to execute provider daily series query: {e}"))?;
+    let mut by_provider_day: HashMap<(String, String), UsageAggregateTotals> = HashMap::new();
+    while let Some(row) = days_rows
+        .next()
+        .map_err(|e| format!("Failed to read provider daily series row: {e}"))?
+    {
+        let pid: String = row
+            .get(0)
+            .map_err(|e| format!("Failed to read provider daily series provider_id: {e}"))?;
+        let dk: String = row
+            .get(1)
+            .map_err(|e| format!("Failed to read provider daily series day_key: {e}"))?;
+        let agg = read_aggregate_totals(row, 2)?;
+        by_provider_day.insert((pid, dk), agg);
+    }
+
+    let mut out = Vec::new();
+    for pid in SUPPORTED_PROVIDER_ORDER {
+        let Some(totals) = totals_by_provider.remove(*pid) else {
+            continue;
+        };
+        if totals.attempts <= 0 {
+            continue;
+        }
+        let days = resolved
+            .days
+            .iter()
+            .map(|d| UsageDayPoint {
+                day_key: d.day_key.clone(),
+                label: d.label.clone(),
+                starts_at: d.starts_at,
+                ends_at: d.ends_at,
+                is_partial: d.is_partial,
+                totals: by_provider_day
+                    .remove(&((*pid).to_string(), d.day_key.clone()))
+                    .unwrap_or_default(),
+            })
+            .collect();
+        out.push(UsageProviderSeries {
+            provider_id: (*pid).to_string(),
+            totals,
+            days,
+        });
+    }
+    Ok(out)
 }
 
 fn extract_latest_snapshot(encoded: Option<String>) -> Option<String> {
@@ -2639,6 +2739,7 @@ pub fn query_usage_dashboard_with_conn(
 ) -> Result<UsageDashboard, String> {
     let (totals, by_source, excluded_overlap_count) = usage_totals_with_conn(conn, resolved)?;
     let days = usage_days_with_conn(conn, resolved)?;
+    let provider_series = usage_provider_series_with_conn(conn, resolved)?;
     let (groups, group_count) = usage_breakdown_with_conn(conn, resolved)?;
     let facets = usage_facets_with_conn(conn, resolved)?;
     let (records, next_cursor) = usage_page_with_conn(conn, resolved)?;
@@ -2652,6 +2753,7 @@ pub fn query_usage_dashboard_with_conn(
         totals,
         by_source,
         days,
+        provider_series,
         groups,
         group_count,
         facets,
@@ -4434,11 +4536,45 @@ mod tests {
             assert_eq!(dash.totals.estimated_cost_micros.value, Some(exp_est), "est for {range}");
             assert_eq!(dash.totals.reported_cost_micros.value, Some(exp_rep), "rep for {range}");
 
-            // Additive reconciliation across days & groups.
+            // Additive reconciliation across days, groups & provider_series.
             let day_sum: i64 = dash.days.iter().map(|d| d.totals.attempts).sum();
             let grp_sum: i64 = dash.groups.iter().map(|g| g.totals.attempts).sum();
+            let prov_att_sum: i64 = dash.provider_series.iter().map(|p| p.totals.attempts).sum();
+            let prov_tok_sum: i64 = dash
+                .provider_series
+                .iter()
+                .filter_map(|p| p.totals.total_tokens.value)
+                .sum();
+            let prov_est_sum: i64 = dash
+                .provider_series
+                .iter()
+                .filter_map(|p| p.totals.estimated_cost_micros.value)
+                .sum();
+            let prov_rep_sum: i64 = dash
+                .provider_series
+                .iter()
+                .filter_map(|p| p.totals.reported_cost_micros.value)
+                .sum();
             assert_eq!(day_sum, exp_n, "day sum for {range}");
             assert_eq!(grp_sum, exp_n, "group sum for {range}");
+            assert_eq!(prov_att_sum, exp_n, "provider series attempts sum for {range}");
+            assert_eq!(prov_tok_sum, exp_tok, "provider series tokens sum for {range}");
+            assert_eq!(prov_est_sum, exp_est, "provider series est sum for {range}");
+            assert_eq!(prov_rep_sum, exp_rep, "provider series rep sum for {range}");
+
+            for ps in &dash.provider_series {
+                assert_eq!(ps.days.len(), dash.days.len(), "aligned day length for {}", ps.provider_id);
+                for (pd, gd) in ps.days.iter().zip(dash.days.iter()) {
+                    assert_eq!(pd.day_key, gd.day_key);
+                    assert_eq!(pd.is_partial, gd.is_partial);
+                }
+                let ps_day_att: i64 = ps.days.iter().map(|d| d.totals.attempts).sum();
+                assert_eq!(ps_day_att, ps.totals.attempts);
+            }
+            for (i, gd) in dash.days.iter().enumerate() {
+                let sum_day_att: i64 = dash.provider_series.iter().map(|p| p.days[i].totals.attempts).sum();
+                assert_eq!(sum_day_att, gd.totals.attempts, "day[{i}] provider sum for {range}");
+            }
 
             if range == "24h" {
                 // 24h splits across two calendar dates (14 Dec + 15 Dec), both partial.
@@ -4449,10 +4585,35 @@ mod tests {
                 assert_eq!(dash.days[1].day_key, "2026-12-15");
                 assert!(dash.days[1].is_partial);
                 assert_eq!(dash.days[1].totals.attempts, 1);
+                assert_eq!(dash.provider_series.len(), 1);
+                assert_eq!(dash.provider_series[0].provider_id, "codex");
             }
             if range == "90d" {
                 assert_eq!(dash.totals.estimated_cost_micros.known_count, 4);
                 assert_eq!(dash.totals.reported_cost_micros.known_count, 3);
+                let ids: Vec<&str> = dash.provider_series.iter().map(|p| p.provider_id.as_str()).collect();
+                assert_eq!(ids, vec!["codex", "claude", "opencode"]);
+                let codex = &dash.provider_series[0];
+                let claude = &dash.provider_series[1];
+                let opencode = &dash.provider_series[2];
+                assert_eq!(codex.totals.total_tokens.value, Some(600));
+                assert_eq!(codex.totals.sessions, 3);
+                assert_eq!(codex.totals.estimated_cost_micros.value, Some(6_000_000));
+                assert_eq!(codex.totals.reported_cost_micros, KnownMetric { value: Some(800_000), known_count: 2 });
+                // 9 Dec reported $0.00 stays visible as measured zero (Some(0), known_count 1)
+                let dec9 = codex.days.iter().find(|d| d.day_key == "2026-12-09").unwrap();
+                assert_eq!(dec9.totals.reported_cost_micros, KnownMetric { value: Some(0), known_count: 1 });
+                // 14 Dec reported cost is missing -> None (line breaks honestly)
+                let dec14 = codex.days.iter().find(|d| d.day_key == "2026-12-14").unwrap();
+                assert_eq!(dec14.totals.reported_cost_micros, KnownMetric { value: None, known_count: 0 });
+                assert_eq!(claude.totals.total_tokens.value, Some(400));
+                assert_eq!(claude.totals.sessions, 1);
+                assert_eq!(claude.totals.estimated_cost_micros, KnownMetric { value: None, known_count: 0 });
+                assert_eq!(claude.totals.reported_cost_micros.value, Some(4_000_000));
+                assert_eq!(opencode.totals.total_tokens.value, Some(500));
+                assert_eq!(opencode.totals.sessions, 1);
+                assert_eq!(opencode.totals.estimated_cost_micros.value, Some(5_000_000));
+                assert_eq!(opencode.totals.reported_cost_micros, KnownMetric { value: None, known_count: 0 });
             }
         }
 
@@ -4470,6 +4631,9 @@ mod tests {
         let d6 = db.query_usage_dashboard(&r6).unwrap();
         assert_eq!(d6.totals.attempts, 2);
         assert_eq!(d6.records.len(), 2);
+        assert_eq!(d6.provider_series.len(), 1);
+        assert_eq!(d6.provider_series[0].provider_id, "codex");
+        assert_eq!(d6.provider_series[0].totals.attempts, 2);
 
         // Row placed exactly at exclusive end (15 Dec 12:00:00.000) must be excluded.
         insert_row(
@@ -4480,6 +4644,131 @@ mod tests {
         );
         let r24 = resolve_usage_window_with_tz(&Utc, &empty_query("24h"), now_utc).unwrap();
         assert_eq!(db.query_usage_dashboard(&r24).unwrap().totals.attempts, 2);
+    }
+
+    #[test]
+    fn provider_series_handles_midnight_sessions_unknown_vs_zero_beyond_500_rows_and_late_overlap() {
+        let db = Database::open_in_memory().unwrap();
+        let now_utc = utc_ms(2026, 12, 15, 11, 59, 59, 999);
+
+        // 1. Repeated session across midnight + tied timestamps + two computers.
+        insert_row(
+            &db, "mbots", None, LOCAL_COMPUTER_ID, "codex", Some("sys-codex"), "Codex (System)",
+            Some("gpt-5"), "chat", 1, "completed", None, None, Some("midnight-sess"),
+            Some(0), Some(0), Some(0), Some(0), Some(0.0), Some(0.0),
+            utc_ms(2026, 12, 14, 23, 59, 0, 0),
+        );
+        insert_row(
+            &db, "mbots", None, LOCAL_COMPUTER_ID, "codex", Some("sys-codex"), "Codex (System)",
+            Some("gpt-5"), "chat", 2, "completed", None, None, Some("midnight-sess"),
+            Some(100), Some(0), Some(50), Some(0), Some(1.0), None,
+            utc_ms(2026, 12, 15, 0, 1, 0, 0),
+        );
+        // Same session string on a second computer is a distinct session.
+        insert_row(
+            &db, "mbots", None, "studio-mac", "codex", Some("sys-codex"), "Codex (System)",
+            Some("gpt-5"), "chat", 1, "completed", None, None, Some("midnight-sess"),
+            Some(40), Some(0), Some(10), Some(0), Some(0.5), None,
+            utc_ms(2026, 12, 15, 0, 1, 0, 0), // tied timestamp!
+        );
+
+        // 2. Unknown-only provider (claude) -> value stays None (breaks line) even though attempts == 1.
+        insert_row(
+            &db, "mbots", None, LOCAL_COMPUTER_ID, "claude", Some("sys-claude"), "Claude Code (System)",
+            Some("sonnet"), "chat", 1, "error", None, None, Some("unk-sess"),
+            None, None, None, None, None, None,
+            utc_ms(2026, 12, 15, 8, 0, 0, 0),
+        );
+
+        // 3. Provider (antigravity) beyond page 1 AND beyond 500 rows (520 newer opencode rows).
+        db.with_write_conn(|conn| {
+            let tx = conn.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO usage_records (
+                        id, source, dedup_key, computer_id, provider_id, account_id,
+                        account_name_snapshot, model_id, attempt_kind, attempt_number, status,
+                        minion_id, minion_name_snapshot, external_session_id,
+                        uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+                        reasoning_tokens, usage_coverage, estimated_cost_usd, estimated_cache_savings_usd,
+                        reported_cost_usd, pricing_version, started_at, completed_at, duration_ms, created_at
+                     ) VALUES (?1, 'mbots', NULL, 'local', 'opencode', 'sys-opencode', 'OpenCode (System)',
+                               'opencode/big-pickle', 'chat', 1, 'completed', NULL, NULL, ?2,
+                               10, 0, 0, 5, 0, 'measured', 0.01, 0.0, NULL, '2026-12-v1', ?3, ?3, 50, ?3)",
+                )
+                .unwrap();
+            for i in 0..520i64 {
+                let ts = utc_ms(2026, 12, 15, 11, 0, 0, 0) - i * 1_000;
+                stmt.execute(params![format!("oc-{i:04}"), format!("oc-s-{i}"), ts]).unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+            Ok(())
+        })
+        .unwrap();
+        insert_row(
+            &db, "mbots", None, LOCAL_COMPUTER_ID, "antigravity", Some("sys-antigravity"),
+            "Antigravity (System)", Some("gemini-4-neon"), "chat", 1, "completed",
+            None, None, Some("agy-deep"), Some(200), Some(0), Some(100), Some(0),
+            Some(2.0), Some(0.0), utc_ms(2026, 12, 10, 6, 0, 0, 0),
+        );
+
+        // 4. Imported row later superseded by a local M Bots row -> excluded before source filtering!
+        insert_row(
+            &db, "imported", Some("late-ov:1"), LOCAL_COMPUTER_ID, "claude", Some("sys-claude"),
+            "Claude Code (System)", Some("sonnet"), "outside_cli", 1, "completed",
+            None, None, Some("late-ov-sess"), Some(900), Some(0), Some(100), Some(0),
+            Some(9.0), Some(9.0), utc_ms(2026, 12, 12, 10, 0, 0, 0),
+        );
+        insert_row(
+            &db, "mbots", None, LOCAL_COMPUTER_ID, "claude", Some("sys-claude"),
+            "Claude Code (System)", Some("sonnet"), "chat", 1, "completed",
+            None, None, Some("late-ov-sess"), Some(30), Some(0), Some(20), Some(0),
+            Some(0.3), None, utc_ms(2026, 12, 12, 10, 0, 5, 0),
+        );
+
+        let r7 = resolve_usage_window_with_tz(&Utc, &empty_query("7d"), now_utc).unwrap();
+        let d7 = db.query_usage_dashboard(&r7).unwrap();
+        assert_eq!(d7.records.len(), 50); // Page 1 has only opencode rows!
+        assert!(d7.records.iter().all(|r| r.provider_id == "opencode"));
+        assert_eq!(d7.excluded_overlap_count, 1);
+
+        let ids: Vec<&str> = d7.provider_series.iter().map(|p| p.provider_id.as_str()).collect();
+        assert_eq!(ids, vec!["codex", "claude", "opencode", "antigravity"]);
+
+        // Codex: 3 attempts across 2 days & 2 computers, but only 2 distinct sessions!
+        let codex = &d7.provider_series[0];
+        assert_eq!(codex.totals.attempts, 3);
+        assert_eq!(codex.totals.sessions, 2);
+        let c_dec14 = codex.days.iter().find(|d| d.day_key == "2026-12-14").unwrap();
+        let c_dec15 = codex.days.iter().find(|d| d.day_key == "2026-12-15").unwrap();
+        assert_eq!(c_dec14.totals.sessions, 1);
+        assert_eq!(c_dec15.totals.sessions, 2);
+        // Measured zero tokens & zero USD stay visible as Some(0), NOT None!
+        assert_eq!(c_dec14.totals.total_tokens, KnownMetric { value: Some(0), known_count: 1 });
+        assert_eq!(c_dec14.totals.reported_cost_micros, KnownMetric { value: Some(0), known_count: 1 });
+
+        // Claude: Dec 15 unknown row leaves Dec 15 totals None (line break), while Dec 12 local row has 50 tokens.
+        let claude = &d7.provider_series[1];
+        assert_eq!(claude.totals.attempts, 2);
+        let cl_dec15 = claude.days.iter().find(|d| d.day_key == "2026-12-15").unwrap();
+        assert_eq!(cl_dec15.totals.attempts, 1);
+        assert_eq!(cl_dec15.totals.total_tokens, KnownMetric { value: None, known_count: 0 });
+        assert_eq!(cl_dec15.totals.estimated_cost_micros, KnownMetric { value: None, known_count: 0 });
+
+        // Antigravity: beyond 500 rows, still fully present in provider_series!
+        let agy = &d7.provider_series[3];
+        assert_eq!(agy.totals.attempts, 1);
+        assert_eq!(agy.totals.total_tokens.value, Some(300));
+        assert_eq!(agy.totals.reported_cost_micros, KnownMetric { value: Some(0), known_count: 1 });
+
+        // Imported-only filter excludes the superseded imported overlap -> 0 attempts & empty provider_series!
+        let mut q_imp = empty_query("7d");
+        q_imp.filters.sources = vec!["imported".into()];
+        let r_imp = resolve_usage_window_with_tz(&Utc, &q_imp, now_utc).unwrap();
+        let d_imp = db.query_usage_dashboard(&r_imp).unwrap();
+        assert_eq!(d_imp.totals.attempts, 0);
+        assert!(d_imp.provider_series.is_empty());
     }
 
     #[test]
@@ -5176,6 +5465,11 @@ mod tests {
         assert_eq!(dash.records.len(), 50);
         assert!(dash.next_cursor.is_some());
         assert!(dash.totals.attempts > 75_000);
+        assert_eq!(dash.provider_series.len(), 2);
+        let ps_att: i64 = dash.provider_series.iter().map(|p| p.totals.attempts).sum();
+        assert_eq!(ps_att, dash.totals.attempts);
+        assert_eq!(dash.provider_series[0].days.len(), dash.days.len());
+        let response_bytes = serde_json::to_vec(&dash).unwrap().len();
 
         let mut q_filt = empty_query("90d");
         q_filt.filters.provider_ids = vec!["codex".into()];
@@ -5185,19 +5479,28 @@ mod tests {
         let dash_filt = db.query_usage_dashboard(&r_filt).unwrap();
         let filtered_ms = t1.elapsed().as_millis();
         assert_eq!(dash_filt.records.len(), 50);
+        assert_eq!(dash_filt.provider_series.len(), 1);
+        assert_eq!(dash_filt.provider_series[0].provider_id, "codex");
 
-        // Verify EXPLAIN QUERY PLAN uses indexes for time bounds & overlap lookup.
+        // Verify EXPLAIN QUERY PLAN uses indexes for time bounds & overlap lookup (including provider series).
         let plan_lines: Vec<String> = db
             .with_read_conn(|conn| {
                 let (cte, params) = build_filtered_cte(&resolved.days, &resolved.filters, true);
-                let sql = format!("EXPLAIN QUERY PLAN {cte} SELECT COUNT(*) FROM filtered u");
-                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-                let mut rows = stmt
-                    .query(params_from_iter(params.iter()))
-                    .map_err(|e| e.to_string())?;
+                let cols = aggregate_select_columns();
                 let mut lines = Vec::new();
-                while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-                    lines.push(r.get::<_, String>(3).unwrap_or_default());
+                for suffix in [
+                    "SELECT COUNT(*) FROM filtered u".to_string(),
+                    format!("SELECT u.provider_id, {cols} FROM filtered u GROUP BY u.provider_id"),
+                    format!("SELECT u.provider_id, u.day_key, {cols} FROM filtered u GROUP BY u.provider_id, u.day_key"),
+                ] {
+                    let sql = format!("EXPLAIN QUERY PLAN {cte} {suffix}");
+                    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                    let mut rows = stmt
+                        .query(params_from_iter(params.iter()))
+                        .map_err(|e| e.to_string())?;
+                    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                        lines.push(r.get::<_, String>(3).unwrap_or_default());
+                    }
                 }
                 Ok(lines)
             })
@@ -5237,7 +5540,7 @@ mod tests {
             "Watermark queries must not full-scan usage_records under writer lock: {wm_joined}"
         );
         eprintln!(
-            "100k 90d dashboard: unfiltered={unfiltered_ms}ms filtered={filtered_ms}ms plan={plan_joined} wm={wm_joined}"
+            "100k 90d dashboard: unfiltered={unfiltered_ms}ms filtered={filtered_ms}ms payload={response_bytes}B plan={plan_joined} wm={wm_joined}"
         );
 
         // Measure turn persistence + batched budget evaluation latency with 100k rows and mixed

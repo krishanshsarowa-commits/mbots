@@ -29,6 +29,7 @@ import {
   type UsageDayPoint,
   type UsageGroupBy,
   type UsageOverview,
+  type UsageProviderSeries,
   type UsageRange,
   type UsageSource,
 } from '../lib/usageApi';
@@ -66,6 +67,7 @@ interface UsageState {
   metric: UsageChartMetric;
   dashboard: UsageDashboard | null;
   trendDays: UsageDayPoint[];
+  trendProviderSeries: UsageProviderSeries[];
   activeFacetSearch: { field: FacetField; search: string } | null;
   appliedFacetSearch: { field: FacetField; search: string } | null;
   activeFacetSearches: FacetSearchMap;
@@ -223,6 +225,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   metric: 'tokens',
   dashboard: null,
   trendDays: [],
+  trendProviderSeries: [],
   activeFacetSearch: null,
   appliedFacetSearch: null,
   activeFacetSearches: {},
@@ -341,7 +344,8 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         nextTrendKey === trendSnapshotKey &&
         nextQuery.asOfMs !== null &&
         nextQuery.asOfMs === trendSnapshotAsOfMs &&
-        prev.trendDays.some((d) => d.dayKey === nextQuery.day);
+        prev.trendDays.some((d) => d.dayKey === nextQuery.day) &&
+        prev.trendProviderSeries.every((s) => s.days.length === prev.trendDays.length);
 
       if (!nextQuery.day) {
         const dash = await getUsageDashboard(nextQuery);
@@ -353,6 +357,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
           set({
             dashboard: dash,
             trendDays: dash.days,
+            trendProviderSeries: dash.providerSeries,
             activeFacetSearch: appliedFromQuery,
             appliedFacetSearch: appliedFromQuery,
             activeFacetSearches: appliedMapFromQuery,
@@ -375,6 +380,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
           set((s) => ({
             dashboard: dash,
             trendDays: s.trendDays,
+            trendProviderSeries: s.trendProviderSeries,
             activeFacetSearch: appliedFromQuery,
             appliedFacetSearch: appliedFromQuery,
             activeFacetSearches: appliedMapFromQuery,
@@ -416,6 +422,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
           query: { ...nextQuery, day: null },
           dashboard: trendDash,
           trendDays: trendDash.days,
+          trendProviderSeries: trendDash.providerSeries,
           activeFacetSearch: appliedFromQuery,
           appliedFacetSearch: appliedFromQuery,
           activeFacetSearches: appliedMapFromQuery,
@@ -442,6 +449,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         set({
           dashboard: dayDash,
           trendDays: trendDash.days,
+          trendProviderSeries: trendDash.providerSeries,
           activeFacetSearch: appliedFromQuery,
           appliedFacetSearch: appliedFromQuery,
           activeFacetSearches: appliedMapFromQuery,
@@ -1064,6 +1072,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       metric: 'tokens',
       dashboard: null,
       trendDays: [],
+      trendProviderSeries: [],
       activeFacetSearch: null,
       appliedFacetSearch: null,
       activeFacetSearches: {},

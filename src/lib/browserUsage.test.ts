@@ -318,6 +318,26 @@ describe('browserUsage (B.07 parity, persistence, shared limits & budgets)', () 
     expect(d90.totals.estimatedCostMicros.value).toBe(11_000_000);
     expect(d90.totals.reportedCostMicros.value).toBe(4_800_000);
 
+    // Provider series reconciles additively across all 4 ranges and stays aligned to day keys.
+    for (const dash of [d24, d7, d30, d90]) {
+      expect(dash.providerSeries.reduce((s, p) => s + p.totals.attempts, 0)).toBe(
+        dash.totals.attempts,
+      );
+      expect(
+        dash.providerSeries.reduce((s, p) => s + (p.totals.totalTokens.value ?? 0), 0),
+      ).toBe(dash.totals.totalTokens.value ?? 0);
+      expect(
+        dash.providerSeries.reduce((s, p) => s + (p.totals.estimatedCostMicros.value ?? 0), 0),
+      ).toBe(dash.totals.estimatedCostMicros.value ?? 0);
+      expect(
+        dash.providerSeries.reduce((s, p) => s + (p.totals.reportedCostMicros.value ?? 0), 0),
+      ).toBe(dash.totals.reportedCostMicros.value ?? 0);
+      for (const ps of dash.providerSeries) {
+        expect(ps.days.map((d) => d.dayKey)).toEqual(dash.days.map((d) => d.dayKey));
+      }
+    }
+    expect(d90.providerSeries.map((p) => p.providerId)).toEqual(['codex', 'claude', 'opencode']);
+
     // Combine all 6 filters including Unknown model (null) & Unknown bot (null) on macbook-pro imported row.
     const filtered = await browserGetUsageDashboard(
       browserRuntime,
@@ -340,6 +360,185 @@ describe('browserUsage (B.07 parity, persistence, shared limits & budgets)', () 
     expect(filtered.totals.reportedCostMicros.value).toBe(4_000_000);
     expect(filtered.totals.estimatedCostMicros.value).toBeNull();
     expect(filtered.records.map((r) => r.id)).toEqual(['r-30d-opencode']);
+    expect(filtered.providerSeries.map((p) => p.providerId)).toEqual(['opencode']);
+  });
+
+  it('reconciles Task 6 exact provider series parity (600/3 Codex, 400/1 Claude, 500/1 OpenCode), midnight sessions, beyond-500-row providers, and unknown vs measured zero', async () => {
+    seedUsageState({
+      records: [
+        makeRecord({
+          id: 't6-1',
+          startedAt: Date.parse('2026-12-15T10:00:00.000Z'),
+          providerId: 'codex',
+          accountId: 'sys-codex',
+          modelId: 'gpt-5',
+          minionId: 'm-sales',
+          externalSessionId: 's-1',
+          uncachedInputTokens: 60,
+          outputTokens: 40,
+          estimatedCostUsd: 1.0,
+          reportedCostUsd: 0.8,
+        }),
+        makeRecord({
+          id: 't6-2',
+          startedAt: Date.parse('2026-12-14T12:00:00.000Z'),
+          providerId: 'codex',
+          accountId: 'sys-codex',
+          modelId: 'gpt-5',
+          minionId: 'm-sales',
+          externalSessionId: 's-2',
+          uncachedInputTokens: 120,
+          outputTokens: 80,
+          estimatedCostUsd: 2.0,
+          reportedCostUsd: null,
+        }),
+        makeRecord({
+          id: 't6-3',
+          computerId: 'studio-mac',
+          startedAt: Date.parse('2026-12-09T00:00:00.000Z'),
+          providerId: 'codex',
+          accountId: 'acct-remote',
+          modelId: 'gpt-5',
+          minionId: 'm-ops',
+          externalSessionId: 's-3',
+          uncachedInputTokens: 200,
+          outputTokens: 100,
+          estimatedCostUsd: 3.0,
+          reportedCostUsd: 0.0,
+        }),
+        makeRecord({
+          id: 't6-4',
+          source: 'imported',
+          dedupKey: 'cl-4',
+          startedAt: Date.parse('2026-11-16T00:00:00.000Z'),
+          providerId: 'claude',
+          accountId: 'sys-claude',
+          modelId: 'claude-sonnet-4',
+          attemptKind: 'outside_cli',
+          minionId: null,
+          minionNameSnapshot: null,
+          externalSessionId: 's-4',
+          uncachedInputTokens: 250,
+          cacheReadTokens: 50,
+          outputTokens: 100,
+          estimatedCostUsd: null,
+          reportedCostUsd: 4.0,
+        }),
+        makeRecord({
+          id: 't6-5',
+          startedAt: Date.parse('2026-09-17T00:00:00.000Z'),
+          providerId: 'opencode',
+          accountId: 'sys-opencode',
+          modelId: 'opencode/gpt-5',
+          minionId: 'm-ops',
+          externalSessionId: 's-5',
+          uncachedInputTokens: 300,
+          outputTokens: 150,
+          reasoningTokens: 50,
+          estimatedCostUsd: 5.0,
+          reportedCostUsd: null,
+        }),
+      ],
+    });
+
+    const opts = { nowMs: ANCHOR_MS, useUtc: true };
+    const d90 = await browserGetUsageDashboard(
+      browserRuntime,
+      { range: '90d', filters: emptyDashboardFilters(), groupBy: 'model' },
+      opts,
+    );
+    expect(d90.providerSeries.map((p) => p.providerId)).toEqual(['codex', 'claude', 'opencode']);
+    const [codex, claude, opencode] = d90.providerSeries;
+    expect(codex!.totals.totalTokens.value).toBe(600);
+    expect(codex!.totals.sessions).toBe(3);
+    expect(codex!.totals.reportedCostMicros).toEqual({ value: 800_000, knownCount: 2 });
+    // Measured $0.00 stays visible on 9 Dec; missing reported cost stays null on 14 Dec.
+    expect(codex!.days.find((d) => d.dayKey === '2026-12-09')?.totals.reportedCostMicros).toEqual({
+      value: 0,
+      knownCount: 1,
+    });
+    expect(codex!.days.find((d) => d.dayKey === '2026-12-14')?.totals.reportedCostMicros).toEqual({
+      value: null,
+      knownCount: 0,
+    });
+    expect(claude!.totals.totalTokens.value).toBe(400);
+    expect(claude!.totals.sessions).toBe(1);
+    expect(opencode!.totals.totalTokens.value).toBe(500);
+    expect(opencode!.totals.sessions).toBe(1);
+
+    // Beyond 500 rows: add 510 newer OpenCode rows + 1 older Antigravity row + midnight repeated session
+    const many: UsageRecord[] = [];
+    for (let i = 0; i < 510; i += 1) {
+      many.push(
+        makeRecord({
+          id: `bulk-oc-${i}`,
+          startedAt: ANCHOR_MS - (i + 1) * 1_000,
+          providerId: 'opencode',
+          accountId: 'sys-opencode',
+          modelId: 'opencode/big-pickle',
+          externalSessionId: `oc-s-${i}`,
+          uncachedInputTokens: 10,
+          outputTokens: 5,
+        }),
+      );
+    }
+    many.push(
+      makeRecord({
+        id: 'deep-agy',
+        startedAt: Date.parse('2026-12-10T06:00:00.000Z'),
+        providerId: 'antigravity',
+        accountId: 'sys-antigravity',
+        modelId: 'gemini-4-neon',
+        externalSessionId: 'agy-1',
+        uncachedInputTokens: 0,
+        outputTokens: 0,
+        estimatedCostUsd: 0,
+        reportedCostUsd: 0,
+      }),
+      makeRecord({
+        id: 'mid-1',
+        startedAt: Date.parse('2026-12-14T23:55:00.000Z'),
+        providerId: 'codex',
+        externalSessionId: 'mid-s',
+        uncachedInputTokens: null,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        outputTokens: null,
+        reasoningTokens: null,
+        usageCoverage: 'unknown',
+      }),
+      makeRecord({
+        id: 'mid-2',
+        startedAt: Date.parse('2026-12-15T00:05:00.000Z'),
+        providerId: 'codex',
+        externalSessionId: 'mid-s',
+        uncachedInputTokens: 50,
+        outputTokens: 50,
+      }),
+    );
+    seedUsageState({ records: many });
+    const dMany = await browserGetUsageDashboard(
+      browserRuntime,
+      { range: '7d', filters: emptyDashboardFilters(), groupBy: 'model' },
+      opts,
+    );
+    expect(dMany.records).toHaveLength(50);
+    expect(dMany.records.every((r) => r.providerId === 'opencode')).toBe(true);
+    expect(dMany.providerSeries.map((p) => p.providerId)).toEqual([
+      'codex',
+      'opencode',
+      'antigravity',
+    ]);
+    // Midnight session counts as 1 full-scope session even though it appears on 2 days!
+    const midCodex = dMany.providerSeries[0]!;
+    expect(midCodex.totals.sessions).toBe(1);
+    expect(midCodex.days.find((d) => d.dayKey === '2026-12-14')?.totals.totalTokens).toEqual({
+      value: null,
+      knownCount: 0,
+    });
+    const deepAgy = dMany.providerSeries[2]!;
+    expect(deepAgy.totals.attempts).toBe(1);
+    expect(deepAgy.totals.totalTokens).toEqual({ value: 0, knownCount: 1 });
   });
 
   it('persists more than 500 usage records across browser reload and surfaces storage errors', async () => {
