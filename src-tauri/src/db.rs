@@ -5057,6 +5057,9 @@ impl Database {
         if removed > 0 {
             let provider_key = format!("usage_ledger_last_mutation_ms:provider:{}", account.provider_id);
             let account_key = format!("usage_ledger_last_mutation_ms:account:{}", account.id);
+            // Inside BEGIN IMMEDIATE, commits are strictly serialized; overwrite with the
+            // latest committed removal timestamp (not MAX) so an earlier pre-rollback removal
+            // never pins a stale future timestamp across clock rollbacks (Review #10 M1).
             for mut_key in [
                 "usage_ledger_last_mutation_ms",
                 provider_key.as_str(),
@@ -5064,7 +5067,7 @@ impl Database {
             ] {
                 tx.execute(
                     "INSERT INTO settings (key, value) VALUES (?1, CAST(?2 AS TEXT))
-                     ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), ?2) AS TEXT)",
+                     ON CONFLICT(key) DO UPDATE SET value = CAST(?2 AS TEXT)",
                     params![mut_key, now_ms],
                 )
                 .map_err(|e| format!("Failed to record usage ledger mutation timestamp: {e}"))?;

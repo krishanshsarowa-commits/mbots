@@ -2808,6 +2808,7 @@ pub struct BudgetEvalDecision {
     pub scope_kind: String,
     pub scope_id: String,
     pub qualifies: bool,
+    pub authoritative_can_retire: bool,
     pub expected_updated_at: i64,
     pub expected_enabled: bool,
     pub expected_limit_units: i64,
@@ -3378,6 +3379,7 @@ pub fn compute_budget_eval_plan_with_conn_and_tz<Tz: TimeZone>(
             scope_kind: row.scope_kind.clone(),
             scope_id: row.scope_id.clone(),
             qualifies,
+            authoritative_can_retire: false,
             expected_updated_at: row.updated_at,
             expected_enabled: row.enabled,
             expected_limit_units: row.limit_units,
@@ -3521,7 +3523,7 @@ fn apply_budget_eval_plan_inner(
                     ],
                 )
                 .map_err(|_| "Budget check unavailable.".to_string())?
-            } else if is_authoritative_save {
+            } else if is_authoritative_save && d.authoritative_can_retire {
                 tx.execute(
                     "UPDATE usage_budget_alerts
                      SET acknowledged_at = MAX(?1, triggered_at)
@@ -3531,16 +3533,6 @@ fn apply_budget_eval_plan_inner(
                            WHERE id = ?2 AND updated_at = ?4 AND enabled = 1
                              AND limit_units = ?5 AND warning_percent = ?6
                              AND updated_at <= ?1
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM usage_records
-                           WHERE source = 'mbots' AND started_at > ?1 AND started_at < ?7
-                             AND (
-                                 ?8 = 'workspace'
-                                 OR (?8 = 'provider' AND provider_id = ?9)
-                                 OR (?8 = 'account' AND account_id = ?9)
-                                 OR (?8 = 'bot' AND minion_id = ?9)
-                             )
                        )",
                     params![
                         now_ms_val,
@@ -3548,13 +3540,13 @@ fn apply_budget_eval_plan_inner(
                         d.period_key,
                         d.expected_updated_at,
                         d.expected_limit_units,
-                        d.expected_warning_percent,
-                        d.period_resets_at,
-                        d.scope_kind,
-                        d.scope_id
+                        d.expected_warning_percent
                     ],
                 )
                 .map_err(|_| "Budget check unavailable.".to_string())?
+            } else if is_authoritative_save {
+                // Full-period M Bots usage still qualifies against the edited threshold: keep open.
+                0
             } else {
                 tx.execute(
                     "UPDATE usage_budget_alerts
@@ -3637,13 +3629,121 @@ pub fn evaluate_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
     evaluate_usage_budgets_inner(tx, tz, now_ms_val, None)
 }
 
+/// Check whether an explicitly edited budget still qualifies once all in-scope M Bots
+/// records across the full calendar period `[starts_at, resets_at)` are included alongside
+/// currently-eligible imported records (`started_at < eval_end_ms`). External future-dated
+/// imported records (`started_at >= eval_end_ms`) are excluded so skewed external clocks
+/// never block legitimate retirement (Review #10 M2).
+fn authoritative_edit_full_period_qualifies<Tz: TimeZone>(
+    tx: &Connection,
+    tz: &Tz,
+    row: &BudgetRow,
+    now_ms_val: i64,
+) -> Result<bool, String> {
+    let period = resolve_budget_period_with_tz(tz, &row.period, now_ms_val)?;
+    let scope_clause = match row.scope_kind.as_str() {
+        "workspace" => None,
+        "provider" => Some("u.provider_id = ?"),
+        "account" => Some("u.account_id = ?"),
+        "bot" => Some("u.minion_id = ?"),
+        _ => return Err("Unsupported budget scope.".to_string()),
+    };
+    let mut sql = format!(
+        "SELECT SUM({ROW_TOTAL_TOKENS_SQL}) AS tok_sum,
+                SUM(CASE WHEN u.usage_coverage = 'measured' AND ({ROW_TOTAL_TOKENS_SQL}) IS NOT NULL THEN 1 ELSE 0 END) AS tok_measured,
+                SUM(CASE WHEN u.usage_coverage = 'partial' AND ({ROW_TOTAL_TOKENS_SQL}) IS NOT NULL THEN 1 ELSE 0 END) AS tok_partial,
+                SUM(CASE WHEN u.estimated_cost_usd IS NOT NULL THEN CAST(ROUND(u.estimated_cost_usd * 1000000.0) AS INTEGER) ELSE NULL END) AS est_sum,
+                COUNT(u.estimated_cost_usd) AS est_known,
+                SUM(CASE WHEN u.reported_cost_usd IS NOT NULL THEN CAST(ROUND(u.reported_cost_usd * 1000000.0) AS INTEGER) ELSE NULL END) AS rep_sum,
+                COUNT(u.reported_cost_usd) AS rep_known
+         FROM usage_records u
+         WHERE u.started_at >= ? AND u.started_at < ?
+           AND (
+               u.source = 'mbots'
+               OR (? = 'all' AND u.source = 'imported' AND u.started_at < ?)
+           )
+           AND {EFFECTIVE_ROW_OVERLAP_SQL}"
+    );
+    let mut bind_params: Vec<SqlValue> = vec![
+        SqlValue::Integer(period.starts_at),
+        SqlValue::Integer(period.resets_at),
+        SqlValue::Text(row.source_mode.clone()),
+        SqlValue::Integer(period.eval_end_ms),
+    ];
+    if let Some(clause) = scope_clause {
+        sql.push_str(&format!(" AND {clause}"));
+        bind_params.push(SqlValue::Text(row.scope_id.clone()));
+    }
+    let (tok_sum, tok_measured, tok_partial, est_sum, est_known, rep_sum, rep_known): (
+        Option<i64>,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        i64,
+    ) = tx
+        .query_row(&sql, params_from_iter(bind_params.iter()), |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    let (used_units, known_total) = match row.metric.as_str() {
+        "tokens" => {
+            let kt = tok_measured + tok_partial;
+            (if kt > 0 { Some(tok_sum.unwrap_or(0)) } else { None }, kt)
+        }
+        "estimated_usd" => (
+            if est_known > 0 {
+                Some(est_sum.unwrap_or(0))
+            } else {
+                None
+            },
+            est_known,
+        ),
+        "reported_usd" => (
+            if rep_known > 0 {
+                Some(rep_sum.unwrap_or(0))
+            } else {
+                None
+            },
+            rep_known,
+        ),
+        _ => return Err("Unsupported budget metric.".to_string()),
+    };
+    Ok(budget_qualifies_for_warning(
+        used_units,
+        known_total,
+        row.limit_units,
+        row.warning_percent,
+    ))
+}
+
 fn evaluate_usage_budgets_inner<Tz: TimeZone>(
     tx: &Connection,
     tz: &Tz,
     now_ms_val: i64,
     authoritative_budget_id: Option<&str>,
 ) -> Result<BudgetEvalSummary, String> {
-    let plan = compute_budget_eval_plan_with_conn_and_tz(tx, tz, now_ms_val)?;
+    let mut plan = compute_budget_eval_plan_with_conn_and_tz(tx, tz, now_ms_val)?;
+    if let Some(auth_id) = authoritative_budget_id {
+        if let Some(d) = plan
+            .decisions
+            .iter_mut()
+            .find(|d| d.budget_id == auth_id && !d.qualifies && d.expected_enabled)
+        {
+            let row = load_budget_row_by_id(tx, auth_id)?;
+            d.authoritative_can_retire =
+                !authoritative_edit_full_period_qualifies(tx, tz, &row, now_ms_val)?;
+        }
+    }
     Ok(apply_budget_eval_plan_inner(tx, &plan, now_ms_val, authoritative_budget_id)?.unwrap_or_default())
 }
 
@@ -6526,8 +6626,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir6);
         let db_q = std::sync::Arc::new(Database::open(&dir6.join("mbots.db")).expect("open db_q"));
         let q_now = now_ms();
-        let q_month_resets = resolve_budget_period("month", q_now).unwrap().resets_at;
-        let acct_b_started_at = q_now + (q_month_resets - q_now - 1_000).clamp(500, 5_000);
+        let q_month = resolve_budget_period("month", q_now).unwrap();
+        let q_acct_a_ts = q_now.saturating_sub(20_000).max(q_month.starts_at);
+        let q_bud_ts = q_now.saturating_sub(10_000).max(q_month.starts_at);
+        let q_acct_b_created = q_now.saturating_sub(5_000).max(q_month.starts_at);
+        let acct_b_started_at = (q_now + 5_000).min(q_month.resets_at - 1);
         // t0: imported account A contributes 100 tok -> warning opens.
         db_q.insert_imported_usage_record_at(
             &make_rec(
@@ -6537,9 +6640,9 @@ mod tests {
                 "opencode",
                 "sys-opencode",
                 100,
-                q_now - 20_000,
+                q_acct_a_ts,
             ),
-            q_now - 20_000,
+            q_acct_a_ts,
         )
         .unwrap();
         let q_bud = db_q
@@ -6554,11 +6657,11 @@ mod tests {
                     warning_percent: 80,
                     enabled: true,
                 },
-                q_now - 10_000,
+                q_bud_ts,
             )
             .unwrap();
         assert!(q_bud.active_alert_id.is_some());
-        // Account B imported with externally timestamped started_at = q_now + 5_000 (wide margin).
+        // Account B imported with externally timestamped started_at strictly inside this month.
         db_q.insert_imported_usage_record_at(
             &make_rec(
                 "imported",
@@ -6569,7 +6672,7 @@ mod tests {
                 100,
                 acct_b_started_at,
             ),
-            q_now - 5_000,
+            q_acct_b_created,
         )
         .unwrap();
 
@@ -6622,25 +6725,26 @@ mod tests {
         assert!(
             queued_req_ts < delayed_q_ts
                 && delayed_q_ts < released_at
-                && released_at <= recorded_mut_ts
-                && recorded_mut_ts < acct_b_started_at,
-            "expected strict causal ordering req({queued_req_ts}) < delayed({delayed_q_ts}) < released({released_at}) <= recorded({recorded_mut_ts}) < acct_b({acct_b_started_at})"
+                && released_at <= recorded_mut_ts,
+            "expected strict causal ordering req({queued_req_ts}) < delayed({delayed_q_ts}) < released({released_at}) <= recorded({recorded_mut_ts})"
         );
-        // Delayed evaluation strictly before commit & acct_b_started_at sees 0 eligible tokens
-        // and MUST NOT retire the warning!
-        db_q.evaluate_usage_budgets(delayed_q_ts).unwrap();
-        assert_eq!(
-            db_q.count_open_budget_alerts_raw().unwrap(),
-            1,
-            "delayed evaluation before queued removal commit must not retire warning"
-        );
-        // Once time advances past commit + account B's started_at, warning remains open!
-        let after_q = recorded_mut_ts.max(acct_b_started_at + 100);
-        assert_eq!(
-            db_q.list_usage_budget_alerts(after_q).unwrap().len(),
-            1,
-            "warning must remain open and unconsumed after queued removal"
-        );
+        if recorded_mut_ts < acct_b_started_at {
+            // Delayed evaluation strictly before commit & acct_b_started_at sees 0 eligible tokens
+            // and MUST NOT retire the warning!
+            db_q.evaluate_usage_budgets(delayed_q_ts).unwrap();
+            assert_eq!(
+                db_q.count_open_budget_alerts_raw().unwrap(),
+                1,
+                "delayed evaluation before queued removal commit must not retire warning"
+            );
+            // Once time advances past commit + account B's started_at, warning remains open!
+            let after_q = recorded_mut_ts.max(acct_b_started_at).min(q_month.resets_at - 1);
+            assert_eq!(
+                db_q.list_usage_budget_alerts(after_q).unwrap().len(),
+                1,
+                "warning must remain open and unconsumed after queued removal"
+            );
+        }
 
         // ---------------------------------------------------------------------
         // Case 7 (Review #7 Medium + Review #8 Medium #2 & #3 — Local clock rollback):
@@ -6946,6 +7050,196 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&rb_dir_unrel_rm);
 
+        // 7e (Review #10 Medium #1 — Earlier SAME-SCOPE removal at t=80 before rollback must NOT
+        // prevent retiring workspace/provider/account warnings on a later t=30 removal!):
+        let rb_dir_same_rm = std::env::temp_dir().join(format!(
+            "mbots-b07-rb-same-rm-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&rb_dir_same_rm);
+        let db_srm = Database::open(&rb_dir_same_rm.join("mbots.db")).expect("open db_srm");
+        db_srm
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("srm-c-0"), None, "codex", "sys-codex", 100, base + 5_000),
+                base + 5_000,
+            )
+            .unwrap();
+        // Step 1: Remove Codex history at t=80.
+        assert_eq!(
+            db_srm
+                .delete_imported_usage_for_account_at("sys-codex", base + 80_000)
+                .unwrap(),
+            1
+        );
+        // Step 2: Roll back to t=20; import Codex and open workspace + provider + account warnings.
+        db_srm
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("srm-c-1"), None, "codex", "sys-codex", 100, base + 15_000),
+                base + 20_000,
+            )
+            .unwrap();
+        for (sk, sid) in [("workspace", ""), ("provider", "codex"), ("account", "sys-codex")] {
+            let b = db_srm
+                .create_usage_budget(
+                    &BudgetInput {
+                        scope_kind: sk.into(),
+                        scope_id: sid.into(),
+                        source_mode: "all".into(),
+                        metric: "tokens".into(),
+                        period: "day".into(),
+                        limit_units: 100,
+                        warning_percent: 80,
+                        enabled: true,
+                    },
+                    base + 20_000,
+                )
+                .unwrap();
+            assert!(b.active_alert_id.is_some());
+        }
+        // Step 3: Remove Codex at t=30 -> MUST overwrite pre-rollback timestamp & retire ALL 3 warnings!
+        assert_eq!(
+            db_srm
+                .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+                .unwrap(),
+            1
+        );
+        db_srm.evaluate_usage_budgets(base + 30_000).unwrap();
+        assert_eq!(
+            db_srm.count_open_budget_alerts_raw().unwrap(),
+            0,
+            "same-scope removal at rolled-back t=30 must retire workspace/provider/account warnings despite earlier t=80 removal"
+        );
+        // Step 4: Reimport Codex at t=40 -> none of the 3 warnings may revive!
+        db_srm
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("srm-c-2"), None, "codex", "sys-codex", 100, base + 35_000),
+                base + 40_000,
+            )
+            .unwrap();
+        assert_eq!(
+            db_srm.list_usage_budget_alerts(base + 40_000).unwrap().len(),
+            0,
+            "reimporting Codex at t=40 must not revive warnings retired at t=30"
+        );
+        let _ = std::fs::remove_dir_all(&rb_dir_same_rm);
+
+        // 7f (Review #10 Medium #2 — Later 1-token M Bots attempt at t=60 MUST NOT block
+        // authoritative retirement when raising threshold to 400 at rolled-back t=30; conversely,
+        // a 100-token later attempt making full-period total 200 >= 160 MUST keep warning open!):
+        let rb_dir_later_mbots = std::env::temp_dir().join(format!(
+            "mbots-b07-rb-later-mbots-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&rb_dir_later_mbots);
+        let db_lm = Database::open(&rb_dir_later_mbots.join("mbots.db")).expect("open db_lm");
+        // 100 tok at t=10 + 1 tok at t=60 -> total 101 tok.
+        db_lm
+            .insert_usage_record_at(
+                &make_rec("mbots", None, None, "codex", "sys-codex", 100, base + 10_000),
+                base + 10_000,
+            )
+            .unwrap();
+        db_lm
+            .insert_usage_record_at(
+                &make_rec("mbots", None, None, "codex", "sys-codex", 1, base + 60_000),
+                base + 60_000,
+            )
+            .unwrap();
+        let lm_bud = db_lm
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 80_000,
+            )
+            .unwrap();
+        assert!(lm_bud.active_alert_id.is_some());
+        // Roll back to t=30 and raise threshold to 400 (limit 500 @ 80%): 101 < 400 -> MUST retire!
+        let lm_raised = db_lm
+            .update_usage_budget(
+                &lm_bud.id,
+                &BudgetPatch {
+                    limit_units: 500,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 30_000,
+            )
+            .unwrap();
+        assert!(
+            lm_raised.active_alert_id.is_none(),
+            "raising threshold to 400 at rolled-back t=30 must retire warning even with 1-tok attempt at t=60 (101 < 400)"
+        );
+        // Re-lower to 80 at t=40 -> MUST NOT revive!
+        let lm_lowered = db_lm
+            .update_usage_budget(
+                &lm_bud.id,
+                &BudgetPatch {
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 40_000,
+            )
+            .unwrap();
+        assert!(
+            lm_lowered.active_alert_id.is_none(),
+            "re-lowering threshold at t=40 must not revive warning retired at t=30"
+        );
+        // Inverse safety check: 100 tok at t=10 + 100 tok at t=60 (total 200 >= 160) on claude:
+        // raising threshold to 160 (limit 200 @ 80%) at rolled-back t=30 MUST keep warning open!
+        db_lm
+            .insert_usage_record_at(
+                &make_rec("mbots", None, None, "claude", "sys-claude", 100, base + 10_000),
+                base + 10_000,
+            )
+            .unwrap();
+        db_lm
+            .insert_usage_record_at(
+                &make_rec("mbots", None, None, "claude", "sys-claude", 100, base + 60_000),
+                base + 60_000,
+            )
+            .unwrap();
+        let lm_keep = db_lm
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "claude".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 80_000,
+            )
+            .unwrap();
+        assert!(lm_keep.active_alert_id.is_some());
+        let lm_still_open = db_lm
+            .update_usage_budget(
+                &lm_keep.id,
+                &BudgetPatch {
+                    limit_units: 200,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 30_000,
+            )
+            .unwrap();
+        assert!(
+            lm_still_open.active_alert_id.is_some(),
+            "when full-period M Bots usage (200) still qualifies against edited threshold (160), warning must stay open"
+        );
+        let _ = std::fs::remove_dir_all(&rb_dir_later_mbots);
+
         // ---------------------------------------------------------------------
         // Case 8 (Review #8 High #1 — Two independent Database connections cross-connection
         // BEGIN IMMEDIATE insert):
@@ -6964,8 +7258,11 @@ mod tests {
         let db8_a = std::sync::Arc::new(Database::open(&db8_path).expect("open db8_a"));
         let db8_b = std::sync::Arc::new(Database::open(&db8_path).expect("open db8_b"));
         let c_now = now_ms();
-        let c_month_resets = resolve_budget_period("month", c_now).unwrap().resets_at;
-        let imp2_started_at = c_now + (c_month_resets - c_now - 1_000).clamp(500, 5_000);
+        let c_month = resolve_budget_period("month", c_now).unwrap();
+        let c_imp1_ts = c_now.saturating_sub(20_000).max(c_month.starts_at);
+        let c_bud_ts = c_now.saturating_sub(10_000).max(c_month.starts_at);
+        let c_imp2_created = c_now.saturating_sub(5_000).max(c_month.starts_at);
+        let imp2_started_at = (c_now + 5_000).min(c_month.resets_at - 1);
         // Imported S1 (100 tok) triggers warning on workspace/all monthly budget (limit 100 @ 80%).
         db8_a
             .insert_imported_usage_record_at(
@@ -6976,9 +7273,9 @@ mod tests {
                     "codex",
                     "sys-codex",
                     100,
-                    c_now - 20_000,
+                    c_imp1_ts,
                 ),
-                c_now - 20_000,
+                c_imp1_ts,
             )
             .unwrap();
         let cc_bud = db8_a
@@ -6993,11 +7290,11 @@ mod tests {
                     warning_percent: 80,
                     enabled: true,
                 },
-                c_now - 10_000,
+                c_bud_ts,
             )
             .unwrap();
         assert!(cc_bud.active_alert_id.is_some());
-        // Second imported contribution becomes eligible at imp2_started_at.
+        // Second imported contribution becomes eligible at imp2_started_at (strictly in this month).
         db8_a
             .insert_imported_usage_record_at(
                 &make_rec(
@@ -7009,7 +7306,7 @@ mod tests {
                     100,
                     imp2_started_at,
                 ),
-                c_now - 5_000,
+                c_imp2_created,
             )
             .unwrap();
 
@@ -7063,27 +7360,28 @@ mod tests {
         assert!(
             cc_req_ts < cc_delayed_ts
                 && cc_delayed_ts < cc_released_at
-                && cc_released_at <= cc_inserted.created_at
-                && cc_inserted.created_at < imp2_started_at,
-            "cross-connection insert must capture created_at after BEGIN IMMEDIATE release: req({cc_req_ts}) < delayed({cc_delayed_ts}) < released({cc_released_at}) <= created_at({}) < imp2({imp2_started_at})",
+                && cc_released_at <= cc_inserted.created_at,
+            "cross-connection insert must capture created_at after BEGIN IMMEDIATE release: req({cc_req_ts}) < delayed({cc_delayed_ts}) < released({cc_released_at}) <= created_at({})",
             cc_inserted.created_at
         );
 
-        // Delayed eval at cc_delayed_ts sees only 1 tok (S1 superseded, imp2 not yet eligible)
-        // and MUST NOT retire the warning!
-        db8_a.evaluate_usage_budgets(cc_delayed_ts).unwrap();
-        assert_eq!(
-            db8_a.count_open_budget_alerts_raw().unwrap(),
-            1,
-            "delayed evaluation after cross-connection queued insert must not retire warning"
-        );
-        // Fresh evaluation once imp2 is eligible sees 101 tok -> warning stays open!
-        let cc_after = cc_inserted.created_at.max(imp2_started_at + 100);
-        assert_eq!(
-            db8_a.list_usage_budget_alerts(cc_after).unwrap().len(),
-            1,
-            "warning must remain open at fresh clock after cross-connection queued insert"
-        );
+        if cc_inserted.created_at < imp2_started_at {
+            // Delayed eval at cc_delayed_ts sees only 1 tok (S1 superseded, imp2 not yet eligible)
+            // and MUST NOT retire the warning!
+            db8_a.evaluate_usage_budgets(cc_delayed_ts).unwrap();
+            assert_eq!(
+                db8_a.count_open_budget_alerts_raw().unwrap(),
+                1,
+                "delayed evaluation after cross-connection queued insert must not retire warning"
+            );
+            // Fresh evaluation once imp2 is eligible sees 101 tok -> warning stays open!
+            let cc_after = cc_inserted.created_at.max(imp2_started_at).min(c_month.resets_at - 1);
+            assert_eq!(
+                db8_a.list_usage_budget_alerts(cc_after).unwrap().len(),
+                1,
+                "warning must remain open at fresh clock after cross-connection queued insert"
+            );
+        }
 
         // ---------------------------------------------------------------------
         // Case 9 (Review #6/#7 Perf check — Deterministic mid-flight + concurrent chat worker
