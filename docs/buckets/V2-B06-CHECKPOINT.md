@@ -1,6 +1,6 @@
 # M Bots 2.0 · B.06 Local usage records and optional provider history review
 
-**Ready for owner approval · 15 December 2026** · [Explore six views](v2-b06/index.html) · [Approved plan](V2-B06-PLAN.md) · [Section B](../SECTION-B.md)
+**Approved · 15 December 2026** · [Explore six views](v2-b06/index.html) · [Approved plan](V2-B06-PLAN.md) · [Section B](../SECTION-B.md)
 
 **Can you audit every provider attempt M Bots runs (chat, delegation, schedules, retries and backup failovers), optionally import outside CLI history for an account twice without double-counting overlaps, reconcile the totals, and remove imported data without losing a single M Bots record?** Start with the [reconciled workspace](v2-b06/captures/reconciled-dark-1100.png). All walkthrough runs, outside history imports and quota states are simulated without touching real CLI folders.
 
@@ -57,4 +57,4 @@ Run from the repository root. Walkthroughs use isolated browser data and the ins
 
 **Scope and limits.** Walkthrough screens simulate chat turns, delegation, failover schedules, outside history imports and quota checks without touching real CLI files. Native Rust tests exercised synthetic Codex JSONL, OpenCode SQLite and Claude JSONL fixtures plus live host CLI detection and Chromium CDP without inspecting or modifying real user credentials or outside history files. Live interactive Codex turns were not re-run during this window because the Codex account was on its rate-limit cooldown until 2:07 AM IST; real Claude local session logs (signed out with 0 host files on this PC), Windows runtime performance, and macOS signing/packaging remain unverified.
 
-**Owner decision.** Please review the [six-view gallery](v2-b06/index.html) and reply **Approved** (or note any requested adjustments) before we plan **B.07 — Usage dashboard and spend limits** (and hand orchestration back to GPT 6.3 Astra once its 2:07 AM IST reset passes). No merge, version bump or release has been performed.
+**Owner decision.** B.06 is approved (15 December 2026). Handing orchestration back to GPT 6.3 Astra to plan [B.07 Usage dashboard, budgets and alerts](V2-B07-PLAN.md) for owner approval before implementation. No merge, version bump or release is included.
