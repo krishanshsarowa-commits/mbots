@@ -5521,14 +5521,49 @@ impl Database {
         })
     }
 
+    pub fn list_usage_budgets_now(&self) -> Result<Vec<BudgetProgress>, String> {
+        let entry_err_gen = self.budget_gate.error_generation();
+        let now_ms = now_unix_ms();
+        self.list_usage_budgets_inner(now_ms, Some(entry_err_gen), None)
+    }
+
+    #[cfg(test)]
     pub fn list_usage_budgets(&self, now_ms: i64) -> Result<Vec<BudgetProgress>, String> {
+        self.list_usage_budgets_inner(now_ms, None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_usage_budgets_with_pre_check_hook(
+        &self,
+        now_ms: i64,
+        mut pre_check_hook: impl FnMut(),
+    ) -> Result<Vec<BudgetProgress>, String> {
+        self.list_usage_budgets_inner(now_ms, None, Some(&mut pre_check_hook))
+    }
+
+    fn list_usage_budgets_inner(
+        &self,
+        now_ms: i64,
+        expected_err_gen: Option<u64>,
+        mut pre_check_hook: Option<&mut dyn FnMut()>,
+    ) -> Result<Vec<BudgetProgress>, String> {
+        // Capture the error-gate generation BEFORE the preliminary pending-removal lookup so a
+        // newer failure published concurrently (e.g. a parallel alerts refresh at a later clock)
+        // can never be cleared by this caller's recovery evaluation (Review #18 Medium).
+        let entry_err_gen =
+            expected_err_gen.unwrap_or_else(|| self.budget_gate.error_generation());
         // If a prior background budget check failed or a durable pending removal reconciliation
         // remains in SQLite (including across app restart), attempt recovery on explicit load/retry.
-        // `evaluate_usage_budgets` clears any prior error atomically inside its writer lock via
-        // generation checking so an older success can never clear a newer concurrent error.
+        // `evaluate_usage_budgets_inner` clears any prior error atomically inside its writer lock
+        // only when the error generation still matches `entry_err_gen`.
         let has_pending = self.has_pending_removal_reconcile().unwrap_or(true);
+        if let Some(ref mut hook) = pre_check_hook {
+            hook();
+        }
         if (self.budget_gate.last_error().is_some() || has_pending)
-            && self.evaluate_usage_budgets(now_ms).is_err()
+            && self
+                .evaluate_usage_budgets_inner(now_ms, Some(entry_err_gen), None, None)
+                .is_err()
         {
             self.budget_gate
                 .set_last_error(Some("Budget check unavailable.".to_string()));
@@ -5622,8 +5657,23 @@ impl Database {
         Ok(())
     }
 
+    pub fn evaluate_usage_budgets_now(&self) -> Result<BudgetEvalSummary, String> {
+        let entry_err_gen = self.budget_gate.error_generation();
+        let now_ms = now_unix_ms();
+        self.evaluate_usage_budgets_inner(now_ms, Some(entry_err_gen), None, None)
+    }
+
+    pub(crate) fn evaluate_usage_budgets_with_expected_gen(
+        &self,
+        now_ms: i64,
+        expected_err_gen: u64,
+    ) -> Result<BudgetEvalSummary, String> {
+        self.evaluate_usage_budgets_inner(now_ms, Some(expected_err_gen), None, None)
+    }
+
+    #[cfg(test)]
     pub fn evaluate_usage_budgets(&self, now_ms: i64) -> Result<BudgetEvalSummary, String> {
-        self.evaluate_usage_budgets_inner(now_ms, None, None)
+        self.evaluate_usage_budgets_inner(now_ms, None, None, None)
     }
 
     #[cfg(test)]
@@ -5633,7 +5683,7 @@ impl Database {
         hook: impl FnMut(),
     ) -> Result<BudgetEvalSummary, String> {
         let mut hook = hook;
-        self.evaluate_usage_budgets_inner(now_ms, Some(&mut hook), None)
+        self.evaluate_usage_budgets_inner(now_ms, None, Some(&mut hook), None)
     }
 
     #[cfg(test)]
@@ -5643,19 +5693,27 @@ impl Database {
         mut mid_hook: impl FnMut(),
         mut fallback_hook: impl FnMut(),
     ) -> Result<BudgetEvalSummary, String> {
-        self.evaluate_usage_budgets_inner(now_ms, Some(&mut mid_hook), Some(&mut fallback_hook))
+        self.evaluate_usage_budgets_inner(
+            now_ms,
+            None,
+            Some(&mut mid_hook),
+            Some(&mut fallback_hook),
+        )
     }
 
     fn evaluate_usage_budgets_inner(
         &self,
         now_ms: i64,
+        expected_err_gen: Option<u64>,
         mut mid_hook: Option<&mut dyn FnMut()>,
         mut fallback_hook: Option<&mut dyn FnMut()>,
     ) -> Result<BudgetEvalSummary, String> {
-        // Capture the error-gate generation BEFORE reading any snapshot so a newer failure
+        // Capture the error-gate generation BEFORE reading any snapshot (or reuse the caller's
+        // entry generation captured before its preliminary lookup/clock read) so a newer failure
         // published concurrently (even one that leaves the DB watermark unchanged, such as a
-        // later-clock insert fault) can never be cleared by this older evaluation (Review #17 M).
-        let eval_start_err_gen = self.budget_gate.error_generation();
+        // later-clock insert fault) can never be cleared by this older evaluation (Review #17/#18).
+        let eval_start_err_gen =
+            expected_err_gen.unwrap_or_else(|| self.budget_gate.error_generation());
         // First drain any durable pending authoritative removal reconciliation left behind by a
         // prior savepoint fault during imported-history removal (Review #12 M1 + Review #13 M1/M2).
         // O(1) PK lookup returns false immediately in normal operation without touching the writer lock.
@@ -5874,10 +5932,30 @@ impl Database {
         Ok(summary)
     }
 
+    pub fn list_usage_budget_alerts_now(&self) -> Result<Vec<BudgetAlert>, String> {
+        let entry_err_gen = self.budget_gate.error_generation();
+        let now_ms = now_unix_ms();
+        self.list_usage_budget_alerts_inner(now_ms, Some(entry_err_gen))
+    }
+
+    #[cfg(test)]
     pub fn list_usage_budget_alerts(&self, now_ms: i64) -> Result<Vec<BudgetAlert>, String> {
+        self.list_usage_budget_alerts_inner(now_ms, None)
+    }
+
+    fn list_usage_budget_alerts_inner(
+        &self,
+        now_ms: i64,
+        expected_err_gen: Option<u64>,
+    ) -> Result<Vec<BudgetAlert>, String> {
         // Reconcile current period on open/resume/retry and propagate safe evaluation errors (H5).
-        // Error clearing happens atomically inside `evaluate_usage_budgets` under the writer mutex.
-        if self.evaluate_usage_budgets(now_ms).is_err() {
+        // Error clearing happens atomically inside `evaluate_usage_budgets_inner` under the writer mutex.
+        let entry_err_gen =
+            expected_err_gen.unwrap_or_else(|| self.budget_gate.error_generation());
+        if self
+            .evaluate_usage_budgets_inner(now_ms, Some(entry_err_gen), None, None)
+            .is_err()
+        {
             self.budget_gate
                 .set_last_error(Some("Budget check unavailable.".to_string()));
             return Err("Budget check unavailable.".to_string());

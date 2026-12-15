@@ -111,6 +111,13 @@ impl BudgetEvalGate {
             .unwrap_or(0)
     }
 
+    pub(crate) fn error_snapshot(&self) -> (bool, u64) {
+        self.error_state
+            .lock()
+            .map(|g| (g.error.is_some(), g.generation))
+            .unwrap_or((false, 0))
+    }
+
     pub(crate) fn set_last_error(&self, err: Option<String>) {
         if let Ok(mut guard) = self.error_state.lock() {
             if err.is_some() {
@@ -146,7 +153,7 @@ impl BudgetEvalGate {
             // `evaluate_usage_budgets` clears any prior error atomically inside its writer
             // lock using generation checking so we never clear a newer concurrent error here.
             self.dirty.store(false, Ordering::Release);
-            if db.evaluate_usage_budgets(now_ms()).is_err() {
+            if db.evaluate_usage_budgets_now().is_err() {
                 self.set_last_error(Some("Budget check unavailable.".to_string()));
             }
         }
@@ -165,7 +172,7 @@ impl BudgetEvalGate {
     pub fn flush_after_ready_headless(&self, db: &Database) -> Result<Option<BudgetEvalSummary>, String> {
         self.ready.store(true, Ordering::Release);
         if self.dirty.swap(false, Ordering::AcqRel) {
-            let summary = db.evaluate_usage_budgets(now_ms())?;
+            let summary = db.evaluate_usage_budgets_now()?;
             Ok(Some(summary))
         } else {
             Ok(None)
@@ -200,8 +207,10 @@ impl BudgetEvalGate {
                         }
                         continue;
                     }
-                    let had_prev_err = spawn_db.budget_gate().last_error().is_some();
-                    match spawn_db.evaluate_usage_budgets(now_ms()) {
+                    let (had_prev_err, entry_err_gen) = spawn_db.budget_gate().error_snapshot();
+                    let eval_now = now_ms();
+                    match spawn_db.evaluate_usage_budgets_with_expected_gen(eval_now, entry_err_gen)
+                    {
                         Ok(summary) => {
                             let cleared_prev_err =
                                 had_prev_err && spawn_db.budget_gate().last_error().is_none();
@@ -8851,6 +8860,97 @@ mod tests {
             db_r12e.budget_gate().last_error().is_none(),
             "Variant 12e recovery: fresh evaluation after fault clears must open warning and clear error gate"
         );
+
+        // 12f (Review #18 Medium — Caller-level race in list_usage_budgets: pausing after the
+        // preliminary pending-removal lookup before reading last_error while a concurrent
+        // list_usage_budget_alerts(T+1s) hits an insert fault MUST NOT let list_usage_budgets(T)
+        // clear the newer error during its recovery evaluation!):
+        let db_r12f = std::sync::Arc::new(
+            Database::open(&rb_dir_imp_rm_rb.join("v12f.db")).expect("open v12f"),
+        );
+        db_r12f
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v12f-future"), None, "codex", "sys-codex", 100, t_newer),
+                base + 55_000,
+            )
+            .unwrap();
+        let v12f_bud = db_r12f
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 56_000,
+            )
+            .unwrap();
+        assert!(v12f_bud.active_alert_id.is_none());
+        assert!(db_r12f.budget_gate().last_error().is_none());
+        db_r12f
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER fail_v12f_insert BEFORE INSERT ON usage_budget_alerts
+                     BEGIN SELECT RAISE(ABORT, 'insert blocked'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Caller A enters list_usage_budgets(T), captures generation before has_pending_removal_reconcile,
+        // and pauses right after that lookup. Caller B runs list_usage_budget_alerts(T+1s), hits the
+        // insert trigger, and publishes a new error. Caller A resumes, sees last_error, runs recovery
+        // evaluation at T (succeeds), and MUST preserve Caller B's newer error!
+        let fired_12f = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let db_12f_hook = std::sync::Arc::clone(&db_r12f);
+        let fired_12f_hook = std::sync::Arc::clone(&fired_12f);
+        let v12f_budgets_stale = db_r12f
+            .list_usage_budgets_with_pre_check_hook(t_stale, move || {
+                if !fired_12f_hook.swap(true, Ordering::AcqRel) {
+                    let b_err = db_12f_hook.list_usage_budget_alerts(t_newer).unwrap_err();
+                    assert_eq!(b_err, "Budget check unavailable.");
+                    assert_eq!(
+                        db_12f_hook.budget_gate().last_error().as_deref(),
+                        Some("Budget check unavailable.")
+                    );
+                }
+            })
+            .unwrap();
+        assert!(fired_12f.load(Ordering::Acquire));
+        assert_eq!(v12f_budgets_stale.len(), 1);
+        assert!(v12f_budgets_stale[0].active_alert_id.is_none());
+        assert_eq!(
+            db_r12f.budget_gate().last_error().as_deref(),
+            Some("Budget check unavailable."),
+            "Variant 12f (Review #18 M): list_usage_budgets(T) recovery must never clear a newer failure published after its pending lookup"
+        );
+        // Drop insert fault -> fresh list_usage_budgets(T+1s) recovers cleanly, opens warning,
+        // and clears the error gate!
+        db_r12f
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v12f_insert", [])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let v12f_budgets_recovered = db_r12f.list_usage_budgets(t_newer).unwrap();
+        assert_eq!(v12f_budgets_recovered.len(), 1);
+        assert!(
+            v12f_budgets_recovered[0].active_alert_id.is_some(),
+            "Variant 12f recovery: list_usage_budgets(T+1s) must insert the qualifying warning once fault clears"
+        );
+        assert!(
+            db_r12f.budget_gate().last_error().is_none(),
+            "Variant 12f recovery: fresh list_usage_budgets(T+1s) must clear error gate cleanly"
+        );
+        let v12f_alerts = db_r12f.list_usage_budget_alerts(t_newer).unwrap();
+        assert_eq!(v12f_alerts.len(), 1);
+        assert_eq!(v12f_alerts[0].budget_id, v12f_bud.id);
         let _ = std::fs::remove_dir_all(&rb_dir_imp_rm_rb);
 
         // ---------------------------------------------------------------------

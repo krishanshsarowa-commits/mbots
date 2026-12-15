@@ -2444,7 +2444,7 @@ async fn list_usage_budgets(
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Vec<BudgetProgress>, String> {
     let db = Arc::clone(db.inner());
-    tauri::async_runtime::spawn_blocking(move || db.list_usage_budgets(now_ms()))
+    tauri::async_runtime::spawn_blocking(move || db.list_usage_budgets_now())
         .await
         .map_err(|_| "Usage budgets query interrupted.".to_string())?
 }
@@ -2488,7 +2488,7 @@ async fn list_usage_budget_alerts(
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Vec<BudgetAlert>, String> {
     let db = Arc::clone(db.inner());
-    tauri::async_runtime::spawn_blocking(move || db.list_usage_budget_alerts(now_ms()))
+    tauri::async_runtime::spawn_blocking(move || db.list_usage_budget_alerts_now())
         .await
         .map_err(|_| "Budget warnings query interrupted.".to_string())?
 }
