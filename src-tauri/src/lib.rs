@@ -1270,6 +1270,7 @@ fn send_message(
     .map_err(team_error)?;
     let provider = resolved.provider;
     let model = resolved.model;
+    let reasoning_effort = resolved.reasoning_effort;
     let account_id = resolved.account_id;
     let account_name = resolved.account_name;
     let exec_env = resolved.exec_env;
@@ -1320,6 +1321,7 @@ fn send_message(
             &minion,
             provider,
             model_clone.as_deref(),
+            reasoning_effort,
             exec_env,
             detected_default.as_deref(),
             workspace_dir,

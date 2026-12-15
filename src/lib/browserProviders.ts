@@ -337,7 +337,37 @@ function toAccountStatus(
     };
   }
 
-  const models = baseStatus?.models ?? meta.defaultModels;
+  const rawModels = baseStatus?.models ?? meta.defaultModels;
+  let models = rawModels;
+  let modelVariants: Record<string, ReasoningEffort[]> | undefined = baseStatus?.modelVariants
+    ? { ...baseStatus.modelVariants }
+    : undefined;
+  if (providerId === 'opencode') {
+    const allowed = new Set<ReasoningEffort>(PROVIDER_EFFORT_ALLOWLIST.opencode);
+    const cleanModels: string[] = [];
+    const parsedVariants: Record<string, ReasoningEffort[]> = modelVariants
+      ? { ...modelVariants }
+      : {};
+    for (const raw of rawModels) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const hashIdx = trimmed.indexOf('#');
+      if (hashIdx > 0 && trimmed.indexOf('#', hashIdx + 1) === -1) {
+        const base = trimmed.slice(0, hashIdx);
+        const variant = trimmed.slice(hashIdx + 1).toLowerCase() as ReasoningEffort;
+        if (!cleanModels.includes(base)) cleanModels.push(base);
+        if (allowed.has(variant)) {
+          const list = parsedVariants[base] ? [...parsedVariants[base]] : [];
+          if (!list.includes(variant)) list.push(variant);
+          parsedVariants[base] = list;
+        }
+      } else if (!cleanModels.includes(trimmed)) {
+        cleanModels.push(trimmed);
+      }
+    }
+    models = cleanModels;
+    modelVariants = parsedVariants;
+  }
   let signedIn: boolean;
   let ready: boolean;
   let statusNote: string;
@@ -388,6 +418,7 @@ function toAccountStatus(
     version: baseStatus?.version ?? meta.defaultVersion,
     statusNote,
     models,
+    modelVariants,
     installHint: meta.installHint,
     loginCommand: meta.loginCommand,
     manualLoginCommand,

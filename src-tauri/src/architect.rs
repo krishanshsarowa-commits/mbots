@@ -985,7 +985,9 @@ pub fn propose_architect_team_impl(
 
     let req = CliTurnRequest {
         provider,
+        account_id: resolved_account_id.clone(),
         model: model.clone(),
+        reasoning_effort: None,
         permission_level: "ask".to_string(),
         workspace_dir: scratch.path().to_path_buf(),
         agents_md: "You are the M Bots Team Architect. Respond with strict JSON only.".to_string(),

@@ -979,6 +979,7 @@ pub fn validate_primary_choice_with_conn(
                         .to_string(),
                 );
             }
+            crate::cli::validate_opencode_effort_for_save(&acct.id, base, effort)?;
         }
     }
     Ok(ValidatedPrimaryChoice {
@@ -2041,6 +2042,7 @@ impl Database {
         cleanup(&existing)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit account removal: {e}"))?;
+        crate::cli::clear_opencode_capability_snapshot(id);
         self.bump_usage_write_rev();
         Ok(existing)
     }

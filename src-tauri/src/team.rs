@@ -66,6 +66,7 @@ pub struct ResolvedAccount {
     pub account_name: String,
     pub provider: CliProviderId,
     pub model: Option<String>,
+    pub reasoning_effort: Option<crate::db::ReasoningEffort>,
     pub exec_env: Option<AccountExecEnv>,
 }
 
@@ -88,6 +89,7 @@ fn finalize_resolved_account(
     accounts_root: Option<&ProviderAccountsRoot>,
     account: ProviderAccount,
     minion_model_override: Option<&str>,
+    minion_effort_override: Option<crate::db::ReasoningEffort>,
 ) -> Result<ResolvedAccount, String> {
     if !account.enabled {
         return Err(format!(
@@ -126,6 +128,7 @@ fn finalize_resolved_account(
         account_name: account.name,
         provider,
         model,
+        reasoning_effort: minion_effort_override,
         exec_env,
     })
 }
@@ -143,7 +146,13 @@ pub fn resolve_minion_account(
         .filter(|s| !s.is_empty())
     {
         let acct = db.get_provider_account(acct_id)?;
-        return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+        return finalize_resolved_account(
+            db,
+            accounts_root,
+            acct,
+            minion.model_id.as_deref(),
+            minion.reasoning_effort,
+        );
     }
 
     if let Some(legacy_provider) = minion
@@ -154,7 +163,13 @@ pub fn resolve_minion_account(
     {
         let sys_id = system_account_id(legacy_provider);
         if let Ok(acct) = db.get_provider_account(&sys_id) {
-            return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+            return finalize_resolved_account(
+                db,
+                accounts_root,
+                acct,
+                minion.model_id.as_deref(),
+                minion.reasoning_effort,
+            );
         }
     }
 
@@ -166,7 +181,8 @@ pub fn resolve_minion_account(
         let acct = db.get_provider_account(&default_acct_id).map_err(|_| {
             "Open AI Providers and select an available default account.".to_string()
         })?;
-        return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+        // App default always uses Default effort (None).
+        return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref(), None);
     }
 
     if let Some(default_prov) = db
@@ -176,17 +192,35 @@ pub fn resolve_minion_account(
     {
         let sys_id = system_account_id(&default_prov);
         if let Ok(acct) = db.get_provider_account(&sys_id) {
-            return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+            return finalize_resolved_account(
+                db,
+                accounts_root,
+                acct,
+                minion.model_id.as_deref(),
+                None,
+            );
         }
     }
 
     if let Some(raw_detected) = detected_default.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(acct) = db.get_provider_account(raw_detected) {
-            return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+            return finalize_resolved_account(
+                db,
+                accounts_root,
+                acct,
+                minion.model_id.as_deref(),
+                None,
+            );
         }
         let sys_id = system_account_id(raw_detected);
         if let Ok(acct) = db.get_provider_account(&sys_id) {
-            return finalize_resolved_account(db, accounts_root, acct, minion.model_id.as_deref());
+            return finalize_resolved_account(
+                db,
+                accounts_root,
+                acct,
+                minion.model_id.as_deref(),
+                None,
+            );
         }
         let chosen_provider = CliProviderId::from_str_id(raw_detected)
             .map_err(|_| "Choose a connected AI provider.".to_string())?;
@@ -203,6 +237,7 @@ pub fn resolve_minion_account(
             account_name: chosen_provider.display_name().to_string(),
             provider: chosen_provider,
             model: chosen_model,
+            reasoning_effort: None,
             exec_env: None,
         });
     }
@@ -646,6 +681,7 @@ pub fn run_manager_turn_with_delegation(
         minion,
         provider,
         model,
+        minion.reasoning_effort,
         exec_env,
         detected_default,
         workspace_dir,
@@ -671,6 +707,7 @@ pub fn run_manager_turn_with_delegation_tagged(
     minion: &Minion,
     provider: CliProviderId,
     model: Option<&str>,
+    reasoning_effort: Option<crate::db::ReasoningEffort>,
     exec_env: Option<AccountExecEnv>,
     detected_default: Option<&str>,
     workspace_dir: std::path::PathBuf,
@@ -715,6 +752,7 @@ pub fn run_manager_turn_with_delegation_tagged(
         minion,
         provider,
         model,
+        reasoning_effort,
         exec_env,
         detected_default,
         workspace_dir,
@@ -766,6 +804,7 @@ fn execute_delegating_minion(
     minion: &Minion,
     provider: CliProviderId,
     model: Option<&str>,
+    reasoning_effort: Option<crate::db::ReasoningEffort>,
     exec_env: Option<AccountExecEnv>,
     detected_default: Option<&str>,
     workspace_dir: std::path::PathBuf,
@@ -839,7 +878,9 @@ fn execute_delegating_minion(
 
     let req1 = CliTurnRequest {
         provider,
+        account_id: usage_tag.account_id.clone(),
         model: model.map(str::to_string),
+        reasoning_effort,
         // Unattended turns and their delegates must use the approval gateway for writes.
         permission_level: if automated { "ask".into() } else { minion.permission_level.clone() },
         workspace_dir: workspace_dir.clone(),
@@ -1083,6 +1124,7 @@ fn execute_delegating_minion(
                 };
                 let child_provider = child_resolved.provider;
                 let child_model = child_resolved.model;
+                let child_effort = child_resolved.reasoning_effort;
                 let child_exec_env = child_resolved.exec_env;
                 let child_usage_tag = UsageRunTag {
                     account_id: child_resolved.account_id,
@@ -1153,6 +1195,7 @@ fn execute_delegating_minion(
                     &target,
                     child_provider,
                     child_model.as_deref(),
+                    child_effort,
                     child_exec_env,
                     detected_default,
                     child_dir,
@@ -1282,7 +1325,9 @@ fn execute_delegating_minion(
 
     let req2 = CliTurnRequest {
         provider,
+        account_id: usage_tag.account_id.clone(),
         model: model.map(str::to_string),
+        reasoning_effort,
         // Unattended turns and their delegates must use the approval gateway for writes.
         permission_level: if automated { "ask".into() } else { minion.permission_level.clone() },
         workspace_dir,
@@ -1527,7 +1572,9 @@ pub fn run_channel_turn<FEvent>(
                 }
                 let req = CliTurnRequest {
                     provider: resolved_acct.provider,
+                    account_id: resolved_acct.account_id.clone(),
                     model: resolved_acct.model.clone(),
+                    reasoning_effort: resolved_acct.reasoning_effort,
                     permission_level: current.permission_level,
                     workspace_dir,
                     agents_md,
@@ -1941,33 +1988,54 @@ esac
         let sales =
             service::create_minion_impl(&db, &ws, "Bramble", "sales", "bramble", "amber", None)
                 .unwrap();
+        let ceo = db
+            .set_minion_provider_account(
+                &ceo.id,
+                Some("sys-antigravity"),
+                None,
+                Some(crate::db::ReasoningEffort::Max),
+            )
+            .unwrap();
+        let cfo = db
+            .set_minion_provider_account(
+                &cfo.id,
+                Some("sys-antigravity"),
+                None,
+                Some(crate::db::ReasoningEffort::Low),
+            )
+            .unwrap();
         db.set_minion_manager(&cfo.id, Some(&ceo.id)).unwrap();
         db.set_minion_manager(&sales.id, Some(&ceo.id)).unwrap();
 
+        let argv_log = root.join("team-argv.log");
         let script_path = root.join("mock-team-cli.sh");
-        let script = r#"#!/bin/sh
+        let script = format!(
+            r#"#!/bin/sh
 input=$(cat)
-printf '{"type":"system","conversation_id":"mock-sess-1"}\n'
+printf '%s|%s\n' "$PWD" "$*" >> "{0}"
+printf '{{"type":"system","conversation_id":"mock-sess-1"}}\n'
 case "$input" in
   *"Your direct reports have finished"*)
-    printf '{"type":"text_delta","text":"Executive Launch Plan: Mochi confirmed 14 months runway and Bramble prepared 25 agency leads."}\n'
+    printf '{{"type":"text_delta","text":"Executive Launch Plan: Mochi confirmed 14 months runway and Bramble prepared 25 agency leads."}}\n'
     ;;
   *"Delegated task from your manager"*)
     case "$PWD" in
       *mochi*)
-        printf '{"type":"text_delta","text":"Budget check: 14 months runway available."}\n'
+        printf '{{"type":"text_delta","text":"Budget check: 14 months runway available."}}\n'
         ;;
       *)
-        printf '{"type":"text_delta","text":"Sales plan: 25 warm agency leads ready."}\n'
+        printf '{{"type":"text_delta","text":"Sales plan: 25 warm agency leads ready."}}\n'
         ;;
     esac
     ;;
   *)
-    printf '{"type":"text_delta","text":"[[delegate to=\\"Mochi\\"]]Check launch budget[[/delegate]]\\n[[delegate to=\\"Bramble\\"]]Prepare outreach list[[/delegate]]"}\n'
+    printf '{{"type":"text_delta","text":"[[delegate to=\\"Mochi\\"]]Check launch budget[[/delegate]]\\n[[delegate to=\\"Bramble\\"]]Prepare outreach list[[/delegate]]"}}\n'
     ;;
 esac
-printf '{"type":"result","subtype":"success","usage":{"input_tokens":40,"output_tokens":20}}\n'
-"#;
+printf '{{"type":"result","subtype":"success","usage":{{"input_tokens":40,"output_tokens":20}}}}\n'
+"#,
+            argv_log.display()
+        );
         // Create a workspace daily token budget before delegation to prove write hooks fire automatically.
         let team_bud = db
             .create_usage_budget(
@@ -2074,6 +2142,18 @@ printf '{"type":"result","subtype":"success","usage":{"input_tokens":40,"output_
         assert_eq!(team_alerts.len(), 1);
         assert_eq!(team_alerts[0].budget_id, team_bud.id);
 
+        // Verify per-bot effort argv: manager first pass & synthesis used Max, Mochi used Low, Bramble used Default.
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        let cobalt_lines: Vec<&str> = logged.lines().filter(|l| l.contains("cobalt")).collect();
+        let mochi_lines: Vec<&str> = logged.lines().filter(|l| l.contains("mochi")).collect();
+        let bramble_lines: Vec<&str> = logged.lines().filter(|l| l.contains("bramble")).collect();
+        assert_eq!(cobalt_lines.len(), 2);
+        assert!(cobalt_lines.iter().all(|l| l.contains("--effort max")));
+        assert_eq!(mochi_lines.len(), 1);
+        assert!(mochi_lines[0].contains("--effort low"));
+        assert_eq!(bramble_lines.len(), 1);
+        assert!(!bramble_lines[0].contains("--effort"));
+
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2151,6 +2231,22 @@ wait
             .unwrap();
         let cfo =
             service::create_minion_impl(&db, &ws, "Mochi", "cfo", "mochi", "mint", None).unwrap();
+        let ceo = db
+            .set_minion_provider_account(
+                &ceo.id,
+                Some("sys-antigravity"),
+                None,
+                Some(crate::db::ReasoningEffort::High),
+            )
+            .unwrap();
+        let cfo = db
+            .set_minion_provider_account(
+                &cfo.id,
+                Some("sys-antigravity"),
+                None,
+                Some(crate::db::ReasoningEffort::None),
+            )
+            .unwrap();
         let channel = db
             .create_channel(
                 "Team HQ",
@@ -2159,19 +2255,24 @@ wait
             )
             .unwrap();
 
+        let ch_argv_log = root.join("ch-argv.log");
         let script_path = root.join("mock-ch-cli.sh");
-        let script = r#"#!/bin/sh
+        let script = format!(
+            r#"#!/bin/sh
 cat >/dev/null
-printf '{"type":"system","conversation_id":"ch-sess-1"}\n'
+printf '%s|%s\n' "$PWD" "$*" >> "{0}"
+printf '{{"type":"system","conversation_id":"ch-sess-1"}}\n'
 case "$PWD" in
   *cobalt*)
-    printf '{"type":"text_delta","text":"Strategy looks solid. @Mochi can you verify the cash impact?"}\n'
+    printf '{{"type":"text_delta","text":"Strategy looks solid. @Mochi can you verify the cash impact?"}}\n'
     ;;
   *)
-    printf '{"type":"text_delta","text":"Cash impact is well within budget, @Cobalt back to you!"}\n'
+    printf '{{"type":"text_delta","text":"Cash impact is well within budget, @Cobalt back to you!"}}\n'
     ;;
 esac
-"#;
+"#,
+            ch_argv_log.display()
+        );
         std::fs::write(&script_path, script).unwrap();
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::env::set_var("MBOTS_CLI_ANTIGRAVITY", &script_path);
@@ -2208,6 +2309,9 @@ esac
             Some("Cobalt")
         );
         assert!(events.lock().unwrap().iter().any(|k| k == "wave_done"));
+        let ch_logged = std::fs::read_to_string(&ch_argv_log).unwrap();
+        assert!(ch_logged.lines().any(|l| l.contains("cobalt") && l.contains("--effort high")));
+        assert!(ch_logged.lines().any(|l| l.contains("mochi") && l.contains("--effort none")));
 
         let _ = std::fs::remove_dir_all(root);
     }

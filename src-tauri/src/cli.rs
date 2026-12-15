@@ -1,14 +1,14 @@
-use crate::db::{ProviderAccount, ToolEvent};
+use crate::db::{ProviderAccount, ReasoningEffort, ToolEvent};
 use command_group::{CommandGroup, GroupChild};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -236,6 +236,8 @@ pub struct ProviderAccountStatus {
     pub version: Option<String>,
     pub status_note: String,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_variants: BTreeMap<String, Vec<ReasoningEffort>>,
     pub install_hint: String,
     pub login_command: String,
     pub manual_login_command: String,
@@ -288,6 +290,8 @@ pub struct CliProviderStatus {
     pub version: Option<String>,
     pub status_note: String,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_variants: BTreeMap<String, Vec<ReasoningEffort>>,
     pub install_hint: String,
     pub login_command: String,
 }
@@ -295,7 +299,9 @@ pub struct CliProviderStatus {
 #[derive(Debug, Clone)]
 pub struct CliTurnRequest {
     pub provider: CliProviderId,
+    pub account_id: Option<String>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub permission_level: String,
     pub workspace_dir: PathBuf,
     pub agents_md: String,
@@ -304,6 +310,194 @@ pub struct CliTurnRequest {
     pub resume_session_id: Option<String>,
     pub mcp_gateway: Option<crate::mcp_gateway::McpGatewayEndpoint>,
     pub exec_env: Option<AccountExecEnv>,
+}
+
+const MAX_OPENCODE_CAPABILITY_ACCOUNTS: usize = 64;
+const MAX_OPENCODE_CAPABILITY_MODELS: usize = 64;
+
+#[derive(Debug, Clone)]
+struct OpencodeCapabilitySnapshot {
+    #[allow(dead_code)]
+    version: Option<String>,
+    variants_by_base: BTreeMap<String, Vec<ReasoningEffort>>,
+}
+
+static OPENCODE_CAPABILITY_CACHE: OnceLock<Mutex<HashMap<String, OpencodeCapabilitySnapshot>>> =
+    OnceLock::new();
+
+fn opencode_cache() -> &'static Mutex<HashMap<String, OpencodeCapabilitySnapshot>> {
+    OPENCODE_CAPABILITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn record_opencode_capability_snapshot(
+    account_id: &str,
+    version: Option<&str>,
+    variants_by_base: &BTreeMap<String, Vec<ReasoningEffort>>,
+) {
+    let Ok(mut map) = opencode_cache().lock() else {
+        return;
+    };
+    if !map.contains_key(account_id) && map.len() >= MAX_OPENCODE_CAPABILITY_ACCOUNTS {
+        if let Some(evict_key) = map.keys().next().cloned() {
+            map.remove(&evict_key);
+        }
+    }
+    let bounded: BTreeMap<String, Vec<ReasoningEffort>> = variants_by_base
+        .iter()
+        .take(MAX_OPENCODE_CAPABILITY_MODELS)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    map.insert(
+        account_id.to_string(),
+        OpencodeCapabilitySnapshot {
+            version: version.map(str::to_string),
+            variants_by_base: bounded,
+        },
+    );
+}
+
+pub fn clear_opencode_capability_snapshot(account_id: &str) {
+    if let Ok(mut map) = opencode_cache().lock() {
+        map.remove(account_id);
+    }
+}
+
+pub fn validate_opencode_effort_for_save(
+    account_id: &str,
+    base_model: &str,
+    effort: ReasoningEffort,
+) -> Result<(), String> {
+    let verified = opencode_cache()
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(account_id)
+                .and_then(|snap| snap.variants_by_base.get(base_model))
+                .map(|variants| variants.contains(&effort))
+        })
+        .unwrap_or(false);
+    if !verified {
+        return Err(format!(
+            "OpenCode effort '{}' is not verified for '{}' on this account. Re-check the account in AI Providers or keep Effort on Default.",
+            effort.as_str(),
+            base_model
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_opencode_effort_for_spawn(
+    account_id: Option<&str>,
+    base_model: &str,
+    effort: ReasoningEffort,
+) -> Result<(), String> {
+    let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let snap_check = opencode_cache().lock().ok().and_then(|map| {
+        map.get(aid).map(|snap| {
+            snap.variants_by_base
+                .get(base_model)
+                .is_some_and(|variants| variants.contains(&effort))
+        })
+    });
+    // Missing snapshot on fresh restart allows the saved validated pair without probing on send;
+    // once a snapshot exists for this account, fresh evidence must still confirm the variant.
+    if snap_check == Some(false) {
+        return Err(format!(
+            "OpenCode effort '{}' is no longer verified for '{}' on this account. Choose Default or re-check the account.",
+            effort.as_str(),
+            base_model
+        ));
+    }
+    Ok(())
+}
+
+pub fn parse_opencode_models_output(
+    out: &str,
+) -> (Vec<String>, BTreeMap<String, Vec<ReasoningEffort>>) {
+    let allowed = ReasoningEffort::allowed_for_provider("opencode");
+    let mut models: Vec<String> = Vec::new();
+    let mut seen_models: HashSet<String> = HashSet::new();
+    let mut variants_by_base: BTreeMap<String, Vec<ReasoningEffort>> = BTreeMap::new();
+
+    for raw in out.lines().take(240) {
+        let line = raw.trim();
+        if !line.contains('/')
+            || line.starts_with('/')
+            || line.contains("://")
+            || crate::db::validate_optional_model(Some(line)).is_err()
+            || crate::db::validate_opencode_model_syntax(line).is_err()
+        {
+            continue;
+        }
+        if let Some((base, variant_str)) = line.split_once('#') {
+            if seen_models.len() < 30 && seen_models.insert(base.to_string()) {
+                models.push(base.to_string());
+            }
+            if let Some(eff) = ReasoningEffort::parse_str(variant_str) {
+                if allowed.contains(&eff)
+                    && base.len() + 1 + eff.as_str().len() <= 120
+                    && (variants_by_base.contains_key(base)
+                        || variants_by_base.len() < MAX_OPENCODE_CAPABILITY_MODELS)
+                {
+                    let entry = variants_by_base.entry(base.to_string()).or_default();
+                    if !entry.contains(&eff) {
+                        entry.push(eff);
+                        entry.sort_by_key(|e| {
+                            allowed
+                                .iter()
+                                .position(|a| a == e)
+                                .unwrap_or(usize::MAX)
+                        });
+                    }
+                }
+            }
+        } else if seen_models.len() < 30 && seen_models.insert(line.to_string()) {
+            models.push(line.to_string());
+        }
+    }
+    (models, variants_by_base)
+}
+
+pub fn validate_cli_turn_request(req: &CliTurnRequest) -> Result<(), String> {
+    let clean_model = crate::db::validate_optional_model(req.model.as_deref())?;
+    if req.provider == CliProviderId::Opencode {
+        if let Some(ref m) = clean_model {
+            crate::db::validate_opencode_model_syntax(m)?;
+        }
+    }
+    if let Some(effort) = req.reasoning_effort {
+        if !ReasoningEffort::allowed_for_provider(req.provider.as_str()).contains(&effort) {
+            return Err(format!(
+                "Effort '{}' is not supported by {}.",
+                effort.as_str(),
+                req.provider.display_name()
+            ));
+        }
+        if req.provider == CliProviderId::Opencode {
+            let Some(ref base) = clean_model else {
+                return Err(
+                    "Choose a specific OpenCode model before setting an effort override."
+                        .to_string(),
+                );
+            };
+            if base.contains('#') {
+                return Err(
+                    "This OpenCode model already specifies an explicit variant. Keep Effort on Default or pick the base model."
+                        .to_string(),
+                );
+            }
+            if base.len() + 1 + effort.as_str().len() > 120 {
+                return Err(
+                    "Composed OpenCode model and variant exceeds the 120-character limit."
+                        .to_string(),
+                );
+            }
+            validate_opencode_effort_for_spawn(req.account_id.as_deref(), base, effort)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1144,6 +1338,7 @@ fn probe_account_batch(
                     version: None,
                     status_note: "Unable to check status right now.".to_string(),
                     models: prov.fallback_models(),
+                    model_variants: BTreeMap::new(),
                     install_hint: prov.install_hint().to_string(),
                     login_command: prov.login_command().to_string(),
                     manual_login_command: String::new(),
@@ -1172,6 +1367,9 @@ pub fn detect_single_account(
     };
 
     if !account.enabled {
+        if provider == CliProviderId::Opencode {
+            clear_opencode_capability_snapshot(&account.id);
+        }
         let profile_dir = if account.profile_kind == "isolated" {
             account.profile_slug.as_deref().map(|slug| {
                 root.root_path()
@@ -1202,6 +1400,7 @@ pub fn detect_single_account(
             version: None,
             status_note: "Disabled — enable to use with bots or schedules.".to_string(),
             models: provider.fallback_models(),
+            model_variants: BTreeMap::new(),
             install_hint: provider.install_hint().to_string(),
             login_command: base_manual.clone(),
             manual_login_command: base_manual,
@@ -1232,6 +1431,7 @@ pub fn detect_single_account(
                 version: None,
                 status_note: reason,
                 models: provider.fallback_models(),
+                model_variants: BTreeMap::new(),
                 install_hint: provider.install_hint().to_string(),
                 login_command: base_manual.clone(),
                 manual_login_command: base_manual,
@@ -1253,6 +1453,9 @@ pub fn detect_single_account(
     };
 
     let Some(bin_path) = bin_path else {
+        if provider == CliProviderId::Opencode {
+            clear_opencode_capability_snapshot(&account.id);
+        }
         return ProviderAccountStatus {
             id: account.id.clone(),
             computer_id: account.computer_id.clone(),
@@ -1272,6 +1475,7 @@ pub fn detect_single_account(
             version: None,
             status_note: "Not installed on this computer.".to_string(),
             models: provider.fallback_models(),
+            model_variants: BTreeMap::new(),
             install_hint: provider.install_hint().to_string(),
             login_command: manual_login_command.clone(),
             manual_login_command,
@@ -1300,6 +1504,7 @@ pub fn detect_single_account(
             version: None,
             status_note: "Check stopped.".to_string(),
             models: provider.fallback_models(),
+            model_variants: BTreeMap::new(),
             install_hint: provider.install_hint().to_string(),
             login_command: manual_login_command.clone(),
             manual_login_command,
@@ -1319,7 +1524,14 @@ pub fn detect_single_account(
     .ok()
     .and_then(|(ok, out, _)| if ok { cli_version(&out) } else { None });
 
-    let (login, models) = probe_login(provider, run, &bin_path, &exec_env.env_vars);
+    let (login, models, model_variants) = if provider == CliProviderId::Opencode {
+        let (l, m, v) = probe_opencode_with_env_detailed(run, &bin_path, &exec_env.env_vars);
+        record_opencode_capability_snapshot(&account.id, version.as_deref(), &v);
+        (l, m, v)
+    } else {
+        let (l, m) = probe_login(provider, run, &bin_path, &exec_env.env_vars);
+        (l, m, BTreeMap::new())
+    };
     let (signed_in, ready, state, status_note) = login.status(models.len());
     let state = state.to_string();
 
@@ -1342,6 +1554,7 @@ pub fn detect_single_account(
         version,
         status_note,
         models,
+        model_variants,
         install_hint: provider.install_hint().to_string(),
         login_command: manual_login_command.clone(),
         manual_login_command,
@@ -1746,6 +1959,7 @@ pub fn detect_providers(runtime: &Arc<ChatRuntime>) -> Vec<CliProviderStatus> {
                     version: None,
                     status_note: "Unable to check status right now.".to_string(),
                     models: p.fallback_models(),
+                    model_variants: BTreeMap::new(),
                     install_hint: p.install_hint().to_string(),
                     login_command: p.login_command().to_string(),
                 }
@@ -1770,6 +1984,7 @@ fn detect_single_provider(
             version: None,
             status_note: "Not installed".to_string(),
             models: provider.fallback_models(),
+            model_variants: BTreeMap::new(),
             install_hint: provider.install_hint().to_string(),
             login_command: provider.login_command().to_string(),
         };
@@ -1786,6 +2001,7 @@ fn detect_single_provider(
             version: None,
             status_note: "Check stopped.".into(),
             models: vec![],
+            model_variants: BTreeMap::new(),
             install_hint: provider.install_hint().into(),
             login_command: provider.login_command().into(),
         };
@@ -1804,7 +2020,12 @@ fn detect_single_provider(
             }
         });
 
-    let (login, models) = probe_login(provider, run, &bin_path, &[]);
+    let (login, models, model_variants) = if provider == CliProviderId::Opencode {
+        probe_opencode_with_env_detailed(run, &bin_path, &[])
+    } else {
+        let (l, m) = probe_login(provider, run, &bin_path, &[]);
+        (l, m, BTreeMap::new())
+    };
     let (signed_in, ready, _, status_note) = login.status(models.len());
 
     CliProviderStatus {
@@ -1817,6 +2038,7 @@ fn detect_single_provider(
         version,
         status_note,
         models,
+        model_variants,
         install_hint: provider.install_hint().to_string(),
         login_command: provider.login_command().to_string(),
     }
@@ -1904,7 +2126,20 @@ fn probe_opencode_with_env(
     bin: &Path,
     env_vars: &[(String, String)],
 ) -> (LoginCheck, Vec<String>) {
-    let discovered: Option<Vec<String>> = run_probe_with_env(
+    let (login, models, _) = probe_opencode_with_env_detailed(run, bin, env_vars);
+    (login, models)
+}
+
+fn probe_opencode_with_env_detailed(
+    run: &ActiveRun,
+    bin: &Path,
+    env_vars: &[(String, String)],
+) -> (
+    LoginCheck,
+    Vec<String>,
+    BTreeMap<String, Vec<ReasoningEffort>>,
+) {
+    let discovered = run_probe_with_env(
         run,
         bin,
         &["models", "--standalone"],
@@ -1913,22 +2148,10 @@ fn probe_opencode_with_env(
     )
     .ok()
     .filter(|(ok, _, _)| *ok)
-    .map(|(_, out, _)| {
-        out.lines()
-            .map(str::trim)
-            .filter(|l| {
-                l.contains('/')
-                    && !l.starts_with('/')
-                    && !l.contains("://")
-                    && crate::db::validate_optional_model(Some(l)).is_ok()
-            })
-            .take(30)
-            .map(str::to_string)
-            .collect()
-    });
+    .map(|(_, out, _)| parse_opencode_models_output(&out));
 
     let found_models = discovered.is_some();
-    let models = discovered.unwrap_or_default();
+    let (models, model_variants) = discovered.unwrap_or_default();
     let login = match run_probe_with_env(
         run,
         bin,
@@ -1960,7 +2183,7 @@ fn probe_opencode_with_env(
         }
         _ => LoginCheck::Unknown,
     };
-    (login, models)
+    (login, models, model_variants)
 }
 
 fn probe_antigravity_with_env(
@@ -2114,6 +2337,12 @@ pub fn build_cli_invocation(bin_path: &Path, req: &CliTurnRequest) -> (Vec<Strin
             if let Some(m) = model {
                 args.extend(["--model".into(), m.into()]);
             }
+            if let Some(effort) = req.reasoning_effort {
+                args.extend([
+                    "-c".into(),
+                    format!("model_reasoning_effort={}", effort.as_str()),
+                ]);
+            }
             if req.permission_level == "full" {
                 args.push("--dangerously-bypass-approvals-and-sandbox".into());
             } else {
@@ -2152,6 +2381,10 @@ pub fn build_cli_invocation(bin_path: &Path, req: &CliTurnRequest) -> (Vec<Strin
                 args.push("--model".to_string());
                 args.push(m.to_string());
             }
+            if let Some(effort) = req.reasoning_effort {
+                args.push("--effort".to_string());
+                args.push(effort.as_str().to_string());
+            }
             if let Some(sid) = session_id {
                 args.push("--resume".to_string());
                 args.push(sid.to_string());
@@ -2180,8 +2413,12 @@ pub fn build_cli_invocation(bin_path: &Path, req: &CliTurnRequest) -> (Vec<Strin
             args.push("json".to_string());
             args.push("--thinking".to_string());
             if let Some(m) = model {
+                let effective_model = match req.reasoning_effort {
+                    Some(effort) if !m.contains('#') => format!("{m}#{}", effort.as_str()),
+                    _ => m.to_string(),
+                };
                 args.push("--model".to_string());
-                args.push(m.to_string());
+                args.push(effective_model);
             }
             if let Some(sid) = session_id {
                 args.push("--session".to_string());
@@ -2201,6 +2438,10 @@ pub fn build_cli_invocation(bin_path: &Path, req: &CliTurnRequest) -> (Vec<Strin
             if let Some(m) = model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
+            }
+            if let Some(effort) = req.reasoning_effort {
+                args.push("--effort".to_string());
+                args.push(effort.as_str().to_string());
             }
             if let Some(sid) = session_id {
                 args.push("--resume".to_string());
@@ -3181,9 +3422,9 @@ where
         })?
     };
 
+    validate_cli_turn_request(req)?;
     let (mut args, stdin_prompt) = build_cli_invocation(&bin_path, req);
 
-    crate::db::validate_optional_model(req.model.as_deref())?;
     if let Some(id) = &req.resume_session_id {
         if id.trim() != id
             || id.starts_with('-')
@@ -3704,7 +3945,9 @@ mod tests {
     fn builds_permission_and_resume_flags_for_all_four_providers() {
         let base_req = CliTurnRequest {
             provider: CliProviderId::Codex,
+            account_id: None,
             model: Some("test-model".to_string()),
+            reasoning_effort: None,
             permission_level: "full".to_string(),
             workspace_dir: PathBuf::from("/tmp/ws"),
             agents_md: "# Bramble".to_string(),
@@ -3820,7 +4063,9 @@ printf '{"type":"text_delta","text":"reply"}\n'
         let runtime = Arc::new(ChatRuntime::new());
         let req = CliTurnRequest {
             provider: CliProviderId::Antigravity,
+            account_id: None,
             model: None,
+            reasoning_effort: None,
             permission_level: "full".to_string(),
             workspace_dir: dir.clone(),
             agents_md: "# Wren".to_string(),
@@ -3964,7 +4209,9 @@ printf '{"type":"text_delta","text":"never reached"}\n'
         if providers.iter().any(|p| p.id == "codex" && p.ready) {
             let req1 = CliTurnRequest {
                 provider: CliProviderId::Codex,
+                account_id: None,
                 model: None,
+                reasoning_effort: None,
                 permission_level: "ask".to_string(),
                 workspace_dir: dir.clone(),
                 agents_md: "# Cobalt\nRole: CEO".to_string(),
@@ -4006,7 +4253,9 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 .cloned();
             let req = CliTurnRequest {
                 provider: CliProviderId::Opencode,
+                account_id: None,
                 model: preferred_model,
+                reasoning_effort: None,
                 permission_level: "ask".to_string(),
                 workspace_dir: dir.clone(),
                 agents_md: "# Mochi\nRole: CFO".to_string(),
@@ -4294,7 +4543,9 @@ exit 1
         // Stream turns on Account A vs Account B receive separate CODEX_HOME values.
         let req_a = CliTurnRequest {
             provider: CliProviderId::Codex,
+            account_id: Some(codex_a.id.clone()),
             model: None,
+            reasoning_effort: None,
             permission_level: "ask".into(),
             workspace_dir: non_tmp_base.clone(),
             agents_md: "# A".into(),
@@ -4370,5 +4621,265 @@ exit 1
         remove_isolated_profile_dir(&root, CliProviderId::Codex, "work-a").unwrap();
         assert!(!env_a.profile_dir.as_ref().unwrap().exists());
         let _ = std::fs::remove_dir_all(&non_tmp_base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn effort_invocation_matrix() {
+        let _lock = MOCK_ENV.lock().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let argv_file = dir.path().join("argv.txt");
+        let script_path = dir.path().join("capture-argv.sh");
+        let script = format!(
+            "#!/bin/sh\nset -eu\n: > '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\ncat >/dev/null\nprintf '{{\"type\":\"text_delta\",\"text\":\"OK\"}}\\n'\nprintf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"r\",\"type\":\"agent_message\",\"text\":\"OK\"}}}}\\n'\nprintf '{{\"type\":\"assistant\",\"message\":{{\"id\":\"r\",\"content\":[{{\"type\":\"text\",\"text\":\"OK\"}}]}}}}\\n'\nprintf '{{\"type\":\"text\",\"sessionID\":\"oc-1\",\"part\":{{\"id\":\"r\",\"text\":\"OK\"}}}}\\n'\n",
+            argv_file.display(),
+            argv_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = Arc::new(ChatRuntime::new());
+        let base_req = CliTurnRequest {
+            provider: CliProviderId::Codex,
+            account_id: Some("acct-matrix".into()),
+            model: Some("gpt-5".into()),
+            reasoning_effort: None,
+            permission_level: "ask".into(),
+            workspace_dir: dir.path().to_path_buf(),
+            agents_md: "# Agent".into(),
+            memory_md: "# Mem".into(),
+            user_message: "Ping".into(),
+            resume_session_id: None,
+            mcp_gateway: None,
+            exec_env: None,
+        };
+
+        // Record verified OpenCode variant for exact model on acct-matrix.
+        let mut oc_variants = BTreeMap::new();
+        oc_variants.insert("vendor/m".to_string(), vec![ReasoningEffort::High]);
+        record_opencode_capability_snapshot("acct-matrix", Some("2.5.1"), &oc_variants);
+
+        // 1. Codex new + resume with High -> `-c model_reasoning_effort=high` BEFORE positional session/stdin, preserving other -c entries.
+        for resume in [None, Some("sess-42".to_string())] {
+            let req = CliTurnRequest {
+                provider: CliProviderId::Codex,
+                reasoning_effort: Some(ReasoningEffort::High),
+                resume_session_id: resume.clone(),
+                ..base_req.clone()
+            };
+            env::set_var("MBOTS_CLI_CODEX", &script_path);
+            let out = stream_cli_turn(&runtime.reserve("m-codex").unwrap(), &req, |_| {}).unwrap();
+            env::remove_var("MBOTS_CLI_CODEX");
+            assert_eq!(out.status, "completed");
+            let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let eff_idx = argv
+                .windows(2)
+                .position(|w| w == ["-c", "model_reasoning_effort=high"])
+                .expect("codex effort flag");
+            let dash_idx = argv.iter().position(|a| a == "-").unwrap();
+            assert!(eff_idx + 1 < dash_idx, "effort must precede stdin arg");
+            if let Some(sid) = resume {
+                let sid_idx = argv.iter().position(|a| a == &sid).unwrap();
+                assert!(eff_idx + 1 < sid_idx, "effort must precede session arg");
+            }
+            assert!(argv.iter().any(|a| a == "sandbox_mode=\"read-only\""));
+        }
+
+        // 2. Claude new + resume with Max -> `--effort max`.
+        for resume in [None, Some("cl-7".to_string())] {
+            let req = CliTurnRequest {
+                provider: CliProviderId::Claude,
+                model: Some("sonnet".into()),
+                reasoning_effort: Some(ReasoningEffort::Max),
+                resume_session_id: resume,
+                ..base_req.clone()
+            };
+            env::set_var("MBOTS_CLI_CLAUDE", &script_path);
+            let out = stream_cli_turn(&runtime.reserve("m-claude").unwrap(), &req, |_| {}).unwrap();
+            env::remove_var("MBOTS_CLI_CLAUDE");
+            assert_eq!(out.status, "completed");
+            let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert!(argv.windows(2).any(|w| w == ["--effort", "max"]));
+        }
+
+        // 3. OpenCode verified base+High -> single `--model vendor/m#high`, preserving --standalone & --session.
+        let oc_req = CliTurnRequest {
+            provider: CliProviderId::Opencode,
+            model: Some("vendor/m".into()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            resume_session_id: Some("oc-sess-1".into()),
+            ..base_req.clone()
+        };
+        env::set_var("MBOTS_CLI_OPENCODE", &script_path);
+        let out = stream_cli_turn(&runtime.reserve("m-oc").unwrap(), &oc_req, |_| {}).unwrap();
+        env::remove_var("MBOTS_CLI_OPENCODE");
+        assert_eq!(out.status, "completed");
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(argv.windows(2).any(|w| w == ["--model", "vendor/m#high"]));
+        assert!(argv.iter().any(|a| a == "--standalone"));
+        assert!(argv.windows(2).any(|w| w == ["--session", "oc-sess-1"]));
+        assert_eq!(argv.iter().filter(|a| *a == "--model").count(), 1);
+
+        // 4. Antigravity None -> `--effort none`.
+        let agy_req = CliTurnRequest {
+            provider: CliProviderId::Antigravity,
+            model: Some("gemini-4-neon".into()),
+            reasoning_effort: Some(ReasoningEffort::None),
+            ..base_req.clone()
+        };
+        env::set_var("MBOTS_CLI_ANTIGRAVITY", &script_path);
+        let out = stream_cli_turn(&runtime.reserve("m-agy").unwrap(), &agy_req, |_| {}).unwrap();
+        env::remove_var("MBOTS_CLI_ANTIGRAVITY");
+        assert_eq!(out.status, "completed");
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(argv.windows(2).any(|w| w == ["--effort", "none"]));
+
+        // 5. Default omits effort flags on all four providers.
+        for provider in [
+            CliProviderId::Codex,
+            CliProviderId::Claude,
+            CliProviderId::Opencode,
+            CliProviderId::Antigravity,
+        ] {
+            let def_req = CliTurnRequest {
+                provider,
+                model: Some("vendor/m".into()),
+                reasoning_effort: None,
+                ..base_req.clone()
+            };
+            let (args, _) = build_cli_invocation(Path::new("bin"), &def_req);
+            assert!(!args.iter().any(|a| a.contains("model_reasoning_effort")));
+            assert!(!args.iter().any(|a| a == "--effort"));
+            if provider == CliProviderId::Opencode {
+                assert!(args.windows(2).any(|w| w == ["--model", "vendor/m"]));
+            }
+        }
+
+        // 6. Forged/unsupported combinations are rejected before spawning.
+        for bad in [
+            CliTurnRequest {
+                provider: CliProviderId::Codex,
+                reasoning_effort: Some(ReasoningEffort::Max),
+                ..base_req.clone()
+            },
+            CliTurnRequest {
+                provider: CliProviderId::Claude,
+                reasoning_effort: Some(ReasoningEffort::None),
+                ..base_req.clone()
+            },
+            CliTurnRequest {
+                provider: CliProviderId::Opencode,
+                model: Some("vendor/m#fast".into()),
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..base_req.clone()
+            },
+            CliTurnRequest {
+                provider: CliProviderId::Opencode,
+                model: None,
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..base_req.clone()
+            },
+        ] {
+            assert!(validate_cli_turn_request(&bad).is_err());
+        }
+        clear_opencode_capability_snapshot("acct-matrix");
+    }
+
+    #[test]
+    fn opencode_variant_round_trip() {
+        let parsed_out = "opencode/big-pickle\nvendor/m\nvendor/m#low\nvendor/m#high\nvendor/m#invalid-custom\nvendor/m#a#b\nvendor/m#\nvendor/m#-bad\n";
+        let (models, variants) = parse_opencode_models_output(parsed_out);
+        assert_eq!(models, vec!["opencode/big-pickle", "vendor/m"]);
+        assert_eq!(variants.get("opencode/big-pickle"), None);
+        assert_eq!(
+            variants.get("vendor/m"),
+            Some(&vec![ReasoningEffort::Low, ReasoningEffort::High])
+        );
+
+        let acct_a = "acct-oc-rt-a";
+        let acct_b = "acct-oc-rt-b";
+        clear_opencode_capability_snapshot(acct_a);
+        clear_opencode_capability_snapshot(acct_b);
+
+        // Save before probe fails (no invented variants).
+        assert!(validate_opencode_effort_for_save(acct_a, "vendor/m", ReasoningEffort::High).is_err());
+
+        // Record probe snapshot for acct_a ONLY -> acct_a succeeds for verified High, rejects unverified Max, and acct_b stays isolated!
+        record_opencode_capability_snapshot(acct_a, Some("2.5.1"), &variants);
+        assert!(validate_opencode_effort_for_save(acct_a, "vendor/m", ReasoningEffort::High).is_ok());
+        assert!(validate_opencode_effort_for_save(acct_a, "vendor/m", ReasoningEffort::Max).is_err());
+        assert!(validate_opencode_effort_for_save(acct_a, "opencode/big-pickle", ReasoningEffort::High).is_err());
+        assert!(validate_opencode_effort_for_save(acct_b, "vendor/m", ReasoningEffort::High).is_err());
+
+        // Explicit vendor/m#fast stays byte-identical on Default, no-model emits no --model.
+        let req_explicit = CliTurnRequest {
+            provider: CliProviderId::Opencode,
+            account_id: Some(acct_a.into()),
+            model: Some("vendor/m#fast".into()),
+            reasoning_effort: None,
+            permission_level: "ask".into(),
+            workspace_dir: PathBuf::from("/tmp/ws"),
+            agents_md: String::new(),
+            memory_md: String::new(),
+            user_message: "hi".into(),
+            resume_session_id: None,
+            mcp_gateway: None,
+            exec_env: None,
+        };
+        assert!(validate_cli_turn_request(&req_explicit).is_ok());
+        let (args, _) = build_cli_invocation(Path::new("opencode"), &req_explicit);
+        assert!(args.windows(2).any(|w| w == ["--model", "vendor/m#fast"]));
+
+        let req_nomodel = CliTurnRequest {
+            model: None,
+            ..req_explicit.clone()
+        };
+        assert!(validate_cli_turn_request(&req_nomodel).is_ok());
+        let (args_nm, _) = build_cli_invocation(Path::new("opencode"), &req_nomodel);
+        assert!(!args_nm.iter().any(|a| a == "--model"));
+
+        // Over-length composed model+variant rejected cleanly.
+        let long_base = format!("vendor/{}", "a".repeat(110));
+        let req_long = CliTurnRequest {
+            model: Some(long_base),
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..req_explicit.clone()
+        };
+        assert!(validate_cli_turn_request(&req_long).is_err());
+
+        // Simulate restart (cleared in-memory snapshot): saved validated pair reuses without probing on send.
+        clear_opencode_capability_snapshot(acct_a);
+        let req_saved = CliTurnRequest {
+            model: Some("vendor/m".into()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..req_explicit.clone()
+        };
+        assert!(validate_cli_turn_request(&req_saved).is_ok());
+
+        // Fresh probe on version upgrade drops `high` -> spawn is now rejected cleanly!
+        let mut downgraded = BTreeMap::new();
+        downgraded.insert("vendor/m".to_string(), vec![ReasoningEffort::Low]);
+        record_opencode_capability_snapshot(acct_a, Some("2.6.0"), &downgraded);
+        assert!(validate_cli_turn_request(&req_saved).is_err());
+
+        clear_opencode_capability_snapshot(acct_a);
     }
 }
