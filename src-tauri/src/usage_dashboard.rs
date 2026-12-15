@@ -3401,13 +3401,13 @@ pub fn apply_budget_eval_plan_with_conn(
     for d in &plan.decisions {
         if d.qualifies {
             let alert_id = Database::generate_prefixed_id("uba");
-            // Guard qualifying insertions with the exact same trusted local-clock bounds as
-            // retirement: a delayed/stale evaluation (`now_ms_val`) older than the budget's
-            // own creation/edit or any trusted local ledger mutation in the same period
-            // (`mbots` started_at, local record `created_at`, or `usage_ledger_last_mutation_ms`)
-            // must never insert a false warning and consume the period key. External imported
-            // `started_at` is intentionally ignored so future-dated external logs never block
-            // legitimate warnings.
+            // Because usage values are non-negative and EFFECTIVE_ROW_OVERLAP_SQL is invariant
+            // across evaluation clocks on a validated snapshot (`BudgetEvalWatermark`), any
+            // qualifying sum at `now_ms_val` also qualifies at any newer time in the same
+            // period. Guard insertion against predating the budget's own creation/edit
+            // (`created_at <= ?4 AND updated_at <= ?4`) while allowing immediate warnings on
+            // newly saved qualifying budgets even after a local clock rollback or unrelated
+            // imports (Review #7 Medium).
             let changed = tx
                 .execute(
                     "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at, acknowledged_at, verified_at)
@@ -3418,20 +3418,6 @@ pub fn apply_budget_eval_plan_with_conn(
                            AND updated_at = ?5 AND limit_units = ?6 AND warning_percent = ?7
                            AND created_at <= ?4 AND updated_at <= ?4
                      )
-                     AND NOT EXISTS (
-                         SELECT 1 FROM usage_records
-                         WHERE source = 'mbots' AND started_at > ?4 AND started_at < ?8
-                     )
-                     AND NOT EXISTS (
-                         SELECT 1 FROM usage_records
-                         WHERE created_at > ?4 AND created_at < ?8
-                     )
-                     AND NOT EXISTS (
-                         SELECT 1 FROM settings
-                         WHERE key = 'usage_ledger_last_mutation_ms'
-                           AND CAST(value AS INTEGER) > ?4
-                           AND CAST(value AS INTEGER) < ?8
-                     )
                      ON CONFLICT(budget_id, period_key) DO NOTHING",
                     params![
                         alert_id,
@@ -3440,8 +3426,7 @@ pub fn apply_budget_eval_plan_with_conn(
                         now_ms_val,
                         d.expected_updated_at,
                         d.expected_limit_units,
-                        d.expected_warning_percent,
-                        d.period_resets_at
+                        d.expected_warning_percent
                     ],
                 )
                 .map_err(|_| "Budget check unavailable.".to_string())?;
@@ -4820,8 +4805,8 @@ mod tests {
             "Expected indexed time-bound scan in query plan: {plan_joined}"
         );
         assert!(
-            plan_joined.contains("idx_usage_records_session_overlap"),
-            "Expected indexed overlap lookup in query plan: {plan_joined}"
+            plan_joined.contains("USING COVERING INDEX idx_usage_records_mbots_overlap"),
+            "Expected covering partial overlap lookup in query plan: {plan_joined}"
         );
         // Verify watermark & newer-usage retirement guards NEVER do a full SCAN on usage_records!
         let wm_plans: Vec<String> = db
@@ -4876,8 +4861,8 @@ mod tests {
             )
             .unwrap();
         }
-        // Assert the actual all-source budget aggregation query plan uses idx_usage_records_session_overlap
-        // for the correlated overlap subquery (never quadratic idx_usage_records_source_account).
+        // Assert the actual all-source budget aggregation query plan uses the selective covering
+        // partial index idx_usage_records_mbots_overlap (zero imported rows scanned per lookup).
         let all_src_plan = db
             .with_read_conn(|conn| {
                 let sql = format!(
@@ -4899,12 +4884,13 @@ mod tests {
             })
             .unwrap();
         assert!(
-            all_src_plan.contains("idx_usage_records_session_overlap"),
-            "all-source budget aggregation must use idx_usage_records_session_overlap for overlap lookup, got: {all_src_plan}"
+            all_src_plan.contains("USING COVERING INDEX idx_usage_records_mbots_overlap"),
+            "all-source budget aggregation must use covering partial index idx_usage_records_mbots_overlap, got: {all_src_plan}"
         );
         assert!(
-            !all_src_plan.contains("idx_usage_records_source_account"),
-            "all-source budget aggregation must not regress to idx_usage_records_source_account, got: {all_src_plan}"
+            !all_src_plan.contains("idx_usage_records_source_account")
+                && !all_src_plan.contains("idx_usage_records_session_overlap"),
+            "all-source budget aggregation must not regress to unfiltered overlap or source_account indexes, got: {all_src_plan}"
         );
         let t_turn = std::time::Instant::now();
         let _ = db
@@ -4947,7 +4933,7 @@ mod tests {
         let t_eval = std::time::Instant::now();
         let _ = db.evaluate_usage_budgets(scale_now).unwrap();
         let eval_ms = t_eval.elapsed().as_millis();
-        eprintln!("100k turn_insert={turn_insert_ms}ms batched_eval_5_budgets={eval_ms}ms");
+        eprintln!("100k turn_insert={turn_insert_ms}ms batched_eval_6_budgets={eval_ms}ms");
     }
 
     #[test]
@@ -6250,9 +6236,12 @@ mod tests {
         assert!(alerts_t60.iter().any(|a| a.budget_id == new_bud.id));
 
         // ---------------------------------------------------------------------
-        // Case 5 (Review #6 Finding #3 — Mixed-source single-account large ledger benchmark):
-        //   4,000 rows on a single account (2,000 imported + 2,000 mbots, distinct sessions).
-        //   Must use idx_usage_records_session_overlap and complete well under 500 ms!
+        // Case 5 (Review #6 F3 + Review #7 H2 — Single-account mixed-source & repeated-session
+        // benchmark):
+        //   5a. 4,000 rows with distinct sessions (2,000 imported + 2,000 mbots).
+        //   5b. 4,000 rows with ONE repeated imported session (3,999 imported rows sharing one
+        //       external_session_id + 1 mbots row). Previously quadratic (2,873 ms); with
+        //       idx_usage_records_mbots_overlap must stay O(N log N) and well under 250 ms!
         // ---------------------------------------------------------------------
         let dir4 = std::env::temp_dir().join(format!(
             "mbots-b07-mixed-perf-{}",
@@ -6313,17 +6302,295 @@ mod tests {
         db_perf.evaluate_usage_budgets(perf_now).unwrap();
         let mix_eval_ms = t_eval.elapsed().as_millis();
         eprintln!(
-            "4k single-account mixed-source budget: create={mix_create_ms}ms eval={mix_eval_ms}ms"
+            "4k single-account distinct-session mixed budget: create={mix_create_ms}ms eval={mix_eval_ms}ms"
         );
         assert!(
             mix_create_ms < 500 && mix_eval_ms < 500,
-            "4k single-account mixed-source budget regressed quadratically: create={mix_create_ms}ms eval={mix_eval_ms}ms"
+            "4k distinct-session mixed-source budget regressed: create={mix_create_ms}ms eval={mix_eval_ms}ms"
+        );
+
+        // 5b: Repeated single imported session (3,999 imported rows sharing ONE external_session_id).
+        let dir5 = std::env::temp_dir().join(format!(
+            "mbots-b07-repeated-sess-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir5);
+        let db_rep = Database::open(&dir5.join("mbots.db")).expect("open db_rep");
+        db_rep
+            .with_write_conn(|conn| {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO usage_records (
+                            id, source, dedup_key, computer_id, provider_id, account_id,
+                            account_name_snapshot, model_id, attempt_kind, attempt_number, status,
+                            external_session_id, uncached_input_tokens, cache_read_tokens,
+                            cache_write_tokens, output_tokens, reasoning_tokens, usage_coverage,
+                            started_at, completed_at, duration_ms, created_at
+                         ) VALUES (?1, ?2, ?3, 'local', 'codex', 'sys-codex', 'Codex (System)',
+                                   'gpt-5', 'chat', 1, 'completed', ?4, 10, 0, 0, 5, 0, 'measured',
+                                   ?5, ?5, 10, ?5)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for i in 0..3_999i64 {
+                    stmt.execute(params![
+                        format!("rep-imp-{i}"),
+                        "imported",
+                        Some(format!("rep-dedup-{i}")),
+                        "shared-codex-session",
+                        base + i
+                    ])
+                    .map_err(|e| e.to_string())?;
+                }
+                stmt.execute(params![
+                    "rep-mbots-1",
+                    "mbots",
+                    Option::<String>::None,
+                    "other-mbots-session",
+                    base + 4_000
+                ])
+                .map_err(|e| e.to_string())?;
+                drop(stmt);
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let rep_plan = db_rep
+            .with_read_conn(|conn| {
+                let sql = format!(
+                    "EXPLAIN QUERY PLAN
+                     SELECT u.account_id AS sk, SUM({ROW_TOTAL_TOKENS_SQL}) AS tok_sum
+                     FROM usage_records u
+                     WHERE u.started_at >= ?1 AND u.started_at < ?2
+                       AND {EFFECTIVE_ROW_OVERLAP_SQL}
+                       AND u.account_id IN ('sys-codex')
+                     GROUP BY u.account_id"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![base, perf_now], |r| r.get::<_, String>(3))
+                    .map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+                Ok(out.join(" | "))
+            })
+            .unwrap();
+        assert!(
+            rep_plan.contains("USING COVERING INDEX idx_usage_records_mbots_overlap"),
+            "repeated-session account budget query must use covering index idx_usage_records_mbots_overlap, got: {rep_plan}"
+        );
+        let t_rep_create = std::time::Instant::now();
+        let rep_bud = db_rep
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "account".into(),
+                    scope_id: "sys-codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 1_000_000,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                perf_now,
+            )
+            .unwrap();
+        let rep_create_ms = t_rep_create.elapsed().as_millis();
+        assert_eq!(rep_bud.used_units, Some(4_000 * 15));
+        let t_rep_eval = std::time::Instant::now();
+        db_rep.evaluate_usage_budgets(perf_now).unwrap();
+        let rep_eval_ms = t_rep_eval.elapsed().as_millis();
+        eprintln!(
+            "4k single-account repeated-session mixed budget: create={rep_create_ms}ms eval={rep_eval_ms}ms"
+        );
+        assert!(
+            rep_create_ms < 250 && rep_eval_ms < 250,
+            "4k repeated-session mixed-source budget regressed quadratically: create={rep_create_ms}ms eval={rep_eval_ms}ms"
         );
 
         // ---------------------------------------------------------------------
-        // Case 6 (Review #6 Perf check — Real concurrent chat worker vs evaluate_usage_budgets):
-        //   Run 50 real chat turns on a worker thread concurrently with 20 budget evaluations;
-        //   assert ZERO retries and ZERO writer-locked fallbacks!
+        // Case 6 (Review #7 H1 — Queued removal captures production mutation timestamp INSIDE
+        // the serialized write transaction, preventing premature timestamp from retiring warning):
+        // ---------------------------------------------------------------------
+        let dir6 = std::env::temp_dir().join(format!(
+            "mbots-b07-queued-rm-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir6);
+        let db_q = std::sync::Arc::new(Database::open(&dir6.join("mbots.db")).expect("open db_q"));
+        let q_now = now_ms();
+        // t=10: imported account A contributes 100 tok -> warning opens.
+        db_q.insert_imported_usage_record_at(
+            &make_rec(
+                "imported",
+                Some("q-acct-a"),
+                None,
+                "opencode",
+                "sys-opencode",
+                100,
+                q_now - 20_000,
+            ),
+            q_now - 20_000,
+        )
+        .unwrap();
+        let q_bud = db_q
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "workspace".into(),
+                    scope_id: "".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                q_now - 10_000,
+            )
+            .unwrap();
+        assert!(q_bud.active_alert_id.is_some());
+        // t=15: account B imported with externally timestamped started_at = q_now + 25ms (near-future).
+        db_q.insert_imported_usage_record_at(
+            &make_rec(
+                "imported",
+                Some("q-acct-b"),
+                None,
+                "codex",
+                "sys-codex",
+                100,
+                q_now + 25,
+            ),
+            q_now - 5_000,
+        )
+        .unwrap();
+        // Queue production delete_imported_usage_for_account("sys-opencode") behind a held writer
+        // lock for 45ms so the call starts BEFORE q_now + 10ms but commits AFTER q_now + 45ms!
+        let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::channel::<()>();
+        let db_q_holder = std::sync::Arc::clone(&db_q);
+        let holder = std::thread::spawn(move || {
+            let mut released_at = 0i64;
+            db_q_holder
+                .with_write_conn(|_conn| {
+                    let _ = lock_acquired_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    released_at = now_ms();
+                    Ok(())
+                })
+                .unwrap();
+            released_at
+        });
+        lock_acquired_rx.recv().unwrap();
+        let queued_req_ts = now_ms();
+        let db_q_rm = std::sync::Arc::clone(&db_q);
+        let remover = std::thread::spawn(move || {
+            db_q_rm
+                .delete_imported_usage_for_account("sys-opencode")
+                .unwrap()
+        });
+        let released_at = holder.join().unwrap();
+        let removed_q = remover.join().unwrap();
+        assert_eq!(removed_q, 1);
+
+        let recorded_mut_ts: i64 = db_q
+            .with_read_conn(|conn| {
+                conn.query_row(
+                    "SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'usage_ledger_last_mutation_ms'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert!(
+            recorded_mut_ts >= released_at && recorded_mut_ts > queued_req_ts,
+            "queued removal must capture mutation timestamp inside write tx (recorded={recorded_mut_ts}, released={released_at}, req={queued_req_ts})"
+        );
+        // Delayed evaluation at queued_req_ts + 5ms (before commit & before account B's started_at)
+        // sees 0 eligible tokens and MUST NOT retire the warning!
+        db_q.evaluate_usage_budgets(queued_req_ts + 5).unwrap();
+        assert_eq!(
+            db_q.count_open_budget_alerts_raw().unwrap(),
+            1,
+            "delayed evaluation before queued removal commit must not retire warning"
+        );
+        // Once time advances past commit + account B's started_at, warning remains open!
+        let after_q = recorded_mut_ts.max(q_now + 50);
+        assert_eq!(
+            db_q.list_usage_budget_alerts(after_q).unwrap().len(),
+            1,
+            "warning must remain open and unconsumed after queued removal"
+        );
+
+        // ---------------------------------------------------------------------
+        // Case 7 (Review #7 Medium — Local clock rollback / unrelated future-created import
+        // MUST NOT silence a newly saved qualifying budget):
+        // ---------------------------------------------------------------------
+        let dir7 = std::env::temp_dir().join(format!(
+            "mbots-b07-clock-rollback-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir7);
+        let db_rb = Database::open(&dir7.join("mbots.db")).expect("open db_rb");
+        // Unrelated imported record created at t=80 (before local clock rolled back to t=20).
+        db_rb
+            .insert_imported_usage_record_at(
+                &make_rec(
+                    "imported",
+                    Some("rb-unrel-imp"),
+                    None,
+                    "opencode",
+                    "sys-opencode",
+                    500,
+                    base + 10_000,
+                ),
+                base + 80_000,
+            )
+            .unwrap();
+        // Qualifying M Bots usage at t=10.
+        db_rb
+            .insert_usage_record_at(
+                &make_rec(
+                    "mbots",
+                    None,
+                    None,
+                    "codex",
+                    "sys-codex",
+                    100,
+                    base + 10_000,
+                ),
+                base + 10_000,
+            )
+            .unwrap();
+        // Save qualifying M Bots-only budget at rolled-back clock t=20: warning MUST open IMMEDIATELY!
+        let rb_bud = db_rb
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 20_000,
+            )
+            .unwrap();
+        assert!(
+            rb_bud.active_alert_id.is_some(),
+            "saving a qualifying budget at t=20 after local clock rollback/unrelated import must open warning immediately"
+        );
+
+        // ---------------------------------------------------------------------
+        // Case 8 (Review #6/#7 Perf check — Deterministic mid-flight + concurrent chat worker
+        // vs evaluate_usage_budgets):
+        //   8a. Deterministic mid-flight hook: inject 10 real chat turns strictly between
+        //       read-snapshot computation and BEGIN IMMEDIATE validation -> 0 retries, 0 fallbacks!
+        //   8b. Multi-threaded race: 50 real chat turns concurrently with 20 evaluations ->
+        //       0 retries, 0 fallbacks!
         // ---------------------------------------------------------------------
         let db_arc = std::sync::Arc::new(db);
         let minion = db_arc
@@ -6342,6 +6609,49 @@ mod tests {
             })
             .unwrap();
         let thread = db_arc.create_thread(&minion.id, "Pipeline").unwrap();
+
+        // 8a: Deterministic mid-flight injection strictly between snapshot and validation.
+        db_arc.reset_budget_eval_counters();
+        let db_hook = std::sync::Arc::clone(&db_arc);
+        let thread_id_hook = thread.id.clone();
+        db_arc
+            .evaluate_usage_budgets_with_mid_hook(base + 58_000, move || {
+                for idx in 0..10 {
+                    let (_u, a) = db_hook
+                        .begin_turn(
+                            &thread_id_hook,
+                            &format!("Mid-flight {idx}"),
+                            "codex",
+                            Some("gpt-5"),
+                        )
+                        .unwrap();
+                    let _ = db_hook
+                        .finalize_message(
+                            &a.id,
+                            &format!("Mid reply {idx}"),
+                            None,
+                            &[],
+                            "completed",
+                            Some("codex"),
+                            Some("gpt-5"),
+                            None,
+                        )
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            db_arc.budget_eval_retry_count(),
+            0,
+            "deterministic mid-flight chat writes must cause 0 budget evaluation retries"
+        );
+        assert_eq!(
+            db_arc.budget_eval_fallback_count(),
+            0,
+            "deterministic mid-flight chat writes must cause 0 writer-locked fallbacks"
+        );
+
+        // 8b: Multi-threaded concurrent chat worker vs 20 evaluations.
         db_arc.reset_budget_eval_counters();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let db_chat = std::sync::Arc::clone(&db_arc);
@@ -6389,5 +6699,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir3);
         let _ = std::fs::remove_dir_all(&dir4);
+        let _ = std::fs::remove_dir_all(&dir5);
+        let _ = std::fs::remove_dir_all(&dir6);
+        let _ = std::fs::remove_dir_all(&dir7);
     }
 }

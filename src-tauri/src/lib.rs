@@ -2455,7 +2455,7 @@ async fn create_usage_budget(
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<BudgetProgress, String> {
     let db = Arc::clone(db.inner());
-    tauri::async_runtime::spawn_blocking(move || db.create_usage_budget(&input, now_ms()))
+    tauri::async_runtime::spawn_blocking(move || db.create_usage_budget_now(&input))
         .await
         .map_err(|_| "Budget save interrupted.".to_string())?
 }
@@ -2467,7 +2467,7 @@ async fn update_usage_budget(
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<BudgetProgress, String> {
     let db = Arc::clone(db.inner());
-    tauri::async_runtime::spawn_blocking(move || db.update_usage_budget(&id, &patch, now_ms()))
+    tauri::async_runtime::spawn_blocking(move || db.update_usage_budget_now(&id, &patch))
         .await
         .map_err(|_| "Budget update interrupted.".to_string())?
 }

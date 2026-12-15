@@ -4529,17 +4529,28 @@ impl Database {
     // -------------------------------------------------------------------------
 
     pub fn insert_usage_record(&self, input: &NewUsageRecord) -> Result<UsageRecord, String> {
-        self.insert_usage_record_at(input, now_unix_ms())
+        self.insert_usage_record_inner(input, None)
     }
 
+    #[cfg(test)]
     pub fn insert_usage_record_at(
         &self,
         input: &NewUsageRecord,
         created_at: i64,
     ) -> Result<UsageRecord, String> {
+        self.insert_usage_record_inner(input, Some(created_at))
+    }
+
+    fn insert_usage_record_inner(
+        &self,
+        input: &NewUsageRecord,
+        created_at_override: Option<i64>,
+    ) -> Result<UsageRecord, String> {
         let validated = validate_usage_record(input)?;
         let conn = self.lock_conn()?;
         let id = format!("use-{}", generate_id());
+        // Capture production local clock INSIDE the serialized writer lock (Review #7 H1).
+        let created_at = created_at_override.unwrap_or_else(now_unix_ms);
         conn.execute(
             "INSERT INTO usage_records (
                 id, source, dedup_key, computer_id, provider_id, account_id,
@@ -4603,13 +4614,22 @@ impl Database {
         &self,
         input: &NewUsageRecord,
     ) -> Result<ImportedInsertOutcome, String> {
-        self.insert_imported_usage_record_at(input, now_unix_ms())
+        self.insert_imported_usage_record_inner(input, None)
     }
 
+    #[cfg(test)]
     pub fn insert_imported_usage_record_at(
         &self,
         input: &NewUsageRecord,
         created_at: i64,
+    ) -> Result<ImportedInsertOutcome, String> {
+        self.insert_imported_usage_record_inner(input, Some(created_at))
+    }
+
+    fn insert_imported_usage_record_inner(
+        &self,
+        input: &NewUsageRecord,
+        created_at_override: Option<i64>,
     ) -> Result<ImportedInsertOutcome, String> {
         let mut normalized = input.clone();
         normalized.source = "imported".to_string();
@@ -4625,6 +4645,8 @@ impl Database {
 
         let conn = self.lock_conn()?;
         let id = format!("use-{}", generate_id());
+        // Capture production local clock INSIDE the serialized writer lock (Review #7 H1).
+        let created_at = created_at_override.unwrap_or_else(now_unix_ms);
         let affected = conn
             .execute(
                 "INSERT OR IGNORE INTO usage_records (
@@ -4974,13 +4996,22 @@ impl Database {
     }
 
     pub fn delete_imported_usage_for_account(&self, account_id: &str) -> Result<usize, String> {
-        self.delete_imported_usage_for_account_at(account_id, now_unix_ms())
+        self.delete_imported_usage_for_account_inner(account_id, None)
     }
 
+    #[cfg(test)]
     pub fn delete_imported_usage_for_account_at(
         &self,
         account_id: &str,
         now_ms: i64,
+    ) -> Result<usize, String> {
+        self.delete_imported_usage_for_account_inner(account_id, Some(now_ms))
+    }
+
+    fn delete_imported_usage_for_account_inner(
+        &self,
+        account_id: &str,
+        now_ms_override: Option<i64>,
     ) -> Result<usize, String> {
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -4994,6 +5025,9 @@ impl Database {
                 params![account.computer_id, account.id],
             )
             .map_err(|e| format!("Failed to remove imported usage records: {e}"))?;
+        // Capture production local mutation timestamp INSIDE the immediate write transaction
+        // right before recording mutation metadata and committing (Review #7 H1).
+        let now_ms = now_ms_override.unwrap_or_else(now_unix_ms);
         tx.execute(
             "UPDATE provider_history_access
              SET last_import_at = NULL,
@@ -5199,15 +5233,29 @@ impl Database {
         self.with_read_conn(|conn| list_usage_budgets_with_conn(conn, now_ms))
     }
 
+    pub fn create_usage_budget_now(&self, input: &BudgetInput) -> Result<BudgetProgress, String> {
+        self.create_usage_budget_inner(input, None)
+    }
+
+    #[cfg(test)]
     pub fn create_usage_budget(
         &self,
         input: &BudgetInput,
         now_ms: i64,
     ) -> Result<BudgetProgress, String> {
+        self.create_usage_budget_inner(input, Some(now_ms))
+    }
+
+    fn create_usage_budget_inner(
+        &self,
+        input: &BudgetInput,
+        now_ms_override: Option<i64>,
+    ) -> Result<BudgetProgress, String> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to begin budget creation: {e}"))?;
+        let now_ms = now_ms_override.unwrap_or_else(now_unix_ms);
         let progress = create_usage_budget_with_conn(&tx, input, now_ms)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit usage budget: {e}"))?;
@@ -5217,16 +5265,35 @@ impl Database {
         Ok(progress)
     }
 
+    pub fn update_usage_budget_now(
+        &self,
+        id: &str,
+        patch: &BudgetPatch,
+    ) -> Result<BudgetProgress, String> {
+        self.update_usage_budget_inner(id, patch, None)
+    }
+
+    #[cfg(test)]
     pub fn update_usage_budget(
         &self,
         id: &str,
         patch: &BudgetPatch,
         now_ms: i64,
     ) -> Result<BudgetProgress, String> {
+        self.update_usage_budget_inner(id, patch, Some(now_ms))
+    }
+
+    fn update_usage_budget_inner(
+        &self,
+        id: &str,
+        patch: &BudgetPatch,
+        now_ms_override: Option<i64>,
+    ) -> Result<BudgetProgress, String> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to begin budget update: {e}"))?;
+        let now_ms = now_ms_override.unwrap_or_else(now_unix_ms);
         let progress = update_usage_budget_with_conn(&tx, id, patch, now_ms)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit usage budget update: {e}"))?;
@@ -5251,6 +5318,24 @@ impl Database {
     }
 
     pub fn evaluate_usage_budgets(&self, now_ms: i64) -> Result<BudgetEvalSummary, String> {
+        self.evaluate_usage_budgets_inner(now_ms, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evaluate_usage_budgets_with_mid_hook(
+        &self,
+        now_ms: i64,
+        hook: impl FnMut(),
+    ) -> Result<BudgetEvalSummary, String> {
+        let mut hook = hook;
+        self.evaluate_usage_budgets_inner(now_ms, Some(&mut hook))
+    }
+
+    fn evaluate_usage_budgets_inner(
+        &self,
+        now_ms: i64,
+        mut mid_hook: Option<&mut dyn FnMut()>,
+    ) -> Result<BudgetEvalSummary, String> {
         // Compute batched evaluation decisions on a read snapshot first so the writer lock
         // is never held across ledger aggregation scans (M3). Validate the in-process
         // usage revision counter and the O(log N) / trigger-backed `BudgetEvalWatermark`
@@ -5285,6 +5370,9 @@ impl Database {
             };
             if plan.decisions.is_empty() && plan.watermark.open_alerts_count == 0 {
                 return Ok(BudgetEvalSummary::default());
+            }
+            if let Some(ref mut hook) = mid_hook {
+                hook();
             }
             let mut conn = self.lock_conn()?;
             let tx = conn
@@ -7356,6 +7444,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
                      ON usage_records(source, started_at DESC);
                  CREATE INDEX IF NOT EXISTS idx_usage_records_created
                      ON usage_records(created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_mbots_overlap
+                     ON usage_records(computer_id, account_id, external_session_id, provider_id)
+                     WHERE source = 'mbots' AND external_session_id IS NOT NULL;
                  CREATE TRIGGER IF NOT EXISTS trg_usage_records_ad
                  AFTER DELETE ON usage_records
                  BEGIN
