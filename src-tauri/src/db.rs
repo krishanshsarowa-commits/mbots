@@ -887,6 +887,10 @@ pub struct Database {
     path: Option<PathBuf>,
     budget_gate: BudgetEvalGate,
     usage_write_rev: AtomicU64,
+    #[cfg(test)]
+    budget_eval_retry_count: AtomicU64,
+    #[cfg(test)]
+    budget_eval_fallback_count: AtomicU64,
 }
 
 pub(crate) struct HireTransaction<'a>(&'a Connection);
@@ -1259,6 +1263,10 @@ impl Database {
             path: Some(path.to_path_buf()),
             budget_gate: BudgetEvalGate::default(),
             usage_write_rev: AtomicU64::new(0),
+            #[cfg(test)]
+            budget_eval_retry_count: AtomicU64::new(0),
+            #[cfg(test)]
+            budget_eval_fallback_count: AtomicU64::new(0),
         })
     }
 
@@ -1273,7 +1281,25 @@ impl Database {
             path: None,
             budget_gate: BudgetEvalGate::default(),
             usage_write_rev: AtomicU64::new(0),
+            budget_eval_retry_count: AtomicU64::new(0),
+            budget_eval_fallback_count: AtomicU64::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_eval_retry_count(&self) -> u64 {
+        self.budget_eval_retry_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_eval_fallback_count(&self) -> u64 {
+        self.budget_eval_fallback_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_budget_eval_counters(&self) {
+        self.budget_eval_retry_count.store(0, Ordering::Release);
+        self.budget_eval_fallback_count.store(0, Ordering::Release);
     }
 
     fn bump_usage_write_rev(&self) {
@@ -4503,10 +4529,17 @@ impl Database {
     // -------------------------------------------------------------------------
 
     pub fn insert_usage_record(&self, input: &NewUsageRecord) -> Result<UsageRecord, String> {
+        self.insert_usage_record_at(input, now_unix_ms())
+    }
+
+    pub fn insert_usage_record_at(
+        &self,
+        input: &NewUsageRecord,
+        created_at: i64,
+    ) -> Result<UsageRecord, String> {
         let validated = validate_usage_record(input)?;
         let conn = self.lock_conn()?;
         let id = format!("use-{}", generate_id());
-        let created_at = now_unix_ms();
         conn.execute(
             "INSERT INTO usage_records (
                 id, source, dedup_key, computer_id, provider_id, account_id,
@@ -4570,6 +4603,14 @@ impl Database {
         &self,
         input: &NewUsageRecord,
     ) -> Result<ImportedInsertOutcome, String> {
+        self.insert_imported_usage_record_at(input, now_unix_ms())
+    }
+
+    pub fn insert_imported_usage_record_at(
+        &self,
+        input: &NewUsageRecord,
+        created_at: i64,
+    ) -> Result<ImportedInsertOutcome, String> {
         let mut normalized = input.clone();
         normalized.source = "imported".to_string();
         let dedup_key = normalized
@@ -4584,7 +4625,6 @@ impl Database {
 
         let conn = self.lock_conn()?;
         let id = format!("use-{}", generate_id());
-        let created_at = now_unix_ms();
         let affected = conn
             .execute(
                 "INSERT OR IGNORE INTO usage_records (
@@ -4934,6 +4974,14 @@ impl Database {
     }
 
     pub fn delete_imported_usage_for_account(&self, account_id: &str) -> Result<usize, String> {
+        self.delete_imported_usage_for_account_at(account_id, now_unix_ms())
+    }
+
+    pub fn delete_imported_usage_for_account_at(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Result<usize, String> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -4946,7 +4994,6 @@ impl Database {
                 params![account.computer_id, account.id],
             )
             .map_err(|e| format!("Failed to remove imported usage records: {e}"))?;
-        let now = now_unix_ms();
         tx.execute(
             "UPDATE provider_history_access
              SET last_import_at = NULL,
@@ -4957,9 +5004,17 @@ impl Database {
                  last_skipped_overlap_count = 0,
                  updated_at = ?1
              WHERE computer_id = ?2 AND account_id = ?3",
-            params![now, account.computer_id, account.id],
+            params![now_ms, account.computer_id, account.id],
         )
         .map_err(|e| format!("Failed to reset history import metadata: {e}"))?;
+        if removed > 0 {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('usage_ledger_last_mutation_ms', CAST(?1 AS TEXT))
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), ?1) AS TEXT)",
+                params![now_ms],
+            )
+            .map_err(|e| format!("Failed to record usage ledger mutation timestamp: {e}"))?;
+        }
         tx.commit()
             .map_err(|e| format!("Failed to commit imported usage removal: {e}"))?;
         if removed > 0 {
@@ -5248,6 +5303,8 @@ impl Database {
             }
             // Concurrent usage/budget write detected: refresh eval_now using only trusted
             // local-clock timestamps within the current period (never external imported `started_at`).
+            #[cfg(test)]
+            self.budget_eval_retry_count.fetch_add(1, Ordering::AcqRel);
             let max_alert_ts: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(COALESCE(verified_at, triggered_at)), 0)
@@ -5266,6 +5323,15 @@ impl Database {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
+            let max_created_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(created_at), 0)
+                     FROM usage_records
+                     WHERE created_at < ?1",
+                    params![plan.max_period_resets_at],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
             let max_budget_ts: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(updated_at), 0)
@@ -5275,13 +5341,33 @@ impl Database {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            eval_now = eval_now.max(max_alert_ts).max(max_mbots_ts).max(max_budget_ts);
+            let last_mut_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(CAST(value AS INTEGER), 0)
+                     FROM settings
+                     WHERE key = 'usage_ledger_last_mutation_ms'
+                       AND CAST(value AS INTEGER) < ?1",
+                    params![plan.max_period_resets_at],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(0);
+            eval_now = eval_now
+                .max(max_alert_ts)
+                .max(max_mbots_ts)
+                .max(max_created_ts)
+                .max(max_budget_ts)
+                .max(last_mut_ts);
             drop(tx);
             drop(conn);
         }
 
         // Under sustained concurrent contention, converge atomically inside the writer transaction
         // with the refreshed evaluation clock.
+        #[cfg(test)]
+        self.budget_eval_fallback_count
+            .fetch_add(1, Ordering::AcqRel);
         let elapsed = now_unix_ms().saturating_sub(start_wall);
         eval_now = eval_now.max(now_ms.saturating_add(elapsed));
         let mut conn = self.lock_conn()?;
@@ -7268,6 +7354,8 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
                      ON usage_records(model_id, started_at DESC);
                  CREATE INDEX IF NOT EXISTS idx_usage_records_source_started
                      ON usage_records(source, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_usage_records_created
+                     ON usage_records(created_at DESC);
                  CREATE TRIGGER IF NOT EXISTS trg_usage_records_ad
                  AFTER DELETE ON usage_records
                  BEGIN
