@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md) and [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md) approved · 15 December 2026** · [Approved B.07 plan](buckets/V2-B07-PLAN.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md) and [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md) approved · 15 December 2026**
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -69,7 +69,7 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 |---|---|---|---|
 | **B.05** | [Providers by computer and account](buckets/V2-B05-PLAN.md) | B.02 | [Approved](buckets/V2-B05-CHECKPOINT.md) after review of [ten views](buckets/v2-b05/index.html), isolated accounts, binary 8 → 9 upgrade and 50-bot performance. |
 | **B.06** | [Local usage records and optional provider history](buckets/V2-B06-PLAN.md) | B.05 | [Approved](buckets/V2-B06-CHECKPOINT.md) after review of [six views](buckets/v2-b06/index.html), double-import reconciliation, non-destructive removal, binary 9 → 10 upgrade, 3-platform CI and 50-bot performance. |
-| **B.07** | [Usage dashboard, budgets and alerts](buckets/V2-B07-PLAN.md) | B.06 | Approved for implementation. Reconcile known sessions across 24 hours, 7, 30 and 90 days. Filter by provider, account, model, bot and computer using test data. Inspect cost, tokens and limits. Cross a test warning threshold once. |
+| **B.07** | [Usage dashboard, budgets and alerts](buckets/V2-B07-PLAN.md) | B.06 | [Approved](buckets/V2-B07-CHECKPOINT.md) after review of [eight views](buckets/v2-b07/index.html), 19 independent review rounds, binary 10 → 11 & 8 → 11 upgrade/rollback and 50-bot performance. |
 | **B.08** | Automatic model selection and safe fallback | B.05–07, B7 | Choose a fixed model or Auto. See why Auto selected an eligible model. Simulate an unavailable primary and a failure after an external action. Confirm no duplicate action. |
 
 ### 3 · Find and reuse the team's work
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Approve the [B.07 Usage dashboard, budgets and alerts plan](buckets/V2-B07-PLAN.md) before starting implementation. The B7 merge and private preview remain separate decisions.
+**Next decision** — Approve the follow-up **B.07.5** Nothing OS UI/UX, custom Provider/Model/Effort picker, 3-tab Usage/Limits redesign, and mini-flow Schedule templates plan before starting implementation (preserving B.08–B.20 roadmap numbering). The B7 merge and private preview remain separate decisions.
