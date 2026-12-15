@@ -4547,11 +4547,15 @@ impl Database {
         created_at_override: Option<i64>,
     ) -> Result<UsageRecord, String> {
         let validated = validate_usage_record(input)?;
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin usage record write: {e}"))?;
         let id = format!("use-{}", generate_id());
-        // Capture production local clock INSIDE the serialized writer lock (Review #7 H1).
+        // Capture production local clock strictly AFTER acquiring SQLite's BEGIN IMMEDIATE
+        // write lock so cross-connection writers cannot delay commit past created_at (Review #8 H1).
         let created_at = created_at_override.unwrap_or_else(now_unix_ms);
-        conn.execute(
+        tx.execute(
             "INSERT INTO usage_records (
                 id, source, dedup_key, computer_id, provider_id, account_id,
                 account_name_snapshot, model_id, attempt_kind, attempt_number,
@@ -4606,8 +4610,11 @@ impl Database {
             ],
         )
         .map_err(|e| format!("Failed to record usage attempt: {e}"))?;
+        let record = get_usage_record_with_conn(&tx, &id)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit usage record: {e}"))?;
         self.bump_usage_write_rev();
-        get_usage_record_with_conn(&conn, &id)
+        Ok(record)
     }
 
     pub fn insert_imported_usage_record(
@@ -4643,11 +4650,15 @@ impl Database {
         normalized.dedup_key = Some(dedup_key);
         let validated = validate_usage_record(&normalized)?;
 
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin imported usage write: {e}"))?;
         let id = format!("use-{}", generate_id());
-        // Capture production local clock INSIDE the serialized writer lock (Review #7 H1).
+        // Capture production local clock strictly AFTER acquiring SQLite's BEGIN IMMEDIATE
+        // write lock so cross-connection writers cannot delay commit past created_at (Review #8 H1).
         let created_at = created_at_override.unwrap_or_else(now_unix_ms);
-        let affected = conn
+        let affected = tx
             .execute(
                 "INSERT OR IGNORE INTO usage_records (
                     id, source, dedup_key, computer_id, provider_id, account_id,
@@ -4704,12 +4715,14 @@ impl Database {
             )
             .map_err(|e| format!("Failed to store imported usage record: {e}"))?;
         if affected == 0 {
+            let _ = tx.rollback();
             return Ok(ImportedInsertOutcome::Duplicate);
         }
+        let record = get_usage_record_with_conn(&tx, &id)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit imported usage record: {e}"))?;
         self.bump_usage_write_rev();
-        Ok(ImportedInsertOutcome::Inserted(Box::new(
-            get_usage_record_with_conn(&conn, &id)?,
-        )))
+        Ok(ImportedInsertOutcome::Inserted(Box::new(record)))
     }
 
     pub fn list_mbots_external_sessions(

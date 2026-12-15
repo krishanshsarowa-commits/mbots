@@ -2804,6 +2804,9 @@ pub struct BudgetEvalDecision {
     pub budget_id: String,
     pub period_key: String,
     pub period_resets_at: i64,
+    pub source_mode: String,
+    pub scope_kind: String,
+    pub scope_id: String,
     pub qualifies: bool,
     pub expected_updated_at: i64,
     pub expected_enabled: bool,
@@ -3371,6 +3374,9 @@ pub fn compute_budget_eval_plan_with_conn_and_tz<Tz: TimeZone>(
             budget_id: row.id.clone(),
             period_key: period.period_key.clone(),
             period_resets_at: period.resets_at,
+            source_mode: row.source_mode.clone(),
+            scope_kind: row.scope_kind.clone(),
+            scope_id: row.scope_id.clone(),
             qualifies,
             expected_updated_at: row.updated_at,
             expected_enabled: row.enabled,
@@ -3404,10 +3410,9 @@ pub fn apply_budget_eval_plan_with_conn(
             // Because usage values are non-negative and EFFECTIVE_ROW_OVERLAP_SQL is invariant
             // across evaluation clocks on a validated snapshot (`BudgetEvalWatermark`), any
             // qualifying sum at `now_ms_val` also qualifies at any newer time in the same
-            // period. Guard insertion against predating the budget's own creation/edit
-            // (`created_at <= ?4 AND updated_at <= ?4`) while allowing immediate warnings on
-            // newly saved qualifying budgets even after a local clock rollback or unrelated
-            // imports (Review #7 Medium).
+            // period. Guard insertion with `updated_at <= ?4` so delayed evaluations cannot
+            // predate a newly created or edited budget, while a budget edited to a qualifying
+            // threshold after a local clock rollback opens its warning immediately (Review #8 M2).
             let changed = tx
                 .execute(
                     "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at, acknowledged_at, verified_at)
@@ -3416,7 +3421,7 @@ pub fn apply_budget_eval_plan_with_conn(
                          SELECT 1 FROM usage_budgets
                          WHERE id = ?2 AND enabled = 1
                            AND updated_at = ?5 AND limit_units = ?6 AND warning_percent = ?7
-                           AND created_at <= ?4 AND updated_at <= ?4
+                           AND updated_at <= ?4
                      )
                      ON CONFLICT(budget_id, period_key) DO NOTHING",
                     params![
@@ -3445,7 +3450,7 @@ pub fn apply_budget_eval_plan_with_conn(
                            SELECT 1 FROM usage_budgets
                            WHERE id = ?2 AND enabled = 1
                              AND updated_at = ?4 AND limit_units = ?5 AND warning_percent = ?6
-                             AND created_at <= ?1 AND updated_at <= ?1
+                             AND updated_at <= ?1
                        )",
                     params![
                         now_ms_val,
@@ -3461,12 +3466,13 @@ pub fn apply_budget_eval_plan_with_conn(
         } else {
             // Retire any still-open alert for the current period without deleting its key.
             // For enabled budgets, refuse retirement if `now_ms_val` is strictly older than any
-            // trusted local-clock evidence in this period: the alert's trigger or last verified
-            // qualification (`triggered_at`, `verified_at`), the budget's own creation/edit
-            // (`created_at`, `updated_at`), any M Bots (`source = 'mbots'`) attempt, any local
-            // usage record insertion (`created_at`), or any local imported-history removal
-            // (`usage_ledger_last_mutation_ms`). External `source = 'imported'` `started_at` is
-            // intentionally excluded so clock-skewed future imports never block retirement.
+            // trusted local-clock evidence affecting THIS budget's source_mode & scope in this
+            // period: the alert's trigger/verified timestamps, the budget's own `updated_at`,
+            // any in-scope M Bots (`source = 'mbots'`) attempt, any in-scope local usage record
+            // insertion (`created_at`), or (for `source_mode = 'all'`) any local imported-history
+            // removal (`usage_ledger_last_mutation_ms`). Unrelated providers/sources and external
+            // `source = 'imported'` `started_at` are excluded so neither clock-skewed future
+            // imports nor unrelated future-created records block legitimate retirement (Review #8 M3).
             let retired = if d.expected_enabled {
                 tx.execute(
                     "UPDATE usage_budget_alerts
@@ -3478,21 +3484,37 @@ pub fn apply_budget_eval_plan_with_conn(
                            SELECT 1 FROM usage_budgets
                            WHERE id = ?2 AND updated_at = ?4 AND enabled = 1
                              AND limit_units = ?5 AND warning_percent = ?6
-                             AND created_at <= ?1 AND updated_at <= ?1
+                             AND updated_at <= ?1
                        )
                        AND NOT EXISTS (
                            SELECT 1 FROM usage_records
                            WHERE source = 'mbots' AND started_at > ?1 AND started_at < ?7
+                             AND (
+                                 ?9 = 'workspace'
+                                 OR (?9 = 'provider' AND provider_id = ?10)
+                                 OR (?9 = 'account' AND account_id = ?10)
+                                 OR (?9 = 'bot' AND minion_id = ?10)
+                             )
                        )
                        AND NOT EXISTS (
                            SELECT 1 FROM usage_records
                            WHERE created_at > ?1 AND created_at < ?7
+                             AND (?8 = 'all' OR source = 'mbots')
+                             AND (
+                                 ?9 = 'workspace'
+                                 OR (?9 = 'provider' AND provider_id = ?10)
+                                 OR (?9 = 'account' AND account_id = ?10)
+                                 OR (?9 = 'bot' AND minion_id = ?10)
+                             )
                        )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM settings
-                           WHERE key = 'usage_ledger_last_mutation_ms'
-                             AND CAST(value AS INTEGER) > ?1
-                             AND CAST(value AS INTEGER) < ?7
+                       AND (
+                           ?8 <> 'all'
+                           OR NOT EXISTS (
+                               SELECT 1 FROM settings
+                               WHERE key = 'usage_ledger_last_mutation_ms'
+                                 AND CAST(value AS INTEGER) > ?1
+                                 AND CAST(value AS INTEGER) < ?7
+                           )
                        )",
                     params![
                         now_ms_val,
@@ -3501,7 +3523,10 @@ pub fn apply_budget_eval_plan_with_conn(
                         d.expected_updated_at,
                         d.expected_limit_units,
                         d.expected_warning_percent,
-                        d.period_resets_at
+                        d.period_resets_at,
+                        d.source_mode,
+                        d.scope_kind,
+                        d.scope_id
                     ],
                 )
                 .map_err(|_| "Budget check unavailable.".to_string())?
@@ -5623,8 +5648,8 @@ mod tests {
         );
         assert_eq!(db_a.count_open_budget_alerts_raw().unwrap(), 0);
 
-        // Verify key watermark/retirement lookups use covering/PK indexes (zero full scans).
-        let (settings_plan, mbots_plan, created_plan) = db_a
+        // Verify key watermark/retirement lookups use covering/indexed seeks (zero full scans).
+        let (settings_plan, mbots_plan, created_plan, scoped_created_plan) = db_a
             .with_read_conn(|conn| {
                 let explain = |sql: &str| -> Result<String, String> {
                     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -5641,6 +5666,7 @@ mod tests {
                     explain("EXPLAIN QUERY PLAN SELECT COALESCE(CAST(value AS INTEGER), 0) FROM settings WHERE key = 'usage_ledger_rev'")?,
                     explain("EXPLAIN QUERY PLAN SELECT 1 FROM usage_records WHERE source = 'mbots' AND started_at > 1000 AND started_at < 2000")?,
                     explain("EXPLAIN QUERY PLAN SELECT 1 FROM usage_records WHERE created_at > 1000 AND created_at < 2000")?,
+                    explain("EXPLAIN QUERY PLAN SELECT 1 FROM usage_records WHERE created_at > 1000 AND created_at < 2000 AND ('mbots' = 'all' OR source = 'mbots') AND ('provider' = 'workspace' OR ('provider' = 'provider' AND provider_id = 'codex'))")?,
                 ))
             })
             .unwrap();
@@ -5655,6 +5681,11 @@ mod tests {
         assert!(
             created_plan.contains("USING COVERING INDEX idx_usage_records_created"),
             "created_at stale-clock lookup must use covering index idx_usage_records_created, got: {created_plan}"
+        );
+        assert!(
+            scoped_created_plan.contains("idx_usage_records_created")
+                && !scoped_created_plan.contains("SCAN usage_records"),
+            "scoped created_at retirement lookup must use idx_usage_records_created without full scan, got: {scoped_created_plan}"
         );
 
         // Running evaluate_usage_budgets on db_a now sees 100 tok (< 400) -> 0 alerts inserted!
@@ -6411,8 +6442,10 @@ mod tests {
         );
 
         // ---------------------------------------------------------------------
-        // Case 6 (Review #7 H1 — Queued removal captures production mutation timestamp INSIDE
-        // the serialized write transaction, preventing premature timestamp from retiring warning):
+        // Case 6 (Review #7 H1 + Review #8 Low — Deterministic queued removal):
+        //   Synchronize thread entry cleanly and use a wide 5-second eligibility window on a
+        //   monthly budget so slow runners cannot race the timestamp ordering invariant:
+        //   queued_req_ts < delayed_ts < released_at <= recorded_mut_ts < acct_b_started_at.
         // ---------------------------------------------------------------------
         let dir6 = std::env::temp_dir().join(format!(
             "mbots-b07-queued-rm-{}",
@@ -6421,7 +6454,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir6);
         let db_q = std::sync::Arc::new(Database::open(&dir6.join("mbots.db")).expect("open db_q"));
         let q_now = now_ms();
-        // t=10: imported account A contributes 100 tok -> warning opens.
+        let acct_b_started_at = q_now + 5_000;
+        // t0: imported account A contributes 100 tok -> warning opens.
         db_q.insert_imported_usage_record_at(
             &make_rec(
                 "imported",
@@ -6442,7 +6476,7 @@ mod tests {
                     scope_id: "".into(),
                     source_mode: "all".into(),
                     metric: "tokens".into(),
-                    period: "day".into(),
+                    period: "month".into(),
                     limit_units: 100,
                     warning_percent: 80,
                     enabled: true,
@@ -6451,7 +6485,7 @@ mod tests {
             )
             .unwrap();
         assert!(q_bud.active_alert_id.is_some());
-        // t=15: account B imported with externally timestamped started_at = q_now + 25ms (near-future).
+        // Account B imported with externally timestamped started_at = q_now + 5_000 (wide margin).
         db_q.insert_imported_usage_record_at(
             &make_rec(
                 "imported",
@@ -6460,35 +6494,43 @@ mod tests {
                 "codex",
                 "sys-codex",
                 100,
-                q_now + 25,
+                acct_b_started_at,
             ),
             q_now - 5_000,
         )
         .unwrap();
-        // Queue production delete_imported_usage_for_account("sys-opencode") behind a held writer
-        // lock for 45ms so the call starts BEFORE q_now + 10ms but commits AFTER q_now + 45ms!
-        let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::channel::<()>();
+
+        let (holder_locked_tx, holder_locked_rx) = std::sync::mpsc::channel::<()>();
+        let (remover_ready_tx, remover_ready_rx) = std::sync::mpsc::channel::<i64>();
         let db_q_holder = std::sync::Arc::clone(&db_q);
         let holder = std::thread::spawn(move || {
             let mut released_at = 0i64;
             db_q_holder
                 .with_write_conn(|_conn| {
-                    let _ = lock_acquired_tx.send(());
-                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    let _ = holder_locked_tx.send(());
+                    let req_ts = remover_ready_rx.recv().unwrap();
+                    // Hold the mutex strictly until wall clock advances at least 25ms past req_ts.
+                    while now_ms() < req_ts + 25 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
                     released_at = now_ms();
                     Ok(())
                 })
                 .unwrap();
             released_at
         });
-        lock_acquired_rx.recv().unwrap();
-        let queued_req_ts = now_ms();
+        holder_locked_rx.recv().unwrap();
+        let (req_ts_tx, req_ts_rx) = std::sync::mpsc::channel::<i64>();
         let db_q_rm = std::sync::Arc::clone(&db_q);
         let remover = std::thread::spawn(move || {
+            let req_ts = now_ms();
+            let _ = req_ts_tx.send(req_ts);
+            let _ = remover_ready_tx.send(req_ts);
             db_q_rm
                 .delete_imported_usage_for_account("sys-opencode")
                 .unwrap()
         });
+        let queued_req_ts = req_ts_rx.recv().unwrap();
         let released_at = holder.join().unwrap();
         let removed_q = remover.join().unwrap();
         assert_eq!(removed_q, 1);
@@ -6503,20 +6545,24 @@ mod tests {
                 .map_err(|e| e.to_string())
             })
             .unwrap();
+        let delayed_q_ts = queued_req_ts + ((released_at - queued_req_ts) / 2).max(1);
         assert!(
-            recorded_mut_ts >= released_at && recorded_mut_ts > queued_req_ts,
-            "queued removal must capture mutation timestamp inside write tx (recorded={recorded_mut_ts}, released={released_at}, req={queued_req_ts})"
+            queued_req_ts < delayed_q_ts
+                && delayed_q_ts < released_at
+                && released_at <= recorded_mut_ts
+                && recorded_mut_ts < acct_b_started_at,
+            "expected strict causal ordering req({queued_req_ts}) < delayed({delayed_q_ts}) < released({released_at}) <= recorded({recorded_mut_ts}) < acct_b({acct_b_started_at})"
         );
-        // Delayed evaluation at queued_req_ts + 5ms (before commit & before account B's started_at)
-        // sees 0 eligible tokens and MUST NOT retire the warning!
-        db_q.evaluate_usage_budgets(queued_req_ts + 5).unwrap();
+        // Delayed evaluation strictly before commit & acct_b_started_at sees 0 eligible tokens
+        // and MUST NOT retire the warning!
+        db_q.evaluate_usage_budgets(delayed_q_ts).unwrap();
         assert_eq!(
             db_q.count_open_budget_alerts_raw().unwrap(),
             1,
             "delayed evaluation before queued removal commit must not retire warning"
         );
         // Once time advances past commit + account B's started_at, warning remains open!
-        let after_q = recorded_mut_ts.max(q_now + 50);
+        let after_q = recorded_mut_ts.max(acct_b_started_at + 100);
         assert_eq!(
             db_q.list_usage_budget_alerts(after_q).unwrap().len(),
             1,
@@ -6524,8 +6570,12 @@ mod tests {
         );
 
         // ---------------------------------------------------------------------
-        // Case 7 (Review #7 Medium — Local clock rollback / unrelated future-created import
-        // MUST NOT silence a newly saved qualifying budget):
+        // Case 7 (Review #7 Medium + Review #8 Medium #2 & #3 — Local clock rollback):
+        //   7a. Unrelated future-created import at t=80 MUST NOT silence saving a qualifying
+        //       M Bots-only codex budget at t=20, MUST NOT prevent raising its limit at t=30
+        //       from retiring the warning, and lowering its limit at t=40 must NOT reopen it!
+        //   7b. A budget created at t=80 (non-qualifying) then edited to a qualifying threshold
+        //       after rollback to t=20 MUST open its warning immediately on save!
         // ---------------------------------------------------------------------
         let dir7 = std::env::temp_dir().join(format!(
             "mbots-b07-clock-rollback-{}",
@@ -6548,7 +6598,7 @@ mod tests {
                 base + 80_000,
             )
             .unwrap();
-        // Qualifying M Bots usage at t=10.
+        // Qualifying M Bots usage on codex at t=10.
         db_rb
             .insert_usage_record_at(
                 &make_rec(
@@ -6563,7 +6613,7 @@ mod tests {
                 base + 10_000,
             )
             .unwrap();
-        // Save qualifying M Bots-only budget at rolled-back clock t=20: warning MUST open IMMEDIATELY!
+        // 7a: Save qualifying M Bots-only codex budget at rolled-back clock t=20 -> opens IMMEDIATELY!
         let rb_bud = db_rb
             .create_usage_budget(
                 &BudgetInput {
@@ -6583,13 +6633,231 @@ mod tests {
             rb_bud.active_alert_id.is_some(),
             "saving a qualifying budget at t=20 after local clock rollback/unrelated import must open warning immediately"
         );
+        // Raise threshold at t=30 -> MUST retire immediately despite unrelated opencode import at t=80!
+        let rb_raised = db_rb
+            .update_usage_budget(
+                &rb_bud.id,
+                &BudgetPatch {
+                    limit_units: 500,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 30_000,
+            )
+            .unwrap();
+        assert!(
+            rb_raised.active_alert_id.is_none(),
+            "raising codex mbots-only threshold at t=30 must retire warning despite unrelated opencode import at t=80"
+        );
+        // Lower threshold again at t=40 -> MUST remain retired (one warning per period)!
+        let rb_lowered = db_rb
+            .update_usage_budget(
+                &rb_bud.id,
+                &BudgetPatch {
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 40_000,
+            )
+            .unwrap();
+        assert!(
+            rb_lowered.active_alert_id.is_none(),
+            "re-lowering threshold at t=40 after t=30 retirement must not reopen consumed period warning"
+        );
+
+        // 7b: Budget created at t=80 (non-qualifying limit 500 on claude), then edited to
+        // qualifying limit 100 after rollback to t=20 -> MUST open warning immediately!
+        db_rb
+            .insert_usage_record_at(
+                &make_rec(
+                    "mbots",
+                    None,
+                    None,
+                    "claude",
+                    "sys-claude",
+                    100,
+                    base + 10_000,
+                ),
+                base + 10_000,
+            )
+            .unwrap();
+        let rb_pre_bud = db_rb
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "claude".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 500,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 80_000,
+            )
+            .unwrap();
+        assert!(rb_pre_bud.active_alert_id.is_none());
+        let rb_edited_qual = db_rb
+            .update_usage_budget(
+                &rb_pre_bud.id,
+                &BudgetPatch {
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 20_000,
+            )
+            .unwrap();
+        assert!(
+            rb_edited_qual.active_alert_id.is_some(),
+            "editing a budget created at t=80 down to a qualifying threshold at rolled-back t=20 must open warning immediately"
+        );
 
         // ---------------------------------------------------------------------
-        // Case 8 (Review #6/#7 Perf check — Deterministic mid-flight + concurrent chat worker
+        // Case 8 (Review #8 High #1 — Two independent Database connections cross-connection
+        // BEGIN IMMEDIATE insert):
+        //   Hold SQLite's BEGIN IMMEDIATE write lock on db_b while db_a calls production
+        //   insert_usage_record (superseding imported session S1 with 1 tok while another
+        //   imported record becomes eligible after the lock wait). Production created_at MUST
+        //   be captured strictly AFTER acquiring BEGIN IMMEDIATE, preventing delayed evaluation
+        //   from permanently retiring the open warning!
+        // ---------------------------------------------------------------------
+        let dir8 = std::env::temp_dir().join(format!(
+            "mbots-b07-cross-conn-ins-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir8);
+        let db8_path = dir8.join("mbots.db");
+        let db8_a = std::sync::Arc::new(Database::open(&db8_path).expect("open db8_a"));
+        let db8_b = std::sync::Arc::new(Database::open(&db8_path).expect("open db8_b"));
+        let c_now = now_ms();
+        let imp2_started_at = c_now + 5_000;
+        // Imported S1 (100 tok) triggers warning on workspace/all monthly budget (limit 100 @ 80%).
+        db8_a
+            .insert_imported_usage_record_at(
+                &make_rec(
+                    "imported",
+                    Some("cc-imp-s1"),
+                    Some("cc-sess-1"),
+                    "codex",
+                    "sys-codex",
+                    100,
+                    c_now - 20_000,
+                ),
+                c_now - 20_000,
+            )
+            .unwrap();
+        let cc_bud = db8_a
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "workspace".into(),
+                    scope_id: "".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "month".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                c_now - 10_000,
+            )
+            .unwrap();
+        assert!(cc_bud.active_alert_id.is_some());
+        // Second imported contribution becomes eligible at imp2_started_at.
+        db8_a
+            .insert_imported_usage_record_at(
+                &make_rec(
+                    "imported",
+                    Some("cc-imp-2"),
+                    Some("cc-sess-2"),
+                    "claude",
+                    "sys-claude",
+                    100,
+                    imp2_started_at,
+                ),
+                c_now - 5_000,
+            )
+            .unwrap();
+
+        // Hold SQLite BEGIN IMMEDIATE write lock on db8_b while db8_a queues production insert_usage_record.
+        let (b_locked_tx, b_locked_rx) = std::sync::mpsc::channel::<()>();
+        let (a_ready_tx, a_ready_rx) = std::sync::mpsc::channel::<i64>();
+        let db8_b_holder = std::sync::Arc::clone(&db8_b);
+        let b_holder = std::thread::spawn(move || {
+            let mut released_at = 0i64;
+            db8_b_holder
+                .with_write_conn(|conn| {
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(|e| e.to_string())?;
+                    let _ = b_locked_tx.send(());
+                    let req_ts = a_ready_rx.recv().unwrap();
+                    while now_ms() < req_ts + 35 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    released_at = now_ms();
+                    tx.commit().map_err(|e| e.to_string())?;
+                    Ok(())
+                })
+                .unwrap();
+            released_at
+        });
+        b_locked_rx.recv().unwrap();
+        let (a_req_tx, a_req_rx) = std::sync::mpsc::channel::<i64>();
+        let db8_a_writer = std::sync::Arc::clone(&db8_a);
+        let a_writer = std::thread::spawn(move || {
+            let req_ts = now_ms();
+            let _ = a_req_tx.send(req_ts);
+            let _ = a_ready_tx.send(req_ts);
+            // Matching M Bots session S1 (1 tok) supersedes imported S1, queued behind db8_b's BEGIN IMMEDIATE!
+            db8_a_writer
+                .insert_usage_record(&make_rec(
+                    "mbots",
+                    None,
+                    Some("cc-sess-1"),
+                    "codex",
+                    "sys-codex",
+                    1,
+                    req_ts,
+                ))
+                .unwrap()
+        });
+        let cc_req_ts = a_req_rx.recv().unwrap();
+        let cc_released_at = b_holder.join().unwrap();
+        let cc_inserted = a_writer.join().unwrap();
+        let cc_delayed_ts = cc_req_ts + ((cc_released_at - cc_req_ts) / 2).max(1);
+        assert!(
+            cc_req_ts < cc_delayed_ts
+                && cc_delayed_ts < cc_released_at
+                && cc_released_at <= cc_inserted.created_at
+                && cc_inserted.created_at < imp2_started_at,
+            "cross-connection insert must capture created_at after BEGIN IMMEDIATE release: req({cc_req_ts}) < delayed({cc_delayed_ts}) < released({cc_released_at}) <= created_at({}) < imp2({imp2_started_at})",
+            cc_inserted.created_at
+        );
+
+        // Delayed eval at cc_delayed_ts sees only 1 tok (S1 superseded, imp2 not yet eligible)
+        // and MUST NOT retire the warning!
+        db8_a.evaluate_usage_budgets(cc_delayed_ts).unwrap();
+        assert_eq!(
+            db8_a.count_open_budget_alerts_raw().unwrap(),
+            1,
+            "delayed evaluation after cross-connection queued insert must not retire warning"
+        );
+        // Fresh evaluation once imp2 is eligible sees 101 tok -> warning stays open!
+        let cc_after = cc_inserted.created_at.max(imp2_started_at + 100);
+        assert_eq!(
+            db8_a.list_usage_budget_alerts(cc_after).unwrap().len(),
+            1,
+            "warning must remain open at fresh clock after cross-connection queued insert"
+        );
+
+        // ---------------------------------------------------------------------
+        // Case 9 (Review #6/#7 Perf check — Deterministic mid-flight + concurrent chat worker
         // vs evaluate_usage_budgets):
-        //   8a. Deterministic mid-flight hook: inject 10 real chat turns strictly between
+        //   9a. Deterministic mid-flight hook: inject 10 real chat turns strictly between
         //       read-snapshot computation and BEGIN IMMEDIATE validation -> 0 retries, 0 fallbacks!
-        //   8b. Multi-threaded race: 50 real chat turns concurrently with 20 evaluations ->
+        //   9b. Multi-threaded race: 50 real chat turns concurrently with 20 evaluations ->
         //       0 retries, 0 fallbacks!
         // ---------------------------------------------------------------------
         let db_arc = std::sync::Arc::new(db);
@@ -6610,7 +6878,7 @@ mod tests {
             .unwrap();
         let thread = db_arc.create_thread(&minion.id, "Pipeline").unwrap();
 
-        // 8a: Deterministic mid-flight injection strictly between snapshot and validation.
+        // 9a: Deterministic mid-flight injection strictly between snapshot and validation.
         db_arc.reset_budget_eval_counters();
         let db_hook = std::sync::Arc::clone(&db_arc);
         let thread_id_hook = thread.id.clone();
@@ -6651,7 +6919,7 @@ mod tests {
             "deterministic mid-flight chat writes must cause 0 writer-locked fallbacks"
         );
 
-        // 8b: Multi-threaded concurrent chat worker vs 20 evaluations.
+        // 9b: Multi-threaded concurrent chat worker vs 20 evaluations.
         db_arc.reset_budget_eval_counters();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let db_chat = std::sync::Arc::clone(&db_arc);
@@ -6702,5 +6970,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir5);
         let _ = std::fs::remove_dir_all(&dir6);
         let _ = std::fs::remove_dir_all(&dir7);
+        let _ = std::fs::remove_dir_all(&dir8);
     }
 }
