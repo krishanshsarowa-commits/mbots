@@ -4566,19 +4566,35 @@ impl Database {
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .unwrap_or(0)
+            .map_err(|e| format!("Failed to check pending removal reconciliation: {e}"))?
             != 0
-            && tx.execute_batch("SAVEPOINT sp_pre_import_reconcile").is_ok()
         {
+            if tx.is_autocommit()
+                || tx.execute_batch("SAVEPOINT sp_pre_import_reconcile").is_err()
+                || tx.is_autocommit()
+            {
+                return Err("Failed to prepare pending budget reconciliation.".to_string());
+            }
             match drain_pending_removal_reconcile_in_tx(&tx) {
                 Ok(_) => {
-                    let _ = tx.execute_batch("RELEASE SAVEPOINT sp_pre_import_reconcile");
+                    tx.execute_batch("RELEASE SAVEPOINT sp_pre_import_reconcile")
+                        .map_err(|e| format!("Failed to release pre-import savepoint: {e}"))?;
                 }
                 Err(_) => {
-                    let _ = tx.execute_batch(
-                        "ROLLBACK TO SAVEPOINT sp_pre_import_reconcile;
-                         RELEASE SAVEPOINT sp_pre_import_reconcile;",
-                    );
+                    if tx.is_autocommit()
+                        || tx
+                            .execute_batch(
+                                "ROLLBACK TO SAVEPOINT sp_pre_import_reconcile;
+                                 RELEASE SAVEPOINT sp_pre_import_reconcile;",
+                            )
+                            .is_err()
+                        || tx.is_autocommit()
+                    {
+                        return Err(
+                            "Failed to recover transaction after pre-import budget reconciliation."
+                                .to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -4695,19 +4711,35 @@ impl Database {
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .unwrap_or(0)
+            .map_err(|e| format!("Failed to check pending removal reconciliation: {e}"))?
             != 0
-            && tx.execute_batch("SAVEPOINT sp_pre_import_reconcile").is_ok()
         {
+            if tx.is_autocommit()
+                || tx.execute_batch("SAVEPOINT sp_pre_import_reconcile").is_err()
+                || tx.is_autocommit()
+            {
+                return Err("Failed to prepare pending budget reconciliation.".to_string());
+            }
             match drain_pending_removal_reconcile_in_tx(&tx) {
                 Ok(_) => {
-                    let _ = tx.execute_batch("RELEASE SAVEPOINT sp_pre_import_reconcile");
+                    tx.execute_batch("RELEASE SAVEPOINT sp_pre_import_reconcile")
+                        .map_err(|e| format!("Failed to release pre-import savepoint: {e}"))?;
                 }
                 Err(_) => {
-                    let _ = tx.execute_batch(
-                        "ROLLBACK TO SAVEPOINT sp_pre_import_reconcile;
-                         RELEASE SAVEPOINT sp_pre_import_reconcile;",
-                    );
+                    if tx.is_autocommit()
+                        || tx
+                            .execute_batch(
+                                "ROLLBACK TO SAVEPOINT sp_pre_import_reconcile;
+                                 RELEASE SAVEPOINT sp_pre_import_reconcile;",
+                            )
+                            .is_err()
+                        || tx.is_autocommit()
+                    {
+                        return Err(
+                            "Failed to recover transaction after pre-import budget reconciliation."
+                                .to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -5092,19 +5124,36 @@ impl Database {
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .unwrap_or(0)
+            .map_err(|e| format!("Failed to check pending removal reconciliation: {e}"))?
             != 0
-            && tx.execute_batch("SAVEPOINT sp_pre_delete_reconcile").is_ok()
         {
+            if tx.is_autocommit()
+                || tx.execute_batch("SAVEPOINT sp_pre_delete_reconcile").is_err()
+                || tx.is_autocommit()
+            {
+                self.budget_gate
+                    .set_last_error(Some("Budget check unavailable.".to_string()));
+                return Err("Budget check unavailable.".to_string());
+            }
             match drain_pending_removal_reconcile_in_tx(&tx) {
                 Ok(_) => {
-                    let _ = tx.execute_batch("RELEASE SAVEPOINT sp_pre_delete_reconcile");
+                    tx.execute_batch("RELEASE SAVEPOINT sp_pre_delete_reconcile")
+                        .map_err(|e| format!("Failed to release pre-delete savepoint: {e}"))?;
                 }
                 Err(_) => {
-                    let _ = tx.execute_batch(
-                        "ROLLBACK TO SAVEPOINT sp_pre_delete_reconcile;
-                         RELEASE SAVEPOINT sp_pre_delete_reconcile;",
-                    );
+                    if tx.is_autocommit()
+                        || tx
+                            .execute_batch(
+                                "ROLLBACK TO SAVEPOINT sp_pre_delete_reconcile;
+                                 RELEASE SAVEPOINT sp_pre_delete_reconcile;",
+                            )
+                            .is_err()
+                        || tx.is_autocommit()
+                    {
+                        self.budget_gate
+                            .set_last_error(Some("Budget check unavailable.".to_string()));
+                        return Err("Budget check unavailable.".to_string());
+                    }
                 }
             }
         }
@@ -5198,27 +5247,56 @@ impl Database {
                     }
                 };
                 if !retirements.is_empty() {
-                    if tx.execute_batch("SAVEPOINT sp_removal_budget_eval").is_ok() {
-                        match apply_pending_removal_retirements_with_conn(&tx, &retirements) {
-                            Ok(_) => {
-                                let _ = tx.execute_batch("RELEASE SAVEPOINT sp_removal_budget_eval");
-                            }
-                            Err(_) => {
-                                let _ = tx.execute_batch(
-                                    "ROLLBACK TO SAVEPOINT sp_removal_budget_eval;
-                                     RELEASE SAVEPOINT sp_removal_budget_eval;",
-                                );
-                                removal_eval_err = true;
-                                pending_retirements_to_persist = retirements;
+                    if tx.is_autocommit()
+                        || tx.execute_batch("SAVEPOINT sp_removal_budget_eval").is_err()
+                        || tx.is_autocommit()
+                    {
+                        self.budget_gate
+                            .set_last_error(Some("Budget check unavailable.".to_string()));
+                        return Err("Budget check unavailable.".to_string());
+                    }
+                    match apply_pending_removal_retirements_with_conn(&tx, &retirements) {
+                        Ok(_) => {
+                            if tx
+                                .execute_batch("RELEASE SAVEPOINT sp_removal_budget_eval")
+                                .is_err()
+                                || tx.is_autocommit()
+                            {
+                                self.budget_gate
+                                    .set_last_error(Some("Budget check unavailable.".to_string()));
+                                return Err("Budget check unavailable.".to_string());
                             }
                         }
-                    } else {
-                        removal_eval_err = true;
-                        pending_retirements_to_persist = retirements;
+                        Err(_) => {
+                            // If SQLite aborted the entire outer transaction (e.g. RAISE(ROLLBACK)
+                            // or SQLITE_FULL), `tx.is_autocommit()` is true and ROLLBACK TO SAVEPOINT
+                            // fails. Bail immediately so we never persist a retirement in autocommit
+                            // mode for a deletion that never committed (Review #15 High #1).
+                            if tx.is_autocommit()
+                                || tx
+                                    .execute_batch(
+                                        "ROLLBACK TO SAVEPOINT sp_removal_budget_eval;
+                                         RELEASE SAVEPOINT sp_removal_budget_eval;",
+                                    )
+                                    .is_err()
+                                || tx.is_autocommit()
+                            {
+                                self.budget_gate
+                                    .set_last_error(Some("Budget check unavailable.".to_string()));
+                                return Err("Budget check unavailable.".to_string());
+                            }
+                            removal_eval_err = true;
+                            pending_retirements_to_persist = retirements;
+                        }
                     }
                 }
             }
             if removal_eval_err {
+                if tx.is_autocommit() {
+                    self.budget_gate
+                        .set_last_error(Some("Budget check unavailable.".to_string()));
+                    return Err("Budget check unavailable.".to_string());
+                }
                 // Persist exact removal-time alert retirements atomically with the committed
                 // removal so recovery retires the exact original markers even across intervening
                 // reimports, overlapping removals, clock rollbacks, or app restart (Review #13/#14).
@@ -5431,7 +5509,7 @@ impl Database {
         self.with_read_conn(|conn| query_usage_dashboard_with_conn(conn, resolved, eval_err))
     }
 
-    fn has_pending_removal_reconcile(&self) -> Result<bool, String> {
+    pub(crate) fn has_pending_removal_reconcile(&self) -> Result<bool, String> {
         self.with_read_conn(|conn| {
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'usage_pending_removal_reconcile')",
@@ -5600,25 +5678,38 @@ impl Database {
                 eval_now = eval_now.max(now_ms.saturating_add(elapsed));
             }
             let rev_before = self.usage_write_rev.load(Ordering::Acquire);
-            let plan = self.with_read_conn(|conn| {
-                let needs_work: bool = conn
+            let (plan, has_pending_snap) = self.with_read_conn(|conn| {
+                let has_pending: bool = conn
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM usage_budgets WHERE enabled = 1)
-                             OR EXISTS(SELECT 1 FROM usage_budget_alerts WHERE acknowledged_at IS NULL)",
+                        "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'usage_pending_removal_reconcile')",
                         [],
                         |r| r.get::<_, i64>(0),
                     )
                     .map(|v| v != 0)
                     .map_err(|_| "Budget check unavailable.".to_string())?;
+                let needs_work: bool = has_pending
+                    || conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM usage_budgets WHERE enabled = 1)
+                                 OR EXISTS(SELECT 1 FROM usage_budget_alerts WHERE acknowledged_at IS NULL)",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|v| v != 0)
+                        .map_err(|_| "Budget check unavailable.".to_string())?;
                 if !needs_work {
-                    return Ok(None);
+                    return Ok((None, false));
                 }
-                compute_budget_eval_plan_with_conn(conn, eval_now).map(Some)
+                let p = compute_budget_eval_plan_with_conn(conn, eval_now)?;
+                Ok((Some(p), has_pending))
             })?;
             let Some(plan) = plan else {
                 return Ok(pending_summary);
             };
-            if plan.decisions.is_empty() && plan.watermark.open_alerts_count == 0 {
+            if plan.decisions.is_empty()
+                && plan.watermark.open_alerts_count == 0
+                && !has_pending_snap
+            {
                 return Ok(pending_summary);
             }
             if let Some(ref mut hook) = mid_hook {
@@ -5628,6 +5719,19 @@ impl Database {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| "Budget check unavailable.".to_string())?;
+            // Recheck and drain any pending removal retirements inside the writer transaction
+            // before applying the plan or returning Ok, so a concurrent faulted removal + reimport
+            // during evaluation can never slip past recovery or clear the error gate (Review #15 M2).
+            let (drained_mid, did_drain_mid) = drain_pending_removal_reconcile_in_tx(&tx)?;
+            if did_drain_mid {
+                pending_summary.inserted_count += drained_mid.inserted_count;
+                pending_summary.retired_count += drained_mid.retired_count;
+                tx.commit()
+                    .map_err(|_| "Budget check unavailable.".to_string())?;
+                self.bump_usage_write_rev();
+                drop(conn);
+                continue;
+            }
             let rev_now = self.usage_write_rev.load(Ordering::Acquire);
             if rev_now == rev_before {
                 if let Some(mut summary) = apply_budget_eval_plan_with_conn(&tx, &plan, eval_now)? {
@@ -5714,14 +5818,15 @@ impl Database {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "Budget check unavailable.".to_string())?;
+        let (drained_fb, did_drain_fb) = drain_pending_removal_reconcile_in_tx(&tx)?;
         let mut summary = evaluate_usage_budgets_with_conn(&tx, eval_now)?;
         tx.commit()
             .map_err(|_| "Budget check unavailable.".to_string())?;
-        if summary.inserted_count > 0 || summary.retired_count > 0 {
+        if did_drain_fb || summary.inserted_count > 0 || summary.retired_count > 0 {
             self.bump_usage_write_rev();
         }
-        summary.inserted_count += pending_summary.inserted_count;
-        summary.retired_count += pending_summary.retired_count;
+        summary.inserted_count += pending_summary.inserted_count + drained_fb.inserted_count;
+        summary.retired_count += pending_summary.retired_count + drained_fb.retired_count;
         Ok(summary)
     }
 

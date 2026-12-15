@@ -113,7 +113,11 @@ impl BudgetEvalGate {
             // Headless / test mode without Tauri runtime: drain inline cleanly.
             self.dirty.store(false, Ordering::Release);
             match db.evaluate_usage_budgets(now_ms()) {
-                Ok(_) => self.set_last_error(None),
+                Ok(_) => {
+                    if !db.has_pending_removal_reconcile().unwrap_or(true) {
+                        self.set_last_error(None);
+                    }
+                }
                 Err(_) => self.set_last_error(Some("Budget check unavailable.".to_string())),
             }
         }
@@ -170,7 +174,9 @@ impl BudgetEvalGate {
                     let had_prev_err = spawn_db.budget_gate().last_error().is_some();
                     match spawn_db.evaluate_usage_budgets(now_ms()) {
                         Ok(summary) => {
-                            spawn_db.budget_gate().set_last_error(None);
+                            if !spawn_db.has_pending_removal_reconcile().unwrap_or(true) {
+                                spawn_db.budget_gate().set_last_error(None);
+                            }
                             if had_prev_err || summary.inserted_count > 0 || summary.retired_count > 0 {
                                 use tauri::Emitter;
                                 let _ = spawn_app.emit("usage-changed", ());
@@ -8291,6 +8297,341 @@ mod tests {
         );
         let _ = db_r10.list_usage_budget_alerts(base + 32_000).unwrap();
         assert!(db_r10.budget_gate().last_error().is_none());
+
+        // Variant 11 (Review #15 High #1 — SQLite RAISE(ROLLBACK) / full outer-transaction rollback
+        // inside sp_removal_budget_eval, sp_pre_import_reconcile, and sp_pre_delete_reconcile must
+        // NEVER persist a pending retirement or continue mutating in autocommit mode!):
+        let db_r11 = Database::open(&rb_dir_imp_rm_rb.join("v11.db")).expect("open v11");
+        db_r11
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v11-codex"), None, "codex", "sys-codex", 100, base + 10_000),
+                base + 15_000,
+            )
+            .unwrap();
+        let v11_bud = db_r11
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 20_000,
+            )
+            .unwrap();
+        assert!(v11_bud.active_alert_id.is_some());
+        // 11a: RAISE(ROLLBACK) during sp_removal_budget_eval rolls back the entire outer tx!
+        db_r11
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER fail_v11_rollback BEFORE UPDATE ON usage_budget_alerts
+                     BEGIN SELECT RAISE(ROLLBACK, 'full tx rollback'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let rb_err = db_r11
+            .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+            .unwrap_err();
+        assert_eq!(rb_err, "Budget check unavailable.");
+        // Imported usage MUST remain intact, NO pending retirement may be persisted!
+        assert_eq!(db_r11.list_usage_records(None, None, 10).unwrap().len(), 1);
+        assert!(
+            !db_r11.has_pending_removal_reconcile().unwrap(),
+            "Variant 11a (Review #15 H1): RAISE(ROLLBACK) must never persist pending retirement in autocommit mode"
+        );
+        db_r11
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v11_rollback", [])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Original valid warning MUST stay open on recovery!
+        let v11_alerts = db_r11.list_usage_budget_alerts(base + 31_000).unwrap();
+        assert_eq!(
+            v11_alerts.len(),
+            1,
+            "Variant 11a: valid warning must remain open when deletion rolled back"
+        );
+        assert_eq!(v11_alerts[0].budget_id, v11_bud.id);
+
+        // 11b: RAISE(ROLLBACK) during sp_pre_import_reconcile and sp_pre_delete_reconcile must
+        // also abort cleanly without inserting/deleting in autocommit mode!
+        db_r11
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER fail_v11_abort BEFORE UPDATE ON usage_budget_alerts
+                     BEGIN SELECT RAISE(ABORT, 'savepoint abort'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Queue a genuine pending retirement via RAISE(ABORT).
+        assert_eq!(
+            db_r11
+                .delete_imported_usage_for_account_at("sys-codex", base + 32_000)
+                .unwrap(),
+            1
+        );
+        assert!(db_r11.has_pending_removal_reconcile().unwrap());
+        db_r11
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v11_abort", [])
+                    .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "CREATE TRIGGER fail_v11_rollback2 BEFORE UPDATE ON usage_budget_alerts
+                     BEGIN SELECT RAISE(ROLLBACK, 'full tx rollback'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Pre-import drain hits RAISE(ROLLBACK) -> MUST return Err without inserting in autocommit!
+        assert!(
+            db_r11
+                .insert_imported_usage_record_at(
+                    &make_rec("imported", Some("v11-codex-2"), None, "codex", "sys-codex", 100, base + 33_000),
+                    base + 34_000,
+                )
+                .is_err(),
+            "Variant 11b: RAISE(ROLLBACK) in sp_pre_import_reconcile must abort insert cleanly"
+        );
+        assert_eq!(
+            db_r11.list_usage_records(None, None, 10).unwrap().len(),
+            0,
+            "Variant 11b: aborted insert must not write usage_records in autocommit mode"
+        );
+        // Pre-delete drain hits RAISE(ROLLBACK) -> MUST return Err cleanly!
+        assert_eq!(
+            db_r11
+                .delete_imported_usage_for_account_at("sys-opencode", base + 35_000)
+                .unwrap_err(),
+            "Budget check unavailable."
+        );
+        db_r11
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v11_rollback2", [])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // Pending retirement from the earlier committed RAISE(ABORT) removal still drains cleanly!
+        assert!(db_r11.list_usage_budget_alerts(base + 36_000).unwrap().is_empty());
+        assert!(!db_r11.has_pending_removal_reconcile().unwrap());
+
+        // Variant 12 (Review #15 Medium #2 — Concurrent faulted removal + reimport inside
+        // evaluate_usage_budgets_with_mid_hook while acknowledgement updates are blocked must
+        // NEVER let evaluation succeed or clear budget_gate, across BOTH the optimistic loop AND
+        // the writer-locked contention fallback!):
+        let db_r12 = std::sync::Arc::new(
+            Database::open(&rb_dir_imp_rm_rb.join("v12.db")).expect("open v12"),
+        );
+        db_r12
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v12-codex-1"), None, "codex", "sys-codex", 100, base + 10_000),
+                base + 15_000,
+            )
+            .unwrap();
+        let v12_bud = db_r12
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 20_000,
+            )
+            .unwrap();
+        assert!(v12_bud.active_alert_id.is_some());
+        // Install an acknowledgement-ONLY fault (allows verified_at updates to succeed!).
+        db_r12
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER fail_v12_ack_only BEFORE UPDATE ON usage_budget_alerts
+                     WHEN NEW.acknowledged_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'ack update blocked'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        // 12a: Concurrent removal + reimport on first mid-hook (optimistic retry path).
+        let fired_12a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let db_12a_hook = std::sync::Arc::clone(&db_r12);
+        let fired_12a_hook = std::sync::Arc::clone(&fired_12a);
+        let err_12a = db_r12
+            .evaluate_usage_budgets_with_mid_hook(base + 41_000, move || {
+                if !fired_12a_hook.swap(true, Ordering::AcqRel) {
+                    assert_eq!(
+                        db_12a_hook
+                            .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+                            .unwrap(),
+                        1
+                    );
+                    db_12a_hook
+                        .insert_imported_usage_record_at(
+                            &make_rec(
+                                "imported",
+                                Some("v12-codex-2"),
+                                None,
+                                "codex",
+                                "sys-codex",
+                                100,
+                                base + 35_000,
+                            ),
+                            base + 40_000,
+                        )
+                        .unwrap();
+                }
+            })
+            .unwrap_err();
+        assert_eq!(
+            err_12a, "Budget check unavailable.",
+            "Variant 12a (Review #15 M2): evaluation must fail when concurrent removal queued a pending retirement blocked by ack-only fault"
+        );
+        assert!(db_r12.has_pending_removal_reconcile().unwrap());
+        assert_eq!(
+            db_r12.budget_gate().last_error().as_deref(),
+            Some("Budget check unavailable.")
+        );
+        // Headless worker trigger MUST also fail and keep error gate set while ack-only fault holds!
+        let _ = db_r12.budget_gate().flush_after_ready_headless(&db_r12);
+        db_r12.budget_gate().trigger_for_db(&db_r12);
+        assert_eq!(
+            db_r12.budget_gate().last_error().as_deref(),
+            Some("Budget check unavailable.")
+        );
+
+        // 12b: Drop fault, recover cleanly -> original warning retired & error gate cleared!
+        db_r12
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v12_ack_only", [])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let v12_alerts = db_r12.list_usage_budget_alerts(base + 42_000).unwrap();
+        assert!(
+            v12_alerts.is_empty(),
+            "Variant 12a recovery: original warning must retire once ack-only fault clears"
+        );
+        assert!(db_r12.budget_gate().last_error().is_none());
+
+        // 12c: Contention fallback path (force all 3 optimistic attempts to miss via concurrent
+        // unrelated opencode writes on attempts 0 & 1 and faulted removal + reimport on attempt 2,
+        // entering the writer-locked contention fallback with an active ack-only fault!):
+        db_r12
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v12-oc-1"), None, "opencode", "sys-opencode", 100, base + 43_000),
+                base + 43_000,
+            )
+            .unwrap();
+        let v12_oc = db_r12
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "opencode".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 44_000,
+            )
+            .unwrap();
+        assert!(v12_oc.active_alert_id.is_some());
+        db_r12
+            .with_write_conn(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER fail_v12c_ack_only BEFORE UPDATE ON usage_budget_alerts
+                     WHEN NEW.acknowledged_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'ack update blocked'); END",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        db_r12.reset_budget_eval_counters();
+        let step_12c = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let db_12c_hook = std::sync::Arc::clone(&db_r12);
+        let step_12c_hook = std::sync::Arc::clone(&step_12c);
+        let err_12c = db_r12
+            .evaluate_usage_budgets_with_mid_hook(base + 50_000, move || {
+                let s = step_12c_hook.fetch_add(1, Ordering::AcqRel);
+                if s < 2 {
+                    // Bump usage_write_rev on attempts 0 & 1 so we reach attempt 2 -> contention fallback!
+                    db_12c_hook
+                        .insert_imported_usage_record_at(
+                            &make_rec(
+                                "imported",
+                                Some(&format!("v12c-bump-{s}")),
+                                None,
+                                "claude",
+                                "sys-claude",
+                                1,
+                                base + 45_000 + s as i64,
+                            ),
+                            base + 45_000 + s as i64,
+                        )
+                        .unwrap();
+                } else if s == 2 {
+                    assert_eq!(
+                        db_12c_hook
+                            .delete_imported_usage_for_account_at("sys-opencode", base + 47_000)
+                            .unwrap(),
+                        1
+                    );
+                    db_12c_hook
+                        .insert_imported_usage_record_at(
+                            &make_rec(
+                                "imported",
+                                Some("v12-oc-2"),
+                                None,
+                                "opencode",
+                                "sys-opencode",
+                                100,
+                                base + 48_000,
+                            ),
+                            base + 49_000,
+                        )
+                        .unwrap();
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err_12c, "Budget check unavailable.");
+        assert!(db_r12.has_pending_removal_reconcile().unwrap());
+        db_r12
+            .with_write_conn(|conn| {
+                conn.execute("DROP TRIGGER fail_v12c_ack_only", [])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let v12c_alerts = db_r12.list_usage_budget_alerts(base + 51_000).unwrap();
+        assert!(
+            v12c_alerts.is_empty(),
+            "Variant 12c recovery: contention-fallback pending retirement must retire original warning cleanly"
+        );
+        assert!(db_r12.budget_gate().last_error().is_none());
         let _ = std::fs::remove_dir_all(&rb_dir_imp_rm_rb);
 
         // ---------------------------------------------------------------------
