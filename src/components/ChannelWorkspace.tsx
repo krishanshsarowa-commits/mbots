@@ -49,7 +49,7 @@ import { useMinionsStore } from '../stores/minionsStore';
 import { PROVIDER_LABELS, useProvidersStore } from '../stores/providersStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, AvatarGroup, Button, RoleBadge, cn } from '../ui';
+import { Avatar, AvatarGroup, Button, IndustrialBackdrop, RoleBadge, cn } from '../ui';
 import { ActionApprovalCard } from './ActionApprovalCard';
 
 const MarkdownContent = lazy(() =>
@@ -612,17 +612,19 @@ export function ChannelWorkspace({
       </header>
 
       {/* Messages area */}
-      <div
-        ref={scrollRef}
-        onScroll={() => {
-          const el = scrollRef.current;
-          if (!el) return;
-          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-          setShowLatest(!stickToBottomRef.current);
-        }}
-        className="flex-1 min-h-0 overflow-y-auto mbots-scroll approval-viewport px-2.5 min-[900px]:px-5 py-4"
-      >
-        <div className="max-w-3xl mx-auto">
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+        <IndustrialBackdrop />
+        <div
+          ref={scrollRef}
+          onScroll={() => {
+            const el = scrollRef.current;
+            if (!el) return;
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+            setShowLatest(!stickToBottomRef.current);
+          }}
+          className="relative z-10 flex-1 min-h-0 overflow-y-auto mbots-scroll approval-viewport px-2.5 min-[900px]:px-5 py-4"
+        >
+          <div className="max-w-3xl mx-auto">
           {hasMore ? (
             <div className="mb-4 flex justify-center">
               <Button
@@ -714,6 +716,7 @@ export function ChannelWorkspace({
               ) : null}
             </div>
           )}
+          </div>
         </div>
       </div>
 
@@ -859,7 +862,7 @@ export function ChannelWorkspace({
               </Button>
             ) : (
               <Button
-                variant="primary"
+                variant="action"
                 size="sm"
                 onClick={() => void handleSend(draft)}
                 disabled={!draft.trim() || sending || !pageReady || !providersLoaded || members.length === 0}

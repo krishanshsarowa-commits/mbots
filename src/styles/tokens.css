@@ -1,27 +1,39 @@
 :root {
-  /* Palette — Nothing OS Monochrome Light (default) */
-  --bg-canvas: #f3f3f0;
-  --bg-rail: #e9e9e4;
-  --bg-sidebar: #efefeb;
+  /* Palette — Nothing OS Ceramic Light (default) */
+  --bg-canvas: #f4f3ef;
+  --bg-rail: #ebeae4;
+  --bg-sidebar: #f0efe9;
   --bg-surface: #ffffff;
-  --bg-surface-2: #f7f7f4;
-  --bg-subtle: #e7e7e2;
+  --bg-surface-2: #f8f7f3;
+  --bg-subtle: #e7e6e0;
   --bg-hover: rgba(17, 17, 17, 0.055);
-  --bg-active: #e4e4de;
+  --bg-active: #e4e3dc;
 
-  --border-subtle: rgba(17, 17, 17, 0.1);
-  --border-strong: rgba(17, 17, 17, 0.22);
+  --border-subtle: rgba(17, 17, 17, 0.11);
+  --border-strong: rgba(17, 17, 17, 0.24);
   --border-focus: #111111;
 
   --text-primary: #111111;
-  --text-secondary: #4a4a47;
-  --text-muted: #60605c;
+  --text-secondary: #484844;
+  --text-muted: #5d5d58;
 
   /* Monochrome primary accent (high-contrast pill & active ink) */
   --accent: #141414;
   --accent-hover: #2b2b28;
-  --accent-subtle: #e7e7e2;
+  --accent-subtle: #e7e6e0;
   --accent-fg: #f7f7f5;
+
+  /* Signature Nothing Red primary CTA (5.66:1 contrast with white text) */
+  --action-red: #d71921;
+  --action-red-hover: #b9141b;
+  --action-red-active: #9f1117;
+  --action-red-fg: #ffffff;
+
+  /* Industrial speaker-ring edge backdrop (static SVG pattern, zero motion) */
+  --ring-shell: #ebeae4;
+  --ring-dot: rgba(17, 17, 17, 0.24);
+  --ring-rim: rgba(17, 17, 17, 0.22);
+  --ring-rim-soft: rgba(17, 17, 17, 0.09);
 
   /* Semantic status & selective red (attention / approval / destructive only) */
   --status-online: #141414;
@@ -37,8 +49,8 @@
   /* Surface accents & overlays */
   --dot-grid: rgba(17, 17, 17, 0.085);
   --backdrop: rgba(17, 17, 17, 0.42);
-  --bot-well: #e5e5df;
-  --app-disc: #e8e8e3;
+  --bot-well: #eae9e2;
+  --app-disc: #e8e7e1;
   --app-disc-active: #141414;
   --app-glyph: #141414;
   --app-glyph-active: #f7f7f5;
@@ -56,7 +68,7 @@
 
   /* Shadows */
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.06);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.06);
   --shadow-md: 0 8px 20px rgba(0, 0, 0, 0.1);
   --shadow-lg: 0 14px 40px rgba(0, 0, 0, 0.18);
 
@@ -80,50 +92,61 @@
 }
 
 .dark {
-  --bg-canvas: #0c0c0c;
-  --bg-rail: #121212;
-  --bg-sidebar: #141414;
-  --bg-surface: #1a1a1a;
-  --bg-surface-2: #141414;
-  --bg-subtle: #232323;
+  /* Palette — Nothing OS Deep Graphite Dark */
+  --bg-canvas: #090909;
+  --bg-rail: #0f0f0f;
+  --bg-sidebar: #111111;
+  --bg-surface: #161616;
+  --bg-surface-2: #111111;
+  --bg-subtle: #212121;
   --bg-hover: rgba(255, 255, 255, 0.065);
-  --bg-active: #272725;
+  --bg-active: #262624;
 
-  --border-subtle: rgba(255, 255, 255, 0.1);
-  --border-strong: rgba(255, 255, 255, 0.24);
-  --border-focus: #f2f2ee;
+  --border-subtle: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.25);
+  --border-focus: #f4f4f0;
 
-  --text-primary: #f2f2ee;
-  --text-secondary: #b0b0aa;
-  --text-muted: #a2a29d;
+  --text-primary: #f4f4f0;
+  --text-secondary: #b4b4ae;
+  --text-muted: #9f9f99;
 
-  --accent: #f2f2ee;
-  --accent-hover: #dcdcd6;
-  --accent-subtle: #232323;
+  --accent: #f4f4f0;
+  --accent-hover: #deded8;
+  --accent-subtle: #202020;
   --accent-fg: #111111;
 
-  --status-online: #f2f2ee;
+  --action-red: #d71921;
+  --action-red-hover: #e5252d;
+  --action-red-active: #b9141b;
+  --action-red-fg: #ffffff;
+
+  --ring-shell: #141414;
+  --ring-dot: rgba(255, 255, 255, 0.2);
+  --ring-rim: rgba(244, 240, 232, 0.68);
+  --ring-rim-soft: rgba(255, 255, 255, 0.12);
+
+  --status-online: #f4f4f0;
   --status-busy: #e0242c;
   --status-offline: #6e6e6a;
 
-  --danger: #e0242c;
-  --danger-hover: #f0323a;
-  --danger-ink: #ff5b61;
-  --danger-subtle: rgba(224, 36, 44, 0.16);
-  --danger-border: rgba(255, 91, 97, 0.38);
+  --danger: #d71921;
+  --danger-hover: #e5252d;
+  --danger-ink: #ff6167;
+  --danger-subtle: rgba(215, 25, 33, 0.17);
+  --danger-border: rgba(255, 97, 103, 0.42);
 
-  --dot-grid: rgba(255, 255, 255, 0.08);
-  --backdrop: rgba(0, 0, 0, 0.64);
-  --bot-well: #242424;
-  --app-disc: #252525;
-  --app-disc-active: #f2f2ee;
-  --app-glyph: #f2f2ee;
-  --app-glyph-active: #141414;
+  --dot-grid: rgba(255, 255, 255, 0.085);
+  --backdrop: rgba(0, 0, 0, 0.68);
+  --bot-well: #1e1e1e;
+  --app-disc: #222222;
+  --app-disc-active: #f4f4f0;
+  --app-glyph: #f4f4f0;
+  --app-glyph-active: #111111;
 
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.36);
-  --shadow-md: 0 10px 24px rgba(0, 0, 0, 0.48);
-  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.62);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.34);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.44);
+  --shadow-md: 0 10px 26px rgba(0, 0, 0, 0.56);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.7);
 
   color-scheme: dark;
 }

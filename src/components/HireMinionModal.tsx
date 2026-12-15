@@ -1,7 +1,7 @@
 import { useChannelsStore } from '../stores/channelsStore';
 import { applyPlainEdits, plainText } from '../lib/ownerText';
 import { useEffect, useId, useState, type KeyboardEvent } from 'react';
-import { ArrowLeft, ArrowRight, Check, Plus, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Plus } from 'lucide-react';
 import { formatApiError } from '../lib/api';
 import {
   getMinionCharacter,
@@ -309,12 +309,13 @@ export function HireMinionModal({ open, onClose }: HireMinionModalProps) {
 
         {step === 3 ? (
           <Button
-            variant="primary"
+            variant="action"
             onClick={() => void handleHire()}
             disabled={submitting}
+            aria-label={submitting ? 'Creating agent…' : `Create agent (Hire ${trimmedDisplayName})`}
           >
-            <Sparkles className="h-4 w-4" aria-hidden="true" />
-            <span>{submitting ? 'Hiring…' : `Hire ${trimmedDisplayName}`}</span>
+            <span>{submitting ? 'Creating…' : 'Create agent'}</span>
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
           </Button>
         ) : null}
       </div>

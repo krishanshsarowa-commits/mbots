@@ -35,13 +35,21 @@ export function formatEffortLabel(effort: ReasoningEffort | null | undefined): s
   }
 }
 
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
 export function validateOpencodeModelAndEffort(
   modelId: string | null | undefined,
   reasoningEffort: ReasoningEffort | null | undefined,
 ): { ok: true; composedModel: string | null } | { ok: false; error: string } {
   const trimmed = modelId?.trim() || null;
   if (trimmed) {
-    if (/[\x00-\x1f\x7f]/.test(trimmed) || trimmed.length > 120 || trimmed.startsWith('-')) {
+    if (hasControlChar(trimmed) || trimmed.length > 120 || trimmed.startsWith('-')) {
       return { ok: false, error: 'Enter a valid OpenCode model name.' };
     }
     const parts = trimmed.split('#');

@@ -95,6 +95,18 @@
   background-size: 9px 9px;
 }
 
+/* Pure static industrial speaker-ring backdrop hidden under forced-colors */
+.mbots-industrial-rings {
+  pointer-events: none;
+  user-select: none;
+}
+
+@media (forced-colors: active) {
+  .mbots-industrial-rings {
+    display: none;
+  }
+}
+
 /* Only the request body scrolls. An adjacent card can never project its
    buttons over the request the owner is reading. */
 .approval-viewport {

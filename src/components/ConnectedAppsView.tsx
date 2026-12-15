@@ -33,7 +33,7 @@ import { useBotExpression } from '../stores/botActivityStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, Button, DotText, IconButton, Input, Modal, cn } from '../ui';
+import { Avatar, Button, DotText, IconButton, IndustrialBackdrop, Input, Modal, cn } from '../ui';
 import { AppAccessControl } from './AppAccessControl';
 import { AppIcon } from './AppIcon';
 import {
@@ -533,7 +533,7 @@ export function ConnectedAppsView({
               </div>
             </div>
 
-            <Button variant="primary" size="sm" onClick={openAddCustom}>
+            <Button variant="action" size="sm" onClick={openAddCustom}>
               <span>+ Add custom</span>
             </Button>
           </div>
@@ -577,14 +577,16 @@ export function ConnectedAppsView({
               );
             })}
           </div>
-          <Button variant="primary" size="sm" onClick={openAddCustom}>
+          <Button variant="action" size="sm" onClick={openAddCustom}>
             <span>+ Add custom</span>
           </Button>
         </div>
       )}
 
-      <div className="relative flex-1 min-h-0 overflow-y-auto mbots-scroll px-3 min-[900px]:px-5 py-4">
-        <div className="max-w-5xl mx-auto space-y-4">
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+        <IndustrialBackdrop />
+        <div className="relative z-10 flex-1 min-h-0 overflow-y-auto mbots-scroll px-3 min-[900px]:px-5 py-4">
+          <div className="max-w-5xl mx-auto space-y-4">
           {/* Search toolbar */}
           <div className="flex items-center gap-2">
             <Input
@@ -715,6 +717,7 @@ export function ConnectedAppsView({
               ) : null}
             </>
           )}
+          </div>
         </div>
       </div>
 

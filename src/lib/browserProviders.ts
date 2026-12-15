@@ -889,8 +889,16 @@ const PROVIDER_EFFORT_ALLOWLIST: Record<CliProviderId, readonly ReasoningEffort[
   antigravity: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
 };
 
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
 function validateOpencodeModelSyntax(model: string): void {
-  if (/[\x00-\x1f\x7f]/.test(model) || model.length > 120) {
+  if (hasControlChar(model) || model.length > 120) {
     throw new Error('Enter a valid OpenCode model name.');
   }
   const parts = model.split('#');

@@ -62,7 +62,7 @@ import {
   useProvidersStore,
 } from '../stores/providersStore';
 import { useToastStore } from '../stores/toastStore';
-import { Avatar, BotStatusBadge, Button, IconButton, RoleBadge, cn } from '../ui';
+import { Avatar, BotStatusBadge, Button, DotText, IconButton, IndustrialBackdrop, RoleBadge, cn } from '../ui';
 
 const BrowserShortcut = lazy(() => import('./BrowserShortcut'));
 
@@ -1057,12 +1057,14 @@ export function ChatWorkspace({
         ) : null}
 
         {/* Messages scroll region */}
-        <div
-          ref={scrollRef}
-          onScroll={handleScroll}
-          className="flex-1 min-h-0 overflow-y-auto mbots-scroll approval-viewport [overflow-anchor:none] px-2.5 min-[900px]:px-5 py-4"
-        >
-          <div className="max-w-3xl mx-auto">
+        <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+          <IndustrialBackdrop />
+          <div
+            ref={scrollRef}
+            onScroll={handleScroll}
+            className="relative z-10 flex-1 min-h-0 overflow-y-auto mbots-scroll approval-viewport [overflow-anchor:none] px-2.5 min-[900px]:px-5 py-4"
+          >
+            <div className="max-w-3xl mx-auto">
             {hasMore && activeThreadId ? (
               <div className="mb-4 flex justify-center">
                 <Button
@@ -1085,16 +1087,25 @@ export function ChatWorkspace({
               </div>
             ) : messages.length === 0 && unlinkedApprovals.length === 0 ? (
               <div className="py-6 flex flex-col items-center text-center">
-                <Avatar
-                  characterId={minion.characterId}
-                  paletteId={minion.paletteId}
-                  expression={botExpression}
-                  size="xl"
-                  name={minion.name}
-                  className="mb-4"
-                />
+                <div className="mb-4 flex h-24 w-24 items-center justify-center rounded-full border border-border-subtle bg-surface shadow-sm">
+                  <Avatar
+                    characterId={minion.characterId}
+                    paletteId={minion.paletteId}
+                    expression={botExpression}
+                    size="xl"
+                    name={minion.name}
+                  />
+                </div>
                 <h2 className="max-w-full break-words text-lg font-semibold tracking-tight text-fg-primary">
-                  {activeThread && !activeThread.isMain ? plainText(activeThread.title) : 'Start talking with ' + minion.name}
+                  {activeThread && !activeThread.isMain ? (
+                    plainText(activeThread.title)
+                  ) : (
+                    <DotText
+                      text={`Start talking with ${minion.name}`}
+                      label={`Start talking with ${minion.name}`}
+                      height={19}
+                    />
+                  )}
                 </h2>
                 <p className="mt-1 max-w-md text-sm text-fg-secondary">
                   {activeThread && !activeThread.isMain
@@ -1110,10 +1121,10 @@ export function ChatWorkspace({
                       type="button"
                       onClick={() => void handleSendText(prompt)}
                       disabled={!providersLoaded || sending || changingAccount || isThreadStreaming}
-                      className="group flex items-center justify-between gap-3 rounded-lg border border-border-subtle bg-surface px-4 py-3 text-left text-sm text-fg-primary shadow-xs hover:border-accent hover:bg-accent-subtle transition-colors duration-fast"
+                      className="group flex items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface/95 px-4 py-3 text-left text-sm text-fg-primary shadow-xs hover:border-border-strong hover:bg-surface-2 transition-colors duration-fast"
                     >
                       {prompt}
-                      <ArrowUpRight aria-hidden="true" className="h-4 w-4 shrink-0 text-fg-muted transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-accent" />
+                      <ArrowUpRight aria-hidden="true" className="h-4 w-4 shrink-0 text-fg-muted transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-fg-primary" />
                     </button>
                   ))}
                 </div>
@@ -1171,6 +1182,7 @@ export function ChatWorkspace({
                 ) : null}
               </div>
             )}
+            </div>
           </div>
         </div>
 
@@ -1210,19 +1222,19 @@ export function ChatWorkspace({
                 </Button>
               ) : (
                 <Button
-                  variant="primary"
+                  variant="action"
                   size="sm"
                   onClick={() => void handleSendText(draft)}
                   disabled={!draft.trim() || sending || changingAccount || !pageReady || !providersLoaded}
                   aria-label="Send message"
                   className="shrink-0"
                 >
-                  <ArrowUp className="h-4 w-4" />
+                  <ArrowUp className="h-4 w-4" aria-hidden="true" />
                   <span>Send</span>
                 </Button>
               )}
             </div>
-            <div className="mt-1.5 flex items-center justify-between px-1 text-2xs text-fg-muted">
+            <div className="mt-1.5 flex items-center justify-between px-1 font-mono text-2xs tabular-nums text-fg-muted">
               <span className="shrink-0">Enter to send · Shift+Enter for a new line</span>
               <span className="ml-3 truncate">
                 {providersLoaded ? effectiveProvider.accountName : 'Checking AI tools…'}
