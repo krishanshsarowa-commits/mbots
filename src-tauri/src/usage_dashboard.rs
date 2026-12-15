@@ -3401,14 +3401,14 @@ pub fn apply_budget_eval_plan_with_conn(
     plan: &BudgetEvalPlan,
     now_ms_val: i64,
 ) -> Result<Option<BudgetEvalSummary>, String> {
-    apply_budget_eval_plan_inner(tx, plan, now_ms_val, None)
+    apply_budget_eval_plan_inner(tx, plan, now_ms_val, &HashSet::new())
 }
 
 fn apply_budget_eval_plan_inner(
     tx: &Connection,
     plan: &BudgetEvalPlan,
     now_ms_val: i64,
-    authoritative_budget_id: Option<&str>,
+    authoritative_budget_ids: &HashSet<String>,
 ) -> Result<Option<BudgetEvalSummary>, String> {
     let current = capture_budget_eval_watermark(tx)?;
     if current != plan.watermark {
@@ -3416,7 +3416,7 @@ fn apply_budget_eval_plan_inner(
     }
     let mut summary = BudgetEvalSummary::default();
     for d in &plan.decisions {
-        let is_authoritative_save = authoritative_budget_id == Some(d.budget_id.as_str());
+        let is_authoritative_save = authoritative_budget_ids.contains(&d.budget_id);
         if d.qualifies {
             let alert_id = Database::generate_prefixed_id("uba");
             // Because usage values are non-negative and EFFECTIVE_ROW_OVERLAP_SQL is invariant
@@ -3532,7 +3532,6 @@ fn apply_budget_eval_plan_inner(
                            SELECT 1 FROM usage_budgets
                            WHERE id = ?2 AND updated_at = ?4 AND enabled = 1
                              AND limit_units = ?5 AND warning_percent = ?6
-                             AND updated_at <= ?1
                        )",
                     params![
                         now_ms_val,
@@ -3626,7 +3625,52 @@ pub fn evaluate_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
     tz: &Tz,
     now_ms_val: i64,
 ) -> Result<BudgetEvalSummary, String> {
-    evaluate_usage_budgets_inner(tx, tz, now_ms_val, None)
+    evaluate_usage_budgets_inner(tx, tz, now_ms_val, &HashSet::new())
+}
+
+/// Authoritatively reconcile `source_mode = 'all'` budgets affected by a committed imported
+/// history removal for `(provider_id, account_id)` inside the same `BEGIN IMMEDIATE`
+/// transaction. Non-qualifying warnings retire immediately across clock rollbacks (including
+/// when small later M Bots attempts or newer `verified_at` exist), while qualifying
+/// full-period M Bots or eligible imported replacement usage keeps warnings open (Review #11 M1).
+pub fn evaluate_usage_budgets_for_imported_removal_with_conn(
+    tx: &Connection,
+    provider_id: &str,
+    account_id: &str,
+    now_ms_val: i64,
+) -> Result<BudgetEvalSummary, String> {
+    evaluate_usage_budgets_for_imported_removal_with_conn_and_tz(
+        tx,
+        &Local,
+        provider_id,
+        account_id,
+        now_ms_val,
+    )
+}
+
+fn evaluate_usage_budgets_for_imported_removal_with_conn_and_tz<Tz: TimeZone>(
+    tx: &Connection,
+    tz: &Tz,
+    provider_id: &str,
+    account_id: &str,
+    now_ms_val: i64,
+) -> Result<BudgetEvalSummary, String> {
+    let rows = load_budget_rows(tx)?;
+    let affected_ids: HashSet<String> = rows
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && r.source_mode == "all"
+                && (r.scope_kind == "workspace"
+                    || (r.scope_kind == "provider" && r.scope_id == provider_id)
+                    || (r.scope_kind == "account" && r.scope_id == account_id))
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    if affected_ids.is_empty() {
+        return Ok(BudgetEvalSummary::default());
+    }
+    evaluate_usage_budgets_inner(tx, tz, now_ms_val, &affected_ids)
 }
 
 /// Check whether an explicitly edited budget still qualifies once all in-scope M Bots
@@ -3730,21 +3774,20 @@ fn evaluate_usage_budgets_inner<Tz: TimeZone>(
     tx: &Connection,
     tz: &Tz,
     now_ms_val: i64,
-    authoritative_budget_id: Option<&str>,
+    authoritative_budget_ids: &HashSet<String>,
 ) -> Result<BudgetEvalSummary, String> {
     let mut plan = compute_budget_eval_plan_with_conn_and_tz(tx, tz, now_ms_val)?;
-    if let Some(auth_id) = authoritative_budget_id {
-        if let Some(d) = plan
-            .decisions
-            .iter_mut()
-            .find(|d| d.budget_id == auth_id && !d.qualifies && d.expected_enabled)
-        {
-            let row = load_budget_row_by_id(tx, auth_id)?;
-            d.authoritative_can_retire =
-                !authoritative_edit_full_period_qualifies(tx, tz, &row, now_ms_val)?;
+    if !authoritative_budget_ids.is_empty() {
+        for d in plan.decisions.iter_mut() {
+            if authoritative_budget_ids.contains(&d.budget_id) && !d.qualifies && d.expected_enabled
+            {
+                let row = load_budget_row_by_id(tx, &d.budget_id)?;
+                d.authoritative_can_retire =
+                    !authoritative_edit_full_period_qualifies(tx, tz, &row, now_ms_val)?;
+            }
         }
     }
-    Ok(apply_budget_eval_plan_inner(tx, &plan, now_ms_val, authoritative_budget_id)?.unwrap_or_default())
+    Ok(apply_budget_eval_plan_inner(tx, &plan, now_ms_val, authoritative_budget_ids)?.unwrap_or_default())
 }
 
 pub fn list_usage_budgets_with_conn(
@@ -3828,7 +3871,9 @@ pub fn create_usage_budget_with_conn_and_tz<Tz: TimeZone>(
     )
     .map_err(|e| format!("Failed to save usage budget: {e}"))?;
 
-    let _ = evaluate_usage_budgets_inner(tx, tz, now_ms_val, Some(&id))?;
+    let mut auth_ids = HashSet::new();
+    auth_ids.insert(id.clone());
+    let _ = evaluate_usage_budgets_inner(tx, tz, now_ms_val, &auth_ids)?;
     let row = load_budget_row_by_id(tx, &id)?;
     let live_bots = load_live_minion_names(tx)?;
     let live_accounts_by_id = load_live_accounts_by_id(tx)?;
@@ -3868,7 +3913,9 @@ pub fn update_usage_budget_with_conn_and_tz<Tz: TimeZone>(
     )
     .map_err(|e| format!("Failed to update usage budget: {e}"))?;
 
-    let _ = evaluate_usage_budgets_inner(tx, tz, now_ms_val, Some(&existing.id))?;
+    let mut auth_ids = HashSet::new();
+    auth_ids.insert(existing.id.clone());
+    let _ = evaluate_usage_budgets_inner(tx, tz, now_ms_val, &auth_ids)?;
     let row = load_budget_row_by_id(tx, &existing.id)?;
     let live_bots = load_live_minion_names(tx)?;
     let live_accounts_by_id = load_live_accounts_by_id(tx)?;
@@ -6614,10 +6661,11 @@ mod tests {
         );
 
         // ---------------------------------------------------------------------
-        // Case 6 (Review #7 H1 + Review #8 Low — Deterministic queued removal):
-        //   Synchronize thread entry cleanly and use a wide 5-second eligibility window on a
-        //   monthly budget so slow runners cannot race the timestamp ordering invariant:
-        //   queued_req_ts < delayed_ts < released_at <= recorded_mut_ts < acct_b_started_at.
+        // Case 6 (Review #7 H1 + Review #10 Low — Deterministic queued removal):
+        //   Reproduce the exact Review #7 H1 ordering inside the current month:
+        //   queued_req_ts < delayed_ts < acct_b_started_at < released_at <= recorded_mut_ts.
+        //   Account B becomes eligible BEFORE removal commits (matching Review #7 H1 t=30 < t=35),
+        //   while delayed_ts (t=20) sees 0 eligible tokens and MUST NOT retire the warning!
         // ---------------------------------------------------------------------
         let dir6 = std::env::temp_dir().join(format!(
             "mbots-b07-queued-rm-{}",
@@ -6630,7 +6678,6 @@ mod tests {
         let q_acct_a_ts = q_now.saturating_sub(20_000).max(q_month.starts_at);
         let q_bud_ts = q_now.saturating_sub(10_000).max(q_month.starts_at);
         let q_acct_b_created = q_now.saturating_sub(5_000).max(q_month.starts_at);
-        let acct_b_started_at = (q_now + 5_000).min(q_month.resets_at - 1);
         // t0: imported account A contributes 100 tok -> warning opens.
         db_q.insert_imported_usage_record_at(
             &make_rec(
@@ -6661,39 +6708,40 @@ mod tests {
             )
             .unwrap();
         assert!(q_bud.active_alert_id.is_some());
-        // Account B imported with externally timestamped started_at strictly inside this month.
-        db_q.insert_imported_usage_record_at(
-            &make_rec(
-                "imported",
-                Some("q-acct-b"),
-                None,
-                "codex",
-                "sys-codex",
-                100,
-                acct_b_started_at,
-            ),
-            q_acct_b_created,
-        )
-        .unwrap();
 
         let (holder_locked_tx, holder_locked_rx) = std::sync::mpsc::channel::<()>();
         let (remover_ready_tx, remover_ready_rx) = std::sync::mpsc::channel::<i64>();
         let db_q_holder = std::sync::Arc::clone(&db_q);
         let holder = std::thread::spawn(move || {
             let mut released_at = 0i64;
+            let mut acct_b_started_at = 0i64;
             db_q_holder
-                .with_write_conn(|_conn| {
+                .with_write_conn(|conn| {
                     let _ = holder_locked_tx.send(());
                     let req_ts = remover_ready_rx.recv().unwrap();
-                    // Hold the mutex strictly until wall clock advances at least 25ms past req_ts.
-                    while now_ms() < req_ts + 25 {
+                    acct_b_started_at = req_ts + 15;
+                    // Insert Account B with started_at strictly between req_ts+5 and release (>=req_ts+30).
+                    conn.execute(
+                        "INSERT INTO usage_records (
+                            id, source, dedup_key, computer_id, provider_id, account_id,
+                            account_name_snapshot, model_id, attempt_kind, attempt_number, status,
+                            uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                            output_tokens, reasoning_tokens, usage_coverage,
+                            started_at, completed_at, duration_ms, created_at
+                         ) VALUES ('q-acct-b-id', 'imported', 'q-acct-b', 'local', 'codex', 'sys-codex',
+                                   'Codex (System)', 'gpt-5', 'outside_cli', 1, 'completed',
+                                   100, 0, 0, 0, 0, 'measured', ?1, ?1, 10, ?2)",
+                        params![acct_b_started_at, q_acct_b_created],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    while now_ms() < req_ts + 30 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                     released_at = now_ms();
                     Ok(())
                 })
                 .unwrap();
-            released_at
+            (released_at, acct_b_started_at)
         });
         holder_locked_rx.recv().unwrap();
         let (req_ts_tx, req_ts_rx) = std::sync::mpsc::channel::<i64>();
@@ -6707,7 +6755,7 @@ mod tests {
                 .unwrap()
         });
         let queued_req_ts = req_ts_rx.recv().unwrap();
-        let released_at = holder.join().unwrap();
+        let (released_at, acct_b_started_at) = holder.join().unwrap();
         let removed_q = remover.join().unwrap();
         assert_eq!(removed_q, 1);
 
@@ -6721,15 +6769,16 @@ mod tests {
                 .map_err(|e| e.to_string())
             })
             .unwrap();
-        let delayed_q_ts = queued_req_ts + ((released_at - queued_req_ts) / 2).max(1);
+        let delayed_q_ts = queued_req_ts + 5;
         assert!(
             queued_req_ts < delayed_q_ts
-                && delayed_q_ts < released_at
+                && delayed_q_ts < acct_b_started_at
+                && acct_b_started_at < released_at
                 && released_at <= recorded_mut_ts,
-            "expected strict causal ordering req({queued_req_ts}) < delayed({delayed_q_ts}) < released({released_at}) <= recorded({recorded_mut_ts})"
+            "expected strict causal ordering req({queued_req_ts}) < delayed({delayed_q_ts}) < acct_b({acct_b_started_at}) < released({released_at}) <= recorded({recorded_mut_ts})"
         );
-        if recorded_mut_ts < acct_b_started_at {
-            // Delayed evaluation strictly before commit & acct_b_started_at sees 0 eligible tokens
+        if recorded_mut_ts < q_month.resets_at {
+            // Delayed evaluation strictly before acct_b_started_at & commit sees 0 eligible tokens
             // and MUST NOT retire the warning!
             db_q.evaluate_usage_budgets(delayed_q_ts).unwrap();
             assert_eq!(
@@ -6737,10 +6786,9 @@ mod tests {
                 1,
                 "delayed evaluation before queued removal commit must not retire warning"
             );
-            // Once time advances past commit + account B's started_at, warning remains open!
-            let after_q = recorded_mut_ts.max(acct_b_started_at).min(q_month.resets_at - 1);
+            // Fresh evaluation at commit time sees Account B (100 tok) -> warning remains open!
             assert_eq!(
-                db_q.list_usage_budget_alerts(after_q).unwrap().len(),
+                db_q.list_usage_budget_alerts(recorded_mut_ts).unwrap().len(),
                 1,
                 "warning must remain open and unconsumed after queued removal"
             );
@@ -7240,6 +7288,176 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&rb_dir_later_mbots);
 
+        // 7g (Review #11 Medium — Committed imported removal across clock rollback):
+        //   Variant 1: 1-token M Bots attempt at t=60 + rollback removal of imported Codex at t=30
+        //     -> all 3 warnings (workspace/provider/account) MUST retire immediately (1 < 80) and
+        //        reimport at t=40 must NOT revive them!
+        //   Variant 2: Warnings opened at t=20, verified at t=80, rolled back and imported Codex
+        //     removed at t=30 -> all 3 MUST retire immediately and reimport at t=40 must NOT revive!
+        //   Variant 3 (Inverse): 100-token M Bots attempt at t=60 + rollback removal at t=30 ->
+        //     full-period M Bots usage (100 >= 80) still qualifies so all 3 warnings MUST stay open!
+        let rb_dir_imp_rm_rb = std::env::temp_dir().join(format!(
+            "mbots-b07-rb-imp-rm-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&rb_dir_imp_rm_rb);
+        // Variant 1: 1-token M Bots at t=60 + removal at t=30.
+        let db_r1 = Database::open(&rb_dir_imp_rm_rb.join("v1.db")).expect("open v1");
+        db_r1
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v1-imp-1"), None, "codex", "sys-codex", 100, base + 15_000),
+                base + 20_000,
+            )
+            .unwrap();
+        for (sk, sid) in [("workspace", ""), ("provider", "codex"), ("account", "sys-codex")] {
+            let b = db_r1
+                .create_usage_budget(
+                    &BudgetInput {
+                        scope_kind: sk.into(),
+                        scope_id: sid.into(),
+                        source_mode: "all".into(),
+                        metric: "tokens".into(),
+                        period: "day".into(),
+                        limit_units: 100,
+                        warning_percent: 80,
+                        enabled: true,
+                    },
+                    base + 20_000,
+                )
+                .unwrap();
+            assert!(b.active_alert_id.is_some());
+        }
+        // 1-token M Bots attempt at t=60 before rollback to t=30.
+        db_r1
+            .insert_usage_record_at(
+                &make_rec("mbots", None, None, "codex", "sys-codex", 1, base + 60_000),
+                base + 60_000,
+            )
+            .unwrap();
+        assert_eq!(
+            db_r1
+                .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db_r1.count_open_budget_alerts_raw().unwrap(),
+            0,
+            "Variant 1: removing imported Codex at rolled-back t=30 must retire all 3 warnings despite 1-tok M Bots at t=60"
+        );
+        db_r1
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v1-imp-2"), None, "codex", "sys-codex", 100, base + 35_000),
+                base + 40_000,
+            )
+            .unwrap();
+        assert_eq!(
+            db_r1.list_usage_budget_alerts(base + 40_000).unwrap().len(),
+            0,
+            "Variant 1: reimporting at t=40 must not revive warnings retired on t=30 removal"
+        );
+
+        // Variant 2: Warnings opened at t=20 (and one created at t=80), verified at t=80,
+        // rolled back and removed at t=30 -> ALL warnings MUST retire and never revive at t=40!
+        let db_r2 = Database::open(&rb_dir_imp_rm_rb.join("v2.db")).expect("open v2");
+        db_r2
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v2-imp-1"), None, "codex", "sys-codex", 100, base + 15_000),
+                base + 20_000,
+            )
+            .unwrap();
+        for (idx, (sk, sid)) in [("workspace", ""), ("provider", "codex"), ("account", "sys-codex")]
+            .into_iter()
+            .enumerate()
+        {
+            let created_ts = if idx == 2 { base + 80_000 } else { base + 20_000 };
+            let b = db_r2
+                .create_usage_budget(
+                    &BudgetInput {
+                        scope_kind: sk.into(),
+                        scope_id: sid.into(),
+                        source_mode: "all".into(),
+                        metric: "tokens".into(),
+                        period: "day".into(),
+                        limit_units: 100,
+                        warning_percent: 80,
+                        enabled: true,
+                    },
+                    created_ts,
+                )
+                .unwrap();
+            assert!(b.active_alert_id.is_some());
+        }
+        // Advance verified_at to t=80 before rollback to t=30.
+        db_r2.evaluate_usage_budgets(base + 80_000).unwrap();
+        assert_eq!(
+            db_r2
+                .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db_r2.count_open_budget_alerts_raw().unwrap(),
+            0,
+            "Variant 2: removing imported Codex at rolled-back t=30 must retire all 3 warnings despite verified_at=80"
+        );
+        db_r2
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v2-imp-2"), None, "codex", "sys-codex", 100, base + 35_000),
+                base + 40_000,
+            )
+            .unwrap();
+        assert_eq!(
+            db_r2.list_usage_budget_alerts(base + 40_000).unwrap().len(),
+            0,
+            "Variant 2: reimporting at t=40 must not revive warnings retired on t=30 removal"
+        );
+
+        // Variant 3 (Inverse): 100-token M Bots replacement at t=60 keeps all 3 warnings open on t=30 removal!
+        let db_r3 = Database::open(&rb_dir_imp_rm_rb.join("v3.db")).expect("open v3");
+        db_r3
+            .insert_imported_usage_record_at(
+                &make_rec("imported", Some("v3-imp-1"), None, "codex", "sys-codex", 100, base + 15_000),
+                base + 20_000,
+            )
+            .unwrap();
+        for (sk, sid) in [("workspace", ""), ("provider", "codex"), ("account", "sys-codex")] {
+            let b = db_r3
+                .create_usage_budget(
+                    &BudgetInput {
+                        scope_kind: sk.into(),
+                        scope_id: sid.into(),
+                        source_mode: "all".into(),
+                        metric: "tokens".into(),
+                        period: "day".into(),
+                        limit_units: 100,
+                        warning_percent: 80,
+                        enabled: true,
+                    },
+                    base + 20_000,
+                )
+                .unwrap();
+            assert!(b.active_alert_id.is_some());
+        }
+        db_r3
+            .insert_usage_record_at(
+                &make_rec("mbots", None, None, "codex", "sys-codex", 100, base + 60_000),
+                base + 60_000,
+            )
+            .unwrap();
+        assert_eq!(
+            db_r3
+                .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db_r3.count_open_budget_alerts_raw().unwrap(),
+            3,
+            "Variant 3: qualifying 100-tok M Bots usage at t=60 must keep all 3 warnings open on t=30 removal"
+        );
+        let _ = std::fs::remove_dir_all(&rb_dir_imp_rm_rb);
+
         // ---------------------------------------------------------------------
         // Case 8 (Review #8 High #1 — Two independent Database connections cross-connection
         // BEGIN IMMEDIATE insert):
@@ -7262,7 +7480,6 @@ mod tests {
         let c_imp1_ts = c_now.saturating_sub(20_000).max(c_month.starts_at);
         let c_bud_ts = c_now.saturating_sub(10_000).max(c_month.starts_at);
         let c_imp2_created = c_now.saturating_sub(5_000).max(c_month.starts_at);
-        let imp2_started_at = (c_now + 5_000).min(c_month.resets_at - 1);
         // Imported S1 (100 tok) triggers warning on workspace/all monthly budget (limit 100 @ 80%).
         db8_a
             .insert_imported_usage_record_at(
@@ -7294,21 +7511,6 @@ mod tests {
             )
             .unwrap();
         assert!(cc_bud.active_alert_id.is_some());
-        // Second imported contribution becomes eligible at imp2_started_at (strictly in this month).
-        db8_a
-            .insert_imported_usage_record_at(
-                &make_rec(
-                    "imported",
-                    Some("cc-imp-2"),
-                    Some("cc-sess-2"),
-                    "claude",
-                    "sys-claude",
-                    100,
-                    imp2_started_at,
-                ),
-                c_imp2_created,
-            )
-            .unwrap();
 
         // Hold SQLite BEGIN IMMEDIATE write lock on db8_b while db8_a queues production insert_usage_record.
         let (b_locked_tx, b_locked_rx) = std::sync::mpsc::channel::<()>();
@@ -7316,6 +7518,7 @@ mod tests {
         let db8_b_holder = std::sync::Arc::clone(&db8_b);
         let b_holder = std::thread::spawn(move || {
             let mut released_at = 0i64;
+            let mut imp2_started_at = 0i64;
             db8_b_holder
                 .with_write_conn(|conn| {
                     let tx = conn
@@ -7323,6 +7526,21 @@ mod tests {
                         .map_err(|e| e.to_string())?;
                     let _ = b_locked_tx.send(());
                     let req_ts = a_ready_rx.recv().unwrap();
+                    imp2_started_at = req_ts + 15;
+                    // Second imported contribution becomes eligible strictly between req+5 and release (>=req+35).
+                    tx.execute(
+                        "INSERT INTO usage_records (
+                            id, source, dedup_key, computer_id, provider_id, account_id,
+                            account_name_snapshot, model_id, attempt_kind, attempt_number, status,
+                            external_session_id, uncached_input_tokens, cache_read_tokens,
+                            cache_write_tokens, output_tokens, reasoning_tokens, usage_coverage,
+                            started_at, completed_at, duration_ms, created_at
+                         ) VALUES ('cc-imp-2-id', 'imported', 'cc-imp-2', 'local', 'claude', 'sys-claude',
+                                   'Claude (System)', 'gpt-5', 'outside_cli', 1, 'completed',
+                                   'cc-sess-2', 100, 0, 0, 0, 0, 'measured', ?1, ?1, 10, ?2)",
+                        params![imp2_started_at, c_imp2_created],
+                    )
+                    .map_err(|e| e.to_string())?;
                     while now_ms() < req_ts + 35 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -7331,7 +7549,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            released_at
+            (released_at, imp2_started_at)
         });
         b_locked_rx.recv().unwrap();
         let (a_req_tx, a_req_rx) = std::sync::mpsc::channel::<i64>();
@@ -7354,18 +7572,19 @@ mod tests {
                 .unwrap()
         });
         let cc_req_ts = a_req_rx.recv().unwrap();
-        let cc_released_at = b_holder.join().unwrap();
+        let (cc_released_at, imp2_started_at) = b_holder.join().unwrap();
         let cc_inserted = a_writer.join().unwrap();
-        let cc_delayed_ts = cc_req_ts + ((cc_released_at - cc_req_ts) / 2).max(1);
+        let cc_delayed_ts = cc_req_ts + 5;
         assert!(
             cc_req_ts < cc_delayed_ts
-                && cc_delayed_ts < cc_released_at
+                && cc_delayed_ts < imp2_started_at
+                && imp2_started_at < cc_released_at
                 && cc_released_at <= cc_inserted.created_at,
-            "cross-connection insert must capture created_at after BEGIN IMMEDIATE release: req({cc_req_ts}) < delayed({cc_delayed_ts}) < released({cc_released_at}) <= created_at({})",
+            "cross-connection insert must capture created_at after BEGIN IMMEDIATE release: req({cc_req_ts}) < delayed({cc_delayed_ts}) < imp2({imp2_started_at}) < released({cc_released_at}) <= created_at({})",
             cc_inserted.created_at
         );
 
-        if cc_inserted.created_at < imp2_started_at {
+        if cc_inserted.created_at < c_month.resets_at {
             // Delayed eval at cc_delayed_ts sees only 1 tok (S1 superseded, imp2 not yet eligible)
             // and MUST NOT retire the warning!
             db8_a.evaluate_usage_budgets(cc_delayed_ts).unwrap();
@@ -7374,10 +7593,12 @@ mod tests {
                 1,
                 "delayed evaluation after cross-connection queued insert must not retire warning"
             );
-            // Fresh evaluation once imp2 is eligible sees 101 tok -> warning stays open!
-            let cc_after = cc_inserted.created_at.max(imp2_started_at).min(c_month.resets_at - 1);
+            // Fresh evaluation at commit time sees imp2 (101 tok) -> warning stays open!
             assert_eq!(
-                db8_a.list_usage_budget_alerts(cc_after).unwrap().len(),
+                db8_a
+                    .list_usage_budget_alerts(cc_inserted.created_at)
+                    .unwrap()
+                    .len(),
                 1,
                 "warning must remain open at fresh clock after cross-connection queued insert"
             );

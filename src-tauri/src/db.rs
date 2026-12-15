@@ -4,11 +4,11 @@ use crate::roles::{
 use crate::usage_dashboard::{
     acknowledge_usage_budget_alert_with_conn, apply_budget_eval_plan_with_conn,
     compute_budget_eval_plan_with_conn, create_usage_budget_with_conn,
-    delete_usage_budget_with_conn, evaluate_usage_budgets_with_conn,
-    list_usage_budget_alerts_with_conn, list_usage_budgets_with_conn,
-    query_usage_dashboard_with_conn, update_usage_budget_with_conn, BudgetAlert, BudgetEvalGate,
-    BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress, ResolvedUsageQuery,
-    UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
+    delete_usage_budget_with_conn, evaluate_usage_budgets_for_imported_removal_with_conn,
+    evaluate_usage_budgets_with_conn, list_usage_budget_alerts_with_conn,
+    list_usage_budgets_with_conn, query_usage_dashboard_with_conn, update_usage_budget_with_conn,
+    BudgetAlert, BudgetEvalGate, BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress,
+    ResolvedUsageQuery, UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -5054,6 +5054,7 @@ impl Database {
             params![now_ms, account.computer_id, account.id],
         )
         .map_err(|e| format!("Failed to reset history import metadata: {e}"))?;
+        let mut removal_eval_err = false;
         if removed > 0 {
             let provider_key = format!("usage_ledger_last_mutation_ms:provider:{}", account.provider_id);
             let account_key = format!("usage_ledger_last_mutation_ms:account:{}", account.id);
@@ -5072,9 +5073,58 @@ impl Database {
                 )
                 .map_err(|e| format!("Failed to record usage ledger mutation timestamp: {e}"))?;
             }
+            // Authoritatively reconcile any affected open `source_mode = 'all'` budget alerts
+            // inside a SAVEPOINT of this BEGIN IMMEDIATE transaction so genuinely non-qualifying
+            // warnings retire immediately even across clock rollbacks (Review #11 M1), while an
+            // alert-table fault never rolls back the committed imported-history removal.
+            let has_affected_open_alert: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM usage_budget_alerts a
+                         JOIN usage_budgets b ON b.id = a.budget_id
+                         WHERE a.acknowledged_at IS NULL
+                           AND b.enabled = 1
+                           AND b.source_mode = 'all'
+                           AND (
+                               b.scope_kind = 'workspace'
+                               OR (b.scope_kind = 'provider' AND b.scope_id = ?1)
+                               OR (b.scope_kind = 'account' AND b.scope_id = ?2)
+                           )
+                     )",
+                    params![account.provider_id, account.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            if has_affected_open_alert
+                && tx.execute_batch("SAVEPOINT sp_removal_budget_eval").is_ok()
+            {
+                match evaluate_usage_budgets_for_imported_removal_with_conn(
+                    &tx,
+                    &account.provider_id,
+                    &account.id,
+                    now_ms,
+                ) {
+                    Ok(_) => {
+                        let _ = tx.execute_batch("RELEASE SAVEPOINT sp_removal_budget_eval");
+                    }
+                    Err(_) => {
+                        let _ = tx.execute_batch(
+                            "ROLLBACK TO SAVEPOINT sp_removal_budget_eval;
+                             RELEASE SAVEPOINT sp_removal_budget_eval;",
+                        );
+                        removal_eval_err = true;
+                    }
+                }
+            }
         }
         tx.commit()
             .map_err(|e| format!("Failed to commit imported usage removal: {e}"))?;
+        if removal_eval_err {
+            self.budget_gate
+                .set_last_error(Some("Budget check unavailable.".to_string()));
+        }
         if removed > 0 {
             self.bump_usage_write_rev();
         }
