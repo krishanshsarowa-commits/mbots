@@ -3399,12 +3399,22 @@ pub fn apply_budget_eval_plan_with_conn(
     plan: &BudgetEvalPlan,
     now_ms_val: i64,
 ) -> Result<Option<BudgetEvalSummary>, String> {
+    apply_budget_eval_plan_inner(tx, plan, now_ms_val, None)
+}
+
+fn apply_budget_eval_plan_inner(
+    tx: &Connection,
+    plan: &BudgetEvalPlan,
+    now_ms_val: i64,
+    authoritative_budget_id: Option<&str>,
+) -> Result<Option<BudgetEvalSummary>, String> {
     let current = capture_budget_eval_watermark(tx)?;
     if current != plan.watermark {
         return Ok(None);
     }
     let mut summary = BudgetEvalSummary::default();
     for d in &plan.decisions {
+        let is_authoritative_save = authoritative_budget_id == Some(d.budget_id.as_str());
         if d.qualifies {
             let alert_id = Database::generate_prefixed_id("uba");
             // Because usage values are non-negative and EFFECTIVE_ROW_OVERLAP_SQL is invariant
@@ -3465,15 +3475,87 @@ pub fn apply_budget_eval_plan_with_conn(
             }
         } else {
             // Retire any still-open alert for the current period without deleting its key.
-            // For enabled budgets, refuse retirement if `now_ms_val` is strictly older than any
-            // trusted local-clock evidence affecting THIS budget's source_mode & scope in this
-            // period: the alert's trigger/verified timestamps, the budget's own `updated_at`,
-            // any in-scope M Bots (`source = 'mbots'`) attempt, any in-scope local usage record
-            // insertion (`created_at`), or (for `source_mode = 'all'`) any local imported-history
-            // removal (`usage_ledger_last_mutation_ms`). Unrelated providers/sources and external
-            // `source = 'imported'` `started_at` are excluded so neither clock-skewed future
-            // imports nor unrelated future-created records block legitimate retirement (Review #8 M3).
-            let retired = if d.expected_enabled {
+            // - Disabled budgets retire immediately when their snapshot matches.
+            // - Authoritative synchronous edits (`update_usage_budget_with_conn_and_tz` holding
+            //   BEGIN IMMEDIATE for the edited budget) retire that budget's own non-qualifying
+            //   warning across clock rollbacks (`MAX(?1, triggered_at)`) unless an in-scope
+            //   M Bots record exists later in the same period (Review #9 M2).
+            // - Background / delayed evaluations enforce all scoped trusted local-clock guards:
+            //   alert `triggered_at`/`verified_at`, budget `updated_at`, in-scope M Bots
+            //   `started_at`, in-scope `created_at`, and scope-matched imported-removal timestamp
+            //   (`usage_ledger_last_mutation_ms[:provider:...|:account:...]`) (Review #9 M1).
+            let scoped_mut_key: Option<String> = if d.source_mode == "all" {
+                match d.scope_kind.as_str() {
+                    "workspace" => Some("usage_ledger_last_mutation_ms".to_string()),
+                    "provider" => Some(format!(
+                        "usage_ledger_last_mutation_ms:provider:{}",
+                        d.scope_id
+                    )),
+                    "account" => Some(format!(
+                        "usage_ledger_last_mutation_ms:account:{}",
+                        d.scope_id
+                    )),
+                    // Imported records never belong to a bot (minion_id IS NULL).
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let retired = if !d.expected_enabled {
+                tx.execute(
+                    "UPDATE usage_budget_alerts
+                     SET acknowledged_at = MAX(?1, triggered_at)
+                     WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM usage_budgets
+                           WHERE id = ?2 AND updated_at = ?4 AND enabled = 0
+                             AND limit_units = ?5 AND warning_percent = ?6
+                       )",
+                    params![
+                        now_ms_val,
+                        d.budget_id,
+                        d.period_key,
+                        d.expected_updated_at,
+                        d.expected_limit_units,
+                        d.expected_warning_percent
+                    ],
+                )
+                .map_err(|_| "Budget check unavailable.".to_string())?
+            } else if is_authoritative_save {
+                tx.execute(
+                    "UPDATE usage_budget_alerts
+                     SET acknowledged_at = MAX(?1, triggered_at)
+                     WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM usage_budgets
+                           WHERE id = ?2 AND updated_at = ?4 AND enabled = 1
+                             AND limit_units = ?5 AND warning_percent = ?6
+                             AND updated_at <= ?1
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM usage_records
+                           WHERE source = 'mbots' AND started_at > ?1 AND started_at < ?7
+                             AND (
+                                 ?8 = 'workspace'
+                                 OR (?8 = 'provider' AND provider_id = ?9)
+                                 OR (?8 = 'account' AND account_id = ?9)
+                                 OR (?8 = 'bot' AND minion_id = ?9)
+                             )
+                       )",
+                    params![
+                        now_ms_val,
+                        d.budget_id,
+                        d.period_key,
+                        d.expected_updated_at,
+                        d.expected_limit_units,
+                        d.expected_warning_percent,
+                        d.period_resets_at,
+                        d.scope_kind,
+                        d.scope_id
+                    ],
+                )
+                .map_err(|_| "Budget check unavailable.".to_string())?
+            } else {
                 tx.execute(
                     "UPDATE usage_budget_alerts
                      SET acknowledged_at = ?1
@@ -3508,10 +3590,10 @@ pub fn apply_budget_eval_plan_with_conn(
                              )
                        )
                        AND (
-                           ?8 <> 'all'
+                           ?11 IS NULL
                            OR NOT EXISTS (
                                SELECT 1 FROM settings
-                               WHERE key = 'usage_ledger_last_mutation_ms'
+                               WHERE key = ?11
                                  AND CAST(value AS INTEGER) > ?1
                                  AND CAST(value AS INTEGER) < ?7
                            )
@@ -3526,27 +3608,8 @@ pub fn apply_budget_eval_plan_with_conn(
                         d.period_resets_at,
                         d.source_mode,
                         d.scope_kind,
-                        d.scope_id
-                    ],
-                )
-                .map_err(|_| "Budget check unavailable.".to_string())?
-            } else {
-                tx.execute(
-                    "UPDATE usage_budget_alerts
-                     SET acknowledged_at = MAX(?1, triggered_at)
-                     WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
-                       AND EXISTS (
-                           SELECT 1 FROM usage_budgets
-                           WHERE id = ?2 AND updated_at = ?4 AND enabled = 0
-                             AND limit_units = ?5 AND warning_percent = ?6
-                       )",
-                    params![
-                        now_ms_val,
-                        d.budget_id,
-                        d.period_key,
-                        d.expected_updated_at,
-                        d.expected_limit_units,
-                        d.expected_warning_percent
+                        d.scope_id,
+                        scoped_mut_key
                     ],
                 )
                 .map_err(|_| "Budget check unavailable.".to_string())?
@@ -3571,8 +3634,17 @@ pub fn evaluate_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
     tz: &Tz,
     now_ms_val: i64,
 ) -> Result<BudgetEvalSummary, String> {
+    evaluate_usage_budgets_inner(tx, tz, now_ms_val, None)
+}
+
+fn evaluate_usage_budgets_inner<Tz: TimeZone>(
+    tx: &Connection,
+    tz: &Tz,
+    now_ms_val: i64,
+    authoritative_budget_id: Option<&str>,
+) -> Result<BudgetEvalSummary, String> {
     let plan = compute_budget_eval_plan_with_conn_and_tz(tx, tz, now_ms_val)?;
-    Ok(apply_budget_eval_plan_with_conn(tx, &plan, now_ms_val)?.unwrap_or_default())
+    Ok(apply_budget_eval_plan_inner(tx, &plan, now_ms_val, authoritative_budget_id)?.unwrap_or_default())
 }
 
 pub fn list_usage_budgets_with_conn(
@@ -3656,7 +3728,7 @@ pub fn create_usage_budget_with_conn_and_tz<Tz: TimeZone>(
     )
     .map_err(|e| format!("Failed to save usage budget: {e}"))?;
 
-    let _ = evaluate_usage_budgets_with_conn_and_tz(tx, tz, now_ms_val)?;
+    let _ = evaluate_usage_budgets_inner(tx, tz, now_ms_val, Some(&id))?;
     let row = load_budget_row_by_id(tx, &id)?;
     let live_bots = load_live_minion_names(tx)?;
     let live_accounts_by_id = load_live_accounts_by_id(tx)?;
@@ -3696,7 +3768,7 @@ pub fn update_usage_budget_with_conn_and_tz<Tz: TimeZone>(
     )
     .map_err(|e| format!("Failed to update usage budget: {e}"))?;
 
-    let _ = evaluate_usage_budgets_with_conn_and_tz(tx, tz, now_ms_val)?;
+    let _ = evaluate_usage_budgets_inner(tx, tz, now_ms_val, Some(&existing.id))?;
     let row = load_budget_row_by_id(tx, &existing.id)?;
     let live_bots = load_live_minion_names(tx)?;
     let live_accounts_by_id = load_live_accounts_by_id(tx)?;
@@ -6454,7 +6526,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir6);
         let db_q = std::sync::Arc::new(Database::open(&dir6.join("mbots.db")).expect("open db_q"));
         let q_now = now_ms();
-        let acct_b_started_at = q_now + 5_000;
+        let q_month_resets = resolve_budget_period("month", q_now).unwrap().resets_at;
+        let acct_b_started_at = q_now + (q_month_resets - q_now - 1_000).clamp(500, 5_000);
         // t0: imported account A contributes 100 tok -> warning opens.
         db_q.insert_imported_usage_record_at(
             &make_rec(
@@ -6714,6 +6787,165 @@ mod tests {
             "editing a budget created at t=80 down to a qualifying threshold at rolled-back t=20 must open warning immediately"
         );
 
+        // 7c (Review #9 Medium #2 — Explicit threshold raise after rollback must retire warning
+        // even when triggered_at / verified_at was at t=80, and re-lowering at t=40 must NOT revive it!):
+        let rb_dir_edit_retire = std::env::temp_dir().join(format!(
+            "mbots-b07-rb-edit-retire-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&rb_dir_edit_retire);
+        let db_rbe = Database::open(&rb_dir_edit_retire.join("mbots.db")).expect("open db_rbe");
+        db_rbe
+            .insert_usage_record_at(
+                &make_rec("mbots", None, None, "codex", "sys-codex", 100, base + 10_000),
+                base + 10_000,
+            )
+            .unwrap();
+        let rbe_bud = db_rbe
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 80_000, // opened & verified at t=80!
+            )
+            .unwrap();
+        assert!(rbe_bud.active_alert_id.is_some());
+        // Clock rolls back to t=30; user explicitly raises limit above usage (limit 500 @ 80% = 400 > 100).
+        let rbe_raised = db_rbe
+            .update_usage_budget(
+                &rbe_bud.id,
+                &BudgetPatch {
+                    limit_units: 500,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 30_000,
+            )
+            .unwrap();
+        assert!(
+            rbe_raised.active_alert_id.is_none(),
+            "explicit limit increase at rolled-back t=30 must retire warning opened at t=80"
+        );
+        // Re-lowering at t=40 must NOT revive the retired period warning!
+        let rbe_relowered = db_rbe
+            .update_usage_budget(
+                &rbe_bud.id,
+                &BudgetPatch {
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 40_000,
+            )
+            .unwrap();
+        assert!(
+            rbe_relowered.active_alert_id.is_none(),
+            "re-lowering limit at t=40 after t=30 rollback retirement must not revive consumed period warning"
+        );
+        let _ = std::fs::remove_dir_all(&rb_dir_edit_retire);
+
+        // 7d (Review #9 Medium #1 — Unrelated provider history removal at t=80 must NOT block
+        // retiring a Codex-only all-source budget when Codex history is removed at t=30!):
+        let rb_dir_unrel_rm = std::env::temp_dir().join(format!(
+            "mbots-b07-rb-unrel-rm-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&rb_dir_unrel_rm);
+        let db_urm = Database::open(&rb_dir_unrel_rm.join("mbots.db")).expect("open db_urm");
+        db_urm
+            .insert_imported_usage_record_at(
+                &make_rec(
+                    "imported",
+                    Some("urm-opencode-1"),
+                    None,
+                    "opencode",
+                    "sys-opencode",
+                    100,
+                    base + 5_000,
+                ),
+                base + 5_000,
+            )
+            .unwrap();
+        // Step 1: Remove OpenCode history at t=80.
+        assert_eq!(
+            db_urm
+                .delete_imported_usage_for_account_at("sys-opencode", base + 80_000)
+                .unwrap(),
+            1
+        );
+        // Step 2: Clock rolls back to t=20; import Codex usage & open Codex-only all-source warning.
+        db_urm
+            .insert_imported_usage_record_at(
+                &make_rec(
+                    "imported",
+                    Some("urm-codex-1"),
+                    None,
+                    "codex",
+                    "sys-codex",
+                    100,
+                    base + 15_000,
+                ),
+                base + 20_000,
+            )
+            .unwrap();
+        let urm_bud = db_urm
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "all".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 100,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                base + 20_000,
+            )
+            .unwrap();
+        assert!(urm_bud.active_alert_id.is_some());
+        // Step 3: Remove all Codex history at t=30 -> MUST retire immediately despite t=80 OpenCode removal!
+        assert_eq!(
+            db_urm
+                .delete_imported_usage_for_account_at("sys-codex", base + 30_000)
+                .unwrap(),
+            1
+        );
+        db_urm.evaluate_usage_budgets(base + 30_000).unwrap();
+        assert_eq!(
+            db_urm.count_open_budget_alerts_raw().unwrap(),
+            0,
+            "removing Codex history at t=30 must retire Codex all-source warning despite unrelated OpenCode removal at t=80"
+        );
+        // Step 4: Reimport Codex usage at t=40 -> original retired warning MUST NOT reappear!
+        db_urm
+            .insert_imported_usage_record_at(
+                &make_rec(
+                    "imported",
+                    Some("urm-codex-2"),
+                    None,
+                    "codex",
+                    "sys-codex",
+                    100,
+                    base + 35_000,
+                ),
+                base + 40_000,
+            )
+            .unwrap();
+        assert_eq!(
+            db_urm.list_usage_budget_alerts(base + 40_000).unwrap().len(),
+            0,
+            "reimporting Codex usage at t=40 must not revive warning retired at t=30"
+        );
+        let _ = std::fs::remove_dir_all(&rb_dir_unrel_rm);
+
         // ---------------------------------------------------------------------
         // Case 8 (Review #8 High #1 — Two independent Database connections cross-connection
         // BEGIN IMMEDIATE insert):
@@ -6732,7 +6964,8 @@ mod tests {
         let db8_a = std::sync::Arc::new(Database::open(&db8_path).expect("open db8_a"));
         let db8_b = std::sync::Arc::new(Database::open(&db8_path).expect("open db8_b"));
         let c_now = now_ms();
-        let imp2_started_at = c_now + 5_000;
+        let c_month_resets = resolve_budget_period("month", c_now).unwrap().resets_at;
+        let imp2_started_at = c_now + (c_month_resets - c_now - 1_000).clamp(500, 5_000);
         // Imported S1 (100 tok) triggers warning on workspace/all monthly budget (limit 100 @ 80%).
         db8_a
             .insert_imported_usage_record_at(

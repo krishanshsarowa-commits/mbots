@@ -5055,12 +5055,20 @@ impl Database {
         )
         .map_err(|e| format!("Failed to reset history import metadata: {e}"))?;
         if removed > 0 {
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('usage_ledger_last_mutation_ms', CAST(?1 AS TEXT))
-                 ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), ?1) AS TEXT)",
-                params![now_ms],
-            )
-            .map_err(|e| format!("Failed to record usage ledger mutation timestamp: {e}"))?;
+            let provider_key = format!("usage_ledger_last_mutation_ms:provider:{}", account.provider_id);
+            let account_key = format!("usage_ledger_last_mutation_ms:account:{}", account.id);
+            for mut_key in [
+                "usage_ledger_last_mutation_ms",
+                provider_key.as_str(),
+                account_key.as_str(),
+            ] {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, CAST(?2 AS TEXT))
+                     ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), ?2) AS TEXT)",
+                    params![mut_key, now_ms],
+                )
+                .map_err(|e| format!("Failed to record usage ledger mutation timestamp: {e}"))?;
+            }
         }
         tx.commit()
             .map_err(|e| format!("Failed to commit imported usage removal: {e}"))?;
