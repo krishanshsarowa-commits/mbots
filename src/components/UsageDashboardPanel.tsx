@@ -57,6 +57,9 @@ export interface UsageDashboardPanelProps {
   trendDays: UsageDayPoint[];
   activeFacetSearch?: { field: FacetPageRequest['field']; search: string } | null;
   appliedFacetSearch?: { field: FacetPageRequest['field']; search: string } | null;
+  activeFacetSearches?: Partial<Record<FacetPageRequest['field'], string>>;
+  appliedFacetSearches?: Partial<Record<FacetPageRequest['field'], string>>;
+  facetLoadingFields?: Partial<Record<FacetPageRequest['field'], boolean>>;
   facetLoading?: boolean;
   loading: boolean;
   error: string | null;
@@ -159,7 +162,8 @@ function FilterDropdown({
   const selectedSet = useMemo(() => new Set(selected), [selected]);
   const count = selected.length;
   const showSearch = Boolean(
-    onLoadFacetOptions && (facet.hasMore || facet.totalOptions > 10 || search.length > 0),
+    onLoadFacetOptions &&
+      (facet.hasMore || facet.totalOptions > 10 || search.length > 0 || appliedSearch.length > 0),
   );
 
   useEffect(() => {
@@ -167,7 +171,7 @@ function FilterDropdown({
   }, [activeSearch]);
 
   const clearSearchIfNeeded = () => {
-    if (search.trim().length > 0 || activeSearch.length > 0) {
+    if (search.trim().length > 0 || activeSearch.length > 0 || appliedSearch.length > 0) {
       setSearch('');
       onLoadFacetOptions?.({ field, search: null, offset: 0 });
     }
@@ -311,6 +315,9 @@ export function UsageDashboardPanel({
   trendDays,
   activeFacetSearch = null,
   appliedFacetSearch = null,
+  activeFacetSearches,
+  appliedFacetSearches,
+  facetLoadingFields,
   facetLoading = false,
   loading,
   error,
@@ -623,10 +630,22 @@ export function UsageDashboardPanel({
               label="Provider"
               facet={dashboard.facets.providers}
               selected={filters.providerIds}
-              activeSearch={activeFacetSearch?.field === 'provider' ? activeFacetSearch.search : ''}
-              appliedSearch={appliedFacetSearch?.field === 'provider' ? appliedFacetSearch.search : ''}
+              activeSearch={
+                activeFacetSearches
+                  ? (activeFacetSearches.provider ?? '')
+                  : activeFacetSearch?.field === 'provider'
+                    ? activeFacetSearch.search
+                    : ''
+              }
+              appliedSearch={
+                appliedFacetSearches
+                  ? (appliedFacetSearches.provider ?? '')
+                  : appliedFacetSearch?.field === 'provider'
+                    ? appliedFacetSearch.search
+                    : ''
+              }
               loading={loading}
-              facetLoading={facetLoading}
+              facetLoading={facetLoadingFields ? Boolean(facetLoadingFields.provider) : facetLoading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -640,10 +659,22 @@ export function UsageDashboardPanel({
               label="Account"
               facet={dashboard.facets.accounts}
               selected={filters.accountIds.map(encodeNullable)}
-              activeSearch={activeFacetSearch?.field === 'account' ? activeFacetSearch.search : ''}
-              appliedSearch={appliedFacetSearch?.field === 'account' ? appliedFacetSearch.search : ''}
+              activeSearch={
+                activeFacetSearches
+                  ? (activeFacetSearches.account ?? '')
+                  : activeFacetSearch?.field === 'account'
+                    ? activeFacetSearch.search
+                    : ''
+              }
+              appliedSearch={
+                appliedFacetSearches
+                  ? (appliedFacetSearches.account ?? '')
+                  : appliedFacetSearch?.field === 'account'
+                    ? appliedFacetSearch.search
+                    : ''
+              }
               loading={loading}
-              facetLoading={facetLoading}
+              facetLoading={facetLoadingFields ? Boolean(facetLoadingFields.account) : facetLoading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -657,10 +688,22 @@ export function UsageDashboardPanel({
               label="Model"
               facet={dashboard.facets.models}
               selected={filters.modelIds.map(encodeNullable)}
-              activeSearch={activeFacetSearch?.field === 'model' ? activeFacetSearch.search : ''}
-              appliedSearch={appliedFacetSearch?.field === 'model' ? appliedFacetSearch.search : ''}
+              activeSearch={
+                activeFacetSearches
+                  ? (activeFacetSearches.model ?? '')
+                  : activeFacetSearch?.field === 'model'
+                    ? activeFacetSearch.search
+                    : ''
+              }
+              appliedSearch={
+                appliedFacetSearches
+                  ? (appliedFacetSearches.model ?? '')
+                  : appliedFacetSearch?.field === 'model'
+                    ? appliedFacetSearch.search
+                    : ''
+              }
               loading={loading}
-              facetLoading={facetLoading}
+              facetLoading={facetLoadingFields ? Boolean(facetLoadingFields.model) : facetLoading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -674,10 +717,22 @@ export function UsageDashboardPanel({
               label="Bot"
               facet={dashboard.facets.bots}
               selected={filters.minionIds.map(encodeNullable)}
-              activeSearch={activeFacetSearch?.field === 'bot' ? activeFacetSearch.search : ''}
-              appliedSearch={appliedFacetSearch?.field === 'bot' ? appliedFacetSearch.search : ''}
+              activeSearch={
+                activeFacetSearches
+                  ? (activeFacetSearches.bot ?? '')
+                  : activeFacetSearch?.field === 'bot'
+                    ? activeFacetSearch.search
+                    : ''
+              }
+              appliedSearch={
+                appliedFacetSearches
+                  ? (appliedFacetSearches.bot ?? '')
+                  : appliedFacetSearch?.field === 'bot'
+                    ? appliedFacetSearch.search
+                    : ''
+              }
               loading={loading}
-              facetLoading={facetLoading}
+              facetLoading={facetLoadingFields ? Boolean(facetLoadingFields.bot) : facetLoading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -691,10 +746,22 @@ export function UsageDashboardPanel({
               label="Computer"
               facet={dashboard.facets.computers}
               selected={filters.computerIds}
-              activeSearch={activeFacetSearch?.field === 'computer' ? activeFacetSearch.search : ''}
-              appliedSearch={appliedFacetSearch?.field === 'computer' ? appliedFacetSearch.search : ''}
+              activeSearch={
+                activeFacetSearches
+                  ? (activeFacetSearches.computer ?? '')
+                  : activeFacetSearch?.field === 'computer'
+                    ? activeFacetSearch.search
+                    : ''
+              }
+              appliedSearch={
+                appliedFacetSearches
+                  ? (appliedFacetSearches.computer ?? '')
+                  : appliedFacetSearch?.field === 'computer'
+                    ? appliedFacetSearch.search
+                    : ''
+              }
               loading={loading}
-              facetLoading={facetLoading}
+              facetLoading={facetLoadingFields ? Boolean(facetLoadingFields.computer) : facetLoading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
@@ -708,10 +775,22 @@ export function UsageDashboardPanel({
               label="Source"
               facet={dashboard.facets.sources}
               selected={filters.sources}
-              activeSearch={activeFacetSearch?.field === 'source' ? activeFacetSearch.search : ''}
-              appliedSearch={appliedFacetSearch?.field === 'source' ? appliedFacetSearch.search : ''}
+              activeSearch={
+                activeFacetSearches
+                  ? (activeFacetSearches.source ?? '')
+                  : activeFacetSearch?.field === 'source'
+                    ? activeFacetSearch.search
+                    : ''
+              }
+              appliedSearch={
+                appliedFacetSearches
+                  ? (appliedFacetSearches.source ?? '')
+                  : appliedFacetSearch?.field === 'source'
+                    ? appliedFacetSearch.search
+                    : ''
+              }
               loading={loading}
-              facetLoading={facetLoading}
+              facetLoading={facetLoadingFields ? Boolean(facetLoadingFields.source) : facetLoading}
               onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({

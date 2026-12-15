@@ -527,4 +527,90 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
       'gpt-5',
     ]);
   });
+
+  it('tracks applied search provenance per field so switching searchable facets never mixes results (Review #4 M2)', async () => {
+    const baseDash = await usageApi.getUsageDashboard({
+      range: '90d',
+      filters: usageApi.emptyDashboardFilters(),
+      groupBy: 'model',
+    });
+    const gptPage1: usageApi.UsageDashboard = {
+      ...baseDash,
+      facets: {
+        ...baseDash.facets,
+        models: {
+          options: [
+            { value: 'gpt-5', label: 'gpt-5', secondaryLabel: 'Codex', count: 10, isUnknown: false },
+            { value: 'gpt-4.1', label: 'gpt-4.1', secondaryLabel: 'Codex', count: 8, isUnknown: false },
+          ],
+          hasMore: true,
+          totalOptions: 3,
+        },
+      },
+    };
+    const accountWorkDash: usageApi.UsageDashboard = {
+      ...baseDash,
+      facets: {
+        ...baseDash.facets,
+        accounts: {
+          options: [
+            { value: 'acct-work', label: 'Codex · Work', secondaryLabel: 'Codex', count: 12, isUnknown: false },
+          ],
+          hasMore: false,
+          totalOptions: 1,
+        },
+      },
+    };
+    const gptPage2: usageApi.UsageDashboard = {
+      ...baseDash,
+      facets: {
+        ...baseDash.facets,
+        models: {
+          options: [
+            { value: 'gpt-5-mini', label: 'gpt-5-mini', secondaryLabel: 'Codex', count: 4, isUnknown: false },
+          ],
+          hasMore: false,
+          totalOptions: 3,
+        },
+      },
+    };
+    const spy = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockResolvedValueOnce(baseDash)
+      .mockResolvedValueOnce(gptPage1)
+      .mockResolvedValueOnce(accountWorkDash)
+      .mockResolvedValueOnce(gptPage2);
+
+    await useUsageStore.getState().loadDashboard({ range: '90d' });
+
+    // 1. Search Model for 'gpt' -> Model facet now holds filtered GPT options.
+    await useUsageStore.getState().loadFacetOptions({ field: 'model', search: 'gpt', offset: 0 });
+    expect(useUsageStore.getState().appliedFacetSearches).toEqual({ model: 'gpt' });
+
+    // 2. Switch to Account and search 'work' -> Account facet updates while Model provenance stays 'gpt'!
+    await useUsageStore.getState().loadFacetOptions({ field: 'account', search: 'work', offset: 0 });
+    expect(useUsageStore.getState().appliedFacetSearches).toEqual({ model: 'gpt', account: 'work' });
+
+    // 3. Attempting an unsearched append on Model MUST be blocked (cannot append Claude onto GPT!).
+    await useUsageStore.getState().loadFacetOptions({ field: 'model', search: null, offset: 2 });
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(useUsageStore.getState().dashboard?.facets.models.options.map((o) => o.value)).toEqual([
+      'gpt-5',
+      'gpt-4.1',
+    ]);
+
+    // 4. Appending Model with its true provenance ('gpt') succeeds and appends only GPT page 2!
+    await useUsageStore.getState().loadFacetOptions({ field: 'model', search: 'gpt', offset: 2 });
+    expect(spy).toHaveBeenCalledTimes(4);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        facetPage: { field: 'model', search: 'gpt', offset: 2 },
+      }),
+    );
+    expect(useUsageStore.getState().dashboard?.facets.models.options.map((o) => o.value)).toEqual([
+      'gpt-5',
+      'gpt-4.1',
+      'gpt-5-mini',
+    ]);
+  });
 });

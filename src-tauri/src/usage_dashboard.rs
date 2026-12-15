@@ -2787,6 +2787,7 @@ pub struct BudgetEvalWatermark {
     pub records_min_rowid: i64,
     pub records_max_rowid: i64,
     pub records_max_started_at: i64,
+    pub records_mutation_rev: i64,
     pub budgets_count: i64,
     pub budgets_max_updated_at: i64,
     pub budgets_sum_limits: i64,
@@ -2802,7 +2803,6 @@ pub struct BudgetEvalWatermark {
 pub struct BudgetEvalDecision {
     pub budget_id: String,
     pub period_key: String,
-    pub period_resets_at: i64,
     pub qualifies: bool,
     pub expected_updated_at: i64,
     pub expected_enabled: bool,
@@ -2837,6 +2837,15 @@ pub fn capture_budget_eval_watermark(conn: &Connection) -> Result<BudgetEvalWate
             |r| r.get(0),
         )
         .map_err(|_| "Budget check unavailable.".to_string())?;
+    let records_mutation_rev: i64 = conn
+        .query_row(
+            "SELECT COALESCE(CAST(value AS INTEGER), 0) FROM settings WHERE key = 'usage_ledger_rev'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| "Budget check unavailable.".to_string())?
+        .unwrap_or(0);
     let (budgets_count, budgets_max_updated_at, budgets_sum_limits, budgets_sum_flags): (
         i64,
         i64,
@@ -2872,6 +2881,7 @@ pub fn capture_budget_eval_watermark(conn: &Connection) -> Result<BudgetEvalWate
         records_min_rowid,
         records_max_rowid,
         records_max_started_at,
+        records_mutation_rev,
         budgets_count,
         budgets_max_updated_at,
         budgets_sum_limits,
@@ -3359,7 +3369,6 @@ pub fn compute_budget_eval_plan_with_conn_and_tz<Tz: TimeZone>(
         decisions.push(BudgetEvalDecision {
             budget_id: row.id.clone(),
             period_key: period.period_key.clone(),
-            period_resets_at: period.resets_at,
             qualifies,
             expected_updated_at: row.updated_at,
             expected_enabled: row.enabled,
@@ -3417,38 +3426,13 @@ pub fn apply_budget_eval_plan_with_conn(
             }
         } else {
             // Retire any still-open alert for the current period without deleting its key,
-            // ONLY if the budget still matches the evaluated snapshot, the alert is not newer
-            // than `now_ms_val` (`triggered_at <= now_ms_val`), and (for enabled budgets) no
-            // newer usage exists later in the same period (`started_at > now_ms_val`).
-            let retired = if d.expected_enabled {
-                tx.execute(
-                    "UPDATE usage_budget_alerts
-                     SET acknowledged_at = ?1
-                     WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
-                       AND triggered_at <= ?1
-                       AND NOT EXISTS (
-                           SELECT 1 FROM usage_records
-                           WHERE started_at > ?1 AND started_at < ?8
-                       )
-                       AND EXISTS (
-                           SELECT 1 FROM usage_budgets
-                           WHERE id = ?2 AND updated_at = ?4 AND enabled = ?5
-                             AND limit_units = ?6 AND warning_percent = ?7
-                       )",
-                    params![
-                        now_ms_val,
-                        d.budget_id,
-                        d.period_key,
-                        d.expected_updated_at,
-                        enabled_i,
-                        d.expected_limit_units,
-                        d.expected_warning_percent,
-                        d.period_resets_at
-                    ],
-                )
-                .map_err(|_| "Budget check unavailable.".to_string())?
-            } else {
-                tx.execute(
+            // ONLY if the budget still matches the evaluated snapshot and the alert was not
+            // triggered by a newer evaluation (`triggered_at <= now_ms_val`). Because counted
+            // usage satisfies `started_at <= eval_now`, any evaluation excluding newer usage S
+            // necessarily has `now_ms_val < S <= triggered_at`, while future-dated imported
+            // records cannot block legitimate retirement.
+            let retired = tx
+                .execute(
                     "UPDATE usage_budget_alerts
                      SET acknowledged_at = ?1
                      WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL
@@ -3468,8 +3452,7 @@ pub fn apply_budget_eval_plan_with_conn(
                         d.expected_warning_percent
                     ],
                 )
-                .map_err(|_| "Budget check unavailable.".to_string())?
-            };
+                .map_err(|_| "Budget check unavailable.".to_string())?;
             if retired > 0 {
                 summary.retired_count += retired;
             }
@@ -5414,6 +5397,239 @@ mod tests {
                 .iter()
                 .any(|a| a.budget_id == fresh_bud.id),
             "stale-clock evaluation at anchor must not retire alert triggered at anchor + 3"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_connection_interior_delete_cannot_commit_stale_warning_and_future_usage_allows_retirement() {
+        let dir = std::env::temp_dir().join(format!(
+            "mbots-b07-two-conn-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("mbots.db");
+        let db_a = Database::open(&db_path).expect("open db_a");
+        let db_b = Database::open(&db_path).expect("open db_b");
+        let anchor = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 15, 11, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        // Insert 3 rows so row #2 (imported, 450 tok) is strictly an INTERIOR rowid between
+        // row #1 (mbots, 50 tok) and row #3 (mbots, 50 tok). Total = 550 tok.
+        let make_rec = |src: &str, dedup: Option<&str>, tok: i64, started: i64| crate::db::NewUsageRecord {
+            source: src.into(),
+            dedup_key: dedup.map(str::to_string),
+            computer_id: "local".into(),
+            provider_id: "codex".into(),
+            account_id: Some("sys-codex".into()),
+            account_name_snapshot: "Codex (System)".into(),
+            model_id: Some("gpt-5".into()),
+            attempt_kind: if src == "imported" { "outside_cli" } else { "chat" }.into(),
+            attempt_number: 1,
+            status: "completed".into(),
+            minion_id: None,
+            minion_name_snapshot: None,
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: None,
+            external_session_id: None,
+            uncached_input_tokens: Some(tok),
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            usage_coverage: "measured".into(),
+            estimated_cost_usd: None,
+            estimated_cache_savings_usd: None,
+            reported_cost_usd: None,
+            pricing_version: None,
+            started_at: started,
+            completed_at: Some(started + 10),
+            duration_ms: Some(10),
+        };
+
+        db_a.insert_usage_record(&make_rec("mbots", None, 50, anchor - 3000))
+            .unwrap();
+        db_a.insert_imported_usage_record(&make_rec(
+            "imported",
+            Some("interior-imp-1"),
+            450,
+            anchor - 2000,
+        ))
+        .unwrap();
+        db_a.insert_usage_record(&make_rec("mbots", None, 50, anchor - 1000))
+            .unwrap();
+
+        // Insert budget directly without alerting yet (limit 500 @ 80% = 400, source_mode='all').
+        db_a.with_write_conn(|conn| {
+            conn.execute(
+                "INSERT INTO usage_budgets
+                 (id, scope_kind, scope_id, source_mode, metric, period, limit_units, warning_percent, enabled, created_at, updated_at)
+                 VALUES ('bud-interior', 'workspace', '', 'all', 'tokens', 'day', 500, 80, 1, ?1, ?1)",
+                params![anchor - 500],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Step 1 on db_a: capture connection change stamp + read-snapshot plan (sees 550 tok -> qualifies = true!).
+        let stamp_before = db_a.capture_writer_change_stamp().unwrap();
+        let stale_plan = db_a
+            .with_read_conn(|conn| compute_budget_eval_plan_with_conn(conn, anchor))
+            .unwrap();
+        assert_eq!(stale_plan.decisions.len(), 1);
+        assert!(stale_plan.decisions[0].qualifies);
+
+        // Step 2 on db_b (a separate Database connection!): delete the INTERIOR imported row!
+        // Usage drops from 550 -> 100 while MIN(rowid) and MAX(rowid) stay identical!
+        let removed = db_b.delete_imported_usage_for_account("sys-codex").unwrap();
+        assert_eq!(removed, 1);
+
+        // Step 3 on db_a: BOTH PRAGMA data_version AND apply_budget_eval_plan_with_conn's
+        // database-wide BudgetEvalWatermark MUST reject the stale plan after db_b's interior delete!
+        let (stamp_changed, stale_applied) = db_a
+            .with_write_conn(|conn| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                let dv_now: i64 = tx
+                    .query_row("PRAGMA data_version", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                let tc_now = tx.total_changes();
+                let changed = dv_now != stamp_before.0 || tc_now != stamp_before.1;
+                let applied = apply_budget_eval_plan_with_conn(&tx, &stale_plan, anchor)?;
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok((changed, applied))
+            })
+            .unwrap();
+        assert!(
+            stamp_changed,
+            "PRAGMA data_version on db_a must detect interior delete committed by db_b"
+        );
+        assert!(
+            stale_applied.is_none(),
+            "BudgetEvalWatermark must also reject stale plan after cross-connection interior delete"
+        );
+        assert_eq!(db_a.count_open_budget_alerts_raw().unwrap(), 0);
+
+        // Verify the settings lookup in BudgetEvalWatermark uses the PK index (O(1), zero scan).
+        let plan_detail = db_a
+            .with_read_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT COALESCE(CAST(value AS INTEGER), 0) FROM settings WHERE key = 'usage_ledger_rev'",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(3))
+                    .map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| e.to_string())?);
+                }
+                Ok(out.join(" | "))
+            })
+            .unwrap();
+        assert!(
+            plan_detail.contains("SEARCH settings USING INDEX"),
+            "usage_ledger_rev lookup must use PK index, got: {plan_detail}"
+        );
+
+        // Running evaluate_usage_budgets on db_a now sees 100 tok (< 400) -> 0 alerts inserted!
+        db_a.evaluate_usage_budgets(anchor).unwrap();
+        assert_eq!(db_a.count_open_budget_alerts_raw().unwrap(), 0);
+        // Period key was NOT falsely consumed, so genuine later usage (400 tok -> total 500) triggers cleanly!
+        db_a.insert_usage_record(&make_rec("mbots", None, 400, anchor + 100))
+            .unwrap();
+        db_a.evaluate_usage_budgets(anchor + 200).unwrap();
+        assert_eq!(db_a.list_usage_budget_alerts(anchor + 200).unwrap().len(), 1);
+
+        // Review #4 Medium #3: both same-scope AND unrelated-scope future-dated imported usage
+        // MUST NOT prevent retiring an open warning when the budget is edited above current usage!
+        let mut unrelated_future = make_rec(
+            "imported",
+            Some("future-unrelated-claude"),
+            500,
+            anchor + 3_600_000, // 1 hour in the future, same day, unrelated provider!
+        );
+        unrelated_future.provider_id = "claude".into();
+        unrelated_future.account_id = Some("sys-claude".into());
+        unrelated_future.account_name_snapshot = "Claude (System)".into();
+        db_a.insert_imported_usage_record(&unrelated_future).unwrap();
+        db_a.insert_imported_usage_record(&make_rec(
+            "imported",
+            Some("future-skew-imp"),
+            100,
+            anchor + 3_600_000, // 1 hour in the future, same day!
+        ))
+        .unwrap();
+        db_a.update_usage_budget(
+            "bud-interior",
+            &BudgetPatch {
+                limit_units: 5000,
+                warning_percent: 80,
+                enabled: true,
+            },
+            anchor + 300,
+        )
+        .unwrap();
+        assert_eq!(
+            db_a.list_usage_budget_alerts(anchor + 300).unwrap().len(),
+            0,
+            "raising budget limit must retire open warning even when future-dated imported records exist"
+        );
+        // Lowering budget again in the same period must NOT reopen the retired period warning!
+        db_a.update_usage_budget(
+            "bud-interior",
+            &BudgetPatch {
+                limit_units: 500,
+                warning_percent: 80,
+                enabled: true,
+            },
+            anchor + 400,
+        )
+        .unwrap();
+        assert_eq!(
+            db_a.list_usage_budget_alerts(anchor + 400).unwrap().len(),
+            0,
+            "retired period key must remain consumed in the same period"
+        );
+
+        // Also test an unrelated-scope mbots-only provider budget with unrelated future imported row.
+        let codex_mbots_bud = db_a
+            .create_usage_budget(
+                &BudgetInput {
+                    scope_kind: "provider".into(),
+                    scope_id: "codex".into(),
+                    source_mode: "mbots".into(),
+                    metric: "tokens".into(),
+                    period: "day".into(),
+                    limit_units: 500,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                anchor + 500,
+            )
+            .unwrap();
+        assert!(codex_mbots_bud.active_alert_id.is_some());
+        db_a.update_usage_budget(
+            &codex_mbots_bud.id,
+            &BudgetPatch {
+                limit_units: 5000,
+                warning_percent: 80,
+                enabled: true,
+            },
+            anchor + 600,
+        )
+        .unwrap();
+        assert_eq!(
+            db_a.list_usage_budget_alerts(anchor + 600).unwrap().len(),
+            0,
+            "unrelated future imported row must not block retirement on mbots-only provider budget"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

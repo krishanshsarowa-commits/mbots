@@ -84,6 +84,9 @@ export function UsageView({
   const trendDays = useUsageStore((s) => s.trendDays);
   const activeFacetSearch = useUsageStore((s) => s.activeFacetSearch);
   const appliedFacetSearch = useUsageStore((s) => s.appliedFacetSearch);
+  const activeFacetSearches = useUsageStore((s) => s.activeFacetSearches);
+  const appliedFacetSearches = useUsageStore((s) => s.appliedFacetSearches);
+  const facetLoadingFields = useUsageStore((s) => s.facetLoadingFields);
   const facetLoading = useUsageStore((s) => s.facetLoading);
   const query = useUsageStore((s) => s.query);
   const metric = useUsageStore((s) => s.metric);
@@ -604,6 +607,9 @@ export function UsageView({
                 trendDays={trendDays}
                 activeFacetSearch={activeFacetSearch}
                 appliedFacetSearch={appliedFacetSearch}
+                activeFacetSearches={activeFacetSearches}
+                appliedFacetSearches={appliedFacetSearches}
+                facetLoadingFields={facetLoadingFields}
                 facetLoading={facetLoading}
                 loading={dashboardLoading}
                 error={dashboardError}

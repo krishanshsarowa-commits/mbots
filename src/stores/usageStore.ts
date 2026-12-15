@@ -47,6 +47,10 @@ export function defaultDashboardQuery(): DashboardQuery {
   };
 }
 
+export type FacetField = FacetPageRequest['field'];
+export type FacetSearchMap = Partial<Record<FacetField, string>>;
+export type FacetLoadingMap = Partial<Record<FacetField, boolean>>;
+
 interface UsageState {
   // B.06 overview state (retained for compatibility & standalone overview tests)
   overview: UsageOverview | null;
@@ -62,8 +66,11 @@ interface UsageState {
   metric: UsageChartMetric;
   dashboard: UsageDashboard | null;
   trendDays: UsageDayPoint[];
-  activeFacetSearch: { field: FacetPageRequest['field']; search: string } | null;
-  appliedFacetSearch: { field: FacetPageRequest['field']; search: string } | null;
+  activeFacetSearch: { field: FacetField; search: string } | null;
+  appliedFacetSearch: { field: FacetField; search: string } | null;
+  activeFacetSearches: FacetSearchMap;
+  appliedFacetSearches: FacetSearchMap;
+  facetLoadingFields: FacetLoadingMap;
   facetLoading: boolean;
   dashboardLoading: boolean;
   dashboardError: string | null;
@@ -125,9 +132,57 @@ let trendSnapshotKey = '';
 let trendSnapshotAsOfMs: number | null = null;
 let recordsPageSeq = 0;
 let groupsPageSeq = 0;
-let facetPageSeq = 0;
+const facetPageSeqByField: Record<FacetField, number> = {
+  provider: 0,
+  account: 0,
+  model: 0,
+  bot: 0,
+  computer: 0,
+  source: 0,
+};
 let budgetsSeq = 0;
 let alertsSeq = 0;
+
+function bumpAllFacetPageSeqs(): void {
+  facetPageSeqByField.provider += 1;
+  facetPageSeqByField.account += 1;
+  facetPageSeqByField.model += 1;
+  facetPageSeqByField.bot += 1;
+  facetPageSeqByField.computer += 1;
+  facetPageSeqByField.source += 1;
+}
+
+function anyFacetLoading(map: FacetLoadingMap): boolean {
+  return Object.values(map).some(Boolean);
+}
+
+function searchEntryToMap(
+  entry: { field: FacetField; search: string } | null,
+): FacetSearchMap {
+  return entry ? { [entry.field]: entry.search } : {};
+}
+
+function withFacetSearch(
+  map: FacetSearchMap,
+  field: FacetField,
+  search: string | null,
+): FacetSearchMap {
+  const next: FacetSearchMap = { ...map };
+  if (search) next[field] = search;
+  else delete next[field];
+  return next;
+}
+
+function withFacetLoading(
+  map: FacetLoadingMap,
+  field: FacetField,
+  loading: boolean,
+): FacetLoadingMap {
+  const next: FacetLoadingMap = { ...map };
+  if (loading) next[field] = true;
+  else delete next[field];
+  return next;
+}
 
 function makeTrendKey(range: UsageRange, filters: DashboardFilters): string {
   return JSON.stringify({
@@ -170,6 +225,9 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   trendDays: [],
   activeFacetSearch: null,
   appliedFacetSearch: null,
+  activeFacetSearches: {},
+  appliedFacetSearches: {},
+  facetLoadingFields: {},
   facetLoading: false,
   dashboardLoading: false,
   dashboardError: null,
@@ -237,7 +295,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     // Invalidate in-flight pagination/facet requests and clear superseded loading flags (M1/H2).
     recordsPageSeq += 1;
     groupsPageSeq += 1;
-    facetPageSeq += 1;
+    bumpAllFacetPageSeqs();
     const prev = get();
     const activeSearch = prev.activeFacetSearch;
     const nextQuery: DashboardQuery = {
@@ -269,11 +327,13 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       dashboardError: null,
       loadingMoreRecords: false,
       loadingMoreGroups: false,
+      facetLoadingFields: {},
       facetLoading: false,
     });
     const appliedFromQuery = nextQuery.facetPage?.search
       ? { field: nextQuery.facetPage.field, search: nextQuery.facetPage.search }
       : null;
+    const appliedMapFromQuery = searchEntryToMap(appliedFromQuery);
     try {
       const nextTrendKey = makeTrendKey(nextQuery.range, nextQuery.filters);
       const canReuseTrend =
@@ -293,7 +353,11 @@ export const useUsageStore = create<UsageState>((set, get) => ({
           set({
             dashboard: dash,
             trendDays: dash.days,
+            activeFacetSearch: appliedFromQuery,
             appliedFacetSearch: appliedFromQuery,
+            activeFacetSearches: appliedMapFromQuery,
+            appliedFacetSearches: appliedMapFromQuery,
+            facetLoadingFields: {},
             facetLoading: false,
             dashboardLoading: false,
             dashboardError: null,
@@ -311,7 +375,11 @@ export const useUsageStore = create<UsageState>((set, get) => ({
           set((s) => ({
             dashboard: dash,
             trendDays: s.trendDays,
+            activeFacetSearch: appliedFromQuery,
             appliedFacetSearch: appliedFromQuery,
+            activeFacetSearches: appliedMapFromQuery,
+            appliedFacetSearches: appliedMapFromQuery,
+            facetLoadingFields: {},
             facetLoading: false,
             dashboardLoading: false,
             dashboardError: null,
@@ -348,7 +416,11 @@ export const useUsageStore = create<UsageState>((set, get) => ({
           query: { ...nextQuery, day: null },
           dashboard: trendDash,
           trendDays: trendDash.days,
+          activeFacetSearch: appliedFromQuery,
           appliedFacetSearch: appliedFromQuery,
+          activeFacetSearches: appliedMapFromQuery,
+          appliedFacetSearches: appliedMapFromQuery,
+          facetLoadingFields: {},
           facetLoading: false,
           dashboardLoading: false,
           dashboardError: null,
@@ -370,7 +442,11 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         set({
           dashboard: dayDash,
           trendDays: trendDash.days,
+          activeFacetSearch: appliedFromQuery,
           appliedFacetSearch: appliedFromQuery,
+          activeFacetSearches: appliedMapFromQuery,
+          appliedFacetSearches: appliedMapFromQuery,
+          facetLoadingFields: {},
           facetLoading: false,
           dashboardLoading: false,
           dashboardError: null,
@@ -380,14 +456,24 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       return dayDash;
     } catch (err) {
       if (seq === dashboardSeq) {
-        set({ dashboardLoading: false, dashboardError: formatErr(err) });
+        set({
+          dashboardLoading: false,
+          facetLoadingFields: {},
+          facetLoading: false,
+          dashboardError: formatErr(err),
+        });
       }
       throw err;
     }
   },
 
   setRange: async (range) => {
-    set({ activeFacetSearch: null, appliedFacetSearch: null, facetLoading: false });
+    set({
+      activeFacetSearch: null,
+      activeFacetSearches: {},
+      facetLoadingFields: {},
+      facetLoading: false,
+    });
     await get().loadDashboard({
       range,
       day: null,
@@ -410,7 +496,12 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   },
 
   clearFilters: async () => {
-    set({ activeFacetSearch: null, appliedFacetSearch: null, facetLoading: false });
+    set({
+      activeFacetSearch: null,
+      activeFacetSearches: {},
+      facetLoadingFields: {},
+      facetLoading: false,
+    });
     await get().loadDashboard({
       filters: emptyDashboardFilters(),
       facetPage: null,
@@ -569,16 +660,16 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     const cur = get();
     const cleanSearch = req.search?.trim() ? req.search.trim() : null;
     const isAppend = (req.offset ?? 0) > 0;
-    const appliedForField =
-      cur.appliedFacetSearch?.field === req.field ? cur.appliedFacetSearch.search : null;
+    const appliedForField = cur.appliedFacetSearches[req.field] ?? null;
 
     if (isAppend) {
-      // Block facet pagination while a dashboard or facet search replacement is in flight,
-      // or when the requested search does not match the search that produced current options (M2).
+      // Block facet pagination while a dashboard refresh or a facet request for this field
+      // is in flight, or when the requested search differs from the per-field search provenance
+      // that produced cur.dashboard.facets[req.field] (Review #4 M2).
       if (
         !cur.dashboard ||
         cur.dashboardLoading ||
-        cur.facetLoading ||
+        Boolean(cur.facetLoadingFields[req.field]) ||
         dashboardSnapshotSeq !== dashboardSeq ||
         !dashboardSnapshotQuery ||
         cleanSearch !== appliedForField
@@ -587,16 +678,19 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       }
       const originSnapSeq = dashboardSnapshotSeq;
       const originQuery = dashboardSnapshotQuery;
-      const originApplied = cur.appliedFacetSearch;
-      const fSeq = ++facetPageSeq;
+      const originAppliedForField = appliedForField;
+      const fSeq = ++facetPageSeqByField[req.field];
       const facetKey = FACET_FIELD_TO_KEY[req.field];
-      set({ facetLoading: true });
+      set((s) => {
+        const nextLoading = withFacetLoading(s.facetLoadingFields, req.field, true);
+        return { facetLoadingFields: nextLoading, facetLoading: anyFacetLoading(nextLoading) };
+      });
       try {
         const res = await getUsageDashboard({
           ...originQuery,
           facetPage: {
             field: req.field,
-            search: appliedForField,
+            search: originAppliedForField,
             offset: req.offset ?? 0,
           },
           asOfMs: cur.dashboard.window.asOfMs,
@@ -604,12 +698,15 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         if (
           originSnapSeq === dashboardSnapshotSeq &&
           originSnapSeq === dashboardSeq &&
-          fSeq === facetPageSeq &&
-          get().appliedFacetSearch === originApplied
+          fSeq === facetPageSeqByField[req.field] &&
+          (get().appliedFacetSearches[req.field] ?? null) === originAppliedForField
         ) {
           const incoming = res.facets[facetKey];
           set((s) => {
-            if (!s.dashboard) return { facetLoading: false };
+            const nextLoading = withFacetLoading(s.facetLoadingFields, req.field, false);
+            if (!s.dashboard) {
+              return { facetLoadingFields: nextLoading, facetLoading: anyFacetLoading(nextLoading) };
+            }
             const prevList = s.dashboard.facets[facetKey];
             const seen = new Set(prevList.options.map((o) => o.value ?? '__mbots_null__'));
             const mergedOptions = [...prevList.options];
@@ -632,7 +729,8 @@ export const useUsageStore = create<UsageState>((set, get) => ({
                   },
                 },
               },
-              facetLoading: false,
+              facetLoadingFields: nextLoading,
+              facetLoading: anyFacetLoading(nextLoading),
             };
           });
         }
@@ -640,23 +738,40 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         if (
           originSnapSeq === dashboardSnapshotSeq &&
           originSnapSeq === dashboardSeq &&
-          fSeq === facetPageSeq
+          fSeq === facetPageSeqByField[req.field]
         ) {
-          set({ facetLoading: false, dashboardError: formatErr(err) });
+          set((s) => {
+            const nextLoading = withFacetLoading(s.facetLoadingFields, req.field, false);
+            return {
+              facetLoadingFields: nextLoading,
+              facetLoading: anyFacetLoading(nextLoading),
+              dashboardError: formatErr(err),
+            };
+          });
         }
         throw err;
       }
       return;
     }
 
-    // Replacement facet search (offset 0): update requested search immediately, keep
-    // appliedFacetSearch untouched until the response succeeds so Load more stays blocked.
+    // Replacement facet search (offset 0): update per-field requested search immediately,
+    // keeping appliedFacetSearches[req.field] untouched until the response commits so Load more
+    // stays blocked for that field while preserving every other field's search provenance.
+    const nextActiveMap = withFacetSearch(cur.activeFacetSearches, req.field, cleanSearch);
     const nextActiveSearch = cleanSearch
       ? { field: req.field, search: cleanSearch }
       : cur.activeFacetSearch?.field === req.field
         ? null
         : cur.activeFacetSearch;
-    set({ activeFacetSearch: nextActiveSearch, facetLoading: true });
+    set((s) => {
+      const nextLoading = withFacetLoading(s.facetLoadingFields, req.field, true);
+      return {
+        activeFacetSearch: nextActiveSearch,
+        activeFacetSearches: nextActiveMap,
+        facetLoadingFields: nextLoading,
+        facetLoading: anyFacetLoading(nextLoading),
+      };
+    });
 
     if (
       !cur.dashboard ||
@@ -665,9 +780,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       !dashboardSnapshotQuery
     ) {
       await get().loadDashboard({
-        facetPage: nextActiveSearch
-          ? { field: nextActiveSearch.field, search: nextActiveSearch.search, offset: 0 }
-          : null,
+        facetPage: cleanSearch ? { field: req.field, search: cleanSearch, offset: 0 } : null,
         asOfMs: cur.dashboard?.window.asOfMs ?? null,
       });
       return;
@@ -675,7 +788,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
 
     const originSnapSeq = dashboardSnapshotSeq;
     const originQuery = dashboardSnapshotQuery;
-    const fSeq = ++facetPageSeq;
+    const fSeq = ++facetPageSeqByField[req.field];
     const facetKey = FACET_FIELD_TO_KEY[req.field];
     try {
       const res = await getUsageDashboard({
@@ -690,11 +803,20 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       if (
         originSnapSeq === dashboardSnapshotSeq &&
         originSnapSeq === dashboardSeq &&
-        fSeq === facetPageSeq
+        fSeq === facetPageSeqByField[req.field]
       ) {
         const incoming = res.facets[facetKey];
         set((s) => {
-          if (!s.dashboard) return { facetLoading: false };
+          const nextLoading = withFacetLoading(s.facetLoadingFields, req.field, false);
+          if (!s.dashboard) {
+            return { facetLoadingFields: nextLoading, facetLoading: anyFacetLoading(nextLoading) };
+          }
+          const nextAppliedMap = withFacetSearch(s.appliedFacetSearches, req.field, cleanSearch);
+          const nextAppliedSearch = cleanSearch
+            ? { field: req.field, search: cleanSearch }
+            : s.appliedFacetSearch?.field === req.field
+              ? null
+              : s.appliedFacetSearch;
           return {
             dashboard: {
               ...s.dashboard,
@@ -707,8 +829,10 @@ export const useUsageStore = create<UsageState>((set, get) => ({
                 },
               },
             },
-            appliedFacetSearch: nextActiveSearch,
-            facetLoading: false,
+            appliedFacetSearch: nextAppliedSearch,
+            appliedFacetSearches: nextAppliedMap,
+            facetLoadingFields: nextLoading,
+            facetLoading: anyFacetLoading(nextLoading),
           };
         });
       }
@@ -716,9 +840,16 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       if (
         originSnapSeq === dashboardSnapshotSeq &&
         originSnapSeq === dashboardSeq &&
-        fSeq === facetPageSeq
+        fSeq === facetPageSeqByField[req.field]
       ) {
-        set({ facetLoading: false, dashboardError: formatErr(err) });
+        set((s) => {
+          const nextLoading = withFacetLoading(s.facetLoadingFields, req.field, false);
+          return {
+            facetLoadingFields: nextLoading,
+            facetLoading: anyFacetLoading(nextLoading),
+            dashboardError: formatErr(err),
+          };
+        });
       }
       throw err;
     }
@@ -918,7 +1049,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     trendSnapshotAsOfMs = null;
     recordsPageSeq += 1;
     groupsPageSeq += 1;
-    facetPageSeq += 1;
+    bumpAllFacetPageSeqs();
     budgetsSeq += 1;
     alertsSeq += 1;
     set({
@@ -935,6 +1066,9 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       trendDays: [],
       activeFacetSearch: null,
       appliedFacetSearch: null,
+      activeFacetSearches: {},
+      appliedFacetSearches: {},
+      facetLoadingFields: {},
       facetLoading: false,
       dashboardLoading: false,
       dashboardError: null,

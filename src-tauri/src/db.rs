@@ -1280,6 +1280,27 @@ impl Database {
         self.usage_write_rev.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Capture an O(1) connection-level `(PRAGMA data_version, total_changes)` stamp on the
+    /// persistent writer connection. `PRAGMA data_version` detects commits by ANY other SQLite
+    /// connection or OS process (including interior-row deletes), while `total_changes` +
+    /// `usage_write_rev` detect all in-connection writes without scanning any table.
+    pub(crate) fn capture_writer_change_stamp(&self) -> Result<(i64, u64), String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(|_| "Budget check unavailable.".to_string())?;
+        // Acquire a read snapshot so SQLite refreshes the pager WAL header before PRAGMA data_version.
+        let _: i64 = tx
+            .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| r.get(0))
+            .unwrap_or(1);
+        let dv: i64 = tx
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(|_| "Budget check unavailable.".to_string())?;
+        let tc = tx.total_changes();
+        let _ = tx.rollback();
+        Ok((dv, tc))
+    }
+
     pub(crate) fn budget_gate(&self) -> &BudgetEvalGate {
         &self.budget_gate
     }
@@ -5197,10 +5218,10 @@ impl Database {
 
     pub fn evaluate_usage_budgets(&self, now_ms: i64) -> Result<BudgetEvalSummary, String> {
         // Compute batched evaluation decisions on a read snapshot first so the writer lock
-        // is never held across ledger aggregation scans (M3). Validate both the in-process
-        // revision counter and O(log N) indexed boundary watermark inside BEGIN IMMEDIATE,
-        // refreshing the evaluation clock on retry so stale evaluations can never suppress
-        // newer warnings or full-scan usage_records under the writer lock.
+        // is never held across ledger aggregation scans (M3). Validate database-wide O(1)
+        // `(PRAGMA data_version, total_changes, usage_write_rev)` plus O(log N) boundary
+        // watermark inside BEGIN IMMEDIATE so concurrent writes from ANY connection/process
+        // (including interior-row deletes) cannot apply stale plans.
         let start_wall = now_unix_ms();
         let mut eval_now = now_ms;
         for attempt in 0..3 {
@@ -5209,6 +5230,7 @@ impl Database {
                 eval_now = eval_now.max(now_ms.saturating_add(elapsed));
             }
             let rev_before = self.usage_write_rev.load(Ordering::Acquire);
+            let (dv_before, tc_before) = self.capture_writer_change_stamp()?;
             let plan = self.with_read_conn(|conn| {
                 let needs_work: bool = conn
                     .query_row(
@@ -5234,8 +5256,12 @@ impl Database {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| "Budget check unavailable.".to_string())?;
+            let dv_now: i64 = tx
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .map_err(|_| "Budget check unavailable.".to_string())?;
+            let tc_now = tx.total_changes();
             let rev_now = self.usage_write_rev.load(Ordering::Acquire);
-            if rev_now == rev_before {
+            if dv_now == dv_before && tc_now == tc_before && rev_now == rev_before {
                 if let Some(summary) = apply_budget_eval_plan_with_conn(&tx, &plan, eval_now)? {
                     tx.commit()
                         .map_err(|_| "Budget check unavailable.".to_string())?;
@@ -5245,8 +5271,8 @@ impl Database {
                     return Ok(summary);
                 }
             }
-            // Concurrent write detected: inspect latest alert/record timestamps within the
-            // current period (O(log N) indexed seeks) so retry never uses a stale clock.
+            // Concurrent write detected: refresh eval_now using only M Bots alert trigger timestamps
+            // within the current period (never arbitrary future-dated imported usage timestamps).
             let max_alert_ts: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(triggered_at), 0) FROM usage_budget_alerts
@@ -5255,15 +5281,7 @@ impl Database {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let max_rec_ts: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(started_at), 0) FROM usage_records
-                     WHERE started_at < ?1",
-                    params![plan.max_period_resets_at],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            eval_now = eval_now.max(max_alert_ts).max(max_rec_ts);
+            eval_now = eval_now.max(max_alert_ts);
             drop(tx);
             drop(conn);
         }
@@ -7253,6 +7271,18 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
                      ON usage_records(computer_id, started_at DESC);
                  CREATE INDEX IF NOT EXISTS idx_usage_records_model_time
                      ON usage_records(model_id, started_at DESC);
+                 CREATE TRIGGER IF NOT EXISTS trg_usage_records_ad
+                 AFTER DELETE ON usage_records
+                 BEGIN
+                     INSERT INTO settings (key, value) VALUES ('usage_ledger_rev', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS trg_usage_records_au
+                 AFTER UPDATE ON usage_records
+                 BEGIN
+                     INSERT INTO settings (key, value) VALUES ('usage_ledger_rev', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
+                 END;
                  PRAGMA user_version = 11;",
             )
             .map_err(|e| format!("failed to apply migration 11 schema: {e}"))?;
