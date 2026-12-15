@@ -4,6 +4,7 @@ import { EmptyState } from './components/EmptyState';
 import { Sidebar } from './components/Sidebar';
 import type { ReviewInChatResult } from './components/MorningBriefingView';
 import { formatApiError, listThreads, type ActionApproval, type Channel } from './lib/api';
+import { markAppReadyComplete, markAppReadyPending } from './lib/appReady';
 import { reportReady, showMainWindow } from './lib/tauri';
 import {
   ensureActionApprovalSubscription,
@@ -401,14 +402,19 @@ export function App() {
     let teardownBrowser: (() => void) | undefined;
     // Share the first paint across Strict Mode remounts. Keep live events
     // subscribed above so a fast reply cannot slip through during hydration.
-    ready ??= (async () => {
-      await showMainWindow().catch((err) => console.error('Failed to show main window', err));
-      await new Promise<void>((resolve) => {
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-      });
-      await reportReady().catch((err) => console.error('Failed to report ready', err));
-    })();
+    if (!ready) {
+      markAppReadyPending();
+      ready = (async () => {
+        await showMainWindow().catch((err) => console.error('Failed to show main window', err));
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        });
+        await reportReady().catch((err) => console.error('Failed to report ready', err));
+        markAppReadyComplete();
+      })();
+    }
     void ready.then(() => {
+      markAppReadyComplete();
       if (cancelled) return;
       void hydrateProviders();
       void loadApps().catch((err) => showToast(formatApiError(err)));

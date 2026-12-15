@@ -1,18 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { browserRuntime, resetBrowserApiState } from './api';
+import * as browserProviders from './browserProviders';
 import {
   browserAcknowledgeUsageBudgetAlert,
   browserCreateUsageBudget,
   browserDeleteUsageBudget,
   browserGetUsageDashboard,
+  browserImportProviderHistory,
   browserListUsageBudgetAlerts,
   browserListUsageBudgets,
+  browserRefreshProviderQuota,
+  browserSetProviderHistoryAccess,
   browserUpdateUsageBudget,
   recordBrowserUsageAttempt,
   type BrowserUsageState,
 } from './browserUsage';
 import {
   emptyDashboardFilters,
+  formatMicrosUsd,
   parseTokenStringToUnits,
   parseUsdStringToMicros,
   type UsageRecord,
@@ -651,16 +656,202 @@ describe('browserUsage (B.07 parity, persistence, shared limits & budgets)', () 
     expect(afterDeleteAlerts.some((a) => a.budgetId === tokBudget.id)).toBe(false);
   });
 
-  it('parses USD decimal strings and token counts with exact integer precision', () => {
+  it('parses USD decimal strings and token counts with exact integer precision and rejects bad separators', () => {
     expect(parseUsdStringToMicros('0.10')).toBe(100_000);
     expect(parseUsdStringToMicros('0.20')).toBe(200_000);
     expect(parseUsdStringToMicros('39.99')).toBe(39_990_000);
     expect(parseUsdStringToMicros('$1,250.505')).toBe(1_250_505_000);
+    expect(parseUsdStringToMicros('12,50')).toBeNull();
     expect(parseUsdStringToMicros('0')).toBeNull();
     expect(parseUsdStringToMicros('-5')).toBeNull();
     expect(parseUsdStringToMicros('1.1234567')).toBeNull();
     expect(parseTokenStringToUnits('1,000,000')).toBe(1_000_000);
+    expect(parseTokenStringToUnits('12,50')).toBeNull();
     expect(parseTokenStringToUnits('0')).toBeNull();
     expect(parseTokenStringToUnits('12.5')).toBeNull();
+    expect(formatMicrosUsd(1)).toBe('$0.000001');
+    expect(formatMicrosUsd(50)).toBe('$0.00005');
+    expect(formatMicrosUsd(100)).toBe('$0.0001');
+    expect(formatMicrosUsd(0)).toBe('$0.00');
+  });
+
+  it('aborts browser import if consent is revoked during account discovery without re-enabling access (H1)', async () => {
+    await browserSetProviderHistoryAccess(browserRuntime, 'sys-codex', true);
+    let releaseDetect!: () => void;
+    const origDetect = browserProviders.browserDetectProviderAccounts;
+    vi.spyOn(browserProviders, 'browserDetectProviderAccounts').mockImplementationOnce(
+      async (rt, comp) => {
+        await new Promise<void>((res) => {
+          releaseDetect = res;
+        });
+        return origDetect(rt, comp);
+      },
+    );
+
+    const importPromise = browserImportProviderHistory(browserRuntime, 'sys-codex');
+    // Wait a tick for import to suspend inside account discovery, then revoke consent.
+    await Promise.resolve();
+    await browserSetProviderHistoryAccess(browserRuntime, 'sys-codex', false);
+    releaseDetect();
+
+    await expect(importPromise).rejects.toThrow(/outside history access/i);
+    const db = browserRuntime.readBrowserDb();
+    expect(db.usageState?.consentByAccountId['sys-codex']?.enabled).toBe(false);
+    expect((db.usageState?.records ?? []).filter((r) => r.source === 'imported')).toHaveLength(0);
+  });
+
+  it('keeps cached budgets and alerts immutable when strict storage writes fail (H2)', async () => {
+    const opts = { nowMs: ANCHOR_MS, useUtc: true };
+    seedUsageState({
+      records: [
+        makeRecord({
+          id: 'r-h2',
+          startedAt: Date.parse('2026-12-15T09:00:00.000Z'),
+          uncachedInputTokens: 90,
+          outputTokens: 10,
+        }),
+      ],
+    });
+    const bud = await browserCreateUsageBudget(
+      browserRuntime,
+      {
+        scopeKind: 'workspace',
+        scopeId: '',
+        sourceMode: 'mbots',
+        metric: 'tokens',
+        period: 'day',
+        limitUnits: 100,
+        warningPercent: 80,
+        enabled: true,
+      },
+      opts,
+    );
+    const alerts = await browserListUsageBudgetAlerts(browserRuntime, opts);
+    expect(alerts).toHaveLength(1);
+
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+    });
+    await expect(
+      browserUpdateUsageBudget(
+        browserRuntime,
+        bud.id,
+        { limitUnits: 222, warningPercent: 90, enabled: false },
+        opts,
+      ),
+    ).rejects.toThrow(/storage|space|save/i);
+    await expect(
+      browserAcknowledgeUsageBudgetAlert(browserRuntime, alerts[0]!.id, opts),
+    ).rejects.toThrow(/storage|space|save/i);
+    setItemSpy.mockRestore();
+
+    // Cached objects MUST remain unchanged (limit still 100, alert still open)!
+    const afterBudgets = await browserListUsageBudgets(browserRuntime, opts);
+    expect(afterBudgets[0]!.limitUnits).toBe(100);
+    expect(afterBudgets[0]!.enabled).toBe(true);
+    const afterAlerts = await browserListUsageBudgetAlerts(browserRuntime, opts);
+    expect(afterAlerts).toHaveLength(1);
+  });
+
+  it('keeps simulated accounts unverified, preserves remote computer quotas, matches Rust pricing and sorts tied cursor IDs deterministically (M4, M6, M7)', async () => {
+    const opts = { nowMs: ANCHOR_MS, useUtc: true };
+    // Pre-seed a remote macbook-pro snapshot for sys-codex.
+    seedUsageState({
+      quotaByAccountId: {
+        'sys-codex': [
+          {
+            id: 'q-remote-keep',
+            computerId: 'macbook-pro',
+            providerId: 'codex',
+            accountId: 'sys-codex',
+            vendorAccountFingerprint: null,
+            planLabel: 'Plus',
+            windowLabel: '5-hour window',
+            usedPercent: 55,
+            resetsAt: ANCHOR_MS + 3600_000,
+            status: 'available',
+            note: null,
+            capturedAt: ANCHOR_MS - 10_000,
+          },
+        ],
+      },
+    });
+    await browserSetProviderHistoryAccess(browserRuntime, 'sys-codex', true);
+    await browserRefreshProviderQuota(browserRuntime, 'sys-codex');
+    // Remote computer snapshot must be preserved and simulated local snapshot must NOT be sharedVerified!
+    const snaps = browserRuntime.readBrowserDb().usageState?.quotaByAccountId['sys-codex'] ?? [];
+    expect(snaps.some((s) => s.computerId === 'macbook-pro')).toBe(true);
+    expect(snaps.find((s) => s.computerId === 'local')?.vendorAccountFingerprint).toBeNull();
+
+    // Pricing parity for GPT-4.1 and Gemini Flash (not Pro!) + tied ASCII cursor ordering (use-A vs use-a).
+    const rFlash = recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'antigravity',
+      accountId: 'sys-antigravity',
+      accountName: 'Antigravity (System)',
+      modelId: 'gemini-2.5-flash',
+      attemptKind: 'chat',
+      status: 'completed',
+      uncachedInputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      startedAt: ANCHOR_MS - 5000,
+      completedAt: ANCHOR_MS - 4000,
+    });
+    expect(rFlash.estimatedCostUsd).toBe(0.3);
+
+    seedUsageState({
+      records: [
+        makeRecord({
+          id: 'use-A',
+          startedAt: ANCHOR_MS - 2000,
+          usageCoverage: 'partial',
+          uncachedInputTokens: 80,
+          outputTokens: null,
+        }),
+        makeRecord({
+          id: 'use-a',
+          startedAt: ANCHOR_MS - 2000,
+          usageCoverage: 'measured',
+          uncachedInputTokens: 40,
+          outputTokens: 10,
+        }),
+      ],
+    });
+    const page1 = await browserGetUsageDashboard(
+      browserRuntime,
+      { range: '7d', filters: emptyDashboardFilters(), pageSize: 1 },
+      opts,
+    );
+    expect(page1.records).toHaveLength(1);
+    expect(page1.nextCursor).not.toBeNull();
+    const page2 = await browserGetUsageDashboard(
+      browserRuntime,
+      { range: '7d', filters: emptyDashboardFilters(), pageSize: 1, cursor: page1.nextCursor },
+      opts,
+    );
+    expect(page2.records).toHaveLength(1);
+    expect(new Set([page1.records[0]!.id, page2.records[0]!.id])).toEqual(
+      new Set(['use-A', 'use-a']),
+    );
+
+    // Token budget must report partialCount = 1 and knownCount = 1 (not 2/2 full coverage) (M7).
+    const bud = await browserCreateUsageBudget(
+      browserRuntime,
+      {
+        scopeKind: 'workspace',
+        scopeId: '',
+        sourceMode: 'mbots',
+        metric: 'tokens',
+        period: 'day',
+        limitUnits: 200,
+        warningPercent: 50,
+        enabled: true,
+      },
+      opts,
+    );
+    expect(bud.knownCount).toBe(1);
+    expect(bud.partialCount).toBe(1);
+    expect(bud.recordCount).toBe(2);
+    expect(bud.usedUnits).toBe(130);
   });
 });

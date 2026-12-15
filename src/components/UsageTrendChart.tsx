@@ -258,15 +258,40 @@ export function UsageTrendChart({
         ) : null}
       </div>
 
-      {/* Keyboard-navigable SVG chart */}
+      {/* Keyboard-navigable SVG chart with labelled HTML options outside <svg> (M8) */}
       <div
         role="listbox"
         tabIndex={0}
         aria-label="Inspect daily usage bars (use Left, Right, Home, End, and Enter)"
         aria-activedescendant={focusedDay ? `${uid}-day-${focusedDay.dayKey}` : undefined}
         onKeyDown={handleSelectorKeyDown}
-        className="w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas p-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="relative w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas p-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
+        {/* Labelled screen-reader options outside the visual SVG image role */}
+        <div className="sr-only">
+          {days.map((d) => {
+            const isSelected = activeDay === d.dayKey;
+            const summary =
+              d.totals.attempts === 0
+                ? 'No activity'
+                : metric === 'cost'
+                  ? `Estimated ${d.totals.estimatedCostMicros.knownCount > 0 ? formatMicrosUsd(d.totals.estimatedCostMicros.value) : 'Unknown'} (${d.totals.estimatedCostMicros.knownCount}/${d.totals.attempts}), Reported ${d.totals.reportedCostMicros.knownCount > 0 ? formatMicrosUsd(d.totals.reportedCostMicros.value) : 'Unknown'} (${d.totals.reportedCostMicros.knownCount}/${d.totals.attempts})`
+                  : metric === 'tokens'
+                    ? `${d.totals.totalTokens.knownCount > 0 ? `${formatTokensCount(d.totals.totalTokens.value)} tokens` : 'Tokens unknown'} (${d.totals.measuredCount} measured, ${d.totals.partialCount} partial, ${d.totals.unknownCount} unknown of ${d.totals.attempts})`
+                    : `${d.totals.attempts} attempts`;
+            return (
+              <div
+                key={d.dayKey}
+                id={`${uid}-day-${d.dayKey}`}
+                role="option"
+                aria-selected={isSelected}
+              >
+                {`${d.label}${d.isPartial ? ' (partial)' : ''}: ${summary}`}
+              </div>
+            );
+          })}
+        </div>
+
         <svg
           viewBox={`0 0 ${totalWidth} ${CHART_HEIGHT}`}
           className="block w-full h-auto text-fg-primary select-none"
@@ -381,9 +406,6 @@ export function UsageTrendChart({
             return (
               <g
                 key={d.dayKey}
-                id={`${uid}-day-${d.dayKey}`}
-                role="option"
-                aria-selected={isSelected}
                 onMouseEnter={() => setFocusedIdx(idx)}
                 onClick={() => {
                   setFocusedIdx(idx);
@@ -493,6 +515,7 @@ export function UsageTrendChart({
               <tr>
                 <th className="px-3 py-1.5 font-medium">Day</th>
                 <th className="px-2 py-1.5 font-medium text-right">Attempts</th>
+                <th className="px-2 py-1.5 font-medium text-right">Coverage</th>
                 <th className="px-2 py-1.5 font-medium text-right">Measured tokens</th>
                 <th className="px-2 py-1.5 font-medium text-right">Estimated</th>
                 <th className="px-3 py-1.5 font-medium text-right">Reported</th>
@@ -501,6 +524,12 @@ export function UsageTrendChart({
             <tbody className="divide-y divide-border-subtle font-mono text-[11px]">
               {days.map((d) => {
                 const selected = activeDay === d.dayKey;
+                const coverageText =
+                  d.totals.attempts === 0
+                    ? '—'
+                    : d.totals.partialCount > 0 || d.totals.unknownCount > 0
+                      ? `${d.totals.measuredCount}m/${d.totals.partialCount}p/${d.totals.unknownCount}u`
+                      : `${d.totals.measuredCount}/${d.totals.attempts} measured`;
                 return (
                   <tr
                     key={d.dayKey}
@@ -521,6 +550,9 @@ export function UsageTrendChart({
                     </td>
                     <td className="px-2 py-1.5 text-right">
                       {d.totals.attempts === 0 ? 'No activity' : d.totals.attempts}
+                    </td>
+                    <td className="px-2 py-1.5 text-right text-fg-muted">
+                      {coverageText}
                     </td>
                     <td className="px-2 py-1.5 text-right">
                       {d.totals.attempts === 0

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { ArrowRight, Bell } from 'lucide-react';
+import { awaitAppReady, msUntilNextLocalMidnight } from '../lib/appReady';
 import {
   formatBudgetUnits,
   listUsageBudgetAlerts,
@@ -22,30 +23,61 @@ export function UsageWarningLink({
   const [alerts, setAlerts] = useState<BudgetAlert[]>([]);
   const [loaded, setLoaded] = useState(false);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
+    let unsub: (() => void) | null = null;
+    let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+
     const load = () => {
+      const seq = ++loadSeqRef.current;
       void listUsageBudgetAlerts()
         .then((next) => {
-          if (!cancelled) {
+          if (!cancelled && seq === loadSeqRef.current) {
             setAlerts(next);
             setLoaded(true);
           }
         })
         .catch(() => {
           // Keep Briefing usable even if usage alerts fail to load.
-          if (!cancelled) setLoaded(true);
+          if (!cancelled && seq === loadSeqRef.current) setLoaded(true);
         });
     };
-    load();
-    let unsub: (() => void) | null = null;
-    void subscribeUsageChanged(load).then((fn) => {
-      if (cancelled) fn();
-      else unsub = fn;
+
+    const scheduleMidnight = () => {
+      if (midnightTimer !== null) clearTimeout(midnightTimer);
+      midnightTimer = setTimeout(() => {
+        if (cancelled) return;
+        load();
+        scheduleMidnight();
+      }, msUntilNextLocalMidnight());
+    };
+
+    const onVisibleOrFocus = () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'visible') {
+        load();
+      }
+    };
+
+    void awaitAppReady().then(() => {
+      if (cancelled) return;
+      load();
+      scheduleMidnight();
+      window.addEventListener('focus', onVisibleOrFocus);
+      document.addEventListener('visibilitychange', onVisibleOrFocus);
+      void subscribeUsageChanged(load).then((fn) => {
+        if (cancelled) fn();
+        else unsub = fn;
+      });
     });
+
     return () => {
       cancelled = true;
+      if (midnightTimer !== null) clearTimeout(midnightTimer);
+      window.removeEventListener('focus', onVisibleOrFocus);
+      document.removeEventListener('visibilitychange', onVisibleOrFocus);
       unsub?.();
     };
   }, []);

@@ -1,4 +1,3 @@
-use crate::cli::CliProviderId;
 use crate::db::{
     list_provider_history_access_with_conn, Database, ProviderHistoryAccess, LOCAL_COMPUTER_ID,
 };
@@ -94,7 +93,7 @@ impl BudgetEvalGate {
         self.last_error.lock().ok().and_then(|g| g.clone())
     }
 
-    fn set_last_error(&self, err: Option<String>) {
+    pub(crate) fn set_last_error(&self, err: Option<String>) {
         if let Ok(mut guard) = self.last_error.lock() {
             *guard = err;
         }
@@ -123,9 +122,10 @@ impl BudgetEvalGate {
     pub fn flush_after_ready(&self, db: Arc<Database>, app: tauri::AppHandle) {
         self.attach_runtime(Arc::clone(&db), app.clone());
         self.ready.store(true, Ordering::Release);
-        if self.dirty.load(Ordering::Acquire) {
-            self.spawn_worker_if_idle(db, app);
-        }
+        // Always schedule one deferred post-ready reconciliation pass (skipped on MBOTS_PERF_EXIT=1
+        // in lib.rs) so missed clock rollovers or prior evaluation failures recover cleanly.
+        self.dirty.store(true, Ordering::Release);
+        self.spawn_worker_if_idle(db, app);
     }
 
     #[cfg(test)]
@@ -149,14 +149,16 @@ impl BudgetEvalGate {
         *running = true;
         drop(running);
 
-        let _ = std::thread::Builder::new()
+        let spawn_db = Arc::clone(&db);
+        let spawn_app = app.clone();
+        let res = std::thread::Builder::new()
             .name("mbots-budget-eval".to_string())
             .spawn(move || {
                 loop {
-                    let should_run = db.budget_gate().dirty.swap(false, Ordering::AcqRel);
+                    let should_run = spawn_db.budget_gate().dirty.swap(false, Ordering::AcqRel);
                     if !should_run {
-                        if let Ok(mut running) = db.budget_gate().running.lock() {
-                            if !db.budget_gate().dirty.load(Ordering::Acquire) {
+                        if let Ok(mut running) = spawn_db.budget_gate().running.lock() {
+                            if !spawn_db.budget_gate().dirty.load(Ordering::Acquire) {
                                 *running = false;
                                 break;
                             }
@@ -165,21 +167,34 @@ impl BudgetEvalGate {
                         }
                         continue;
                     }
-                    match db.evaluate_usage_budgets(now_ms()) {
+                    let had_prev_err = spawn_db.budget_gate().last_error().is_some();
+                    match spawn_db.evaluate_usage_budgets(now_ms()) {
                         Ok(summary) => {
-                            db.budget_gate().set_last_error(None);
-                            if summary.inserted_count > 0 || summary.retired_count > 0 {
+                            spawn_db.budget_gate().set_last_error(None);
+                            if had_prev_err || summary.inserted_count > 0 || summary.retired_count > 0 {
                                 use tauri::Emitter;
-                                let _ = app.emit("usage-changed", ());
+                                let _ = spawn_app.emit("usage-changed", ());
                             }
                         }
                         Err(_) => {
-                            db.budget_gate()
+                            spawn_db
+                                .budget_gate()
                                 .set_last_error(Some("Budget check unavailable.".to_string()));
+                            use tauri::Emitter;
+                            let _ = spawn_app.emit("usage-changed", ());
                         }
                     }
                 }
             });
+        if res.is_err() {
+            if let Ok(mut running) = self.running.lock() {
+                *running = false;
+            }
+            self.dirty.store(true, Ordering::Release);
+            self.set_last_error(Some("Budget check unavailable.".to_string()));
+            use tauri::Emitter;
+            let _ = app.emit("usage-changed", ());
+        }
     }
 }
 
@@ -345,6 +360,7 @@ pub struct UsageBreakdownRow {
     pub label: String,
     pub secondary_label: Option<String>,
     pub provider_id: Option<String>,
+    pub computer_id: Option<String>,
     pub is_unknown: bool,
     pub is_unavailable: bool,
     pub totals: UsageAggregateTotals,
@@ -499,6 +515,7 @@ pub struct BudgetProgress {
     pub remaining_units: Option<i64>,
     pub overage_units: i64,
     pub known_count: i64,
+    pub partial_count: i64,
     pub record_count: i64,
     pub status: String, // "ok" | "warning" | "exceeded" | "unknown" | "disabled" | "unavailable"
     pub active_alert_id: Option<String>,
@@ -1412,6 +1429,19 @@ pub fn usage_days_with_conn(
         .collect())
 }
 
+fn extract_latest_snapshot(encoded: Option<String>) -> Option<String> {
+    let raw = encoded?;
+    let mut parts = raw.splitn(3, '\x1f');
+    let _ts = parts.next()?;
+    let _id = parts.next()?;
+    let snap = parts.next()?.trim();
+    if snap.is_empty() {
+        None
+    } else {
+        Some(snap.to_string())
+    }
+}
+
 pub fn usage_breakdown_with_conn(
     conn: &Connection,
     resolved: &ResolvedUsageQuery,
@@ -1431,6 +1461,7 @@ pub fn usage_breakdown_with_conn(
                     None
                 },
                 provider_id: None,
+                computer_id: None,
                 is_unknown: false,
                 is_unavailable: false,
                 totals: d.totals,
@@ -1461,13 +1492,13 @@ pub fn usage_breakdown_with_conn(
         ),
         "bot" => (
             "u.minion_id",
-            "NULL AS g_prov, u.minion_id AS g_val, NULL AS g_comp, MAX(u.minion_name_snapshot) AS g_snap",
+            "NULL AS g_prov, u.minion_id AS g_val, NULL AS g_comp, MAX(CASE WHEN NULLIF(TRIM(u.minion_name_snapshot), '') IS NOT NULL THEN printf('%020lld', u.started_at) || char(31) || u.id || char(31) || u.minion_name_snapshot END) AS g_snap",
             "COUNT(DISTINCT COALESCE(u.minion_id, '__null__'))",
             "attempts DESC, COALESCE(g_val, '') ASC",
         ),
         "account" => (
             "u.computer_id, u.provider_id, u.account_id",
-            "u.provider_id AS g_prov, u.account_id AS g_val, u.computer_id AS g_comp, MAX(u.account_name_snapshot) AS g_snap",
+            "u.provider_id AS g_prov, u.account_id AS g_val, u.computer_id AS g_comp, MAX(CASE WHEN NULLIF(TRIM(u.account_name_snapshot), '') IS NOT NULL THEN printf('%020lld', u.started_at) || char(31) || u.id || char(31) || u.account_name_snapshot END) AS g_snap",
             "COUNT(DISTINCT json_array(u.computer_id, u.provider_id, COALESCE(u.account_id, '__null__')))",
             "attempts DESC, g_comp ASC, g_prov ASC, COALESCE(g_val, '') ASC",
         ),
@@ -1505,7 +1536,10 @@ pub fn usage_breakdown_with_conn(
         let g_prov: Option<String> = row.get(0).map_err(|e| format!("Breakdown error: {e}"))?;
         let g_val: Option<String> = row.get(1).map_err(|e| format!("Breakdown error: {e}"))?;
         let g_comp: Option<String> = row.get(2).map_err(|e| format!("Breakdown error: {e}"))?;
-        let g_snap: Option<String> = row.get(3).map_err(|e| format!("Breakdown error: {e}"))?;
+        let g_snap = extract_latest_snapshot(
+            row.get::<_, Option<String>>(3)
+                .map_err(|e| format!("Breakdown error: {e}"))?,
+        );
         let totals = read_aggregate_totals(row, 4)?;
 
         let item = match resolved.group_by.as_str() {
@@ -1523,6 +1557,7 @@ pub fn usage_breakdown_with_conn(
                     label,
                     secondary_label: Some(provider_display_label(&prov)),
                     provider_id: Some(prov),
+                    computer_id: None,
                     is_unknown,
                     is_unavailable: false,
                     totals,
@@ -1555,6 +1590,7 @@ pub fn usage_breakdown_with_conn(
                     label,
                     secondary_label: secondary,
                     provider_id: None,
+                    computer_id: None,
                     is_unknown,
                     is_unavailable: unavailable,
                     totals,
@@ -1606,6 +1642,7 @@ pub fn usage_breakdown_with_conn(
                     label,
                     secondary_label: secondary,
                     provider_id: Some(prov),
+                    computer_id: Some(comp),
                     is_unknown,
                     is_unavailable: unavailable,
                     totals,
@@ -1785,7 +1822,7 @@ pub fn usage_facets_with_conn(
         let (search, offset) = search_for("account");
         let sql = format!(
             "{cte} SELECT u.account_id,
-                   MAX(u.account_name_snapshot) AS snap,
+                   MAX(CASE WHEN NULLIF(TRIM(u.account_name_snapshot), '') IS NOT NULL THEN printf('%020lld', u.started_at) || char(31) || u.id || char(31) || u.account_name_snapshot END) AS snap,
                    MIN(u.computer_id) AS comp,
                    MIN(u.provider_id) AS prov,
                    COUNT(*) AS cnt
@@ -1803,7 +1840,10 @@ pub fn usage_facets_with_conn(
         let mut all = Vec::new();
         while let Some(r) = rows.next().map_err(|e| format!("Facet error: {e}"))? {
             let aid: Option<String> = r.get(0).map_err(|e| format!("Facet error: {e}"))?;
-            let snap: Option<String> = r.get(1).map_err(|e| format!("Facet error: {e}"))?;
+            let snap = extract_latest_snapshot(
+                r.get::<_, Option<String>>(1)
+                    .map_err(|e| format!("Facet error: {e}"))?,
+            );
             let comp: String = r.get(2).map_err(|e| format!("Facet error: {e}"))?;
             let prov: String = r.get(3).map_err(|e| format!("Facet error: {e}"))?;
             let cnt: i64 = r.get(4).map_err(|e| format!("Facet error: {e}"))?;
@@ -1924,7 +1964,7 @@ pub fn usage_facets_with_conn(
         let (search, offset) = search_for("bot");
         let sql = format!(
             "{cte} SELECT u.minion_id,
-                   MAX(u.minion_name_snapshot) AS snap,
+                   MAX(CASE WHEN NULLIF(TRIM(u.minion_name_snapshot), '') IS NOT NULL THEN printf('%020lld', u.started_at) || char(31) || u.id || char(31) || u.minion_name_snapshot END) AS snap,
                    COUNT(*) AS cnt
              FROM filtered u
              GROUP BY u.minion_id
@@ -1940,7 +1980,10 @@ pub fn usage_facets_with_conn(
         let mut all = Vec::new();
         while let Some(r) = rows.next().map_err(|e| format!("Facet error: {e}"))? {
             let mid: Option<String> = r.get(0).map_err(|e| format!("Facet error: {e}"))?;
-            let snap: Option<String> = r.get(1).map_err(|e| format!("Facet error: {e}"))?;
+            let snap = extract_latest_snapshot(
+                r.get::<_, Option<String>>(1)
+                    .map_err(|e| format!("Facet error: {e}"))?,
+            );
             let cnt: i64 = r.get(2).map_err(|e| format!("Facet error: {e}"))?;
             let (label, sec, is_unknown) = match mid.as_deref() {
                 None => (
@@ -2597,7 +2640,10 @@ fn validate_budget_input(conn: &Connection, input: &BudgetInput) -> Result<Budge
     match scope_kind.as_str() {
         "workspace" => {}
         "provider" => {
-            CliProviderId::from_str_id(&scope_id)?;
+            const CANONICAL_PROVIDERS: &[&str] = &["codex", "claude", "opencode", "antigravity"];
+            if !CANONICAL_PROVIDERS.contains(&scope_id.as_str()) {
+                return Err("Unsupported AI provider.".to_string());
+            }
         }
         "account" => {
             let exists: bool = conn
@@ -2728,8 +2774,28 @@ fn load_budget_row_by_id(conn: &Connection, id: &str) -> Result<BudgetRow, Strin
     .ok_or_else(|| "Budget not found.".to_string())
 }
 
-fn budget_qualifies_for_warning(used_units: Option<i64>, known_count: i64, limit_units: i64, warning_percent: i64) -> bool {
-    if known_count <= 0 {
+#[derive(Debug, Clone, Copy, Default)]
+struct BudgetUsageMetrics {
+    used_units: Option<i64>,
+    known_count: i64,
+    partial_count: i64,
+    record_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BudgetEvalDecision {
+    pub budget_id: String,
+    pub period_key: String,
+    pub qualifies: bool,
+}
+
+fn budget_qualifies_for_warning(
+    used_units: Option<i64>,
+    measured_or_partial_count: i64,
+    limit_units: i64,
+    warning_percent: i64,
+) -> bool {
+    if measured_or_partial_count <= 0 {
         return false;
     }
     let Some(used) = used_units else {
@@ -2741,65 +2807,227 @@ fn budget_qualifies_for_warning(used_units: Option<i64>, known_count: i64, limit
     (used as i128) * 100 >= (limit_units as i128) * (warning_percent as i128)
 }
 
-fn compute_budget_usage_in_period(
+/// Computes all metrics for a batch of budgets in one grouped SQL query per
+/// `(period, source_mode, scope_kind)` bucket instead of N separate table scans (M3).
+fn compute_budget_usage_batch<Tz: TimeZone>(
     conn: &Connection,
-    row: &BudgetRow,
-    period: &ResolvedBudgetPeriod,
-) -> Result<(Option<i64>, i64, i64), String> {
-    let metric_expr = match row.metric.as_str() {
-        "tokens" => ROW_TOTAL_TOKENS_SQL,
-        "estimated_usd" => "CASE WHEN u.estimated_cost_usd IS NOT NULL THEN CAST(ROUND(u.estimated_cost_usd * 1000000.0) AS INTEGER) ELSE NULL END",
-        "reported_usd" => "CASE WHEN u.reported_cost_usd IS NOT NULL THEN CAST(ROUND(u.reported_cost_usd * 1000000.0) AS INTEGER) ELSE NULL END",
-        _ => return Err("Unsupported budget metric.".to_string()),
-    };
-
-    let mut sql = format!(
-        "SELECT SUM({metric_expr}), COUNT({metric_expr}), COUNT(*)
-         FROM usage_records u
-         WHERE u.started_at >= ? AND u.started_at < ?
-           AND {EFFECTIVE_ROW_OVERLAP_SQL}"
-    );
-    let mut params: Vec<SqlValue> = vec![
-        SqlValue::Integer(period.starts_at),
-        SqlValue::Integer(period.eval_end_ms),
-    ];
-
-    if row.source_mode == "mbots" {
-        sql.push_str(" AND u.source = 'mbots'");
+    tz: &Tz,
+    rows: &[BudgetRow],
+    now_ms_val: i64,
+) -> Result<HashMap<String, BudgetUsageMetrics>, String> {
+    if rows.is_empty() {
+        return Ok(HashMap::new());
     }
-    match row.scope_kind.as_str() {
-        "workspace" => {}
-        "provider" => {
-            sql.push_str(" AND u.provider_id = ?");
-            params.push(SqlValue::Text(row.scope_id.clone()));
+    let day_period = resolve_budget_period_with_tz(tz, "day", now_ms_val)?;
+    let month_period = resolve_budget_period_with_tz(tz, "month", now_ms_val)?;
+
+    // Group budgets by (period, source_mode, scope_kind).
+    let mut buckets: HashMap<(&str, &str, &str), Vec<&BudgetRow>> = HashMap::new();
+    for row in rows {
+        buckets
+            .entry((
+                row.period.as_str(),
+                row.source_mode.as_str(),
+                row.scope_kind.as_str(),
+            ))
+            .or_default()
+            .push(row);
+    }
+
+    let mut result: HashMap<String, BudgetUsageMetrics> = HashMap::with_capacity(rows.len());
+
+    #[derive(Default)]
+    struct ScopeAgg {
+        tok_sum: Option<i64>,
+        tok_measured: i64,
+        tok_partial: i64,
+        est_sum: Option<i64>,
+        est_known: i64,
+        rep_sum: Option<i64>,
+        rep_known: i64,
+        rec_cnt: i64,
+    }
+
+    for ((period_kind, source_mode, scope_kind), group_rows) in buckets {
+        let period = if period_kind == "day" {
+            &day_period
+        } else {
+            &month_period
+        };
+        let (group_col, has_scope_filter) = match scope_kind {
+            "workspace" => ("''", false),
+            "provider" => ("u.provider_id", true),
+            "account" => ("u.account_id", true),
+            "bot" => ("u.minion_id", true),
+            _ => return Err("Unsupported budget scope.".to_string()),
+        };
+
+        let mut sql = format!(
+            "SELECT {group_col} AS sk,
+                    SUM({ROW_TOTAL_TOKENS_SQL}) AS tok_sum,
+                    SUM(CASE WHEN u.usage_coverage = 'measured' AND ({ROW_TOTAL_TOKENS_SQL}) IS NOT NULL THEN 1 ELSE 0 END) AS tok_measured,
+                    SUM(CASE WHEN u.usage_coverage = 'partial' AND ({ROW_TOTAL_TOKENS_SQL}) IS NOT NULL THEN 1 ELSE 0 END) AS tok_partial,
+                    SUM(CASE WHEN u.estimated_cost_usd IS NOT NULL THEN CAST(ROUND(u.estimated_cost_usd * 1000000.0) AS INTEGER) ELSE NULL END) AS est_sum,
+                    COUNT(u.estimated_cost_usd) AS est_known,
+                    SUM(CASE WHEN u.reported_cost_usd IS NOT NULL THEN CAST(ROUND(u.reported_cost_usd * 1000000.0) AS INTEGER) ELSE NULL END) AS rep_sum,
+                    COUNT(u.reported_cost_usd) AS rep_known,
+                    COUNT(*) AS rec_cnt
+             FROM usage_records u
+             WHERE u.started_at >= ? AND u.started_at < ?
+               AND {EFFECTIVE_ROW_OVERLAP_SQL}"
+        );
+        let mut params: Vec<SqlValue> = vec![
+            SqlValue::Integer(period.starts_at),
+            SqlValue::Integer(period.eval_end_ms),
+        ];
+        if source_mode == "mbots" {
+            sql.push_str(" AND u.source = 'mbots'");
         }
-        "account" => {
-            sql.push_str(" AND u.account_id = ?");
-            params.push(SqlValue::Text(row.scope_id.clone()));
+        if has_scope_filter {
+            let mut scope_ids: Vec<&str> = group_rows
+                .iter()
+                .map(|r| r.scope_id.as_str())
+                .collect();
+            scope_ids.sort_unstable();
+            scope_ids.dedup();
+            let placeholders = vec!["?"; scope_ids.len()].join(", ");
+            sql.push_str(&format!(" AND {group_col} IN ({placeholders}) GROUP BY {group_col}"));
+            for sid in scope_ids {
+                params.push(SqlValue::Text(sid.to_string()));
+            }
         }
-        "bot" => {
-            sql.push_str(" AND u.minion_id = ?");
-            params.push(SqlValue::Text(row.scope_id.clone()));
+
+        let mut agg_by_scope: HashMap<String, ScopeAgg> = HashMap::new();
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|_| "Budget check unavailable.".to_string())?;
+        let mut qrows = stmt
+            .query(params_from_iter(params.iter()))
+            .map_err(|_| "Budget check unavailable.".to_string())?;
+        while let Some(r) = qrows
+            .next()
+            .map_err(|_| "Budget check unavailable.".to_string())?
+        {
+            let sk: Option<String> = r.get(0).map_err(|_| "Budget check unavailable.".to_string())?;
+            let Some(sk) = sk else {
+                continue;
+            };
+            agg_by_scope.insert(
+                sk,
+                ScopeAgg {
+                    tok_sum: r.get(1).map_err(|_| "Budget check unavailable.".to_string())?,
+                    tok_measured: r.get::<_, Option<i64>>(2).map_err(|_| "Budget check unavailable.".to_string())?.unwrap_or(0),
+                    tok_partial: r.get::<_, Option<i64>>(3).map_err(|_| "Budget check unavailable.".to_string())?.unwrap_or(0),
+                    est_sum: r.get(4).map_err(|_| "Budget check unavailable.".to_string())?,
+                    est_known: r.get(5).map_err(|_| "Budget check unavailable.".to_string())?,
+                    rep_sum: r.get(6).map_err(|_| "Budget check unavailable.".to_string())?,
+                    rep_known: r.get(7).map_err(|_| "Budget check unavailable.".to_string())?,
+                    rec_cnt: r.get(8).map_err(|_| "Budget check unavailable.".to_string())?,
+                },
+            );
         }
-        _ => return Err("Unsupported budget scope.".to_string()),
+
+        for row in group_rows {
+            let key = if has_scope_filter {
+                row.scope_id.as_str()
+            } else {
+                ""
+            };
+            let agg = agg_by_scope.get(key);
+            let metrics = match agg {
+                None => BudgetUsageMetrics::default(),
+                Some(a) => match row.metric.as_str() {
+                    "tokens" => {
+                        let any_known = a.tok_measured + a.tok_partial > 0;
+                        let used = if any_known {
+                            let val = a.tok_sum.unwrap_or(0);
+                            if !(-MAX_SAFE_JS_INT..=MAX_SAFE_JS_INT).contains(&val) {
+                                return Err("Budget total exceeds safe numeric range.".to_string());
+                            }
+                            Some(val)
+                        } else {
+                            None
+                        };
+                        BudgetUsageMetrics {
+                            used_units: used,
+                            known_count: a.tok_measured,
+                            partial_count: a.tok_partial,
+                            record_count: a.rec_cnt,
+                        }
+                    }
+                    "estimated_usd" => {
+                        let used = if a.est_known > 0 {
+                            let val = a.est_sum.unwrap_or(0);
+                            if !(-MAX_SAFE_JS_INT..=MAX_SAFE_JS_INT).contains(&val) {
+                                return Err("Budget total exceeds safe numeric range.".to_string());
+                            }
+                            Some(val)
+                        } else {
+                            None
+                        };
+                        BudgetUsageMetrics {
+                            used_units: used,
+                            known_count: a.est_known,
+                            partial_count: 0,
+                            record_count: a.rec_cnt,
+                        }
+                    }
+                    "reported_usd" => {
+                        let used = if a.rep_known > 0 {
+                            let val = a.rep_sum.unwrap_or(0);
+                            if !(-MAX_SAFE_JS_INT..=MAX_SAFE_JS_INT).contains(&val) {
+                                return Err("Budget total exceeds safe numeric range.".to_string());
+                            }
+                            Some(val)
+                        } else {
+                            None
+                        };
+                        BudgetUsageMetrics {
+                            used_units: used,
+                            known_count: a.rep_known,
+                            partial_count: 0,
+                            record_count: a.rec_cnt,
+                        }
+                    }
+                    _ => return Err("Unsupported budget metric.".to_string()),
+                },
+            };
+            result.insert(row.id.clone(), metrics);
+        }
     }
 
-    let (sum_val, known_cnt, rec_cnt): (Option<i64>, i64, i64) = conn
-        .prepare(&sql)
-        .map_err(|e| format!("Failed to prepare budget sum query: {e}"))?
-        .query_row(params_from_iter(params.iter()), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .map_err(|e| format!("Failed to compute budget progress: {e}"))?;
+    Ok(result)
+}
 
-    if known_cnt <= 0 {
-        return Ok((None, 0, rec_cnt));
+type BudgetAlertMap = HashMap<(String, String), (String, Option<i64>)>;
+
+fn load_budget_alert_map(
+    conn: &Connection,
+    day_key: &str,
+    month_key: &str,
+) -> Result<BudgetAlertMap, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, budget_id, period_key, acknowledged_at
+             FROM usage_budget_alerts
+             WHERE period_key = ?1 OR period_key = ?2",
+        )
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    let mut rows = stmt
+        .query(params![day_key, month_key])
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    let mut map = HashMap::new();
+    while let Some(r) = rows
+        .next()
+        .map_err(|_| "Budget check unavailable.".to_string())?
+    {
+        let id: String = r.get(0).map_err(|_| "Budget check unavailable.".to_string())?;
+        let bid: String = r.get(1).map_err(|_| "Budget check unavailable.".to_string())?;
+        let pk: String = r.get(2).map_err(|_| "Budget check unavailable.".to_string())?;
+        let ack: Option<i64> = r.get(3).map_err(|_| "Budget check unavailable.".to_string())?;
+        map.insert((bid, pk), (id, ack));
     }
-    let val = sum_val.unwrap_or(0);
-    if !(-MAX_SAFE_JS_INT..=MAX_SAFE_JS_INT).contains(&val) {
-        return Err("Budget total exceeds safe numeric range.".to_string());
-    }
-    Ok((Some(val), known_cnt, rec_cnt))
+    Ok(map)
 }
 
 fn resolve_budget_target_label(
@@ -2860,53 +3088,41 @@ fn resolve_budget_target_label(
     }
 }
 
-fn build_budget_progress_with_tz<Tz: TimeZone>(
+fn build_budget_progress_from_batch(
     conn: &Connection,
-    tz: &Tz,
     row: &BudgetRow,
-    now_ms_val: i64,
+    period: &ResolvedBudgetPeriod,
+    metrics: BudgetUsageMetrics,
+    alert_row: Option<&(String, Option<i64>)>,
     live_bots: &HashMap<String, String>,
     live_accounts_by_id: &HashMap<String, String>,
-) -> Result<BudgetProgress, String> {
-    let period = resolve_budget_period_with_tz(tz, &row.period, now_ms_val)?;
+) -> BudgetProgress {
     let (label, target_available) =
         resolve_budget_target_label(conn, row, live_bots, live_accounts_by_id);
-    let (used_units, known_count, record_count) =
-        compute_budget_usage_in_period(conn, row, &period)?;
-
-    let alert_row: Option<(String, Option<i64>)> = conn
-        .query_row(
-            "SELECT id, acknowledged_at FROM usage_budget_alerts
-             WHERE budget_id = ?1 AND period_key = ?2",
-            params![row.id, period.period_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| format!("Failed to read budget warning state: {e}"))?;
-
     let (active_alert_id, alert_dismissed) = match alert_row {
-        Some((aid, None)) => (Some(aid), false),
+        Some((aid, None)) => (Some(aid.clone()), false),
         Some((_, Some(_))) => (None, true),
         None => (None, false),
     };
 
-    let (remaining_units, overage_units) = match used_units {
+    let (remaining_units, overage_units) = match metrics.used_units {
         Some(used) if used <= row.limit_units => (Some(row.limit_units - used), 0),
         Some(used) => (Some(0), used - row.limit_units),
         None => (None, 0),
     };
 
+    let has_measured_or_partial = metrics.known_count + metrics.partial_count > 0;
     let status = if !row.enabled {
         "disabled".to_string()
     } else if !target_available {
         "unavailable".to_string()
-    } else if known_count <= 0 {
+    } else if !has_measured_or_partial {
         "unknown".to_string()
-    } else if used_units.unwrap_or(0) >= row.limit_units {
+    } else if metrics.used_units.unwrap_or(0) >= row.limit_units {
         "exceeded".to_string()
     } else if budget_qualifies_for_warning(
-        used_units,
-        known_count,
+        metrics.used_units,
+        metrics.known_count + metrics.partial_count,
         row.limit_units,
         row.warning_percent,
     ) {
@@ -2915,7 +3131,7 @@ fn build_budget_progress_with_tz<Tz: TimeZone>(
         "ok".to_string()
     };
 
-    Ok(BudgetProgress {
+    BudgetProgress {
         id: row.id.clone(),
         scope_kind: row.scope_kind.clone(),
         scope_id: row.scope_id.clone(),
@@ -2927,20 +3143,52 @@ fn build_budget_progress_with_tz<Tz: TimeZone>(
         limit_units: row.limit_units,
         warning_percent: row.warning_percent,
         enabled: row.enabled,
-        period_key: period.period_key,
+        period_key: period.period_key.clone(),
         starts_at: period.starts_at,
         resets_at: period.resets_at,
-        used_units,
+        used_units: metrics.used_units,
         remaining_units,
         overage_units,
-        known_count,
-        record_count,
+        known_count: metrics.known_count,
+        partial_count: metrics.partial_count,
+        record_count: metrics.record_count,
         status,
         active_alert_id,
         alert_dismissed,
         created_at: row.created_at,
         updated_at: row.updated_at,
-    })
+    }
+}
+
+fn build_budget_progress_with_tz<Tz: TimeZone>(
+    conn: &Connection,
+    tz: &Tz,
+    row: &BudgetRow,
+    now_ms_val: i64,
+    live_bots: &HashMap<String, String>,
+    live_accounts_by_id: &HashMap<String, String>,
+) -> Result<BudgetProgress, String> {
+    let period = resolve_budget_period_with_tz(tz, &row.period, now_ms_val)?;
+    let batch = compute_budget_usage_batch(conn, tz, std::slice::from_ref(row), now_ms_val)?;
+    let metrics = batch.get(&row.id).copied().unwrap_or_default();
+    let alert_row: Option<(String, Option<i64>)> = conn
+        .query_row(
+            "SELECT id, acknowledged_at FROM usage_budget_alerts
+             WHERE budget_id = ?1 AND period_key = ?2",
+            params![row.id, period.period_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+    Ok(build_budget_progress_from_batch(
+        conn,
+        row,
+        &period,
+        metrics,
+        alert_row.as_ref(),
+        live_bots,
+        live_accounts_by_id,
+    ))
 }
 
 fn load_live_accounts_by_id(conn: &Connection) -> Result<HashMap<String, String>, String> {
@@ -2958,60 +3206,82 @@ fn load_live_accounts_by_id(conn: &Connection) -> Result<HashMap<String, String>
     Ok(map)
 }
 
-pub fn evaluate_usage_budgets_with_conn(
-    tx: &Connection,
+pub fn compute_budget_eval_plan_with_conn(
+    conn: &Connection,
     now_ms_val: i64,
-) -> Result<BudgetEvalSummary, String> {
-    evaluate_usage_budgets_with_conn_and_tz(tx, &Local, now_ms_val)
+) -> Result<Vec<BudgetEvalDecision>, String> {
+    compute_budget_eval_plan_with_conn_and_tz(conn, &Local, now_ms_val)
 }
 
-pub fn evaluate_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
-    tx: &Connection,
+pub fn compute_budget_eval_plan_with_conn_and_tz<Tz: TimeZone>(
+    conn: &Connection,
     tz: &Tz,
     now_ms_val: i64,
-) -> Result<BudgetEvalSummary, String> {
-    let rows = load_budget_rows(tx)?;
+) -> Result<Vec<BudgetEvalDecision>, String> {
+    let rows = load_budget_rows(conn)?;
     if rows.is_empty() {
-        return Ok(BudgetEvalSummary::default());
+        return Ok(Vec::new());
     }
-    let live_bots = load_live_minion_names(tx)?;
-    let live_accounts_by_id = load_live_accounts_by_id(tx)?;
-
+    let live_bots = load_live_minion_names(conn)?;
+    let live_accounts_by_id = load_live_accounts_by_id(conn)?;
     let day_period = resolve_budget_period_with_tz(tz, "day", now_ms_val)?;
     let month_period = resolve_budget_period_with_tz(tz, "month", now_ms_val)?;
 
-    let mut summary = BudgetEvalSummary::default();
+    // Only scan the ledger for enabled budgets with available targets.
+    let active_rows: Vec<BudgetRow> = rows
+        .iter()
+        .filter(|row| {
+            row.enabled
+                && resolve_budget_target_label(conn, row, &live_bots, &live_accounts_by_id).1
+        })
+        .cloned()
+        .collect();
+    let batch_metrics = compute_budget_usage_batch(conn, tz, &active_rows, now_ms_val)?;
 
+    let mut decisions = Vec::with_capacity(rows.len());
     for row in &rows {
         let period = if row.period == "day" {
             &day_period
         } else {
             &month_period
         };
-        let (_, target_available) =
-            resolve_budget_target_label(tx, row, &live_bots, &live_accounts_by_id);
-        let qualifies = if row.enabled && target_available {
-            let (used_units, known_count, _) = compute_budget_usage_in_period(tx, row, period)?;
+        let qualifies = if let Some(m) = batch_metrics.get(&row.id) {
             budget_qualifies_for_warning(
-                used_units,
-                known_count,
+                m.used_units,
+                m.known_count + m.partial_count,
                 row.limit_units,
                 row.warning_percent,
             )
         } else {
             false
         };
+        decisions.push(BudgetEvalDecision {
+            budget_id: row.id.clone(),
+            period_key: period.period_key.clone(),
+            qualifies,
+        });
+    }
+    Ok(decisions)
+}
 
-        if qualifies {
+pub fn apply_budget_eval_plan_with_conn(
+    tx: &Connection,
+    decisions: &[BudgetEvalDecision],
+    now_ms_val: i64,
+) -> Result<BudgetEvalSummary, String> {
+    let mut summary = BudgetEvalSummary::default();
+    for d in decisions {
+        if d.qualifies {
             let alert_id = Database::generate_prefixed_id("uba");
             let changed = tx
                 .execute(
                     "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at, acknowledged_at)
-                     VALUES (?1, ?2, ?3, ?4, NULL)
+                     SELECT ?1, ?2, ?3, ?4, NULL
+                     WHERE EXISTS (SELECT 1 FROM usage_budgets WHERE id = ?2 AND enabled = 1)
                      ON CONFLICT(budget_id, period_key) DO NOTHING",
-                    params![alert_id, row.id, period.period_key, now_ms_val],
+                    params![alert_id, d.budget_id, d.period_key, now_ms_val],
                 )
-                .map_err(|e| format!("Failed to record budget warning: {e}"))?;
+                .map_err(|_| "Budget check unavailable.".to_string())?;
             if changed > 0 {
                 summary.inserted_count += changed;
             }
@@ -3023,16 +3293,24 @@ pub fn evaluate_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
                     "UPDATE usage_budget_alerts
                      SET acknowledged_at = ?1
                      WHERE budget_id = ?2 AND period_key = ?3 AND acknowledged_at IS NULL",
-                    params![now_ms_val, row.id, period.period_key],
+                    params![now_ms_val, d.budget_id, d.period_key],
                 )
-                .map_err(|e| format!("Failed to retire budget warning: {e}"))?;
+                .map_err(|_| "Budget check unavailable.".to_string())?;
             if retired > 0 {
                 summary.retired_count += retired;
             }
         }
     }
-
     Ok(summary)
+}
+
+pub fn evaluate_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
+    tx: &Connection,
+    tz: &Tz,
+    now_ms_val: i64,
+) -> Result<BudgetEvalSummary, String> {
+    let decisions = compute_budget_eval_plan_with_conn_and_tz(tx, tz, now_ms_val)?;
+    apply_budget_eval_plan_with_conn(tx, &decisions, now_ms_val)
 }
 
 pub fn list_usage_budgets_with_conn(
@@ -3053,16 +3331,29 @@ pub fn list_usage_budgets_with_conn_and_tz<Tz: TimeZone>(
     }
     let live_bots = load_live_minion_names(conn)?;
     let live_accounts_by_id = load_live_accounts_by_id(conn)?;
+    let day_period = resolve_budget_period_with_tz(tz, "day", now_ms_val)?;
+    let month_period = resolve_budget_period_with_tz(tz, "month", now_ms_val)?;
+    let batch_metrics = compute_budget_usage_batch(conn, tz, &rows, now_ms_val)?;
+    let alert_map = load_budget_alert_map(conn, &day_period.period_key, &month_period.period_key)?;
+
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(build_budget_progress_with_tz(
+        let period = if row.period == "day" {
+            &day_period
+        } else {
+            &month_period
+        };
+        let metrics = batch_metrics.get(&row.id).copied().unwrap_or_default();
+        let alert_row = alert_map.get(&(row.id.clone(), period.period_key.clone()));
+        out.push(build_budget_progress_from_batch(
             conn,
-            tz,
             row,
-            now_ms_val,
+            period,
+            metrics,
+            alert_row,
             &live_bots,
             &live_accounts_by_id,
-        )?);
+        ));
     }
     Ok(out)
 }
@@ -3175,12 +3466,14 @@ pub fn list_usage_budget_alerts_with_conn_and_tz<Tz: TimeZone>(
     tz: &Tz,
     now_ms_val: i64,
 ) -> Result<Vec<BudgetAlert>, String> {
-    let day_key = resolve_budget_period_with_tz(tz, "day", now_ms_val)?.period_key;
-    let month_key = resolve_budget_period_with_tz(tz, "month", now_ms_val)?.period_key;
+    let day_period = resolve_budget_period_with_tz(tz, "day", now_ms_val)?;
+    let month_period = resolve_budget_period_with_tz(tz, "month", now_ms_val)?;
 
     let mut stmt = conn
         .prepare(
-            "SELECT a.id, a.budget_id, a.period_key, a.triggered_at
+            "SELECT a.id, a.budget_id, a.period_key, a.triggered_at,
+                    b.scope_kind, b.scope_id, b.source_mode, b.metric, b.period,
+                    b.limit_units, b.warning_percent, b.enabled, b.created_at, b.updated_at
              FROM usage_budget_alerts a
              JOIN usage_budgets b ON b.id = a.budget_id
              WHERE a.acknowledged_at IS NULL
@@ -3189,40 +3482,70 @@ pub fn list_usage_budget_alerts_with_conn_and_tz<Tz: TimeZone>(
                  OR (b.period = 'month' AND a.period_key = ?2))
              ORDER BY a.triggered_at DESC, a.id DESC",
         )
-        .map_err(|e| format!("Failed to prepare budget alerts query: {e}"))?;
+        .map_err(|_| "Budget check unavailable.".to_string())?;
     let mut rows = stmt
-        .query(params![day_key, month_key])
-        .map_err(|e| format!("Failed to query budget alerts: {e}"))?;
+        .query(params![day_period.period_key, month_period.period_key])
+        .map_err(|_| "Budget check unavailable.".to_string())?;
+
+    let mut items: Vec<(String, String, i64, BudgetRow)> = Vec::new();
+    while let Some(r) = rows
+        .next()
+        .map_err(|_| "Budget check unavailable.".to_string())?
+    {
+        let id: String = r.get(0).map_err(|_| "Budget check unavailable.".to_string())?;
+        let budget_id: String = r.get(1).map_err(|_| "Budget check unavailable.".to_string())?;
+        let period_key: String = r.get(2).map_err(|_| "Budget check unavailable.".to_string())?;
+        let triggered_at: i64 = r.get(3).map_err(|_| "Budget check unavailable.".to_string())?;
+        let enabled_i: i64 = r.get(11).map_err(|_| "Budget check unavailable.".to_string())?;
+        let budget_row = BudgetRow {
+            id: budget_id,
+            scope_kind: r.get(4).map_err(|_| "Budget check unavailable.".to_string())?,
+            scope_id: r.get(5).map_err(|_| "Budget check unavailable.".to_string())?,
+            source_mode: r.get(6).map_err(|_| "Budget check unavailable.".to_string())?,
+            metric: r.get(7).map_err(|_| "Budget check unavailable.".to_string())?,
+            period: r.get(8).map_err(|_| "Budget check unavailable.".to_string())?,
+            limit_units: r.get(9).map_err(|_| "Budget check unavailable.".to_string())?,
+            warning_percent: r.get(10).map_err(|_| "Budget check unavailable.".to_string())?,
+            enabled: enabled_i != 0,
+            created_at: r.get(12).map_err(|_| "Budget check unavailable.".to_string())?,
+            updated_at: r.get(13).map_err(|_| "Budget check unavailable.".to_string())?,
+        };
+        items.push((id, period_key, triggered_at, budget_row));
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let live_bots = load_live_minion_names(conn)?;
     let live_accounts_by_id = load_live_accounts_by_id(conn)?;
+    let budget_rows: Vec<BudgetRow> = items.iter().map(|(_, _, _, b)| b.clone()).collect();
+    let batch_metrics = compute_budget_usage_batch(conn, tz, &budget_rows, now_ms_val)?;
 
-    let mut out = Vec::new();
-    while let Some(r) = rows
-        .next()
-        .map_err(|e| format!("Failed to read budget alert row: {e}"))?
-    {
-        let id: String = r.get(0).map_err(|e| format!("Alert decode error: {e}"))?;
-        let budget_id: String = r.get(1).map_err(|e| format!("Alert decode error: {e}"))?;
-        let period_key: String = r.get(2).map_err(|e| format!("Alert decode error: {e}"))?;
-        let triggered_at: i64 = r.get(3).map_err(|e| format!("Alert decode error: {e}"))?;
-        let budget_row = load_budget_row_by_id(conn, &budget_id)?;
-        let progress = build_budget_progress_with_tz(
+    let mut out = Vec::with_capacity(items.len());
+    for (id, period_key, triggered_at, budget_row) in items {
+        let period = if budget_row.period == "day" {
+            &day_period
+        } else {
+            &month_period
+        };
+        let metrics = batch_metrics.get(&budget_row.id).copied().unwrap_or_default();
+        let alert_tuple = (id.clone(), None);
+        let progress = build_budget_progress_from_batch(
             conn,
-            tz,
             &budget_row,
-            now_ms_val,
+            period,
+            metrics,
+            Some(&alert_tuple),
             &live_bots,
             &live_accounts_by_id,
-        )?;
-        // Return only current, enabled, still-qualifying warnings.
+        );
         if progress.enabled
             && progress.target_available
             && (progress.status == "warning" || progress.status == "exceeded")
         {
             out.push(BudgetAlert {
                 id,
-                budget_id,
+                budget_id: budget_row.id,
                 period_key,
                 triggered_at,
                 progress,
@@ -4250,5 +4573,382 @@ mod tests {
         eprintln!(
             "100k 90d dashboard: unfiltered={unfiltered_ms}ms filtered={filtered_ms}ms plan={plan_joined}"
         );
+
+        // Measure turn persistence + batched budget evaluation latency with 100k rows and multiple budgets (M3).
+        let scale_now = now_ms();
+        for i in 0..5 {
+            db.create_usage_budget(
+                &BudgetInput {
+                    scope_kind: if i == 0 { "workspace".into() } else { "provider".into() },
+                    scope_id: match i {
+                        0 => "".into(),
+                        1 => "codex".into(),
+                        2 => "claude".into(),
+                        3 => "opencode".into(),
+                        _ => "antigravity".into(),
+                    },
+                    source_mode: "mbots".into(),
+                    metric: if i % 2 == 0 { "tokens".into() } else { "estimated_usd".into() },
+                    period: if i % 2 == 0 { "day".into() } else { "month".into() },
+                    limit_units: 999_999_999,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                scale_now,
+            )
+            .unwrap();
+        }
+        let t_turn = std::time::Instant::now();
+        let _ = db
+            .insert_usage_record(&NewUsageRecord {
+                source: "mbots".into(),
+                dedup_key: None,
+                computer_id: "local".into(),
+                provider_id: "codex".into(),
+                account_id: Some("sys-codex".into()),
+                account_name_snapshot: "Codex (System)".into(),
+                model_id: Some("gpt-5".into()),
+                attempt_kind: "chat".into(),
+                attempt_number: 1,
+                status: "completed".into(),
+                minion_id: None,
+                minion_name_snapshot: None,
+                thread_id: None,
+                channel_id: None,
+                automation_run_id: None,
+                external_session_id: Some("sess-turn-100k".into()),
+                uncached_input_tokens: Some(120),
+                cache_read_tokens: Some(30),
+                cache_write_tokens: Some(0),
+                output_tokens: Some(50),
+                reasoning_tokens: Some(0),
+                usage_coverage: "measured".into(),
+                estimated_cost_usd: Some(0.01),
+                estimated_cache_savings_usd: None,
+                reported_cost_usd: None,
+                pricing_version: Some("2026-12-v1".into()),
+                started_at: scale_now - 1000,
+                completed_at: Some(scale_now - 500),
+                duration_ms: Some(500),
+            })
+            .unwrap();
+        let turn_insert_ms = t_turn.elapsed().as_millis();
+        let t_eval = std::time::Instant::now();
+        let _ = db.evaluate_usage_budgets(scale_now).unwrap();
+        let eval_ms = t_eval.elapsed().as_millis();
+        eprintln!("100k turn_insert={turn_insert_ms}ms batched_eval_5_budgets={eval_ms}ms");
+    }
+
+    #[test]
+    fn quota_atomic_freshness_undated_preservation_and_fingerprint_redaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "mbots-b07-quota-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("mbots.db");
+        let db = Arc::new(Database::open(&db_path).unwrap());
+        let fp = format!("sha256:{}", "e".repeat(64));
+
+        // 1. Store dated reading (ts = 2000).
+        let saved = db
+            .replace_provider_quota_snapshots_if_newer(
+                "sys-codex",
+                &[NewQuotaSnapshot {
+                    vendor_account_fingerprint: Some(fp.clone()),
+                    plan_label: Some("Plus".into()),
+                    window_label: "5-hour window".into(),
+                    used_percent: Some(60.0),
+                    resets_at: Some(9_000_000_000_000),
+                    status: "available".into(),
+                    note: None,
+                    captured_at: 2000,
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        // Raw vendor fingerprint must NEVER serialize through compatibility IPC responses (M9).
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(!json.contains(&fp), "raw fingerprint leaked in JSON: {json}");
+
+        // 2. Undated observation must NOT overwrite dated reading (H4).
+        let after_undated = db
+            .replace_provider_quota_snapshots_if_newer(
+                "sys-codex",
+                &[NewQuotaSnapshot {
+                    vendor_account_fingerprint: Some(fp.clone()),
+                    plan_label: Some("Plus".into()),
+                    window_label: "5-hour window".into(),
+                    used_percent: Some(15.0),
+                    resets_at: None,
+                    status: "available".into(),
+                    note: Some("Limit observation time unavailable".into()),
+                    captured_at: 0,
+                }],
+                false,
+            )
+            .unwrap();
+        assert_eq!(after_undated[0].used_percent, Some(60.0));
+        assert_eq!(after_undated[0].captured_at, 2000);
+
+        // 3. Concurrent independent DB connections: older writer must never overwrite newer writer (H4).
+        let db_path_a = db_path.clone();
+        let db_path_b = db_path.clone();
+        let fp_a = fp.clone();
+        let fp_b = fp.clone();
+        let t_newer = std::thread::spawn(move || {
+            let d = Database::open(&db_path_a).unwrap();
+            for step in 0..8 {
+                let _ = d.replace_provider_quota_snapshots_if_newer(
+                    "sys-codex",
+                    &[NewQuotaSnapshot {
+                        vendor_account_fingerprint: Some(fp_a.clone()),
+                        plan_label: Some("Plus".into()),
+                        window_label: "5-hour window".into(),
+                        used_percent: Some(75.0 + step as f64),
+                        resets_at: Some(9_000_000_000_000),
+                        status: "available".into(),
+                        note: None,
+                        captured_at: 5000 + step,
+                    }],
+                    true,
+                );
+            }
+        });
+        let t_older = std::thread::spawn(move || {
+            let d = Database::open(&db_path_b).unwrap();
+            for step in 0..8 {
+                let _ = d.replace_provider_quota_snapshots_if_newer(
+                    "sys-codex",
+                    &[NewQuotaSnapshot {
+                        vendor_account_fingerprint: Some(fp_b.clone()),
+                        plan_label: Some("Plus".into()),
+                        window_label: "5-hour window".into(),
+                        used_percent: Some(10.0),
+                        resets_at: Some(9_000_000_000_000),
+                        status: "available".into(),
+                        note: None,
+                        captured_at: 1000 + step,
+                    }],
+                    true,
+                );
+            }
+        });
+        t_newer.join().unwrap();
+        t_older.join().unwrap();
+        let final_snaps = db.list_provider_quota_snapshots(Some("local")).unwrap();
+        let latest = final_snaps
+            .iter()
+            .find(|s| s.account_id == "sys-codex")
+            .unwrap();
+        assert_eq!(latest.captured_at, 5007);
+        assert_eq!(latest.used_percent, Some(82.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_token_coverage_latest_historical_label_account_computer_id_and_canonical_provider() {
+        let db = Database::open_in_memory().unwrap();
+        let anchor = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 15, 11, 59, 59)
+            .unwrap()
+            .timestamp_millis()
+            + 999;
+
+        // Provider aliases / arbitrary strings must be rejected without echoing input (M9).
+        let bad = db.create_usage_budget(
+            &BudgetInput {
+                scope_kind: "provider".into(),
+                scope_id: "secret-alias-openai".into(),
+                source_mode: "mbots".into(),
+                metric: "tokens".into(),
+                period: "day".into(),
+                limit_units: 100,
+                warning_percent: 80,
+                enabled: true,
+            },
+            anchor,
+        );
+        let err = bad.unwrap_err();
+        assert!(!err.contains("secret-alias-openai"), "echoed raw input: {err}");
+
+        // Insert a partial token record + two snapshots for a removed account where the newer name sorts lexicographically BEFORE the older name!
+        for (id, started, snap, cov, out_tok) in [
+            ("r-old", anchor - 5000, "Zeta Old Name", "measured", Some(20)),
+            ("r-new", anchor - 2000, "Alpha Latest Name", "partial", None),
+        ] {
+            db.insert_usage_record(&NewUsageRecord {
+                source: "mbots".into(),
+                dedup_key: None,
+                computer_id: "macbook-pro".into(),
+                provider_id: "codex".into(),
+                account_id: Some("acct-gone".into()),
+                account_name_snapshot: snap.into(),
+                model_id: Some("gpt-5".into()),
+                attempt_kind: "chat".into(),
+                attempt_number: 1,
+                status: "completed".into(),
+                minion_id: Some("bot-gone".into()),
+                minion_name_snapshot: Some(snap.into()),
+                thread_id: None,
+                channel_id: None,
+                automation_run_id: None,
+                external_session_id: Some(format!("s-{id}")),
+                uncached_input_tokens: Some(80),
+                cache_read_tokens: Some(0),
+                cache_write_tokens: Some(0),
+                output_tokens: out_tok,
+                reasoning_tokens: Some(0),
+                usage_coverage: cov.into(),
+                estimated_cost_usd: None,
+                estimated_cache_savings_usd: None,
+                reported_cost_usd: None,
+                pricing_version: None,
+                started_at: started,
+                completed_at: Some(started + 100),
+                duration_ms: Some(100),
+            })
+            .unwrap();
+        }
+
+        // Breakdown by account must carry computer_id (H3) and pick "Alpha Latest Name" (Low)!
+        let q = DashboardQuery {
+            range: "7d".into(),
+            filters: DashboardFilters::default(),
+            facet_page: None,
+            day: None,
+            group_by: Some("account".into()),
+            group_offset: None,
+            cursor: None,
+            page_size: None,
+            as_of_ms: Some(anchor + 1),
+        };
+        let resolved = resolve_usage_window_with_tz(&chrono::Utc, &q, anchor).unwrap();
+        let dash = db
+            .with_read_conn(|conn| query_usage_dashboard_with_conn(conn, &resolved, None))
+            .unwrap();
+        let acct_row = dash.groups.iter().find(|g| g.filter_value.as_deref() == Some("acct-gone")).unwrap();
+        assert_eq!(acct_row.computer_id.as_deref(), Some("macbook-pro"));
+        assert_eq!(acct_row.label, "Alpha Latest Name");
+
+        // Token budget must disclose partial_count = 1 and known_count = 1 (not 2/2 full coverage!) (M7).
+        let bud = db
+            .with_write_conn(|conn| {
+                create_usage_budget_with_conn_and_tz(
+                    conn,
+                    &chrono::Utc,
+                    &BudgetInput {
+                        scope_kind: "workspace".into(),
+                        scope_id: "".into(),
+                        source_mode: "mbots".into(),
+                        metric: "tokens".into(),
+                        period: "day".into(),
+                        limit_units: 200,
+                        warning_percent: 80,
+                        enabled: true,
+                    },
+                    anchor,
+                )
+            })
+            .unwrap();
+        assert_eq!(bud.record_count, 2);
+        assert_eq!(bud.known_count, 1);
+        assert_eq!(bud.partial_count, 1);
+        assert_eq!(bud.used_units, Some(180));
+        assert_eq!(bud.status, "warning");
+    }
+
+    #[test]
+    fn budget_eval_failure_propagates_safe_error_and_recovers_without_losing_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "mbots-b07-err-{}",
+            Database::generate_prefixed_id("t")
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("mbots.db");
+        let db = Database::open(&db_path).unwrap();
+        let anchor = now_ms();
+
+        db.insert_usage_record(&NewUsageRecord {
+            source: "mbots".into(),
+            dedup_key: None,
+            computer_id: "local".into(),
+            provider_id: "codex".into(),
+            account_id: Some("sys-codex".into()),
+            account_name_snapshot: "Codex (System)".into(),
+            model_id: Some("gpt-5".into()),
+            attempt_kind: "chat".into(),
+            attempt_number: 1,
+            status: "completed".into(),
+            minion_id: None,
+            minion_name_snapshot: None,
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: None,
+            external_session_id: Some("s-err-1".into()),
+            uncached_input_tokens: Some(90),
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(10),
+            reasoning_tokens: Some(0),
+            usage_coverage: "measured".into(),
+            estimated_cost_usd: None,
+            estimated_cache_savings_usd: None,
+            reported_cost_usd: None,
+            pricing_version: None,
+            started_at: anchor - 1000,
+            completed_at: Some(anchor - 500),
+            duration_ms: Some(500),
+        })
+        .unwrap();
+        db.create_usage_budget(
+            &BudgetInput {
+                scope_kind: "workspace".into(),
+                scope_id: "".into(),
+                source_mode: "mbots".into(),
+                metric: "tokens".into(),
+                period: "day".into(),
+                limit_units: 100,
+                warning_percent: 80,
+                enabled: true,
+            },
+            anchor,
+        )
+        .unwrap();
+
+        // Simulate a temporary DB evaluation failure using a failing trigger on usage_budget_alerts,
+        // verify list_usage_budget_alerts surfaces safe error & preserves ledger, then drop trigger & recover!
+        db.with_write_conn(|conn| {
+            conn.execute_batch(
+                "DELETE FROM usage_budget_alerts;
+                 CREATE TRIGGER fail_alert_insert BEFORE INSERT ON usage_budget_alerts
+                 BEGIN SELECT RAISE(ABORT, '/secret/internal/path/boom'); END;",
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        let err = db.list_usage_budget_alerts(anchor).unwrap_err();
+        assert_eq!(err, "Budget check unavailable.");
+        assert_eq!(
+            db.budget_gate().last_error().as_deref(),
+            Some("Budget check unavailable.")
+        );
+        // Committed ledger record is 100% preserved.
+        let recs = db.list_usage_records(None, None, 10).unwrap();
+        assert_eq!(recs.len(), 1);
+
+        // Remove failure -> explicit Retry via list_usage_budget_alerts recovers cleanly!
+        db.with_write_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_alert_insert;")
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let recovered = db.list_usage_budget_alerts(anchor).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(db.budget_gate().last_error().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

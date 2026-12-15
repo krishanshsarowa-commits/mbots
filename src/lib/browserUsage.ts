@@ -55,10 +55,11 @@ const VALID_SCOPES = new Set(['workspace', 'provider', 'account', 'bot']);
 const VALID_SOURCE_MODES = new Set(['mbots', 'all']);
 const VALID_METRICS = new Set(['tokens', 'estimated_usd', 'reported_usd']);
 const VALID_PERIODS = new Set(['day', 'month']);
-const PREVIEW_CODEX_FP =
-  'sha256:1111111111111111111111111111111111111111111111111111111111111111';
-const PREVIEW_AGY_FP =
-  'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+const VALID_FACET_FIELDS = new Set(['provider', 'account', 'model', 'bot', 'computer', 'source']);
+
+function cmpCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 export interface StoredHistoryConsent {
   enabled: boolean;
@@ -114,12 +115,22 @@ function getUsageState(runtime: BrowserRuntime): Required<BrowserUsageState> {
       budgetAlerts: [],
     };
   }
+  // Deep-clone mutable objects so a failed strict persistence write can never
+  // leave mutated budgets, alert markers, consent, or quota snapshots in memory (H2).
+  const consentByAccountId: Record<string, StoredHistoryConsent> = {};
+  for (const [k, v] of Object.entries(raw.consentByAccountId ?? {})) {
+    consentByAccountId[k] = { ...v };
+  }
+  const quotaByAccountId: Record<string, ProviderQuotaSnapshot[]> = {};
+  for (const [k, list] of Object.entries(raw.quotaByAccountId ?? {})) {
+    quotaByAccountId[k] = Array.isArray(list) ? list.map((s) => ({ ...s })) : [];
+  }
   return {
-    records: Array.isArray(raw.records) ? [...raw.records] : [],
-    consentByAccountId: { ...(raw.consentByAccountId ?? {}) },
-    quotaByAccountId: { ...(raw.quotaByAccountId ?? {}) },
-    budgets: Array.isArray(raw.budgets) ? [...raw.budgets] : [],
-    budgetAlerts: Array.isArray(raw.budgetAlerts) ? [...raw.budgetAlerts] : [],
+    records: Array.isArray(raw.records) ? raw.records.map((r) => ({ ...r })) : [],
+    consentByAccountId,
+    quotaByAccountId,
+    budgets: Array.isArray(raw.budgets) ? raw.budgets.map((b) => ({ ...b })) : [],
+    budgetAlerts: Array.isArray(raw.budgetAlerts) ? raw.budgetAlerts.map((a) => ({ ...a })) : [],
   };
 }
 
@@ -275,22 +286,33 @@ function estimateBrowserCost(
 } {
   if (!modelId)
     return { estimatedCostUsd: null, estimatedCacheSavingsUsd: null, pricingVersion: null };
-  const lower = modelId.toLowerCase();
-  if (lower.includes('free') || lower.includes('big-pickle')) {
+  const lower = modelId.trim().toLowerCase();
+  if (!lower || lower.includes('free') || lower.includes('big-pickle')) {
     return { estimatedCostUsd: null, estimatedCacheSavingsUsd: null, pricingVersion: null };
   }
+  const bare = lower.split('/').pop() ?? lower;
   let rates: { input: number; cacheRead: number; cacheWrite: number; output: number } | null = null;
-  if (lower.includes('gpt-5') && lower.includes('mini')) {
+  if (bare.startsWith('gpt-5.4-mini') || bare.startsWith('gpt-5-mini')) {
     rates = { input: 0.25, cacheRead: 0.025, cacheWrite: 0.25, output: 2.0 };
-  } else if (lower.includes('gpt-5')) {
+  } else if (bare.startsWith('gpt-5')) {
     rates = { input: 1.25, cacheRead: 0.125, cacheWrite: 1.25, output: 10.0 };
-  } else if (lower.includes('sonnet')) {
-    rates = { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, output: 15.0 };
-  } else if (lower.includes('opus')) {
+  } else if (bare.startsWith('gpt-4.1-mini') || bare.startsWith('gpt-4o-mini')) {
+    rates = { input: 0.4, cacheRead: 0.1, cacheWrite: 0.4, output: 1.6 };
+  } else if (bare.startsWith('gpt-4.1') || bare.startsWith('gpt-4o')) {
+    rates = { input: 2.0, cacheRead: 0.5, cacheWrite: 2.0, output: 8.0 };
+  } else if (bare.startsWith('o4-mini') || bare.startsWith('o3-mini')) {
+    rates = { input: 1.1, cacheRead: 0.275, cacheWrite: 1.1, output: 4.4 };
+  } else if (bare.startsWith('o3')) {
+    rates = { input: 2.0, cacheRead: 0.5, cacheWrite: 2.0, output: 8.0 };
+  } else if (bare === 'opus' || bare.includes('claude-opus') || bare.includes('claude-4-opus')) {
     rates = { input: 15.0, cacheRead: 1.5, cacheWrite: 18.75, output: 75.0 };
-  } else if (lower.includes('haiku')) {
+  } else if (bare === 'sonnet' || bare.includes('claude-sonnet') || bare.includes('sonnet')) {
+    rates = { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, output: 15.0 };
+  } else if (bare === 'haiku' || bare.includes('claude-haiku') || bare.includes('haiku')) {
     rates = { input: 0.8, cacheRead: 0.08, cacheWrite: 1.0, output: 4.0 };
-  } else if (lower.includes('gemini')) {
+  } else if (bare.includes('gemini-2.5-flash') || bare.includes('gemini-3-flash')) {
+    rates = { input: 0.3, cacheRead: 0.075, cacheWrite: 0.3, output: 2.5 };
+  } else if (bare.includes('gemini-2.5-pro') || bare.includes('gemini-3-pro')) {
     rates = { input: 1.25, cacheRead: 0.3125, cacheWrite: 1.25, output: 10.0 };
   }
   if (!rates || (uncachedInput === null && cacheRead === null && output === null)) {
@@ -528,9 +550,10 @@ function computeBudgetUsage(
   overlapSet: Set<string>,
   budget: StoredUsageBudget,
   period: ResolvedPeriod,
-): { usedUnits: number | null; knownCount: number; recordCount: number } {
+): { usedUnits: number | null; knownCount: number; partialCount: number; recordCount: number } {
   let sum = 0;
   let knownCount = 0;
+  let partialCount = 0;
   let recordCount = 0;
   for (const r of records) {
     if (r.startedAt < period.startsAt || r.startedAt >= period.evalEndMs) continue;
@@ -546,12 +569,18 @@ function computeBudgetUsage(
     else if (budget.metric === 'reported_usd') val = usdToMicros(r.reportedCostUsd);
     if (val !== null) {
       sum += val;
-      knownCount += 1;
+      if (budget.metric === 'tokens' && r.usageCoverage === 'partial') {
+        partialCount += 1;
+      } else {
+        knownCount += 1;
+      }
     }
   }
-  if (knownCount <= 0) return { usedUnits: null, knownCount: 0, recordCount };
+  if (knownCount + partialCount <= 0) {
+    return { usedUnits: null, knownCount: 0, partialCount: 0, recordCount };
+  }
   if (sum > MAX_SAFE_BUDGET_UNITS) throw new Error('Budget total exceeds safe numeric range.');
-  return { usedUnits: sum, knownCount, recordCount };
+  return { usedUnits: sum, knownCount, partialCount, recordCount };
 }
 
 function resolveBudgetLabel(
@@ -598,11 +627,16 @@ function evaluateBrowserBudgetsInState(
   for (const b of state.budgets) {
     const period = resolveBrowserBudgetPeriod(b.period, nowMs, useUtc);
     const { targetAvailable } = resolveBudgetLabel(runtime, b, liveAccountsById, state.records);
-    const { usedUnits, knownCount } = computeBudgetUsage(state.records, overlapSet, b, period);
+    const { usedUnits, knownCount, partialCount } = computeBudgetUsage(
+      state.records,
+      overlapSet,
+      b,
+      period,
+    );
     const qualifies =
       b.enabled &&
       targetAvailable &&
-      budgetQualifies(usedUnits, knownCount, b.limitUnits, b.warningPercent);
+      budgetQualifies(usedUnits, knownCount + partialCount, b.limitUnits, b.warningPercent);
     const existing = state.budgetAlerts.find(
       (a) => a.budgetId === b.id && a.periodKey === period.periodKey,
     );
@@ -636,7 +670,7 @@ function buildBudgetProgress(
 ): BudgetProgress {
   const period = resolveBrowserBudgetPeriod(b.period, nowMs, useUtc);
   const { label, targetAvailable } = resolveBudgetLabel(runtime, b, liveAccountsById, state.records);
-  const { usedUnits, knownCount, recordCount } = computeBudgetUsage(
+  const { usedUnits, knownCount, partialCount, recordCount } = computeBudgetUsage(
     state.records,
     overlapSet,
     b,
@@ -651,12 +685,14 @@ function buildBudgetProgress(
     usedUnits === null ? null : Math.max(0, b.limitUnits - usedUnits);
   const overageUnits = usedUnits === null ? 0 : Math.max(0, usedUnits - b.limitUnits);
 
+  const hasMeasuredOrPartial = knownCount + partialCount > 0;
   let status: BudgetStatus;
   if (!b.enabled) status = 'disabled';
   else if (!targetAvailable) status = 'unavailable';
-  else if (knownCount <= 0) status = 'unknown';
+  else if (!hasMeasuredOrPartial) status = 'unknown';
   else if ((usedUnits ?? 0) >= b.limitUnits) status = 'exceeded';
-  else if (budgetQualifies(usedUnits, knownCount, b.limitUnits, b.warningPercent)) status = 'warning';
+  else if (budgetQualifies(usedUnits, knownCount + partialCount, b.limitUnits, b.warningPercent))
+    status = 'warning';
   else status = 'ok';
 
   return {
@@ -678,6 +714,7 @@ function buildBudgetProgress(
     remainingUnits,
     overageUnits,
     knownCount,
+    partialCount,
     recordCount,
     status,
     activeAlertId,
@@ -1035,15 +1072,18 @@ export async function browserImportProviderHistory(
     throw new Error('Turn on outside history access for this account before importing.');
   }
 
-  // Re-read latest state after awaited work before applying mutations.
+  // Re-read latest state after awaited work and revalidate authoritative consent (H1).
   const state = getUsageState(runtime);
+  const liveConsent = state.consentByAccountId[accountId];
+  if (!liveConsent?.enabled) {
+    throw new Error('Turn on outside history access for this account before importing.');
+  }
   const now = Date.now();
   if (account.providerId === 'antigravity') {
     const note =
       'Antigravity does not expose a local per-turn token history store. M Bots still records its own Antigravity turns locally and can refresh quota when signed in.';
     state.consentByAccountId[accountId] = {
-      ...(state.consentByAccountId[accountId] ?? { enabled: true, consentGrantedAt: now }),
-      enabled: true,
+      ...liveConsent,
       lastImportAt: now,
       lastImportStatus: 'unsupported',
       lastImportNote: note,
@@ -1182,17 +1222,21 @@ export async function browserImportProviderHistory(
 
   if (account.providerId === 'codex') {
     const existingQuotas = state.quotaByAccountId[accountId] ?? [];
-    const maxExistingTs = existingQuotas
+    const existingLocal = existingQuotas.filter((q) => q.computerId === LOCAL_COMPUTER_ID);
+    const otherComputers = existingQuotas.filter((q) => q.computerId !== LOCAL_COMPUTER_ID);
+    const maxExistingTs = existingLocal
       .filter((q) => q.status === 'available')
       .reduce((m, q) => Math.max(m, q.capturedAt), -1);
     if (now >= maxExistingTs) {
+      // Preserve snapshots belonging to other computers; default simulated accounts to unverified (M4).
       state.quotaByAccountId[accountId] = [
+        ...otherComputers,
         {
           id: `qta-${runtime.randomHexId()}`,
           computerId: LOCAL_COMPUTER_ID,
           accountId,
           providerId: 'codex',
-          vendorAccountFingerprint: PREVIEW_CODEX_FP,
+          vendorAccountFingerprint: null,
           planLabel: 'Plus',
           windowLabel: '5-hour window',
           usedPercent: 34,
@@ -1206,7 +1250,7 @@ export async function browserImportProviderHistory(
           computerId: LOCAL_COMPUTER_ID,
           accountId,
           providerId: 'codex',
-          vendorAccountFingerprint: PREVIEW_CODEX_FP,
+          vendorAccountFingerprint: null,
           planLabel: 'Plus',
           windowLabel: '7-day window',
           usedPercent: 18,
@@ -1221,8 +1265,7 @@ export async function browserImportProviderHistory(
 
   const note = `Imported ${added} · skipped ${skippedOverlap} already in M Bots · skipped ${skippedDuplicate} duplicate${skippedDuplicate === 1 ? '' : 's'}.`;
   state.consentByAccountId[accountId] = {
-    ...(state.consentByAccountId[accountId] ?? { enabled: true, consentGrantedAt: now }),
-    enabled: true,
+    ...liveConsent,
     lastImportAt: now,
     lastImportStatus: 'ok',
     lastImportNote: note,
@@ -1314,7 +1357,7 @@ export async function browserRefreshProviderQuota(
             computerId: LOCAL_COMPUTER_ID,
             accountId,
             providerId: 'codex',
-            vendorAccountFingerprint: PREVIEW_CODEX_FP,
+            vendorAccountFingerprint: null,
             planLabel: 'Plus',
             windowLabel: '5-hour window',
             usedPercent: 34,
@@ -1348,7 +1391,7 @@ export async function browserRefreshProviderQuota(
             computerId: LOCAL_COMPUTER_ID,
             accountId,
             providerId: 'antigravity',
-            vendorAccountFingerprint: PREVIEW_AGY_FP,
+            vendorAccountFingerprint: null,
             planLabel: 'Standard',
             windowLabel: 'Account quota',
             usedPercent: 22,
@@ -1393,7 +1436,11 @@ export async function browserRefreshProviderQuota(
     ];
   }
 
-  state.quotaByAccountId[accountId] = snaps;
+  // Replace only this computer's snapshots for accountId, preserving other computers (M4).
+  const preservedRemote = (state.quotaByAccountId[accountId] ?? []).filter(
+    (s) => s.computerId !== LOCAL_COMPUTER_ID,
+  );
+  state.quotaByAccountId[accountId] = [...preservedRemote, ...snaps];
   saveUsageState(runtime, state);
   emitBrowserUsageChanged();
   return snaps;
@@ -1687,15 +1734,42 @@ export async function browserGetUsageDashboard(
   if (!VALID_RANGES.has(query.range)) throw new Error('Unsupported usage date range.');
   const maxEnd = nowMs + 1;
   const endMs = query.asOfMs ?? maxEnd;
-  if (endMs <= 0 || endMs > maxEnd) throw new Error('Usage window anchor is out of range.');
+  if (!Number.isSafeInteger(endMs) || endMs <= 0 || endMs > maxEnd) {
+    throw new Error('Usage window anchor is out of range.');
+  }
 
   const groupBy = query.groupBy ?? 'model';
   if (!VALID_GROUP_BY.has(groupBy)) throw new Error('Unsupported breakdown grouping.');
   const groupOffset = query.groupOffset ?? 0;
-  if (groupOffset < 0 || groupOffset > 100_000) throw new Error('Breakdown offset is out of range.');
+  if (!Number.isInteger(groupOffset) || groupOffset < 0 || groupOffset > 100_000) {
+    throw new Error('Breakdown offset is out of range.');
+  }
   const pageSize = query.pageSize ?? DEFAULT_PAGE_SIZE;
-  if (pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
     throw new Error('Page size must be between 1 and 100.');
+  }
+  if (query.cursor) {
+    if (
+      typeof query.cursor.id !== 'string' ||
+      !query.cursor.id.trim() ||
+      query.cursor.id.length > 120 ||
+      !Number.isSafeInteger(query.cursor.startedAt) ||
+      query.cursor.startedAt < 0
+    ) {
+      throw new Error('Invalid pagination cursor.');
+    }
+  }
+  if (query.facetPage) {
+    if (!VALID_FACET_FIELDS.has(query.facetPage.field)) {
+      throw new Error('Unsupported filter field.');
+    }
+    const fOff = query.facetPage.offset ?? 0;
+    if (!Number.isInteger(fOff) || fOff < 0 || fOff > 100_000) {
+      throw new Error('Filter page offset is out of range.');
+    }
+    if (query.facetPage.search && query.facetPage.search.length > 120) {
+      throw new Error('Filter search query is too long.');
+    }
   }
   const filters = validateBrowserFilters(query.filters ?? ({} as DashboardFilters));
 
@@ -1837,11 +1911,28 @@ export async function browserGetUsageDashboard(
       }))
       .sort((a, b) => b.totals.attempts - a.totals.attempts || a.key.localeCompare(b.key));
   } else if (groupBy === 'bot') {
-    const map = new Map<string, { id: string | null; snap: string | null; rows: UsageRecord[] }>();
+    const map = new Map<
+      string,
+      { id: string | null; snap: string | null; snapTs: number; snapId: string; rows: UsageRecord[] }
+    >();
     for (const r of filtered) {
       const k = r.minionId ?? '__unknown_bot__';
-      const e = map.get(k) ?? { id: r.minionId, snap: r.minionNameSnapshot, rows: [] };
-      if (!e.snap && r.minionNameSnapshot) e.snap = r.minionNameSnapshot;
+      const e = map.get(k) ?? {
+        id: r.minionId,
+        snap: null,
+        snapTs: -1,
+        snapId: '',
+        rows: [],
+      };
+      if (
+        r.minionNameSnapshot &&
+        r.minionNameSnapshot.trim() &&
+        (r.startedAt > e.snapTs || (r.startedAt === e.snapTs && cmpCodeUnit(r.id, e.snapId) > 0))
+      ) {
+        e.snap = r.minionNameSnapshot;
+        e.snapTs = r.startedAt;
+        e.snapId = r.id;
+      }
       e.rows.push(r);
       map.set(k, e);
     }
@@ -1862,16 +1953,25 @@ export async function browserGetUsageDashboard(
               ? 'Archived bot'
               : null,
           providerId: null,
+          computerId: null,
           isUnknown,
           isUnavailable,
           totals: aggregateRecords(e.rows),
         };
       })
-      .sort((a, b) => b.totals.attempts - a.totals.attempts || a.key.localeCompare(b.key));
+      .sort((a, b) => b.totals.attempts - a.totals.attempts || cmpCodeUnit(a.key, b.key));
   } else {
     const map = new Map<
       string,
-      { comp: string; prov: CliProviderId; aid: string | null; snap: string; rows: UsageRecord[] }
+      {
+        comp: string;
+        prov: CliProviderId;
+        aid: string | null;
+        snap: string;
+        snapTs: number;
+        snapId: string;
+        rows: UsageRecord[];
+      }
     >();
     for (const r of filtered) {
       const k = `${r.computerId}:${r.providerId}:${r.accountId ?? '__unknown__'}`;
@@ -1879,9 +1979,20 @@ export async function browserGetUsageDashboard(
         comp: r.computerId,
         prov: r.providerId,
         aid: r.accountId,
-        snap: r.accountNameSnapshot,
+        snap: '',
+        snapTs: -1,
+        snapId: '',
         rows: [],
       };
+      if (
+        r.accountNameSnapshot &&
+        r.accountNameSnapshot.trim() &&
+        (r.startedAt > e.snapTs || (r.startedAt === e.snapTs && cmpCodeUnit(r.id, e.snapId) > 0))
+      ) {
+        e.snap = r.accountNameSnapshot;
+        e.snapTs = r.startedAt;
+        e.snapId = r.id;
+      }
       e.rows.push(r);
       map.set(k, e);
     }
@@ -1894,15 +2005,16 @@ export async function browserGetUsageDashboard(
         return {
           key,
           filterValue: e.aid,
-          label: isUnknown ? 'Unknown account' : (live ?? e.snap ?? 'Removed account'),
+          label: isUnknown ? 'Unknown account' : (live ?? (e.snap || 'Removed account')),
           secondaryLabel: isUnavailable ? `${baseSec} · Removed` : baseSec,
           providerId: e.prov,
+          computerId: e.comp,
           isUnknown,
           isUnavailable,
           totals: aggregateRecords(e.rows),
         };
       })
-      .sort((a, b) => b.totals.attempts - a.totals.attempts || a.key.localeCompare(b.key));
+      .sort((a, b) => b.totals.attempts - a.totals.attempts || cmpCodeUnit(a.key, b.key));
   }
 
   const groupCount = allGroups.length;
@@ -2126,15 +2238,15 @@ export async function browserGetUsageDashboard(
     },
   };
 
-  // Paginated records sorted by startedAt DESC, id DESC
+  // Paginated records sorted by startedAt DESC, id DESC using deterministic ASCII code-unit ordering (M6).
   const sorted = [...filtered].sort(
-    (a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id),
+    (a, b) => b.startedAt - a.startedAt || cmpCodeUnit(b.id, a.id),
   );
   const afterCursor = query.cursor
     ? sorted.filter(
         (r) =>
           r.startedAt < query.cursor!.startedAt ||
-          (r.startedAt === query.cursor!.startedAt && r.id < query.cursor!.id),
+          (r.startedAt === query.cursor!.startedAt && cmpCodeUnit(r.id, query.cursor!.id) < 0),
       )
     : sorted;
   const pageSlice = afterCursor.slice(0, pageSize + 1);

@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useMemo,
+  useRef,
   useState,
   type ReactElement,
   type Ref,
@@ -30,6 +31,7 @@ import {
   type BudgetProgress,
   type CollapsedQuotaLimit,
   type DashboardFilters,
+  type FacetPageRequest,
   type UsageBreakdownRow,
   type UsageChartMetric,
   type UsageDashboard,
@@ -64,6 +66,7 @@ export interface UsageDashboardPanelProps {
   budgetsLoading: boolean;
   budgetsError: string | null;
   alerts: BudgetAlert[];
+  alertsError?: string | null;
   budgetsSectionRef: Ref<HTMLElement>;
   onRangeChange: (range: UsageRange) => void;
   onFiltersChange: (filters: DashboardFilters) => void;
@@ -73,6 +76,7 @@ export interface UsageDashboardPanelProps {
   onMetricChange: (metric: UsageChartMetric) => void;
   onDrillDownGroup: (row: UsageBreakdownRow) => void;
   onLoadMoreGroups: () => void;
+  onLoadFacetOptions?: (req: FacetPageRequest) => void;
   onSaveBudget: (payload: {
     id?: string;
     input?: BudgetInput;
@@ -121,20 +125,49 @@ function decodeNullable(val: string): string | null {
 }
 
 interface FilterPickerProps {
+  field: FacetPageRequest['field'];
   label: string;
   facet: UsageFacetList;
   selected: string[];
   onToggle: (encodedVal: string) => void;
+  onLoadFacetOptions?: (req: FacetPageRequest) => void;
 }
 
-function FilterDropdown({ label, facet, selected, onToggle }: FilterPickerProps): ReactElement {
+function FilterDropdown({
+  field,
+  label,
+  facet,
+  selected,
+  onToggle,
+  onLoadFacetOptions,
+}: FilterPickerProps): ReactElement {
   const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState('');
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const selectedSet = useMemo(() => new Set(selected), [selected]);
   const count = selected.length;
+  const showSearch = Boolean(
+    onLoadFacetOptions && (facet.hasMore || facet.totalOptions > 10 || search.length > 0),
+  );
+
+  const closeAndRestoreFocus = () => {
+    setOpen(false);
+    requestAnimationFrame(() => triggerRef.current?.focus());
+  };
 
   return (
-    <div className="relative">
+    <div
+      className="relative"
+      onKeyDown={(e) => {
+        if (open && e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeAndRestoreFocus();
+        }
+      }}
+    >
       <button
+        ref={triggerRef}
         type="button"
         aria-expanded={open}
         aria-label={`Filter by ${label}${count > 0 ? ` (${count} selected)` : ''}`}
@@ -161,20 +194,35 @@ function FilterDropdown({ label, facet, selected, onToggle }: FilterPickerProps)
         <div
           role="region"
           aria-label={`${label} filter options`}
-          className="mt-1.5 w-60 max-w-[calc(100vw-3rem)] rounded-xl border border-border-strong bg-surface p-2 shadow-lg space-y-1 z-20 sm:absolute sm:left-0"
+          className="mt-1.5 w-60 max-w-[calc(100vw-3rem)] rounded-xl border border-border-strong bg-surface p-2 shadow-lg space-y-1.5 z-20 sm:absolute sm:left-0"
         >
           <div className="flex items-center justify-between px-1.5 pb-1 border-b border-border-subtle">
             <span className="font-mono text-[10px] uppercase tracking-wider text-fg-muted">
               {label}
+              {facet.totalOptions > 0 ? ` (${facet.totalOptions})` : ''}
             </span>
             <button
               type="button"
-              onClick={() => setOpen(false)}
+              onClick={closeAndRestoreFocus}
               className="text-[11px] text-fg-secondary hover:text-fg-primary"
             >
               Done
             </button>
           </div>
+          {showSearch ? (
+            <input
+              type="search"
+              aria-label={`Search ${label} options`}
+              value={search}
+              placeholder={`Search ${label.toLowerCase()}…`}
+              onChange={(e) => {
+                const next = e.target.value;
+                setSearch(next);
+                onLoadFacetOptions?.({ field, search: next.trim() || null, offset: 0 });
+              }}
+              className="w-full rounded-lg border border-border-subtle bg-canvas px-2 py-1 text-xs text-fg-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          ) : null}
           {facet.options.length === 0 ? (
             <p className="px-2 py-2 text-2xs text-fg-muted">No options in this range</p>
           ) : (
@@ -205,6 +253,21 @@ function FilterDropdown({ label, facet, selected, onToggle }: FilterPickerProps)
                   </label>
                 );
               })}
+              {facet.hasMore && onLoadFacetOptions ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onLoadFacetOptions({
+                      field,
+                      search: search.trim() || null,
+                      offset: facet.options.length,
+                    })
+                  }
+                  className="w-full rounded-lg border border-border-subtle bg-canvas px-2 py-1 text-[11px] font-medium text-fg-primary hover:bg-hover"
+                >
+                  Load more ({facet.options.length} of {facet.totalOptions})
+                </button>
+              ) : null}
             </div>
           )}
         </div>
@@ -228,6 +291,7 @@ export function UsageDashboardPanel({
   budgetsLoading,
   budgetsError,
   alerts,
+  alertsError,
   budgetsSectionRef,
   onRangeChange,
   onFiltersChange,
@@ -237,6 +301,7 @@ export function UsageDashboardPanel({
   onMetricChange,
   onDrillDownGroup,
   onLoadMoreGroups,
+  onLoadFacetOptions,
   onSaveBudget,
   onDeleteBudget,
   onAcknowledgeAlert,
@@ -378,10 +443,13 @@ export function UsageDashboardPanel({
           <div className="space-y-2">
             {alerts.map((alert) => {
               const p = alert.progress;
-              const coverage =
-                p.recordCount > 0 && p.knownCount < p.recordCount
-                  ? ` · Known subtotal (${p.knownCount} of ${p.recordCount} attempts)`
-                  : '';
+              const partialCount = p.partialCount ?? 0;
+              const incomplete = p.recordCount > 0 && (p.knownCount < p.recordCount || partialCount > 0);
+              const coverage = incomplete
+                ? partialCount > 0
+                  ? ` · Known subtotal (${p.knownCount} measured, ${partialCount} partial of ${p.recordCount})`
+                  : ` · Known subtotal (${p.knownCount} of ${p.recordCount} attempts)`
+                : '';
               return (
                 <div
                   key={alert.id}
@@ -418,14 +486,14 @@ export function UsageDashboardPanel({
       ) : null}
 
       {/* Recoverable error / budget check notice */}
-      {error || dashboard?.budgetCheckError ? (
+      {error || alertsError || dashboard?.budgetCheckError ? (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-danger-border bg-danger-subtle px-3.5 py-2.5 text-xs text-danger-ink"
         >
           <span className="inline-flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{error ?? dashboard?.budgetCheckError}</span>
+            <span>{error ?? alertsError ?? dashboard?.budgetCheckError}</span>
           </span>
           <Button variant="secondary" size="sm" onClick={onRetryDashboard}>
             Retry
@@ -518,9 +586,11 @@ export function UsageDashboardPanel({
         {filtersExpanded && dashboard ? (
           <div className="flex flex-wrap items-center gap-2">
             <FilterDropdown
+              field="provider"
               label="Provider"
               facet={dashboard.facets.providers}
               selected={filters.providerIds}
+              onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
                   ...filters,
@@ -529,9 +599,11 @@ export function UsageDashboardPanel({
               }
             />
             <FilterDropdown
+              field="account"
               label="Account"
               facet={dashboard.facets.accounts}
               selected={filters.accountIds.map(encodeNullable)}
+              onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
                   ...filters,
@@ -540,9 +612,11 @@ export function UsageDashboardPanel({
               }
             />
             <FilterDropdown
+              field="model"
               label="Model"
               facet={dashboard.facets.models}
               selected={filters.modelIds.map(encodeNullable)}
+              onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
                   ...filters,
@@ -551,9 +625,11 @@ export function UsageDashboardPanel({
               }
             />
             <FilterDropdown
+              field="bot"
               label="Bot"
               facet={dashboard.facets.bots}
               selected={filters.minionIds.map(encodeNullable)}
+              onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
                   ...filters,
@@ -562,9 +638,11 @@ export function UsageDashboardPanel({
               }
             />
             <FilterDropdown
+              field="computer"
               label="Computer"
               facet={dashboard.facets.computers}
               selected={filters.computerIds}
+              onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
                   ...filters,
@@ -573,9 +651,11 @@ export function UsageDashboardPanel({
               }
             />
             <FilterDropdown
+              field="source"
               label="Source"
               facet={dashboard.facets.sources}
               selected={filters.sources}
+              onLoadFacetOptions={onLoadFacetOptions}
               onToggle={(val) =>
                 onFiltersChange({
                   ...filters,
@@ -615,12 +695,15 @@ export function UsageDashboardPanel({
           </p>
           <p className="mt-1 text-2xs text-fg-secondary">
             {totals
-              ? `${totals.sessions} ${totals.sessions === 1 ? 'session' : 'sessions'} · ${totals.retryCount} ${totals.retryCount === 1 ? 'retry' : 'retries'} · ${totals.failoverCount} ${totals.failoverCount === 1 ? 'fallback' : 'fallbacks'}`
+              ? `${totals.sessions} ${totals.sessions === 1 ? 'session' : 'sessions'}${totals.inferredSessions > 0 ? ` (${totals.inferredSessions} inferred)` : ''} · ${totals.retryCount} ${totals.retryCount === 1 ? 'retry' : 'retries'} · ${totals.failoverCount} ${totals.failoverCount === 1 ? 'fallback' : 'fallbacks'}`
               : 'Loading…'}
           </p>
           {totals && bySource ? (
             <p className="mt-0.5 text-[11px] text-fg-muted">
               M Bots {bySource.mbots.attempts} · Imported {bySource.imported.attempts}
+              {bySource.imported.sessions > 0
+                ? ` (${bySource.imported.sessions} ${bySource.imported.sessions === 1 ? 'session' : 'sessions'})`
+                : ''}
               {dashboard && dashboard.excludedOverlapCount > 0
                 ? ` · ${dashboard.excludedOverlapCount} overlap excluded`
                 : ''}

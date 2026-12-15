@@ -121,6 +121,7 @@ export function UsageBudgetsPanel({
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const openerRef = useRef<HTMLElement | null>(null);
+  const addButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!editorOpen && !deleting && openerRef.current) {
@@ -128,6 +129,7 @@ export function UsageBudgetsPanel({
       openerRef.current = null;
       requestAnimationFrame(() => {
         if (document.contains(target)) target.focus();
+        else addButtonRef.current?.focus();
       });
     }
   }, [editorOpen, deleting]);
@@ -281,7 +283,7 @@ export function UsageBudgetsPanel({
             Warn-only local budgets evaluated on each budget’s calendar period regardless of active chart filters. Work is never paused or blocked.
           </p>
         </div>
-        <Button variant="primary" size="sm" onClick={openCreate}>
+        <Button ref={addButtonRef} variant="primary" size="sm" onClick={openCreate}>
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Add budget</span>
         </Button>
@@ -319,7 +321,9 @@ export function UsageBudgetsPanel({
               b.usedUnits !== null && b.limitUnits > 0
                 ? Math.min(100, Math.round((b.usedUnits / b.limitUnits) * 1000) / 10)
                 : 0;
-            const incomplete = b.recordCount > 0 && b.knownCount < b.recordCount;
+            const partialCount = b.partialCount ?? 0;
+            const incomplete =
+              b.recordCount > 0 && (b.knownCount < b.recordCount || partialCount > 0);
             return (
               <article
                 key={b.id}
@@ -419,8 +423,9 @@ export function UsageBudgetsPanel({
                   </div>
                   {incomplete ? (
                     <p className="text-[11px] text-fg-muted">
-                      Known subtotal covers {b.knownCount} of {b.recordCount} attempts in this
-                      period.
+                      {partialCount > 0
+                        ? `Known subtotal covers ${b.knownCount} measured and ${partialCount} partial of ${b.recordCount} attempts in this period.`
+                        : `Known subtotal covers ${b.knownCount} of ${b.recordCount} attempts in this period.`}
                     </p>
                   ) : null}
                 </div>

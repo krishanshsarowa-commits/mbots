@@ -2104,7 +2104,9 @@ fi
         assert!(run_usage
             .iter()
             .any(|r| r.attempt_kind == "schedule_retry" && r.attempt_number == 3));
-        // Verify B.07 scheduler write hook fired Mochi's budget warning automatically without opening Usage.
+        // Verify B.07 scheduler write hook fired Mochi's budget warning automatically in raw DB
+        // BEFORE list_usage_budget_alerts runs any reconciliation!
+        assert_eq!(db.count_open_budget_alerts_raw().unwrap(), 1);
         let sched_alerts = db.list_usage_budget_alerts(crate::usage::now_ms()).unwrap();
         assert_eq!(sched_alerts.len(), 1);
         assert_eq!(sched_alerts[0].budget_id, sched_bud.id);

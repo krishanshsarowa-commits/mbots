@@ -289,7 +289,7 @@ pub fn record_mbots_attempt(
 
     if let (Some(account_id), Some(ref rl)) = (ctx.account_id.as_deref(), &outcome.usage.rate_limits)
     {
-        let _ = persist_rate_limits_if_newer(db, account_id, rl, completed_at);
+        let _ = persist_rate_limits_if_newer(db, account_id, rl, Some(completed_at));
     }
     db.request_budget_evaluation();
     db.emit_usage_changed();
@@ -448,8 +448,7 @@ pub fn import_provider_history_for_account(
         stats.skipped_overlap,
     )?;
     if let Some(rl) = stats.latest_rate_limits {
-        let obs_ts = stats.latest_rate_limits_ts.unwrap_or_else(now_ms);
-        let _ = persist_rate_limits_if_newer(db, &account.id, &rl, obs_ts);
+        let _ = persist_rate_limits_if_newer(db, &account.id, &rl, stats.latest_rate_limits_ts);
     }
     if stats.added > 0 {
         db.request_budget_evaluation();
@@ -573,12 +572,7 @@ pub fn refresh_provider_quota_for_account(
                     let canonical = fs::canonicalize(&root)
                         .map_err(|e| format!("Cannot verify Codex folder: {e}"))?;
                     if let Some((rl, obs_ts)) = scan_latest_codex_rate_limits(&canonical)? {
-                        let saved = persist_rate_limits_if_newer(
-                            db,
-                            account_id,
-                            &rl,
-                            obs_ts.unwrap_or(captured_at),
-                        )?;
+                        let saved = persist_rate_limits_if_newer(db, account_id, &rl, obs_ts)?;
                         db.emit_usage_changed();
                         return Ok(saved);
                     }
@@ -639,11 +633,22 @@ fn persist_rate_limits_if_newer(
     db: &Database,
     account_id: &str,
     rl: &CliRateLimits,
-    captured_at: i64,
+    observed_at: Option<i64>,
 ) -> Result<Vec<ProviderQuotaSnapshot>, String> {
     if rl.windows.is_empty() {
         return Ok(Vec::new());
     }
+    let has_timestamp = matches!(observed_at, Some(ts) if ts > 0);
+    let captured_at = if has_timestamp {
+        observed_at.unwrap_or(0)
+    } else {
+        0
+    };
+    let uncertain_note = if has_timestamp {
+        None
+    } else {
+        Some("Limit observation time unavailable — refresh quota to verify.".to_string())
+    };
     let snaps: Vec<NewQuotaSnapshot> = rl
         .windows
         .iter()
@@ -654,11 +659,11 @@ fn persist_rate_limits_if_newer(
             used_percent: w.used_percent,
             resets_at: w.resets_at,
             status: "available".to_string(),
-            note: None,
+            note: uncertain_note.clone(),
             captured_at,
         })
         .collect();
-    db.replace_provider_quota_snapshots_if_newer(account_id, &snaps)
+    db.replace_provider_quota_snapshots_if_newer(account_id, &snaps, has_timestamp)
 }
 
 #[derive(Default)]
@@ -1153,14 +1158,16 @@ fn import_opencode_db(
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(2)?,
                 r.get::<_, Option<String>>(3)?,
             ))
         })
         .map_err(|e| format!("Cannot read OpenCode usage rows: {e}"))?;
 
-    for row in rows.flatten() {
-        let (msg_id, session_id, time_created, raw_data) = row;
+    for row_res in rows {
+        let Ok((msg_id, session_id, time_created, raw_data)) = row_res else {
+            continue;
+        };
         let Some(data_str) = raw_data else {
             continue;
         };
@@ -1213,7 +1220,7 @@ fn import_opencode_db(
             .pointer("/time/created")
             .and_then(Value::as_i64)
             .filter(|v| *v > 0)
-            .or_else(|| (time_created > 0).then_some(time_created));
+            .or_else(|| time_created.filter(|v| *v > 0));
         let Some(started) = started else {
             stats.skipped_undated += 1;
             continue;

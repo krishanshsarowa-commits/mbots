@@ -180,4 +180,71 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
     await useUsageStore.getState().removeImportedHistory('sys-codex');
     expect(useUsageStore.getState().dashboard?.totals.attempts).toBe(0);
   });
+
+  it('clears superseded loadingMoreRecords flags, preserves active day on drill-down, and merges facet pages selectively (M1, H3, M5)', async () => {
+    const realDash = await usageApi.getUsageDashboard({
+      range: '7d',
+      filters: usageApi.emptyDashboardFilters(),
+      groupBy: 'model',
+    });
+    const withCursor: usageApi.UsageDashboard = {
+      ...realDash,
+      nextCursor: { startedAt: 1000, id: 'c-1' },
+      facets: {
+        ...realDash.facets,
+        bots: {
+          options: [{ value: 'b-keep', label: 'Keep Bot', secondaryLabel: null, count: 3, isUnknown: false }],
+          hasMore: false,
+          totalOptions: 1,
+        },
+      },
+    };
+    let resolvePage!: (val: usageApi.UsageDashboard) => void;
+    vi.spyOn(usageApi, 'getUsageDashboard')
+      .mockResolvedValueOnce(withCursor)
+      .mockReturnValueOnce(new Promise((res) => { resolvePage = res; }))
+      .mockResolvedValueOnce({ ...withCursor, nextCursor: null })
+      .mockResolvedValueOnce({
+        ...realDash,
+        facets: {
+          ...realDash.facets,
+          models: {
+            options: [{ value: 'gpt-5', label: 'gpt-5', secondaryLabel: 'Codex', count: 5, isUnknown: false }],
+            hasMore: false,
+            totalOptions: 1,
+          },
+          bots: { options: [], hasMore: false, totalOptions: 0 },
+        },
+      });
+
+    await useUsageStore.getState().loadDashboard();
+    const pMore = useUsageStore.getState().loadMoreRecords();
+    expect(useUsageStore.getState().loadingMoreRecords).toBe(true);
+
+    // Supersede pagination with range change -> loadingMoreRecords must clear cleanly!
+    await useUsageStore.getState().setRange('24h');
+    expect(useUsageStore.getState().loadingMoreRecords).toBe(false);
+    resolvePage(withCursor);
+    await pMore;
+    expect(useUsageStore.getState().loadingMoreRecords).toBe(false);
+
+    // Facet page for models must NOT overwrite unrelated facets (bots stays intact)!
+    await useUsageStore.getState().loadFacetOptions({ field: 'model', search: 'gpt', offset: 0 });
+    expect(useUsageStore.getState().dashboard?.facets.models.options[0]?.value).toBe('gpt-5');
+    expect(useUsageStore.getState().dashboard?.facets.bots.options[0]?.value).toBe('b-keep');
+
+    // Drill-down setFilters with keepDay preserves active day and anchor (H3).
+    useUsageStore.setState((s) => ({
+      query: { ...s.query, day: '2026-12-15' },
+    }));
+    vi.restoreAllMocks();
+    const spy = vi.spyOn(usageApi, 'getUsageDashboard').mockResolvedValueOnce(withCursor);
+    await useUsageStore.getState().setFilters(
+      { ...usageApi.emptyDashboardFilters(), providerIds: ['codex'] },
+      { keepDay: true, keepAnchor: true },
+    );
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({ day: '2026-12-15', asOfMs: withCursor.window.asOfMs }),
+    );
+  });
 });

@@ -2067,7 +2067,9 @@ printf '{"type":"result","subtype":"success","usage":{"input_tokens":40,"output_
                 .count(),
             1
         );
-        // Verify B.07 write hook fired the workspace budget warning automatically without opening Usage.
+        // Verify B.07 write hook fired the workspace budget warning automatically in raw DB
+        // BEFORE list_usage_budget_alerts runs any reconciliation!
+        assert_eq!(db.count_open_budget_alerts_raw().unwrap(), 1);
         let team_alerts = db.list_usage_budget_alerts(crate::usage::now_ms()).unwrap();
         assert_eq!(team_alerts.len(), 1);
         assert_eq!(team_alerts[0].budget_id, team_bud.id);

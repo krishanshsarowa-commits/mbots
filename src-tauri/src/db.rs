@@ -2,12 +2,12 @@ use crate::roles::{
     find_builtin_role, is_builtin_role_modified, validate_role_fields, Role, BUILTIN_ROLES,
 };
 use crate::usage_dashboard::{
-    acknowledge_usage_budget_alert_with_conn, create_usage_budget_with_conn,
-    delete_usage_budget_with_conn, evaluate_usage_budgets_with_conn,
-    list_usage_budget_alerts_with_conn, list_usage_budgets_with_conn,
-    query_usage_dashboard_with_conn, update_usage_budget_with_conn, BudgetAlert, BudgetEvalGate,
-    BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress, ResolvedUsageQuery,
-    UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
+    acknowledge_usage_budget_alert_with_conn, apply_budget_eval_plan_with_conn,
+    compute_budget_eval_plan_with_conn, create_usage_budget_with_conn,
+    delete_usage_budget_with_conn, list_usage_budget_alerts_with_conn,
+    list_usage_budgets_with_conn, query_usage_dashboard_with_conn, update_usage_budget_with_conn,
+    BudgetAlert, BudgetEvalGate, BudgetEvalSummary, BudgetInput, BudgetPatch, BudgetProgress,
+    ResolvedUsageQuery, UsageDashboard, EFFECTIVE_ROW_OVERLAP_SQL,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -172,6 +172,7 @@ pub struct ProviderQuotaSnapshot {
     pub computer_id: String,
     pub account_id: String,
     pub provider_id: String,
+    #[serde(skip_serializing)]
     pub vendor_account_fingerprint: Option<String>,
     pub plan_label: Option<String>,
     pub window_label: String,
@@ -1287,7 +1288,7 @@ impl Database {
                 db_path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
-            .map_err(|e| format!("failed to open read-only SQLite connection: {e}"))?;
+            .map_err(|_| "Usage database could not be opened.".to_string())?;
             let _ = conn.busy_timeout(Duration::from_secs(5));
             let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;");
             let _ = conn.execute_batch("BEGIN DEFERRED");
@@ -1306,6 +1307,18 @@ impl Database {
     {
         let mut conn = self.lock_conn()?;
         work(&mut conn)
+    }
+
+    #[cfg(test)]
+    pub fn count_open_budget_alerts_raw(&self) -> Result<i64, String> {
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM usage_budget_alerts WHERE acknowledged_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
     }
 
     pub fn request_budget_evaluation(&self) {
@@ -4935,16 +4948,11 @@ impl Database {
         Ok(removed)
     }
 
-    pub fn replace_provider_quota_snapshots(
-        &self,
-        account_id: &str,
+    fn write_quota_snapshots_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        account: &ProviderAccount,
         snapshots: &[NewQuotaSnapshot],
     ) -> Result<Vec<ProviderQuotaSnapshot>, String> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| format!("Failed to begin quota update: {e}"))?;
-        let account = get_provider_account_with_conn(&tx, account_id)?;
         tx.execute(
             "DELETE FROM provider_quota_snapshots WHERE computer_id = ?1 AND account_id = ?2",
             params![account.computer_id, account.id],
@@ -4996,6 +5004,20 @@ impl Database {
                 captured_at: snap.captured_at,
             });
         }
+        Ok(inserted)
+    }
+
+    pub fn replace_provider_quota_snapshots(
+        &self,
+        account_id: &str,
+        snapshots: &[NewQuotaSnapshot],
+    ) -> Result<Vec<ProviderQuotaSnapshot>, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin quota update: {e}"))?;
+        let account = get_provider_account_with_conn(&tx, account_id)?;
+        let inserted = Self::write_quota_snapshots_in_tx(&tx, &account, snapshots)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit quota snapshots: {e}"))?;
         Ok(inserted)
@@ -5005,6 +5027,7 @@ impl Database {
         &self,
         account_id: &str,
         snapshots: &[NewQuotaSnapshot],
+        incoming_has_timestamp: bool,
     ) -> Result<Vec<ProviderQuotaSnapshot>, String> {
         let incoming_ts = snapshots.iter().map(|s| s.captured_at).max().unwrap_or(0);
         let mut conn = self.lock_conn()?;
@@ -5021,7 +5044,10 @@ impl Database {
             )
             .map_err(|e| format!("Failed to check existing quota timestamp: {e}"))?;
         if let Some(prev_ts) = existing_max {
-            if incoming_ts < prev_ts {
+            // Preserve dated observations whenever incoming timing is unknown or strictly older.
+            let should_keep_existing =
+                (!incoming_has_timestamp && prev_ts > 0) || incoming_ts < prev_ts;
+            if should_keep_existing {
                 let mut stmt = tx
                     .prepare(
                         "SELECT id, computer_id, account_id, provider_id, vendor_account_fingerprint,
@@ -5043,9 +5069,11 @@ impl Database {
                 return Ok(kept);
             }
         }
-        drop(tx);
-        drop(conn);
-        self.replace_provider_quota_snapshots(account_id, snapshots)
+        // Perform replacement atomically inside the SAME IMMEDIATE transaction.
+        let inserted = Self::write_quota_snapshots_in_tx(&tx, &account, snapshots)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit quota snapshots: {e}"))?;
+        Ok(inserted)
     }
 
     pub fn list_provider_quota_snapshots(
@@ -5083,6 +5111,16 @@ impl Database {
     }
 
     pub fn list_usage_budgets(&self, now_ms: i64) -> Result<Vec<BudgetProgress>, String> {
+        // If a prior background budget check failed, attempt recovery on explicit load/retry.
+        if self.budget_gate.last_error().is_some() {
+            match self.evaluate_usage_budgets(now_ms) {
+                Ok(_) => self.budget_gate.set_last_error(None),
+                Err(_) => {
+                    self.budget_gate
+                        .set_last_error(Some("Budget check unavailable.".to_string()));
+                }
+            }
+        }
         self.with_read_conn(|conn| list_usage_budgets_with_conn(conn, now_ms))
     }
 
@@ -5135,28 +5173,44 @@ impl Database {
     }
 
     pub fn evaluate_usage_budgets(&self, now_ms: i64) -> Result<BudgetEvalSummary, String> {
-        let mut conn = self.lock_conn()?;
-        let has_any: bool = conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM usage_budgets)", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .map(|v| v != 0)
-            .map_err(|e| format!("Failed to check usage budgets: {e}"))?;
-        if !has_any {
+        // Compute batched evaluation decisions on a read snapshot first so the writer lock
+        // is never held across ledger aggregation scans (M3).
+        let plan = self.with_read_conn(|conn| {
+            let needs_work: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM usage_budgets WHERE enabled = 1)
+                         OR EXISTS(SELECT 1 FROM usage_budget_alerts WHERE acknowledged_at IS NULL)",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .map_err(|_| "Budget check unavailable.".to_string())?;
+            if !needs_work {
+                return Ok(Vec::new());
+            }
+            compute_budget_eval_plan_with_conn(conn, now_ms)
+        })?;
+        if plan.is_empty() {
             return Ok(BudgetEvalSummary::default());
         }
+        let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| format!("Failed to begin budget evaluation: {e}"))?;
-        let summary = evaluate_usage_budgets_with_conn(&tx, now_ms)?;
+            .map_err(|_| "Budget check unavailable.".to_string())?;
+        let summary = apply_budget_eval_plan_with_conn(&tx, &plan, now_ms)?;
         tx.commit()
-            .map_err(|e| format!("Failed to commit budget evaluation: {e}"))?;
+            .map_err(|_| "Budget check unavailable.".to_string())?;
         Ok(summary)
     }
 
     pub fn list_usage_budget_alerts(&self, now_ms: i64) -> Result<Vec<BudgetAlert>, String> {
-        // Reconcile current period on open/resume so crash/clock rollovers never leave stale warnings.
-        let _ = self.evaluate_usage_budgets(now_ms);
+        // Reconcile current period on open/resume/retry and propagate safe evaluation errors (H5).
+        if self.evaluate_usage_budgets(now_ms).is_err() {
+            self.budget_gate
+                .set_last_error(Some("Budget check unavailable.".to_string()));
+            return Err("Budget check unavailable.".to_string());
+        }
+        self.budget_gate.set_last_error(None);
         self.with_read_conn(|conn| list_usage_budget_alerts_with_conn(conn, now_ms))
     }
 

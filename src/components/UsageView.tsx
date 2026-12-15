@@ -25,6 +25,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatApiError, type CliProviderId } from '../lib/api';
+import { awaitAppReady, msUntilNextLocalMidnight } from '../lib/appReady';
 import { plainText } from '../lib/ownerText';
 import { formatRelativeTime } from '../lib/starterPrompts';
 import {
@@ -91,6 +92,7 @@ export function UsageView({
   const budgetsLoading = useUsageStore((s) => s.budgetsLoading);
   const budgetsError = useUsageStore((s) => s.budgetsError);
   const alerts = useUsageStore((s) => s.alerts);
+  const alertsError = useUsageStore((s) => s.alertsError);
   const sourceFilter = useUsageStore((s) => s.sourceFilter);
   const accountFilter = useUsageStore((s) => s.accountFilter);
   const busyAccountIds = useUsageStore((s) => s.busyAccountIds);
@@ -104,6 +106,7 @@ export function UsageView({
   const setMetric = useUsageStore((s) => s.setMetric);
   const loadMoreRecords = useUsageStore((s) => s.loadMoreRecords);
   const loadMoreGroups = useUsageStore((s) => s.loadMoreGroups);
+  const loadFacetOptions = useUsageStore((s) => s.loadFacetOptions);
   const loadBudgets = useUsageStore((s) => s.loadBudgets);
   const saveBudget = useUsageStore((s) => s.saveBudget);
   const deleteBudget = useUsageStore((s) => s.deleteBudget);
@@ -132,14 +135,56 @@ export function UsageView({
   }, []);
   const ledgerSectionRef = useRef<HTMLElement | null>(null);
 
+  const toastCurrentDashboardError = useCallback(() => {
+    const msg = useUsageStore.getState().dashboardError;
+    if (msg) showToast(msg);
+  }, [showToast]);
+
   useEffect(() => {
+    let active = true;
+    let midnightTimer: ReturnType<typeof setTimeout> | null = null;
     void loadUsageDashboardPanel();
     void import('./UsageTrendChart');
     void import('./UsageBudgetsPanel');
-    void loadDashboard().catch((err) => showToast(formatApiError(err)));
-    void loadBudgets().catch(() => {});
-    void loadAlerts().catch(() => {});
-  }, [loadDashboard, loadBudgets, loadAlerts, showToast]);
+
+    const runLoads = () => {
+      if (!active) return;
+      void loadDashboard().catch(() => toastCurrentDashboardError());
+      void loadBudgets().catch(() => {});
+      void loadAlerts().catch(() => {});
+    };
+
+    const scheduleMidnight = () => {
+      if (midnightTimer !== null) clearTimeout(midnightTimer);
+      midnightTimer = setTimeout(() => {
+        if (!active) return;
+        runLoads();
+        scheduleMidnight();
+      }, msUntilNextLocalMidnight());
+    };
+
+    const onVisibleOrFocus = () => {
+      if (!active) return;
+      if (document.visibilityState === 'visible') {
+        runLoads();
+      }
+    };
+
+    void awaitAppReady().then(() => {
+      if (!active) return;
+      runLoads();
+      scheduleMidnight();
+      window.addEventListener('focus', onVisibleOrFocus);
+      document.addEventListener('visibilitychange', onVisibleOrFocus);
+    });
+
+    return () => {
+      active = false;
+      if (midnightTimer !== null) clearTimeout(midnightTimer);
+      window.removeEventListener('focus', onVisibleOrFocus);
+      document.removeEventListener('visibilitychange', onVisibleOrFocus);
+    };
+  }, [loadDashboard, loadBudgets, loadAlerts, toastCurrentDashboardError]);
 
   // Live refresh on committed backend/browser usage changes while Usage is open.
   useEffect(() => {
@@ -258,29 +303,41 @@ export function UsageView({
     (row: UsageBreakdownRow) => {
       const dim = query.groupBy ?? 'model';
       if (dim === 'day') {
-        void setActiveDay(row.filterValue).catch((e) => showToast(formatApiError(e)));
+        void setActiveDay(row.filterValue).catch(() => toastCurrentDashboardError());
       } else if (dim === 'model') {
-        void setFilters({
-          ...query.filters,
-          providerIds: row.providerId ? [row.providerId] : query.filters.providerIds,
-          modelIds: [row.filterValue],
-        }).catch((e) => showToast(formatApiError(e)));
+        void setFilters(
+          {
+            ...query.filters,
+            providerIds: row.providerId ? [row.providerId] : query.filters.providerIds,
+            modelIds: [row.filterValue],
+          },
+          { keepDay: true, keepAnchor: true },
+        ).catch(() => toastCurrentDashboardError());
       } else if (dim === 'bot') {
-        void setFilters({
-          ...query.filters,
-          minionIds: [row.filterValue],
-        }).catch((e) => showToast(formatApiError(e)));
+        void setFilters(
+          {
+            ...query.filters,
+            minionIds: [row.filterValue],
+          },
+          { keepDay: true, keepAnchor: true },
+        ).catch(() => toastCurrentDashboardError());
       } else if (dim === 'account') {
-        void setFilters({
-          ...query.filters,
-          accountIds: [row.filterValue],
-        }).catch((e) => showToast(formatApiError(e)));
+        // Apply all account breakdown grouping dimensions (computer, provider, account) and preserve active day/anchor (H3).
+        void setFilters(
+          {
+            ...query.filters,
+            computerIds: row.computerId ? [row.computerId] : query.filters.computerIds,
+            providerIds: row.providerId ? [row.providerId] : query.filters.providerIds,
+            accountIds: [row.filterValue],
+          },
+          { keepDay: true, keepAnchor: true },
+        ).catch(() => toastCurrentDashboardError());
       }
       requestAnimationFrame(() => {
         ledgerSectionRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'start' });
       });
     },
-    [query.filters, query.groupBy, setActiveDay, setFilters, showToast],
+    [query.filters, query.groupBy, setActiveDay, setFilters, toastCurrentDashboardError],
   );
 
   const focusBudgets = useCallback(() => {
@@ -554,32 +611,36 @@ export function UsageView({
                 budgetsLoading={budgetsLoading}
                 budgetsError={budgetsError}
                 alerts={alerts}
+                alertsError={alertsError}
                 budgetsSectionRef={attachBudgetsSectionRef}
-                onRangeChange={(r) => void setRange(r).catch((e) => showToast(formatApiError(e)))}
+                onRangeChange={(r) => void setRange(r).catch(() => toastCurrentDashboardError())}
                 onFiltersChange={(f) =>
-                  void setFilters(f).catch((e) => showToast(formatApiError(e)))
+                  void setFilters(f).catch(() => toastCurrentDashboardError())
                 }
-                onClearFilters={() => void clearFilters().catch((e) => showToast(formatApiError(e)))}
+                onClearFilters={() => void clearFilters().catch(() => toastCurrentDashboardError())}
                 onSelectDay={(dk) =>
-                  void setActiveDay(dk).catch((e) => showToast(formatApiError(e)))
+                  void setActiveDay(dk).catch(() => toastCurrentDashboardError())
                 }
                 onGroupByChange={(g) =>
-                  void setGroupBy(g).catch((e) => showToast(formatApiError(e)))
+                  void setGroupBy(g).catch(() => toastCurrentDashboardError())
                 }
                 onMetricChange={setMetric}
                 onDrillDownGroup={handleDrillDownGroup}
                 onLoadMoreGroups={() =>
-                  void loadMoreGroups().catch((e) => showToast(formatApiError(e)))
+                  void loadMoreGroups().catch(() => toastCurrentDashboardError())
+                }
+                onLoadFacetOptions={(req) =>
+                  void loadFacetOptions(req).catch(() => toastCurrentDashboardError())
                 }
                 onSaveBudget={saveBudget}
                 onDeleteBudget={deleteBudget}
                 onAcknowledgeAlert={acknowledgeAlert}
                 onFocusBudgets={focusBudgets}
                 onRetryDashboard={() =>
-                  void loadDashboard().catch((e) => showToast(formatApiError(e)))
+                  void refreshAll().catch(() => toastCurrentDashboardError())
                 }
                 onRetryBudgets={() =>
-                  void loadBudgets().catch((e) => showToast(formatApiError(e)))
+                  void refreshAll().catch(() => toastCurrentDashboardError())
                 }
               />
             </Suspense>
@@ -604,13 +665,51 @@ export function UsageView({
               </div>
 
               {records.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border-strong bg-surface p-8 text-center space-y-2">
-                  <Activity className="mx-auto h-5 w-5 text-fg-muted" aria-hidden="true" />
-                  <p className="text-sm font-semibold text-fg-primary">No usage records yet</p>
-                  <p className="text-xs text-fg-secondary max-w-md mx-auto">
-                    Send a message, run a delegation or schedule, adjust your date range or filters, or allow outside history below to see reconciled usage records here.
-                  </p>
-                </div>
+                dashboardLoading && !dashboard ? (
+                  <div className="rounded-xl border border-border-subtle bg-surface p-8 text-center text-xs text-fg-muted">
+                    Loading usage records…
+                  </div>
+                ) : dashboardError && !dashboard ? (
+                  <div className="rounded-xl border border-danger-border bg-danger-subtle p-6 text-center space-y-1.5">
+                    <p className="text-sm font-semibold text-danger-ink">
+                      Could not load usage records
+                    </p>
+                    <p className="text-xs text-danger-ink/90 max-w-md mx-auto">
+                      Use Retry above to reload the usage dashboard and recorded attempts.
+                    </p>
+                  </div>
+                ) : query.day ||
+                  query.filters.providerIds.length > 0 ||
+                  query.filters.accountIds.length > 0 ||
+                  query.filters.modelIds.length > 0 ||
+                  query.filters.minionIds.length > 0 ||
+                  query.filters.computerIds.length > 0 ||
+                  query.filters.sources.length > 0 ? (
+                  <div className="rounded-xl border border-dashed border-border-strong bg-surface p-8 text-center space-y-2.5">
+                    <Activity className="mx-auto h-5 w-5 text-fg-muted" aria-hidden="true" />
+                    <p className="text-sm font-semibold text-fg-primary">
+                      No matching records for these filters
+                    </p>
+                    <p className="text-xs text-fg-secondary max-w-md mx-auto">
+                      Try clearing active filters or expanding the date range above.
+                    </p>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void clearFilters().catch(() => toastCurrentDashboardError())}
+                    >
+                      Clear filters
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-border-strong bg-surface p-8 text-center space-y-2">
+                    <Activity className="mx-auto h-5 w-5 text-fg-muted" aria-hidden="true" />
+                    <p className="text-sm font-semibold text-fg-primary">No usage records yet</p>
+                    <p className="text-xs text-fg-secondary max-w-md mx-auto">
+                      Send a message, run a delegation or schedule, or allow outside history below to see reconciled usage records here.
+                    </p>
+                  </div>
+                )
               ) : (
                 <div className="space-y-2">
                   {records.map((rec: UsageLedgerRow) => {

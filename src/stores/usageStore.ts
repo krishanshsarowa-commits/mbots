@@ -92,7 +92,10 @@ interface UsageState {
   // B.07 actions
   loadDashboard: (patch?: Partial<DashboardQuery>) => Promise<UsageDashboard>;
   setRange: (range: UsageRange) => Promise<void>;
-  setFilters: (filters: DashboardFilters) => Promise<void>;
+  setFilters: (
+    filters: DashboardFilters,
+    options?: { keepDay?: boolean; keepAnchor?: boolean },
+  ) => Promise<void>;
   clearFilters: () => Promise<void>;
   setActiveDay: (dayKey: string | null) => Promise<void>;
   setGroupBy: (groupBy: UsageGroupBy) => Promise<void>;
@@ -113,8 +116,20 @@ interface UsageState {
 
 let overviewSeq = 0;
 let dashboardSeq = 0;
+let recordsPageSeq = 0;
+let groupsPageSeq = 0;
+let facetPageSeq = 0;
 let budgetsSeq = 0;
 let alertsSeq = 0;
+
+const FACET_FIELD_TO_KEY = {
+  provider: 'providers',
+  account: 'accounts',
+  model: 'models',
+  bot: 'bots',
+  computer: 'computers',
+  source: 'sources',
+} as const;
 
 function formatErr(err: unknown): string {
   if (err instanceof Error && err.message) return err.message;
@@ -197,6 +212,10 @@ export const useUsageStore = create<UsageState>((set, get) => ({
 
   loadDashboard: async (patch) => {
     const seq = ++dashboardSeq;
+    // Invalidate in-flight pagination/facet requests and clear superseded loading flags (M1).
+    recordsPageSeq += 1;
+    groupsPageSeq += 1;
+    facetPageSeq += 1;
     const prev = get();
     const nextQuery: DashboardQuery = {
       ...prev.query,
@@ -219,6 +238,8 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       accountFilter: nextAccount,
       dashboardLoading: true,
       dashboardError: null,
+      loadingMoreRecords: false,
+      loadingMoreGroups: false,
     });
     try {
       const dash = await getUsageDashboard(nextQuery);
@@ -244,8 +265,15 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     await get().loadDashboard({ range, day: null, cursor: null, groupOffset: 0, asOfMs: null });
   },
 
-  setFilters: async (filters) => {
-    await get().loadDashboard({ filters, day: null, cursor: null, groupOffset: 0, asOfMs: null });
+  setFilters: async (filters, options) => {
+    const cur = get();
+    await cur.loadDashboard({
+      filters,
+      day: options?.keepDay ? cur.query.day ?? null : null,
+      cursor: null,
+      groupOffset: 0,
+      asOfMs: options?.keepAnchor ? (cur.dashboard?.window.asOfMs ?? null) : null,
+    });
   },
 
   clearFilters: async () => {
@@ -283,7 +311,8 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   loadMoreRecords: async () => {
     const cur = get();
     if (!cur.dashboard?.nextCursor || cur.loadingMoreRecords) return;
-    const seq = ++dashboardSeq;
+    const baseDashSeq = dashboardSeq;
+    const pageSeq = ++recordsPageSeq;
     const anchor = cur.dashboard.window.asOfMs;
     const cursor = cur.dashboard.nextCursor;
     set({ loadingMoreRecords: true, dashboardError: null });
@@ -293,7 +322,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         cursor,
         asOfMs: anchor,
       });
-      if (seq === dashboardSeq) {
+      if (baseDashSeq === dashboardSeq && pageSeq === recordsPageSeq) {
         set((s) => {
           if (!s.dashboard) return { loadingMoreRecords: false };
           const seen = new Set(s.dashboard.records.map((r) => r.id));
@@ -315,7 +344,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         });
       }
     } catch (err) {
-      if (seq === dashboardSeq) {
+      if (baseDashSeq === dashboardSeq && pageSeq === recordsPageSeq) {
         set({ loadingMoreRecords: false, dashboardError: formatErr(err) });
       }
       throw err;
@@ -326,7 +355,8 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     const cur = get();
     if (!cur.dashboard || cur.loadingMoreGroups) return;
     if (cur.dashboard.groups.length >= cur.dashboard.groupCount) return;
-    const seq = ++dashboardSeq;
+    const baseDashSeq = dashboardSeq;
+    const pageSeq = ++groupsPageSeq;
     const nextOffset = cur.dashboard.groups.length;
     set({ loadingMoreGroups: true, dashboardError: null });
     try {
@@ -335,7 +365,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         groupOffset: nextOffset,
         asOfMs: cur.dashboard.window.asOfMs,
       });
-      if (seq === dashboardSeq) {
+      if (baseDashSeq === dashboardSeq && pageSeq === groupsPageSeq) {
         set((s) => {
           if (!s.dashboard) return { loadingMoreGroups: false };
           const seen = new Set(s.dashboard.groups.map((g) => g.key));
@@ -357,7 +387,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         });
       }
     } catch (err) {
-      if (seq === dashboardSeq) {
+      if (baseDashSeq === dashboardSeq && pageSeq === groupsPageSeq) {
         set({ loadingMoreGroups: false, dashboardError: formatErr(err) });
       }
       throw err;
@@ -366,27 +396,50 @@ export const useUsageStore = create<UsageState>((set, get) => ({
 
   loadFacetOptions: async (req) => {
     const cur = get();
-    const seq = ++dashboardSeq;
+    const baseDashSeq = dashboardSeq;
+    const fSeq = ++facetPageSeq;
+    const facetKey = FACET_FIELD_TO_KEY[req.field];
     try {
       const res = await getUsageDashboard({
         ...cur.query,
         facetPage: req,
         asOfMs: cur.dashboard?.window.asOfMs ?? null,
       });
-      if (seq === dashboardSeq) {
-        set((s) =>
-          s.dashboard
-            ? {
-                dashboard: {
-                  ...s.dashboard,
-                  facets: res.facets,
-                },
+      if (baseDashSeq === dashboardSeq && fSeq === facetPageSeq) {
+        const incoming = res.facets[facetKey];
+        const isAppend = (req.offset ?? 0) > 0;
+        set((s) => {
+          if (!s.dashboard) return {};
+          const prevList = s.dashboard.facets[facetKey];
+          let mergedOptions = incoming.options;
+          if (isAppend) {
+            const seen = new Set(prevList.options.map((o) => o.value ?? '__mbots_null__'));
+            mergedOptions = [...prevList.options];
+            for (const opt of incoming.options) {
+              const key = opt.value ?? '__mbots_null__';
+              if (!seen.has(key)) {
+                seen.add(key);
+                mergedOptions.push(opt);
               }
-            : {},
-        );
+            }
+          }
+          return {
+            dashboard: {
+              ...s.dashboard,
+              facets: {
+                ...s.dashboard.facets,
+                [facetKey]: {
+                  options: mergedOptions,
+                  hasMore: incoming.hasMore,
+                  totalOptions: incoming.totalOptions,
+                },
+              },
+            },
+          };
+        });
       }
     } catch (err) {
-      if (seq === dashboardSeq) {
+      if (baseDashSeq === dashboardSeq && fSeq === facetPageSeq) {
         set({ dashboardError: formatErr(err) });
       }
       throw err;
@@ -566,6 +619,9 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   reset: () => {
     overviewSeq += 1;
     dashboardSeq += 1;
+    recordsPageSeq += 1;
+    groupsPageSeq += 1;
+    facetPageSeq += 1;
     budgetsSeq += 1;
     alertsSeq += 1;
     set({

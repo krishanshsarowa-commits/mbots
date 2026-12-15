@@ -241,6 +241,7 @@ export interface UsageBreakdownRow {
   label: string;
   secondaryLabel: string | null;
   providerId: CliProviderId | null;
+  computerId?: string | null;
   isUnknown: boolean;
   isUnavailable: boolean;
   totals: UsageAggregateTotals;
@@ -375,6 +376,7 @@ export interface BudgetProgress {
   remainingUnits: number | null;
   overageUnits: number;
   knownCount: number;
+  partialCount: number;
   recordCount: number;
   status: BudgetStatus;
   activeAlertId: string | null;
@@ -407,8 +409,10 @@ export function emptyDashboardFilters(): DashboardFilters {
  * without floating-point multiplication. Returns null when invalid or out of range.
  */
 export function parseUsdStringToMicros(raw: string): number | null {
-  const cleaned = raw.trim().replace(/^\$/, '').replace(/,/g, '');
-  if (!/^\d+(?:\.\d{1,6})?$/.test(cleaned)) return null;
+  const trimmed = raw.trim().replace(/^\$/, '');
+  // Reject malformed thousand separators like "12,50": accept plain digits or valid 3-digit groups.
+  if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,6})?$/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/,/g, '');
   const [wholeStr = '0', fracStr = ''] = cleaned.split('.');
   const paddedFrac = (fracStr + '000000').slice(0, 6);
   const big = BigInt(wholeStr) * 1_000_000n + BigInt(paddedFrac);
@@ -417,8 +421,9 @@ export function parseUsdStringToMicros(raw: string): number | null {
 }
 
 export function parseTokenStringToUnits(raw: string): number | null {
-  const cleaned = raw.trim().replace(/,/g, '');
-  if (!/^\d+$/.test(cleaned)) return null;
+  const trimmed = raw.trim();
+  if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/,/g, '');
   const big = BigInt(cleaned);
   if (big < 1n || big > BigInt(MAX_SAFE_BUDGET_UNITS)) return null;
   return Number(big);
@@ -430,6 +435,7 @@ export function formatMicrosUsd(micros: number | null | undefined): string {
   const abs = Math.abs(Math.round(micros));
   if (abs === 0) return '$0.00';
   const usd = abs / 1_000_000;
+  if (abs < 100) return `${sign}$${usd.toFixed(6).replace(/0+$/, '')}`;
   if (usd < 0.01) return `${sign}$${usd.toFixed(4)}`;
   return `${sign}$${usd.toFixed(2)}`;
 }

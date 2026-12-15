@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { browserRuntime, resetBrowserApiState } from './lib/api';
+import { resetAppReadyForTests } from './lib/appReady';
 import { recordBrowserUsageAttempt } from './lib/browserUsage';
 import * as usageApi from './lib/usageApi';
 import { useAppsStore } from './stores/appsStore';
@@ -20,6 +21,7 @@ import { useToastStore } from './stores/toastStore';
 import { useUsageStore } from './stores/usageStore';
 
 function resetAll() {
+  resetAppReadyForTests();
   teardownAutomationEventSubscription();
   resetBrowserApiState();
   window.localStorage.clear();
@@ -66,6 +68,8 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     expect(dashSpy).not.toHaveBeenCalled();
     expect(budgetsSpy).not.toHaveBeenCalled();
     expect(alertsSpy).not.toHaveBeenCalled();
+    expect(screen.queryByRole('figure', { name: /daily usage trend/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /budgets and warnings/i })).not.toBeInTheDocument();
   });
 
   it('supports ranges, multi-select filters, chart keyboard & table parity, breakdowns, budget warning, Briefing handoff and focus/draft recovery', async () => {
@@ -164,10 +168,17 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     // Usage view must stay open after Escape closed the active chart day!
     expect(screen.getByRole('main', { name: 'Usage' })).toBeInTheDocument();
 
-    // Multi-select filter by Provider = Codex, verify removable chip and Clear all.
-    fireEvent.click(within(usageMain).getByRole('button', { name: /^Filter by Provider$/i }));
+    // Multi-select filter by Provider = Codex, test Escape closes only dropdown (M8), verify removable chip and Clear all.
+    const providerTrigger = within(usageMain).getByRole('button', { name: /^Filter by Provider$/i });
+    fireEvent.click(providerTrigger);
     const providerMenu = within(usageMain).getByRole('region', { name: /provider filter options/i });
-    fireEvent.click(within(providerMenu).getByLabelText(/codex/i));
+    fireEvent.keyDown(providerMenu, { key: 'Escape' });
+    expect(within(usageMain).queryByRole('region', { name: /provider filter options/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('main', { name: 'Usage' })).toBeInTheDocument();
+
+    fireEvent.click(providerTrigger);
+    const reopenedMenu = within(usageMain).getByRole('region', { name: /provider filter options/i });
+    fireEvent.click(within(reopenedMenu).getByLabelText(/codex/i));
     await waitFor(() => {
       expect(within(usageMain).getByRole('button', { name: /remove provider: codex/i })).toBeInTheDocument();
       expect(within(usageMain).getByText('M Bots 1 · Imported 0')).toBeInTheDocument();
@@ -176,6 +187,10 @@ describe('B.07 Usage dashboard, budgets and alerts', () => {
     await waitFor(() => {
       expect(within(usageMain).getByText('M Bots 2 · Imported 0')).toBeInTheDocument();
     });
+
+    // Open equivalent HTML day table and verify Coverage column exists (M8).
+    fireEvent.click(within(usageMain).getByText(/daily values table/i));
+    expect(within(usageMain).getByRole('columnheader', { name: 'Coverage' })).toBeInTheDocument();
 
     // Breakdown tabs & drill-down by Bot.
     fireEvent.click(within(usageMain).getByRole('tab', { name: 'Bot' }));
