@@ -25,52 +25,52 @@
     "sha256": "70fafa5fa9c61d5954f43c8bf6ac58406a3d5f2c43e25b654685d9b5a9201fb1",
     "binary_bytes": 10553752,
     "executable_isolated_path": "/home/kris/.local/node/bin:/usr/bin:/bin",
-    "timestamp": "2026-12-20T08:06:35.398Z",
+    "timestamp": "2026-12-20T08:30:47.002Z",
     "startup": {
-      "runs": [1432, 1547, 1438, 1292, 1353],
-      "median_ms": 1432
+      "runs": [1450, 1620, 1858, 1350, 1616],
+      "median_ms": 1616
     },
     "idle_8s": {
-      "pss_mb": 260.35,
-      "rss_mb": 431.27,
-      "private_dirty_mb": 115.7,
+      "pss_mb": 257.26,
+      "rss_mb": 424.01,
+      "private_dirty_mb": 115.11,
       "process_count": 3,
       "note": "Executable-isolated PATH excludes all real CLI binaries; only the 3 app processes run at 8 s.",
       "processes": [
-        { "name": "mbots-b07", "rss_mb": 146.93, "pss_mb": 74.16, "private_dirty_mb": 25.61 },
-        { "name": "WebKitNetworkPr", "rss_mb": 51.19, "pss_mb": 18.92, "private_dirty_mb": 7.43 },
-        { "name": "WebKitWebProces", "rss_mb": 233.15, "pss_mb": 167.28, "private_dirty_mb": 82.66 }
+        { "name": "mbots-b07", "rss_mb": 145.66, "pss_mb": 74.4, "private_dirty_mb": 25.59 },
+        { "name": "WebKitNetworkPr", "rss_mb": 49.29, "pss_mb": 18.22, "private_dirty_mb": 7.41 },
+        { "name": "WebKitWebProces", "rss_mb": 229.06, "pss_mb": 164.64, "private_dirty_mb": 82.11 }
       ]
     },
     "idle_24s": {
-      "timestamp": "2026-12-20T08:06:35.398Z",
-      "pss_mb": 258.56,
-      "rss_mb": 429.98,
-      "private_dirty_mb": 113.93,
+      "timestamp": "2026-12-20T08:30:47.002Z",
+      "pss_mb": 256.47,
+      "rss_mb": 423.59,
+      "private_dirty_mb": 114.47,
       "process_count": 3,
       "processes": [
-        { "name": "mbots-b07", "rss_mb": 146.74, "pss_mb": 73.71, "private_dirty_mb": 25.05 },
-        { "name": "WebKitNetworkPr", "rss_mb": 51.29, "pss_mb": 18.92, "private_dirty_mb": 7.41 },
-        { "name": "WebKitWebProces", "rss_mb": 231.95, "pss_mb": 165.94, "private_dirty_mb": 81.47 }
+        { "name": "mbots-b07", "rss_mb": 145.32, "pss_mb": 73.98, "private_dirty_mb": 25.11 },
+        { "name": "WebKitNetworkPr", "rss_mb": 49.31, "pss_mb": 18.12, "private_dirty_mb": 7.4 },
+        { "name": "WebKitWebProces", "rss_mb": 228.95, "pss_mb": 164.37, "private_dirty_mb": 81.96 }
       ]
     }
   },
   "b07_5": {
-    "commit": "d11af776d22f82feb256a1991f536ac3b07af2ee",
-    "sha256": "d0a87c714dfa04781d0dbddd7ceb4a12aee0c4208cc3546d691c27ab02f56ddf",
+    "commit": "2d16e09a375e596253e974178e1cb5837a53b06d",
+    "sha256": "0ab019847f7d379fc1212e3b74ad94cf4a3842d6f48a7ad0f8e094424c7c6cd9",
     "b7_schema8_sha256": "6c83c6ce251ec275611325a03541a7a3f06c8123f2a7a3e77e47b6ab35db9937",
     "executable_isolated_path": "/home/kris/.local/node/bin:/usr/bin:/bin",
-    "main_js_gzip_bytes": 111830,
+    "main_js_gzip_bytes": 111829,
     "main_js_vite_gzip_kb": 112.04,
     "main_css_gzip_kb": 9.08,
     "lazy_chunks_gzip_bytes": {
-      "ModelPickerPopover": 5938,
+      "ModelPickerPopover": 5939,
       "UsageView": 13937,
-      "UsageDashboardPanel": 5306,
-      "UsageLimitsPanel": 3152,
+      "UsageDashboardPanel": 5305,
+      "UsageLimitsPanel": 3153,
       "UsageTrendChart": 4036,
-      "UsageBudgetsPanel": 4332,
-      "browserUsage": 12408
+      "UsageBudgetsPanel": 4334,
+      "browserUsage": 12410
     },
     "installers_mb": {
       "appimage": 82.12,
@@ -78,101 +78,101 @@
     },
     "installers_bytes": {
       "appimage": 86112760,
-      "deb": 5102242
+      "deb": 5102318
     },
     "binary_bytes": 10639544,
-    "timestamp": "2026-12-20T08:07:02.469Z",
+    "timestamp": "2026-12-20T08:31:14.236Z",
     "startup": {
-      "runs": [1443, 1494, 1471, 1442, 1493],
-      "median_ms": 1471
+      "runs": [2471, 1812, 1550, 2008, 1676],
+      "median_ms": 1812
     },
     "switch_ms": {
       "median": 33.3,
-      "p95": 49.5
+      "p95": 35.7
     },
     "idle_8s": {
-      "pss_mb": 258.14,
-      "rss_mb": 428.93,
-      "private_dirty_mb": 112.99,
+      "pss_mb": 254.15,
+      "rss_mb": 420.94,
+      "private_dirty_mb": 112.88,
       "process_count": 3,
       "note": "Executable-isolated PATH excludes all real CLI binaries; only the 3 app processes run at 8 s.",
       "processes": [
-        { "name": "mbots", "rss_mb": 147.67, "pss_mb": 74.87, "private_dirty_mb": 25.64 },
-        { "name": "WebKitNetworkPr", "rss_mb": 51.21, "pss_mb": 18.91, "private_dirty_mb": 7.4 },
-        { "name": "WebKitWebProces", "rss_mb": 230.05, "pss_mb": 164.36, "private_dirty_mb": 79.95 }
+        { "name": "mbots", "rss_mb": 145.31, "pss_mb": 73.83, "private_dirty_mb": 25.6 },
+        { "name": "WebKitNetworkPr", "rss_mb": 49.29, "pss_mb": 18.15, "private_dirty_mb": 7.42 },
+        { "name": "WebKitWebProces", "rss_mb": 226.34, "pss_mb": 162.17, "private_dirty_mb": 79.86 }
       ]
     },
     "idle_24s": {
-      "timestamp": "2026-12-20T08:07:02.469Z",
-      "pss_mb": 255.34,
-      "rss_mb": 426.38,
-      "private_dirty_mb": 111.23,
+      "timestamp": "2026-12-20T08:31:14.236Z",
+      "pss_mb": 251.72,
+      "rss_mb": 418.64,
+      "private_dirty_mb": 110.65,
       "process_count": 3,
       "processes": [
-        { "name": "mbots", "rss_mb": 146.19, "pss_mb": 73.35, "private_dirty_mb": 25.13 },
-        { "name": "WebKitNetworkPr", "rss_mb": 51.32, "pss_mb": 18.93, "private_dirty_mb": 7.41 },
-        { "name": "WebKitWebProces", "rss_mb": 228.87, "pss_mb": 163.05, "private_dirty_mb": 78.68 }
+        { "name": "mbots", "rss_mb": 144.76, "pss_mb": 73.27, "private_dirty_mb": 25.21 },
+        { "name": "WebKitNetworkPr", "rss_mb": 49.3, "pss_mb": 18.11, "private_dirty_mb": 7.4 },
+        { "name": "WebKitWebProces", "rss_mb": 224.59, "pss_mb": 160.35, "private_dirty_mb": 78.05 }
       ]
     },
     "regular_harness_scrubbed": {
-      "timestamp": "2026-12-20T08:08:04.022Z",
+      "timestamp": "2026-12-20T08:32:32.000Z",
       "size_only_status": "PASS",
       "full_run_status": "PASS",
-      "startup_runs_ms": [1629, 1700, 1679, 1503, 1598],
-      "startup_median_ms": 1629,
-      "idle_8s_pss_mb": 256.65,
-      "idle_8s_rss_mb": 427.51,
-      "idle_8s_private_dirty_mb": 119.19,
+      "startup_runs_ms": [1376, 1662, 1461, 1793, 1894],
+      "startup_median_ms": 1662,
+      "idle_8s_pss_mb": 253.6,
+      "idle_8s_rss_mb": 419.07,
+      "idle_8s_private_dirty_mb": 112.46,
       "process_count": 3,
       "processes": [
-        { "name": "mbots", "rss_mb": 147.73, "pss_mb": 74.93, "private_dirty_mb": 33.29 },
-        { "name": "WebKitNetworkPr", "rss_mb": 51.4, "pss_mb": 18.97, "private_dirty_mb": 7.4 },
-        { "name": "WebKitWebProces", "rss_mb": 228.38, "pss_mb": 162.75, "private_dirty_mb": 78.49 }
+        { "name": "mbots", "rss_mb": 144.16, "pss_mb": 73.57, "private_dirty_mb": 25.7 },
+        { "name": "WebKitNetworkPr", "rss_mb": 49.18, "pss_mb": 18.26, "private_dirty_mb": 7.41 },
+        { "name": "WebKitWebProces", "rss_mb": 225.73, "pss_mb": 161.77, "private_dirty_mb": 79.36 }
       ]
     }
   },
   "paired": {
     "method": "Ten pairs on separate, identically seeded temporary 50-bot workspaces, alternating which executable launches first under executable-isolated PATH (/home/kris/.local/node/bin:/usr/bin:/bin). Times use the native readiness signal.",
     "pairs_ms": [
-      { "first": "baseline", "baseline": 1593, "candidate": 1479 },
-      { "first": "candidate", "candidate": 1348, "baseline": 1387 },
-      { "first": "baseline", "baseline": 1780, "candidate": 1647 },
-      { "first": "candidate", "candidate": 1353, "baseline": 1387 },
-      { "first": "baseline", "baseline": 1414, "candidate": 1444 },
-      { "first": "candidate", "candidate": 1564, "baseline": 1508 },
-      { "first": "baseline", "baseline": 1588, "candidate": 1896 },
-      { "first": "candidate", "candidate": 1644, "baseline": 1438 },
-      { "first": "baseline", "baseline": 1440, "candidate": 1576 },
-      { "first": "candidate", "candidate": 1808, "baseline": 1432 }
+      { "first": "baseline", "baseline": 1642, "candidate": 1647 },
+      { "first": "candidate", "candidate": 1475, "baseline": 1576 },
+      { "first": "baseline", "baseline": 1846, "candidate": 1570 },
+      { "first": "candidate", "candidate": 2177, "baseline": 1457 },
+      { "first": "baseline", "baseline": 1745, "candidate": 1710 },
+      { "first": "candidate", "candidate": 1761, "baseline": 1858 },
+      { "first": "baseline", "baseline": 1862, "candidate": 1630 },
+      { "first": "candidate", "candidate": 1629, "baseline": 2468 },
+      { "first": "baseline", "baseline": 2336, "candidate": 1787 },
+      { "first": "candidate", "candidate": 1910, "baseline": 1466 }
     ],
-    "baseline_median_ms": 1439.0,
-    "candidate_median_ms": 1570.0
+    "baseline_median_ms": 1795.5,
+    "candidate_median_ms": 1678.5
   },
   "thresholds_and_regressions": {
     "absolute_targets": {
-      "cold_start_median_le_2000_ms": { "measured": 1471, "paired": 1570.0, "regular_harness": 1629, "pass": true },
-      "idle_8s_pss_le_400_mb": { "measured": 258.14, "regular_harness": 256.65, "pass": true },
-      "settled_24s_pss_le_400_mb": { "measured": 255.34, "pass": true },
+      "cold_start_median_le_2000_ms": { "measured": 1812, "paired": 1678.5, "regular_harness": 1662, "pass": true },
+      "idle_8s_pss_le_400_mb": { "measured": 254.15, "regular_harness": 253.6, "pass": true },
+      "settled_24s_pss_le_400_mb": { "measured": 251.72, "pass": true },
       "warm_switch_median_le_150_ms": { "measured": 33.3, "pass": true },
-      "warm_switch_p95_le_150_ms": { "measured": 49.5, "pass": true },
+      "warm_switch_p95_le_150_ms": { "measured": 35.7, "pass": true },
       "appimage_lt_100_mb": { "measured": 82.12, "pass": true },
       "deb_lt_100_mb": { "measured": 4.87, "pass": true }
     },
     "deltas_vs_b07_archived": {
-      "standalone_cold_median_ms": -284,
-      "paired_cold_median_ms": 44.5,
-      "settled_24s_pss_mb": -1.35,
+      "standalone_cold_median_ms": 57,
+      "paired_cold_median_ms": 153.0,
+      "settled_24s_pss_mb": -4.97,
       "warm_switch_median_ms": -0.1,
-      "warm_switch_p95_ms": 9.4,
-      "main_js_gzip_bytes": 3697,
+      "warm_switch_p95_ms": -4.4,
+      "main_js_gzip_bytes": 3696,
       "appimage_mb": 0.03,
       "deb_mb": 0.05
     },
     "deltas_vs_b07_same_session": {
-      "standalone_cold_median_ms": 39,
-      "paired_cold_median_ms": 131.0,
-      "idle_8s_pss_mb": -2.21,
-      "settled_24s_pss_mb": -3.22
+      "standalone_cold_median_ms": 196,
+      "paired_cold_median_ms": -117.0,
+      "idle_8s_pss_mb": -3.11,
+      "settled_24s_pss_mb": -4.75
     }
   }
 }
