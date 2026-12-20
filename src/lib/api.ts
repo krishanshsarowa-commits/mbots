@@ -1400,6 +1400,7 @@ export function resetBrowserApiState(): void {
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.removeItem(STORAGE_KEY);
+      window.localStorage.removeItem('mbots-v2-library-preview-v1');
     } catch {
       // ignore
     }
@@ -1838,8 +1839,27 @@ export async function letGoMinion(id: string): Promise<void> {
   }
   await clearMinionBrowserSession(id);
   const db = readBrowserDb();
-  if (!db.minions.some((m) => m.id === id)) {
+  const retiringMinion = db.minions.find((m) => m.id === id);
+  if (!retiringMinion) {
     throw new Error('Minion was not found.');
+  }
+  const retiringRole = db.roles.find((r) => r.id === retiringMinion.roleId);
+  if (typeof window !== 'undefined') {
+    let hasLibraryData = false;
+    try {
+      hasLibraryData = window.localStorage.getItem('mbots-v2-library-preview-v1') !== null;
+    } catch {
+      hasLibraryData = false;
+    }
+    if (hasLibraryData) {
+      const { browserArchiveMinionLibraryItems } = await import('./browserLibrary');
+      browserArchiveMinionLibraryItems(
+        id,
+        retiringMinion.folder,
+        retiringMinion.name,
+        retiringRole?.name ?? retiringMinion.roleId,
+      );
+    }
   }
   const nextInstructions = { ...db.instructionsByMinionId };
   delete nextInstructions[id];

@@ -70,7 +70,7 @@ impl WorkspaceRoot {
         &self.root
     }
 
-    fn canonical_root(&self) -> Result<PathBuf, String> {
+    pub(crate) fn canonical_root(&self) -> Result<PathBuf, String> {
         fs::create_dir_all(&self.root).map_err(|e| {
             format!(
                 "Failed to create workspace root {}: {e}",

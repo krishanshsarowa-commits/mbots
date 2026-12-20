@@ -3,6 +3,7 @@ import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from
 import {
   BarChart3,
   CalendarClock,
+  FolderOpen,
   GitFork,
   Hash,
   LayoutGrid,
@@ -43,12 +44,13 @@ import {
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
-  activeWorkspace?: 'briefing' | 'automations' | 'apps' | 'providers' | 'usage' | null;
+  activeWorkspace?: 'briefing' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null;
   listCollapsed?: boolean;
   onToggleListCollapsed?: () => void;
   onOpenTeam?: () => void;
   onOpenBriefing?: () => void;
   onOpenAutomations?: () => void;
+  onOpenLibrary?: () => void;
   onOpenUsage?: () => void;
   onOpenHire: () => void;
   onOpenArchitect: () => void;
@@ -250,6 +252,7 @@ export function Sidebar({
   onOpenTeam,
   onOpenBriefing,
   onOpenAutomations,
+  onOpenLibrary,
   onOpenUsage,
   onOpenHire,
   onOpenArchitect,
@@ -487,6 +490,7 @@ export function Sidebar({
       >
         {/* Expand button when team list is collapsed */}
         {isCollapsed &&
+        activeWorkspace !== 'library' &&
         activeWorkspace !== 'apps' &&
         activeWorkspace !== 'providers' &&
         activeWorkspace !== 'usage' ? (
@@ -599,6 +603,27 @@ export function Sidebar({
           </button>
         ) : null}
 
+        {onOpenLibrary ? (
+          <button
+            type="button"
+            aria-label="Library — Open Library"
+            aria-current={activeWorkspace === 'library' ? 'page' : undefined}
+            title="Library"
+            onClick={onOpenLibrary}
+            className={cn(
+              railBtnBase,
+              activeWorkspace === 'library'
+                ? 'bg-accent text-accent-fg'
+                : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+            )}
+          >
+            <FolderOpen className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+            <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+              Library
+            </span>
+          </button>
+        ) : null}
+
         <button
           type="button"
           aria-label="Apps — Open Connected Apps"
@@ -666,6 +691,7 @@ export function Sidebar({
 
       {/* Collapsible Contextual Team List — 240px desktop / 186px compact */}
       {!isCollapsed &&
+      activeWorkspace !== 'library' &&
       activeWorkspace !== 'apps' &&
       activeWorkspace !== 'providers' &&
       activeWorkspace !== 'usage' ? (

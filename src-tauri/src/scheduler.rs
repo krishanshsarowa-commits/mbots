@@ -976,6 +976,8 @@ impl SchedulerRuntime {
             };
         let primary_provider = primary_resolved.provider;
         let primary_model = primary_resolved.model.clone();
+        let run_started_at = crate::db::now_unix_ms();
+        let mut linked_workflow_name: Option<String> = None;
 
         // Prepare prompt with optional Show Me workflow guidance & finish-check expectations.
         let mut full_prompt = format!(
@@ -989,6 +991,7 @@ impl SchedulerRuntime {
             let Ok(wf) = ctx.db.get_browser_workflow(wf_id) else {
                 return fail_run("Choose a saved Show Me routine before running this schedule.");
             };
+            linked_workflow_name = Some(wf.name.clone());
             if wf.minion_id != minion.id {
                 return fail_run("Choose a Show Me routine for this teammate.");
             }
@@ -1288,7 +1291,8 @@ impl SchedulerRuntime {
             },
         );
 
-        ctx.db
+        let finalized_run = ctx
+            .db
             .finalize_automation_run_with_routing(
                 run_id,
                 final_status,
@@ -1307,7 +1311,24 @@ impl SchedulerRuntime {
             )
             .unwrap_or_else(|_| {
                 fallback_failed_run(run_id, automation, "Could not save run results.")
-            })
+            });
+        let _ = crate::library::sync_minion_workspace_after_turn(
+            &ctx.db,
+            &ctx.workspace,
+            &minion.id,
+            crate::library::LibraryTurnContext {
+                thread_id: target_thread_id.as_deref(),
+                message_id: assistant_msg_id.as_deref(),
+                automation_id: (!automation.id.is_empty()).then_some(automation.id.as_str()),
+                automation_name: (!automation.name.is_empty()).then_some(automation.name.as_str()),
+                automation_run_id: Some(run_id),
+                workflow_id: automation.workflow_id.as_deref(),
+                workflow_name: linked_workflow_name.as_deref(),
+                turn_started_at: Some(run_started_at),
+                ..Default::default()
+            },
+        );
+        finalized_run
     }
 }
 

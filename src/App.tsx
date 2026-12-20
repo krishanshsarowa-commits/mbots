@@ -3,6 +3,8 @@ import { ChatWorkspace } from './components/ChatWorkspace';
 import { EmptyState } from './components/EmptyState';
 import { Sidebar } from './components/Sidebar';
 import type { ReviewInChatResult } from './components/MorningBriefingView';
+import type { OriginatingChatResult } from './components/LibraryPreviewPane';
+import type { LibraryItem } from './lib/libraryApi';
 import { formatApiError, listThreads, type ActionApproval, type Channel } from './lib/api';
 import { markAppReadyComplete, markAppReadyPending } from './lib/appReady';
 import { reportReady, showMainWindow } from './lib/tauri';
@@ -67,6 +69,9 @@ const MorningBriefingView = lazy(() =>
 );
 const AutomationsView = lazy(() =>
   import('./components/AutomationsView').then((m) => ({ default: m.AutomationsView })),
+);
+const LibraryView = lazy(() =>
+  import('./components/LibraryView').then((m) => ({ default: m.LibraryView })),
 );
 const UsageView = lazy(() =>
   import('./components/UsageView').then((m) => ({ default: m.UsageView })),
@@ -167,12 +172,14 @@ export function App() {
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [providersModalInitialAccountId, setProvidersModalInitialAccountId] = useState<string | null>(null);
-  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'apps' | 'providers' | 'usage' | null>(null);
-  const appsReturnView = useRef<'briefing' | 'automations' | 'providers' | 'usage' | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const libraryReturnView = useRef<'briefing' | 'automations' | 'apps' | 'providers' | 'usage' | null>(null);
+  const libraryReturnFocusRef = useRef<HTMLElement | null>(null);
+  const appsReturnView = useRef<'briefing' | 'automations' | 'library' | 'providers' | 'usage' | null>(null);
   const appsReturnFocusRef = useRef<HTMLElement | null>(null);
-  const providersReturnView = useRef<'briefing' | 'automations' | 'apps' | 'usage' | null>(null);
+  const providersReturnView = useRef<'briefing' | 'automations' | 'library' | 'apps' | 'usage' | null>(null);
   const providersReturnFocusRef = useRef<HTMLElement | null>(null);
-  const usageReturnView = useRef<'briefing' | 'automations' | 'apps' | 'providers' | null>(null);
+  const usageReturnView = useRef<'briefing' | 'automations' | 'library' | 'apps' | 'providers' | null>(null);
   const usageReturnFocusRef = useRef<HTMLElement | null>(null);
   const usageReturnFromBriefingLinkRef = useRef(false);
   const [usageFocusSection, setUsageFocusSection] = useState<'budgets' | null>(null);
@@ -182,6 +189,23 @@ export function App() {
   const closeProfile = useCallback(() => {
     setProfileId(null);
     setProfileTab('instructions');
+  }, []);
+  const openLibraryWorkspace = useCallback(() => {
+    if (workspaceView === 'library') return;
+    libraryReturnView.current = workspaceView;
+    libraryReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeProfile();
+    setWorkspaceView('library');
+  }, [closeProfile, workspaceView]);
+  const closeLibraryWorkspace = useCallback(() => {
+    setWorkspaceView(libraryReturnView.current);
+    requestAnimationFrame(() => {
+      const target = libraryReturnFocusRef.current;
+      if (target && document.contains(target)) {
+        target.focus();
+      }
+    });
   }, []);
   const openAppsWorkspace = useCallback(() => {
     if (workspaceView === 'apps') return;
@@ -365,6 +389,73 @@ export function App() {
     [closeProfile, loadChannels, selectChannel, selectMinion],
   );
 
+  const openLibraryOriginatingChat = useCallback(
+    async (item: LibraryItem): Promise<OriginatingChatResult> => {
+      if (item.minionArchived) {
+        return {
+          ok: false,
+          message: `${item.minionNameSnapshot ?? 'This bot'} was archived when it was let go. Its work stays safely preserved here in Library.`,
+        };
+      }
+      if (item.channelId) {
+        let currentChannels = useChannelsStore.getState().channels;
+        if (!useChannelsStore.getState().loaded) {
+          try {
+            currentChannels = await loadChannels();
+          } catch {
+            // Fall through to availability check.
+          }
+        }
+        if (!currentChannels.some((c) => c.id === item.channelId)) {
+          return {
+            ok: false,
+            message: 'The originating channel is no longer available. Your file remains safe in Library.',
+          };
+        }
+        setWorkspaceView(null);
+        selectChannel(item.channelId);
+        closeProfile();
+        return { ok: true };
+      }
+      if (item.threadId) {
+        const ownerId = await resolveThreadOwner(item.threadId, item.minionId);
+        if (!ownerId) {
+          return {
+            ok: false,
+            message: 'The originating chat thread is no longer available. Your file remains safe in Library.',
+          };
+        }
+        try {
+          await useChatStore.getState().selectThread(ownerId, item.threadId);
+        } catch {
+          return {
+            ok: false,
+            message: 'The originating chat could not be opened right now. Your file remains safe in Library.',
+          };
+        }
+        setWorkspaceView(null);
+        selectChannel(null);
+        selectMinion(ownerId);
+        closeProfile();
+        return { ok: true };
+      }
+      if (item.minionId) {
+        const res = await openMinionChat(item.minionId);
+        return res.ok
+          ? { ok: true }
+          : {
+              ok: false,
+              message: 'This bot is no longer active. Your file remains safe in Library.',
+            };
+      }
+      return {
+        ok: false,
+        message: 'This file was uploaded directly and is not linked to a chat conversation.',
+      };
+    },
+    [closeProfile, loadChannels, openMinionChat, selectChannel, selectMinion],
+  );
+
   useEffect(() => {
     void hydrateTheme();
     void Promise.all([loadRoles(), loadMinions(), loadChannels()]).catch((err) => {
@@ -492,6 +583,7 @@ export function App() {
           closeProfile();
           setWorkspaceView('automations');
         }}
+        onOpenLibrary={openLibraryWorkspace}
         onOpenUsage={openUsageWorkspace}
         onOpenHire={() => setHireModalOpen(true)}
         onOpenArchitect={() => setArchitectModalOpen(true)}
@@ -526,6 +618,13 @@ export function App() {
             onOpenBriefing={() => setWorkspaceView('briefing')}
             onOpenMinionChat={(id) => void openMinionChat(id)}
             onOpenHire={() => setHireModalOpen(true)}
+          />
+        </Suspense>
+      ) : workspaceView === 'library' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <LibraryView
+            onClose={closeLibraryWorkspace}
+            onOpenOriginatingChat={openLibraryOriginatingChat}
           />
         </Suspense>
       ) : workspaceView === 'apps' ? (

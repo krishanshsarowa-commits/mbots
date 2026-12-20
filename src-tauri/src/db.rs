@@ -1,3 +1,11 @@
+use crate::library::{
+    archive_minion_library_items_in_tx, create_library_folder_with_conn,
+    delete_library_folder_with_conn, delete_library_item_with_conn, get_library_item_with_conn,
+    library_item_signatures_with_conn, list_library_folders_with_conn,
+    list_library_items_with_conn, mark_missing_library_items_with_conn,
+    rename_library_folder_with_conn, update_library_item_with_conn, upsert_library_item_with_conn,
+    LibraryFolder, LibraryItem, LibraryPage, LibraryQuery, UpsertLibraryItemInput,
+};
 use crate::roles::{
     find_builtin_role, is_builtin_role_modified, validate_role_fields, Role, BUILTIN_ROLES,
 };
@@ -21,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 13;
+pub const LATEST_SCHEMA_VERSION: u32 = 14;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -2849,11 +2857,42 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub fn delete_minion(&self, id: &str) -> Result<Minion, String> {
         let conn = self.lock_conn()?;
         let existing = get_minion_with_conn(&conn, id)?;
         conn.execute("DELETE FROM minions WHERE id = ?1", params![id])
             .map_err(|e| format!("Failed to remove minion from database: {e}"))?;
+        self.bump_usage_write_rev();
+        Ok(existing)
+    }
+
+    pub fn delete_minion_and_archive_library(
+        &self,
+        id: &str,
+        old_folder: &str,
+        archived_rel_prefix: Option<&str>,
+    ) -> Result<Minion, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin bot archival transaction: {e}"))?;
+        let existing = get_minion_with_conn(&tx, id)?;
+        let role_name = get_role_with_conn(&tx, &existing.role_id)
+            .map(|r| r.name)
+            .unwrap_or_else(|_| existing.role_id.clone());
+        archive_minion_library_items_in_tx(
+            &tx,
+            id,
+            old_folder,
+            archived_rel_prefix,
+            &existing.name,
+            &role_name,
+        )?;
+        tx.execute("DELETE FROM minions WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed to remove minion from database: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit bot archival transaction: {e}"))?;
         self.bump_usage_write_rev();
         Ok(existing)
     }
@@ -6615,6 +6654,81 @@ impl Database {
         self.emit_usage_changed();
         Ok(changed)
     }
+
+    // ---- Library (Bucket B.09) ----
+
+    pub fn list_library_folders(&self) -> Result<Vec<LibraryFolder>, String> {
+        let conn = self.lock_conn()?;
+        list_library_folders_with_conn(&conn)
+    }
+
+    pub fn create_library_folder(
+        &self,
+        name: &str,
+        parent_id: Option<&str>,
+    ) -> Result<LibraryFolder, String> {
+        let conn = self.lock_conn()?;
+        create_library_folder_with_conn(&conn, name, parent_id)
+    }
+
+    pub fn rename_library_folder(&self, id: &str, name: &str) -> Result<LibraryFolder, String> {
+        let conn = self.lock_conn()?;
+        rename_library_folder_with_conn(&conn, id, name)
+    }
+
+    pub fn delete_library_folder(&self, id: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        delete_library_folder_with_conn(&conn, id)
+    }
+
+    pub fn list_library_items(&self, query: &LibraryQuery) -> Result<LibraryPage, String> {
+        let conn = self.lock_conn()?;
+        list_library_items_with_conn(&conn, query)
+    }
+
+    pub fn get_library_item(&self, id: &str) -> Result<LibraryItem, String> {
+        let conn = self.lock_conn()?;
+        get_library_item_with_conn(&conn, id)
+    }
+
+    pub fn upsert_library_item(&self, input: &UpsertLibraryItemInput) -> Result<LibraryItem, String> {
+        let conn = self.lock_conn()?;
+        upsert_library_item_with_conn(&conn, input)
+    }
+
+    pub fn update_library_item(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        folder_id: Option<Option<&str>>,
+    ) -> Result<LibraryItem, String> {
+        let conn = self.lock_conn()?;
+        update_library_item_with_conn(&conn, id, title, folder_id)
+    }
+
+    pub fn delete_library_item(&self, id: &str) -> Result<LibraryItem, String> {
+        let conn = self.lock_conn()?;
+        delete_library_item_with_conn(&conn, id)
+    }
+
+    pub fn library_item_signatures(
+        &self,
+        storage_kind: &str,
+        rel_prefix: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, (i64, i64, bool)>, String> {
+        let conn = self.lock_conn()?;
+        library_item_signatures_with_conn(&conn, storage_kind, rel_prefix)
+    }
+
+    pub fn mark_missing_library_items(
+        &self,
+        storage_kind: &str,
+        rel_prefix: Option<&str>,
+        seen_rel_paths: &HashSet<String>,
+    ) -> Result<usize, String> {
+        let conn = self.lock_conn()?;
+        mark_missing_library_items_with_conn(&conn, storage_kind, rel_prefix, seen_rel_paths)
+    }
 }
 
 fn drain_pending_removal_reconcile_in_tx(
@@ -8806,6 +8920,84 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 13: {e}"))?;
     }
 
+    if version < 14 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 14: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 14: {e}"))?;
+        if version < 14 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS library_folders (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     parent_id TEXT REFERENCES library_folders(id) ON DELETE SET NULL,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS library_items (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     filename TEXT NOT NULL,
+                     ext TEXT NOT NULL DEFAULT '',
+                     file_category TEXT NOT NULL
+                         CHECK (file_category IN ('document', 'spreadsheet', 'image', 'code', 'media', 'other')),
+                     mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                     byte_size INTEGER NOT NULL DEFAULT 0,
+                     sha256 TEXT,
+                     source_kind TEXT NOT NULL
+                         CHECK (source_kind IN ('upload', 'bot_output')),
+                     storage_kind TEXT NOT NULL
+                         CHECK (storage_kind IN ('managed_upload', 'minion_workspace', 'archived_workspace')),
+                     rel_path TEXT NOT NULL,
+                     folder_id TEXT REFERENCES library_folders(id) ON DELETE SET NULL,
+                     minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     minion_name_snapshot TEXT,
+                     minion_role_snapshot TEXT,
+                     minion_archived INTEGER NOT NULL DEFAULT 0
+                         CHECK (minion_archived IN (0, 1)),
+                     thread_id TEXT,
+                     message_id TEXT,
+                     channel_id TEXT,
+                     automation_id TEXT,
+                     automation_name_snapshot TEXT,
+                     automation_run_id TEXT,
+                     workflow_id TEXT,
+                     workflow_name_snapshot TEXT,
+                     snippet TEXT NOT NULL DEFAULT '',
+                     missing_on_disk INTEGER NOT NULL DEFAULT 0
+                         CHECK (missing_on_disk IN (0, 1)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     modified_at INTEGER NOT NULL
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_library_items_storage_rel
+                     ON library_items(storage_kind, rel_path);
+                 CREATE INDEX IF NOT EXISTS idx_library_items_updated
+                     ON library_items(modified_at DESC, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_library_items_category
+                     ON library_items(file_category);
+                 CREATE INDEX IF NOT EXISTS idx_library_items_folder
+                     ON library_items(folder_id);
+                 CREATE INDEX IF NOT EXISTS idx_library_items_minion
+                     ON library_items(minion_id);
+                 CREATE INDEX IF NOT EXISTS idx_library_items_source
+                     ON library_items(source_kind);
+                 CREATE INDEX IF NOT EXISTS idx_library_items_workflow
+                     ON library_items(workflow_id);
+                 CREATE INDEX IF NOT EXISTS idx_library_items_automation
+                     ON library_items(automation_id);
+                 CREATE INDEX IF NOT EXISTS idx_library_items_archived
+                     ON library_items(minion_archived);
+                 PRAGMA user_version = 14;",
+            )
+            .map_err(|e| format!("failed to apply migration 14 schema: {e}"))?;
+            version = 14;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 14: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -8822,7 +9014,15 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v14_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS library_items;
+             DROP TABLE IF EXISTS library_folders;",
+        );
+    }
+
     fn drop_v13_columns(conn: &Connection) {
+        drop_v14_tables(conn);
         for (table, cols) in [
             ("minions", &["model_selection_mode"][..]),
             ("provider_accounts", &["auto_eligible"][..]),
@@ -10553,10 +10753,14 @@ mod tests {
         }
 
         // Future schema (> LATEST_SCHEMA_VERSION) is rejected cleanly.
-        let future_path = dir.path().join("mbots-v14.db");
+        let future_path = dir.path().join("mbots-future.db");
         {
             let c = Connection::open(&future_path).unwrap();
-            c.execute_batch("PRAGMA user_version = 14;").unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA user_version = {};",
+                LATEST_SCHEMA_VERSION + 1
+            ))
+            .unwrap();
         }
         assert!(Database::open(&future_path).is_err());
 
@@ -10770,6 +10974,7 @@ mod tests {
         // Downgrade cleanly to schema 12, back up, then upgrade concurrently.
         {
             let conn = db.lock_conn().unwrap();
+            drop_v14_tables(&conn);
             drop_v13_columns(&conn);
             conn.execute_batch("PRAGMA user_version = 12;").unwrap();
         }
@@ -10780,8 +10985,8 @@ mod tests {
         let p2 = path.clone();
         let h1 = std::thread::spawn(move || Database::open(&p1).unwrap().schema_version().unwrap());
         let h2 = std::thread::spawn(move || Database::open(&p2).unwrap().schema_version().unwrap());
-        assert_eq!(h1.join().unwrap(), 13);
-        assert_eq!(h2.join().unwrap(), 13);
+        assert_eq!(h1.join().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(h2.join().unwrap(), LATEST_SCHEMA_VERSION);
 
         let db = Database::open(&path).unwrap();
         let upgraded = db.get_minion(&bot.id).unwrap();
@@ -10844,7 +11049,114 @@ mod tests {
 
         // Backup snapshot upgrades cleanly as well.
         let restored = Database::open(&backup_path).unwrap();
-        assert_eq!(restored.schema_version().unwrap(), 13);
+        assert_eq!(restored.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(restored.get_minion(&bot.id).unwrap().model_selection_mode, ModelSelectionMode::Fixed);
+    }
+
+    #[test]
+    fn migration_13_to_14_preserves_data_and_creates_library_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots-v13-upgrade.db");
+        let backup_path = dir.path().join("mbots-v13-backup.db");
+
+        let db = Database::open(&path).unwrap();
+        let bot = db
+            .hire_transaction(|tx| {
+                tx.insert_minion_with_choice(
+                    "Mochi",
+                    "analyst",
+                    "mochi",
+                    "lilac",
+                    "mochi",
+                    200,
+                    Some(&BotChoice {
+                        selection_mode: Some(ModelSelectionMode::Auto),
+                        account_id: None,
+                        model_id: None,
+                        reasoning_effort: None,
+                    }),
+                    Some("full"),
+                )
+            })
+            .unwrap();
+        let thread = db.list_threads(&bot.id).unwrap().remove(0);
+
+        // Downgrade cleanly to schema 13, back up, then upgrade concurrently.
+        {
+            let conn = db.lock_conn().unwrap();
+            drop_v14_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 13;").unwrap();
+        }
+        drop(db);
+        std::fs::copy(&path, &backup_path).unwrap();
+
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let h1 = std::thread::spawn(move || Database::open(&p1).unwrap().schema_version().unwrap());
+        let h2 = std::thread::spawn(move || Database::open(&p2).unwrap().schema_version().unwrap());
+        assert_eq!(h1.join().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(h2.join().unwrap(), LATEST_SCHEMA_VERSION);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_minion(&bot.id).unwrap().model_selection_mode, ModelSelectionMode::Auto);
+
+        // Library folder & item persistence across restart
+        let folder = db.create_library_folder("Proposals", None).unwrap();
+        let item = db
+            .upsert_library_item(&UpsertLibraryItemInput {
+                id: None,
+                title: "Q4 Board Deck".into(),
+                filename: "q4-board-deck.md".into(),
+                ext: "md".into(),
+                file_category: "document".into(),
+                mime_type: "text/markdown".into(),
+                byte_size: 420,
+                sha256: Some("abc123".into()),
+                source_kind: "bot_output".into(),
+                storage_kind: "minion_workspace".into(),
+                rel_path: "mochi/deliverables/q4-board-deck.md".into(),
+                folder_id: Some(folder.id.clone()),
+                minion_id: Some(bot.id.clone()),
+                minion_name_snapshot: Some("Mochi".into()),
+                minion_role_snapshot: Some("Analyst".into()),
+                minion_archived: false,
+                thread_id: Some(thread.id.clone()),
+                message_id: None,
+                channel_id: None,
+                automation_id: None,
+                automation_name_snapshot: None,
+                automation_run_id: None,
+                workflow_id: None,
+                workflow_name_snapshot: None,
+                snippet: "Q4 revenue summary".into(),
+                modified_at: 1_700_000_000_000,
+            })
+            .unwrap();
+        assert_eq!(item.folder_id.as_deref(), Some(folder.id.as_str()));
+
+        // Archival preserves item with archived snapshot and removes minion atomically
+        db.delete_minion_and_archive_library(
+            &bot.id,
+            &bot.folder,
+            Some(".let-go/mochi-20261220-120000"),
+        )
+        .unwrap();
+        drop(db);
+
+        let reopened = Database::open(&path).unwrap();
+        assert!(reopened.get_minion(&bot.id).is_err());
+        let saved = reopened.get_library_item(&item.id).unwrap();
+        assert!(saved.minion_archived);
+        assert_eq!(saved.minion_id, None);
+        assert_eq!(saved.minion_name_snapshot.as_deref(), Some("Mochi"));
+        assert_eq!(saved.storage_kind, "archived_workspace");
+        assert_eq!(
+            saved.rel_path,
+            ".let-go/mochi-20261220-120000/deliverables/q4-board-deck.md"
+        );
+
+        let restored = Database::open(&backup_path).unwrap();
+        assert_eq!(restored.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(restored.list_library_items(&LibraryQuery::default()).unwrap().total_count, 0);
     }
 }

@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md), [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md), [B.07.5 Nothing OS & picker](buckets/V2-B07.5-CHECKPOINT.md) and [B.08 Auto & fallback](buckets/V2-B08-CHECKPOINT.md) approved · 20 December 2026** · [Proposed B.09 plan](buckets/V2-B09-PLAN.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md), [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md), [B.07.5 Nothing OS & picker](buckets/V2-B07.5-CHECKPOINT.md) and [B.08 Auto & fallback](buckets/V2-B08-CHECKPOINT.md) approved · 20 December 2026** · [B.09 Library checkpoint](buckets/V2-B09-CHECKPOINT.md) ready for review
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -76,7 +76,7 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 
 | Bucket | Deliverable | Uses | Owner checkpoint |
 |---|---|---|---|
-| **B.09** | [Library for uploads and bot outputs](buckets/V2-B09-PLAN.md) | B.02 | Find a generated proposal and an uploaded sheet by search, folder, file type, bot, recent activity or workflow. Switch grid/list, preview, open the originating chat and find work from an archived bot. |
+| **B.09** | [Library for uploads and bot outputs](buckets/V2-B09-PLAN.md) | B.02 | [Ready for owner review](buckets/V2-B09-CHECKPOINT.md) after review of [eight views](buckets/v2-b09/index.html), native Windows 3-binary `13 → 14 → 13` & `8 → 14 → 8` upgrade/rollback, and 50-bot performance (empty & 120-item Library; independent Astra review deferred during ChatGPT pause). |
 | **B.10** | Versions and shared company knowledge | B.09 | Publish a price sheet to Sales only. Verify a permitted answer identifies the file and version. Test a denied read, replace the sheet, restore a version and revoke access. |
 
 ### 4 · Follow a customer from lead to outcome
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Approve the [B.09 plan](buckets/V2-B09-PLAN.md) before starting Library implementation. The B7 merge and private preview remain separate decisions.
+**Next decision** — Review and accept the [B.09 checkpoint](buckets/V2-B09-CHECKPOINT.md) before planning **Bucket B.10** (Versions and shared company knowledge). The B7 merge and private preview remain separate decisions.

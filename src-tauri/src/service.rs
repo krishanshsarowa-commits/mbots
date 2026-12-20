@@ -255,8 +255,19 @@ pub fn let_go_minion_impl(
     id: &str,
 ) -> Result<Option<PathBuf>, String> {
     let minion = db.get_minion(id)?;
+    let _ = crate::library::sync_minion_workspace_after_turn(
+        db,
+        workspace,
+        id,
+        crate::library::LibraryTurnContext::default(),
+    );
     let archived = workspace.archive_minion_folder(&minion.folder)?;
-    db.delete_minion(id)?;
+    let archived_rel_prefix = archived
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|name| format!("{}/{name}", crate::workspace::LET_GO_DIR));
+    db.delete_minion_and_archive_library(id, &minion.folder, archived_rel_prefix.as_deref())?;
     Ok(archived)
 }
 

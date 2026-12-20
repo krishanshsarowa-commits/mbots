@@ -4,6 +4,7 @@ mod browser;
 mod cdp;
 mod cli;
 mod db;
+mod library;
 mod mcp_gateway;
 mod roles;
 mod routing;
@@ -1388,6 +1389,7 @@ fn send_message(
     let thread_title = thread_record.title.clone();
     let assistant_id = assistant_message.id.clone();
     let prompt_text = trimmed.to_string();
+    let turn_started_at = db::now_unix_ms();
 
     thread::spawn(move || {
         let fence = routing::FallbackFence::new();
@@ -1664,6 +1666,17 @@ fn send_message(
                         status: outcome.status.clone(),
                         user_prompt: prompt_text,
                         summary,
+                    },
+                );
+                let _ = library::sync_minion_workspace_after_turn(
+                    &db_arc,
+                    &ws_arc,
+                    &minion_id,
+                    library::LibraryTurnContext {
+                        thread_id: Some(&thread_id),
+                        message_id: Some(&assistant_id),
+                        turn_started_at: Some(turn_started_at),
+                        ..Default::default()
                     },
                 );
 
@@ -2730,6 +2743,198 @@ async fn acknowledge_usage_budget_alert(
     .map_err(|_| "Budget warning dismissal interrupted.".to_string())?
 }
 
+// ---- Library Commands (Bucket B.09) ----
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateLibraryItemInput {
+    id: String,
+    title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    folder_id: Option<Option<String>>,
+}
+
+#[tauri::command]
+async fn list_library_items(
+    query: Option<library::LibraryQuery>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<library::LibraryPage, String> {
+    let db = Arc::clone(db.inner());
+    let q = query.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || db.list_library_items(&q))
+        .await
+        .map_err(|_| "Library query interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn sync_library(
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<library::LibrarySyncSummary, String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        library::sync_workspace_library_impl(&db, &workspace)
+    })
+    .await
+    .map_err(|_| "Library sync interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn upload_library_file(
+    input: library::UploadLibraryFileInput,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<library::LibraryItem, String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        library::upload_library_file_impl(&db, &workspace, input)
+    })
+    .await
+    .map_err(|_| "File upload interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn save_deliverable_to_library(
+    input: library::SaveDeliverableInput,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<library::LibraryItem, String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        library::save_deliverable_to_library_impl(&db, &workspace, input)
+    })
+    .await
+    .map_err(|_| "Deliverable save interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn get_library_item_preview(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<library::LibraryPreview, String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        library::read_library_item_preview_impl(&db, &workspace, &id)
+    })
+    .await
+    .map_err(|_| "File preview interrupted.".to_string())?
+}
+
+#[tauri::command]
+fn create_library_folder(
+    name: String,
+    parent_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<library::LibraryFolder, String> {
+    db.create_library_folder(&name, parent_id.as_deref())
+}
+
+#[tauri::command]
+fn rename_library_folder(
+    id: String,
+    name: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<library::LibraryFolder, String> {
+    db.rename_library_folder(&id, &name)
+}
+
+#[tauri::command]
+fn delete_library_folder(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    db.delete_library_folder(&id)
+}
+
+#[tauri::command]
+fn update_library_item(
+    input: UpdateLibraryItemInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<library::LibraryItem, String> {
+    let folder_patch = input.folder_id.as_ref().map(|inner| inner.as_deref());
+    db.update_library_item(&input.id, input.title.as_deref(), folder_patch)
+}
+
+#[tauri::command]
+async fn delete_library_item(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<(), String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        library::delete_library_item_impl(&db, &workspace, &id)
+    })
+    .await
+    .map_err(|_| "File removal interrupted.".to_string())?
+}
+
+#[tauri::command]
+fn open_library_item_external(
+    id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<(), String> {
+    let item = db.get_library_item(&id)?;
+    let path = library::resolve_safe_rel_path(&workspace, &item.storage_kind, &item.rel_path)?;
+    let raw_path = path
+        .to_str()
+        .ok_or_else(|| "Library file path contains invalid UTF-8.".to_string())?;
+    #[cfg(windows)]
+    let open_target = raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path);
+    #[cfg(not(windows))]
+    let open_target = raw_path;
+
+    app.opener()
+        .open_path(open_target, None::<&str>)
+        .map_err(|e| format!("Failed to open file: {e}"))
+}
+
+#[tauri::command]
+fn open_library_item_folder(
+    id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<(), String> {
+    let item = db.get_library_item(&id)?;
+    let path = library::resolve_safe_rel_path(&workspace, &item.storage_kind, &item.rel_path)?;
+    let raw_path = path
+        .to_str()
+        .ok_or_else(|| "Library file path contains invalid UTF-8.".to_string())?;
+    #[cfg(windows)]
+    let target = raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path);
+    #[cfg(not(windows))]
+    let target = raw_path;
+
+    app.opener()
+        .reveal_item_in_dir(target)
+        .or_else(|_| {
+            let parent = path.parent().and_then(|p| p.to_str()).unwrap_or(raw_path);
+            #[cfg(windows)]
+            let parent_target = parent.strip_prefix(r"\\?\").unwrap_or(parent);
+            #[cfg(not(windows))]
+            let parent_target = parent;
+            app.opener().open_path(parent_target, None::<&str>)
+        })
+        .map_err(|e| format!("Failed to show file in folder: {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -2935,7 +3140,19 @@ pub fn run(started_at: Instant) {
             update_usage_budget,
             delete_usage_budget,
             list_usage_budget_alerts,
-            acknowledge_usage_budget_alert
+            acknowledge_usage_budget_alert,
+            list_library_items,
+            sync_library,
+            upload_library_file,
+            save_deliverable_to_library,
+            get_library_item_preview,
+            create_library_folder,
+            rename_library_folder,
+            delete_library_folder,
+            update_library_item,
+            delete_library_item,
+            open_library_item_external,
+            open_library_item_folder
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

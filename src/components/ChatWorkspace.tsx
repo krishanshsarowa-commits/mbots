@@ -19,6 +19,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FolderPlus,
   GitFork,
   History,
   Loader2,
@@ -370,6 +371,35 @@ const MessageRow = memo(function MessageRow({
   );
   const providerLabel = message.providerId ? PROVIDER_LABELS[message.providerId] : null;
 
+  const [savingToLibrary, setSavingToLibrary] = useState(false);
+  const [savedToLibrary, setSavedToLibrary] = useState(false);
+
+  const handleSaveToLibrary = async () => {
+    if (savingToLibrary || !message.content.trim()) return;
+    setSavingToLibrary(true);
+    try {
+      const firstLine = message.content
+        .split('\n')
+        .map((line) => line.replace(/^#+\s*/, '').replace(/[*_`]/g, '').trim())
+        .find((line) => line.length > 0);
+      const title = (firstLine ?? `${minion.name} output`).slice(0, 80);
+      const { saveDeliverableToLibrary } = await import('../lib/libraryApi');
+      await saveDeliverableToLibrary({
+        minionId: minion.id,
+        title,
+        content: message.content,
+        threadId: message.threadId,
+        messageId: message.id,
+      });
+      setSavedToLibrary(true);
+      useToastStore.getState().showToast(`Saved “${title}” to Library.`);
+    } catch (err) {
+      useToastStore.getState().showToast(formatApiError(err));
+    } finally {
+      setSavingToLibrary(false);
+    }
+  };
+
   if (isUser) {
     return (
       <div className="flex justify-end">
@@ -481,6 +511,27 @@ const MessageRow = memo(function MessageRow({
                 className="mt-1 inline-block h-2 w-2 rounded-full bg-fg-primary motion-safe:animate-pulse"
                 aria-label="Generating reply"
               />
+            ) : message.status === 'completed' ? (
+              <div className="mt-2 pt-2 border-t border-border-subtle/70 flex items-center justify-end">
+                <button
+                  type="button"
+                  disabled={savingToLibrary}
+                  onClick={() => void handleSaveToLibrary()}
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg-primary transition-colors duration-fast disabled:opacity-50"
+                >
+                  {savedToLibrary ? (
+                    <>
+                      <Check className="h-3 w-3 text-fg-primary" aria-hidden="true" />
+                      <span>Saved to Library</span>
+                    </>
+                  ) : (
+                    <>
+                      <FolderPlus className="h-3 w-3" aria-hidden="true" />
+                      <span>{savingToLibrary ? 'Saving…' : 'Save to Library'}</span>
+                    </>
+                  )}
+                </button>
+              </div>
             ) : null}
           </div>
         ) : isStreaming ? (

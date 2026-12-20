@@ -1,0 +1,98 @@
+{
+  "host": "Microsoft Windows 11 Home Single Language (10.0.26300) · Intel(R) Core(TM) 7 240H (16 logical CPUs) · 15.7 GiB RAM",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes (MiB). Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "All packaged-binary measurements run natively on Windows 11 with strictly scrubbed PATH (C:\\Windows\\System32;C:\\Windows plus empty mock-bin), nonexistent MBOTS_CLI_* override sentinels excluding codex, claude, opencode, and agy binaries, isolated WEBVIEW2_USER_DATA_FOLDER, and disposable MBOTS_DATA_DIR/MBOTS_MINIONS_ROOT workspaces. For archived B.08, B.09 (empty Library), and B.09 (populated 120-item Library: 100 deliverables + 20 uploads + 10 folders), seed a 50-bot workspace, record five standalone cold-start launches (MBOTS_PERF_EXIT=1), record 8-second and 24-second full Windows process-tree WorkingSetSize totals (mbots.exe + 6 msedgewebview2.exe processes), run 10 alternating paired cold starts (B.08 vs B.09), measure 20 warm bot switches in offline Chromium (v2-b02/verify.mjs --timing-only), and run the tracked scripts/perf/run.mjs harness under the same scrubbed CLI isolation.",
+  "b08_same_session": {
+    "sha256": "6d9af598fd810f5c9b679a09f7f68c687fea0eaf6f80991cbbe4222eadc6da3f",
+    "binary_bytes": 8807936,
+    "nsis_installer_bytes": 3438851,
+    "nsis_installer_mib": 3.28,
+    "nsis_installer_sha256": "76c3c5dd4aa9f6b1d67750135b4e778473cfae3ec4f2b09cba5b44e58609627c",
+    "startup": {
+      "runs": [588, 528, 614, 535, 550],
+      "median_ms": 550
+    },
+    "idle_8s": {
+      "working_set_mib": 417.09,
+      "process_count": 7,
+      "mbots_exe_mib": 29.35
+    },
+    "idle_24s": {
+      "working_set_mib": 408.05,
+      "process_count": 7,
+      "mbots_exe_mib": 29.39
+    }
+  },
+  "b09": {
+    "sha256": "d6944776d79487d7b9954a92f5dcdbc6af2f51861646777544a1e59b343dcf37",
+    "b7_schema8_sha256": "bb2331670d67f6136fef8569b1bf5f247ee21f133663d89e980b76822de28bde",
+    "binary_bytes": 9101312,
+    "nsis_installer_bytes": 3540368,
+    "nsis_installer_mib": 3.38,
+    "nsis_installer_sha256": "c4f50e67d8173aec9600e23ee37dbb68f3104bf21375b3d2e589fa3a1c2caec0",
+    "main_js_gzip_bytes": 114296,
+    "main_js_vite_gzip_kb": 114.51,
+    "main_css_gzip_kb": 9.59,
+    "lazy_chunks_gzip_bytes": {
+      "LibraryView": 9144,
+      "LibraryPreviewPane": 4657,
+      "browserLibrary": 7396,
+      "ModelPickerPopover": 6747,
+      "browserRouting": 4311,
+      "UsageView": 14129,
+      "browserUsage": 12664
+    },
+    "startup_empty_library": {
+      "runs": [512, 503, 469, 538, 508],
+      "median_ms": 508
+    },
+    "startup_populated_120_library": {
+      "items": 120,
+      "folders": 10,
+      "runs": [477, 511, 529, 527, 537],
+      "median_ms": 527
+    },
+    "switch_ms": {
+      "median": 33.3,
+      "p95": 34.4
+    },
+    "idle_8s_empty_library": {
+      "working_set_mib": 423.23,
+      "process_count": 7,
+      "mbots_exe_mib": 29.4
+    },
+    "idle_24s_empty_library": {
+      "working_set_mib": 409.35,
+      "process_count": 7,
+      "mbots_exe_mib": 29.44
+    },
+    "idle_8s_populated_120_library": {
+      "working_set_mib": 407.95,
+      "process_count": 7,
+      "mbots_exe_mib": 29.33
+    },
+    "idle_24s_populated_120_library": {
+      "working_set_mib": 397.48,
+      "process_count": 7,
+      "mbots_exe_mib": 29.39
+    },
+    "official_harness_scrubbed": {
+      "timestamp": "2026-12-20T13:30:37.857Z",
+      "bundle_mb": 3.38,
+      "startup_runs": [520, 508, 496, 525, 530],
+      "startup_median_ms": 520,
+      "idle_ram_working_set_mb": 425.48,
+      "mbots_exe_mb": 29.62,
+      "process_count": 7,
+      "passed": true
+    }
+  },
+  "paired_cold_start": {
+    "pairs": 10,
+    "b08_runs": [484, 451, 519, 482, 534, 486, 544, 495, 511, 454],
+    "b08_median_ms": 490.5,
+    "b09_runs": [604, 504, 470, 498, 479, 510, 446, 578, 493, 510],
+    "b09_median_ms": 501
+  }
+}

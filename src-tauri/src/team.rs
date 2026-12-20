@@ -1401,6 +1401,17 @@ fn execute_delegating_minion(
                                 summary,
                             },
                         );
+                        let _ = crate::library::sync_minion_workspace_after_turn(
+                            &db_ref,
+                            &ws_ref,
+                            &target.id,
+                            crate::library::LibraryTurnContext {
+                                thread_id: Some(&thread_id_owned),
+                                message_id: Some(&parent_msg_owned),
+                                automation_run_id: usage_tag.automation_run_id.as_deref(),
+                                ..Default::default()
+                            },
+                        );
                         db_ref
                             .update_delegation(
                                 &record.id,
@@ -2116,6 +2127,16 @@ pub fn run_channel_turn<FEvent>(
                     ),
                     ..msg
                 });
+            let _ = crate::library::sync_minion_workspace_after_turn(
+                db,
+                workspace,
+                &minion.id,
+                crate::library::LibraryTurnContext {
+                    channel_id: Some(&channel.id),
+                    message_id: Some(&final_msg.id),
+                    ..Default::default()
+                },
+            );
             let mentions = (final_msg.status == "completed")
                 .then(|| extract_channel_mentions(&final_msg.content, members));
             if mentions

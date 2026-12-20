@@ -3,6 +3,7 @@ import {
   CalendarClock,
   CheckCheck,
   CheckCircle2,
+  FolderPlus,
   MessageSquare,
   Play,
   RefreshCw,
@@ -700,6 +701,33 @@ export function MorningBriefingView({
                           >
                             <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Open in chat</span>
+                          </Button>
+                        ) : null}
+                        {run.minionId && run.status === 'completed' && run.summaryMarkdown.trim() ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={async () => {
+                              try {
+                                const { saveDeliverableToLibrary } = await import('../lib/libraryApi');
+                                await saveDeliverableToLibrary({
+                                  minionId: run.minionId!,
+                                  title: `${run.automationName} (${run.minionName})`.slice(0, 120),
+                                  content: run.summaryMarkdown,
+                                  threadId: run.threadId,
+                                  messageId: run.messageId,
+                                  automationId: run.automationId,
+                                  automationName: run.automationName,
+                                  automationRunId: run.id,
+                                });
+                                showToast(`Saved “${run.automationName}” to Library.`);
+                              } catch (err) {
+                                showToast(formatApiError(err));
+                              }
+                            }}
+                          >
+                            <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Save to Library</span>
                           </Button>
                         ) : null}
                         {run.completedAt === null ? (
