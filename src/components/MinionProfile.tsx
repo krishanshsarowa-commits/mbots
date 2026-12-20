@@ -103,6 +103,12 @@ export function MinionProfile({
   const setBackupProviderAccount = useMinionsStore((state) => state.setBackupProviderAccount);
   const letGoMinion = useMinionsStore((state) => state.letGoMinion);
   const clearMinionState = useChatStore((state) => state.clearMinionState);
+  const isBotStreaming = useChatStore((state) =>
+    (state.threadsByMinionId[minion.id] ?? []).some((t) => Boolean(state.streamingByThreadId[t.id])),
+  );
+  const [changingPrimary, setChangingPrimary] = useState(false);
+  const minionIdRef = useRef(minion.id);
+  minionIdRef.current = minion.id;
   const providers = useProvidersStore((state) => state.providers);
   const accounts = useProvidersStore((state) => state.accounts);
   const providersLoaded = useProvidersStore((state) => state.loaded);
@@ -369,19 +375,35 @@ export function MinionProfile({
   };
 
   const handlePrimaryChoiceApply = async (choice: BotChoice) => {
-    await setProviderAccount(
-      minion.id,
-      choice.accountId,
-      choice.modelId,
-      choice.reasoningEffort,
+    const chatState = useChatStore.getState();
+    const stillStreaming = (chatState.threadsByMinionId[minion.id] ?? []).some((t) =>
+      Boolean(chatState.streamingByThreadId[t.id]),
     );
-    const acctName = choice.accountId
-      ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
-      : 'the default AI account';
-    const effortSuffix = choice.reasoningEffort
-      ? ` · ${formatEffortLabel(choice.reasoningEffort)}`
-      : '';
-    showToast(`${minion.name} now uses ${acctName}${effortSuffix}`);
+    if (changingPrimary || stillStreaming) {
+      throw new Error('Wait for the current reply to finish before changing accounts.');
+    }
+    const targetMinionId = minion.id;
+    const targetMinionName = minion.name;
+    setChangingPrimary(true);
+    try {
+      await setProviderAccount(
+        targetMinionId,
+        choice.accountId,
+        choice.modelId,
+        choice.reasoningEffort,
+      );
+      const acctName = choice.accountId
+        ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
+        : 'the default AI account';
+      const effortSuffix = choice.reasoningEffort
+        ? ` · ${formatEffortLabel(choice.reasoningEffort)}`
+        : '';
+      showToast(`${targetMinionName} now uses ${acctName}${effortSuffix}`);
+    } finally {
+      if (minionIdRef.current === targetMinionId) {
+        setChangingPrimary(false);
+      }
+    }
   };
 
   const handleBackupChoiceApply = async (choice: BotChoice) => {
@@ -549,6 +571,7 @@ export function MinionProfile({
                   reasoningEffort: minion.reasoningEffort ?? null,
                 }}
                 mode="primary"
+                disabled={!providersLoaded || isBotStreaming || changingPrimary}
                 ariaLabel={`AI account and model for ${minion.name}`}
                 onApply={handlePrimaryChoiceApply}
                 onManage={(accountId) => onOpenProviders?.(accountId ?? effectivePrimary.accountId)}

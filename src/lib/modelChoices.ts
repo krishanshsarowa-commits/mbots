@@ -116,7 +116,12 @@ export function supportedEfforts(
     if (!trimmedModel || trimmedModel.includes('#')) {
       return [];
     }
-    const verified = account.modelVariants?.[trimmedModel] ?? [];
+    const map = account.modelVariants;
+    const raw =
+      map && Object.prototype.hasOwnProperty.call(map, trimmedModel)
+        ? map[trimmedModel]
+        : undefined;
+    const verified = Array.isArray(raw) ? raw : [];
     const allowed = PROVIDER_EFFORT_UPPER_BOUNDS.opencode;
     return EFFORT_ORDER.filter((lvl) => allowed.includes(lvl) && verified.includes(lvl));
   }

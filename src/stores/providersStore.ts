@@ -483,7 +483,9 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
           changed = true;
           return {
             ...m,
-            ...(clearPrimary ? { providerAccountId: null, providerId: null, modelId: null } : {}),
+            ...(clearPrimary
+              ? { providerAccountId: null, providerId: null, modelId: null, reasoningEffort: null }
+              : {}),
             ...(clearBackup
               ? { backupProviderAccountId: null, backupProviderId: null, backupModelId: null }
               : {}),

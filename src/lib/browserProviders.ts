@@ -19,6 +19,71 @@ export const LOCAL_COMPUTER_ID = 'local';
 export interface BrowserProviderAccountRecord extends ProviderAccount {
   simulatedSignedIn?: boolean;
   simulatedIssue?: 'expired' | 'broken_binary' | null;
+  simulatedVersion?: string | null;
+  simulatedModels?: string[];
+  simulatedModelVariants?: Record<string, ReasoningEffort[]>;
+  simulatedVerifiedFreeModels?: string[];
+}
+
+interface BrowserOpencodeCapabilitySnapshot {
+  binaryOverride: string | null;
+  variantsByBase: Record<string, ReasoningEffort[]>;
+}
+
+const browserOpencodeCapsByAccountId = new Map<string, BrowserOpencodeCapabilitySnapshot>();
+let lastBrowserResetEpoch = 0;
+
+function syncBrowserResetEpoch(): void {
+  const cur = (globalThis as { __mbotsBrowserResetEpoch?: number }).__mbotsBrowserResetEpoch ?? 0;
+  if (cur !== lastBrowserResetEpoch) {
+    lastBrowserResetEpoch = cur;
+    browserOpencodeCapsByAccountId.clear();
+  }
+}
+
+export function resetBrowserProviderCapabilities(): void {
+  browserOpencodeCapsByAccountId.clear();
+}
+
+function parseOpencodeModelsAndVariants(
+  rawModels: readonly string[],
+  explicitVariants?: Record<string, ReasoningEffort[]>,
+): { models: string[]; modelVariants: Record<string, ReasoningEffort[]> } {
+  const allowed = new Set<ReasoningEffort>(PROVIDER_EFFORT_ALLOWLIST.opencode);
+  const cleanModels: string[] = [];
+  const parsedVariants: Record<string, ReasoningEffort[]> = Object.create(null) as Record<
+    string,
+    ReasoningEffort[]
+  >;
+  if (explicitVariants) {
+    for (const [base, list] of Object.entries(explicitVariants)) {
+      if (!Array.isArray(list)) continue;
+      const filtered = list.filter((lvl) => allowed.has(lvl));
+      if (filtered.length > 0) {
+        parsedVariants[base] = [...new Set(filtered)];
+      }
+    }
+  }
+  for (const raw of rawModels) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const hashIdx = trimmed.indexOf('#');
+    if (hashIdx > 0 && trimmed.indexOf('#', hashIdx + 1) === -1) {
+      const base = trimmed.slice(0, hashIdx);
+      const variant = trimmed.slice(hashIdx + 1).toLowerCase() as ReasoningEffort;
+      if (!cleanModels.includes(base)) cleanModels.push(base);
+      if (allowed.has(variant)) {
+        const list = Object.prototype.hasOwnProperty.call(parsedVariants, base)
+          ? [...parsedVariants[base]!]
+          : [];
+        if (!list.includes(variant)) list.push(variant);
+        parsedVariants[base] = list;
+      }
+    } else if (!cleanModels.includes(trimmed)) {
+      cleanModels.push(trimmed);
+    }
+  }
+  return { models: cleanModels, modelVariants: parsedVariants };
 }
 
 const PROVIDER_ORDER: readonly CliProviderId[] = ['codex', 'claude', 'opencode', 'antigravity'];
@@ -232,6 +297,7 @@ function toAccountStatus(
   baseProviders: CliProviderStatus[],
   minions: Minion[],
 ): ProviderAccountStatus {
+  syncBrowserResetEpoch();
   const providerId = account.providerId as CliProviderId;
   const meta = PROVIDER_META[providerId];
   const baseStatus = baseProviders.find((p) => p.id === providerId);
@@ -247,6 +313,7 @@ function toAccountStatus(
   const affectedMinionCount = countAffectedMinions(minions, account.id);
 
   if (!account.enabled) {
+    if (providerId === 'opencode') browserOpencodeCapsByAccountId.delete(account.id);
     return {
       id: account.id,
       computerId: account.computerId,
@@ -281,6 +348,7 @@ function toAccountStatus(
         /(missing|broken|invalid|nonexistent)/i.test(account.binaryOverride),
     );
   if (brokenOverride) {
+    if (providerId === 'opencode') browserOpencodeCapsByAccountId.delete(account.id);
     return {
       id: account.id,
       computerId: account.computerId,
@@ -310,6 +378,7 @@ function toAccountStatus(
 
   const installed = account.binaryOverride ? true : (baseStatus?.installed ?? false);
   if (!installed) {
+    if (providerId === 'opencode') browserOpencodeCapsByAccountId.delete(account.id);
     return {
       id: account.id,
       computerId: account.computerId,
@@ -337,36 +406,32 @@ function toAccountStatus(
     };
   }
 
-  const rawModels = baseStatus?.models ?? meta.defaultModels;
-  let models = rawModels;
-  let modelVariants: Record<string, ReasoningEffort[]> | undefined = baseStatus?.modelVariants
-    ? { ...baseStatus.modelVariants }
+  // Isolate per-account capability metadata: isolated profiles NEVER inherit provider-wide
+  // modelVariants or verifiedFreeModels, and isolated OpenCode profiles never inherit
+  // provider-wide model/variant lists from the System profile.
+  const isSystemAccount = account.profileKind === 'system';
+  const rawModels =
+    account.simulatedModels ??
+    (providerId === 'opencode' && !isSystemAccount
+      ? meta.defaultModels
+      : (baseStatus?.models ?? meta.defaultModels));
+  const rawExplicitVariants =
+    account.simulatedModelVariants ?? (isSystemAccount ? baseStatus?.modelVariants : undefined);
+  const verifiedFreeModels =
+    account.simulatedVerifiedFreeModels ?? (isSystemAccount ? baseStatus?.verifiedFreeModels : undefined);
+
+  let models = [...rawModels];
+  let modelVariants: Record<string, ReasoningEffort[]> | undefined = rawExplicitVariants
+    ? { ...rawExplicitVariants }
     : undefined;
   if (providerId === 'opencode') {
-    const allowed = new Set<ReasoningEffort>(PROVIDER_EFFORT_ALLOWLIST.opencode);
-    const cleanModels: string[] = [];
-    const parsedVariants: Record<string, ReasoningEffort[]> = modelVariants
-      ? { ...modelVariants }
-      : {};
-    for (const raw of rawModels) {
-      const trimmed = raw.trim();
-      if (!trimmed) continue;
-      const hashIdx = trimmed.indexOf('#');
-      if (hashIdx > 0 && trimmed.indexOf('#', hashIdx + 1) === -1) {
-        const base = trimmed.slice(0, hashIdx);
-        const variant = trimmed.slice(hashIdx + 1).toLowerCase() as ReasoningEffort;
-        if (!cleanModels.includes(base)) cleanModels.push(base);
-        if (allowed.has(variant)) {
-          const list = parsedVariants[base] ? [...parsedVariants[base]] : [];
-          if (!list.includes(variant)) list.push(variant);
-          parsedVariants[base] = list;
-        }
-      } else if (!cleanModels.includes(trimmed)) {
-        cleanModels.push(trimmed);
-      }
-    }
-    models = cleanModels;
-    modelVariants = parsedVariants;
+    const parsed = parseOpencodeModelsAndVariants(rawModels, rawExplicitVariants);
+    models = parsed.models;
+    modelVariants = parsed.modelVariants;
+    browserOpencodeCapsByAccountId.set(account.id, {
+      binaryOverride: account.binaryOverride ?? null,
+      variantsByBase: parsed.modelVariants,
+    });
   }
   let signedIn: boolean;
   let ready: boolean;
@@ -415,11 +480,11 @@ function toAccountStatus(
     signedIn,
     ready,
     state: ready ? 'ready' : 'needs_sign_in',
-    version: baseStatus?.version ?? meta.defaultVersion,
+    version: account.simulatedVersion ?? baseStatus?.version ?? meta.defaultVersion,
     statusNote,
     models,
     modelVariants,
-    verifiedFreeModels: baseStatus?.verifiedFreeModels,
+    verifiedFreeModels,
     installHint: meta.installHint,
     loginCommand: meta.loginCommand,
     manualLoginCommand,
@@ -492,7 +557,7 @@ export async function browserCreateProviderAccount(
     simulatedIssue: null,
   };
   const db = runtime.readBrowserDb();
-  runtime.writeBrowserDb({ ...db, providerAccounts: [...accounts, created] });
+  runtime.writeBrowserDbStrict({ ...db, providerAccounts: [...accounts, created] });
   const baseProviders = await runtime.detectCliProviders();
   return toAccountStatus(created, baseProviders, db.minions);
 }
@@ -529,10 +594,13 @@ export async function browserUpdateProviderAccount(
     updatedAt: Date.now(),
   };
   const db = runtime.readBrowserDb();
-  runtime.writeBrowserDb({
+  runtime.writeBrowserDbStrict({
     ...db,
     providerAccounts: accounts.map((a) => (a.id === nextRecord.id ? nextRecord : a)),
   });
+  if (existing.providerId === 'opencode' && existing.binaryOverride !== cleanBinary) {
+    browserOpencodeCapsByAccountId.delete(existing.id);
+  }
   if (nextRecord.profileKind === 'system') {
     await setSetting(`default_model:${nextRecord.providerId}`, cleanModel ?? '');
   }
@@ -554,10 +622,13 @@ export async function browserSetProviderAccountEnabled(
     updatedAt: Date.now(),
   };
   const db = runtime.readBrowserDb();
-  runtime.writeBrowserDb({
+  runtime.writeBrowserDbStrict({
     ...db,
     providerAccounts: accounts.map((a) => (a.id === id ? updated : a)),
   });
+  if (existing.providerId === 'opencode' && existing.enabled !== enabled) {
+    browserOpencodeCapsByAccountId.delete(id);
+  }
   if (!enabled) {
     const currentBackup = await getSetting('backup_provider_account_id');
     if (currentBackup === id) {
@@ -607,12 +678,13 @@ export async function browserDeleteProviderAccount(
     );
   }
   const remaining = accounts.filter((a) => a.id !== id);
-  runtime.writeBrowserDb({
+  runtime.writeBrowserDbStrict({
     ...db,
     minions: nextMinions,
     threadsByMinionId: nextThreadsByMinion,
     providerAccounts: remaining,
   });
+  browserOpencodeCapsByAccountId.delete(id);
 
   const currentDefault = await getSetting('default_provider_account_id');
   if (currentDefault === id) {
@@ -975,6 +1047,26 @@ export function browserValidatePrimaryChoice(
       if (cleanModel.length + 1 + cleanEffort.length > 120) {
         throw new Error('Composed OpenCode model and variant exceeds the 120-character limit.');
       }
+      syncBrowserResetEpoch();
+      const cached = browserOpencodeCapsByAccountId.get(acct.id);
+      let verifiedVariants: Record<string, ReasoningEffort[]> | null = null;
+      if (cached && cached.binaryOverride === (acct.binaryOverride ?? null)) {
+        verifiedVariants = cached.variantsByBase;
+      } else if (acct.simulatedModels || acct.simulatedModelVariants) {
+        verifiedVariants = parseOpencodeModelsAndVariants(
+          acct.simulatedModels ?? [],
+          acct.simulatedModelVariants,
+        ).modelVariants;
+      }
+      const allowedForModel =
+        verifiedVariants && Object.prototype.hasOwnProperty.call(verifiedVariants, cleanModel)
+          ? verifiedVariants[cleanModel]
+          : undefined;
+      if (!Array.isArray(allowedForModel) || !allowedForModel.includes(cleanEffort)) {
+        throw new Error(
+          `OpenCode effort '${cleanEffort}' is not verified for '${cleanModel}' on '${acct.name}'. Re-check the account in AI Providers or keep Effort on Default.`,
+        );
+      }
     }
   }
   return {
@@ -1060,7 +1152,7 @@ export function browserSetMinionBackupProviderAccount(
     backupModelId: cleanModel,
     updatedAt: Date.now(),
   };
-  runtime.writeBrowserDb({
+  runtime.writeBrowserDbStrict({
     ...db,
     minions: db.minions.map((m) => (m.id === minionId ? updated : m)),
   });

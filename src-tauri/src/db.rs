@@ -979,7 +979,13 @@ pub fn validate_primary_choice_with_conn(
                         .to_string(),
                 );
             }
-            crate::cli::validate_opencode_effort_for_save(&acct.id, base, effort)?;
+            crate::cli::validate_opencode_effort_for_save(
+                &acct.id,
+                acct.binary_override.as_deref(),
+                None,
+                base,
+                effort,
+            )?;
         }
     }
     Ok(ValidatedPrimaryChoice {
@@ -1820,6 +1826,9 @@ impl Database {
 
         tx.commit()
             .map_err(|e| format!("Failed to save provider account update: {e}"))?;
+        if existing.provider_id == "opencode" && existing.binary_override != clean_binary {
+            crate::cli::invalidate_opencode_capability_snapshot(id);
+        }
         self.bump_usage_write_rev();
 
         Ok(ProviderAccount {
@@ -1877,6 +1886,9 @@ impl Database {
 
         tx.commit()
             .map_err(|e| format!("Failed to save account status update: {e}"))?;
+        if existing.provider_id == "opencode" && existing.enabled != enabled {
+            crate::cli::invalidate_opencode_capability_snapshot(id);
+        }
 
         Ok(ProviderAccount {
             enabled,
@@ -2042,7 +2054,7 @@ impl Database {
         cleanup(&existing)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit account removal: {e}"))?;
-        crate::cli::clear_opencode_capability_snapshot(id);
+        crate::cli::invalidate_opencode_capability_snapshot(id);
         self.bump_usage_write_rev();
         Ok(existing)
     }
@@ -9880,6 +9892,33 @@ mod tests {
         assert_eq!(legacy_bot.provider_account_id.as_deref(), Some(work.id.as_str()));
         assert_eq!(legacy_bot.reasoning_effort, None);
 
+        // Seed B.07 usage budget & alert rows before downgrading to schema 11 to prove
+        // schema 11 -> 12 migration and post-upgrade saves leave B.07 budget/alert state intact.
+        let seeded_budget = db
+            .create_usage_budget(
+                &crate::usage_dashboard::BudgetInput {
+                    scope_kind: "workspace".to_string(),
+                    scope_id: String::new(),
+                    source_mode: "all".to_string(),
+                    metric: "tokens".to_string(),
+                    period: "month".to_string(),
+                    limit_units: 1000,
+                    warning_percent: 80,
+                    enabled: true,
+                },
+                1_765_756_800_000,
+            )
+            .unwrap();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO usage_budget_alerts (id, budget_id, period_key, triggered_at, verified_at, acknowledged_at)
+                 VALUES ('alert-v11-1', ?1, '2026-12', 1765756800000, 1765756800000, NULL)",
+                params![seeded_budget.id],
+            )
+            .unwrap();
+        }
+
         // Downgrade cleanly to schema 11 by dropping reasoning_effort, back up, then upgrade concurrently.
         {
             let conn = db.lock_conn().unwrap();
@@ -9953,6 +9992,39 @@ mod tests {
             .update_minion(&legacy_bot.id, "Legacy Renamed", "sales", "bramble", "sky")
             .unwrap();
         assert_eq!(renamed.reasoning_effort, Some(ReasoningEffort::High));
+
+        // Close and reopen the file-backed DB to prove application-validated reasoning_effort
+        // persists across restart while leaving B.07 budgets & budget alerts untouched.
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 12);
+        let reopened = db.get_minion(&legacy_bot.id).unwrap();
+        assert_eq!(reopened.provider_account_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(reopened.model_id.as_deref(), Some("gpt-5"));
+        assert_eq!(reopened.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            reopened.backup_provider_account_id.as_deref(),
+            Some(personal.id.as_str())
+        );
+        assert_eq!(reopened.backup_model_id.as_deref(), Some("gpt-5.4-mini"));
+        let persisted_alerts: Vec<(String, String, Option<i64>)> = {
+            let conn = db.lock_conn().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, budget_id, acknowledged_at FROM usage_budget_alerts ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            persisted_alerts,
+            vec![(
+                "alert-v11-1".to_string(),
+                seeded_budget.id.clone(),
+                None
+            )]
+        );
 
         // App default with non-default effort is rejected.
         assert!(db

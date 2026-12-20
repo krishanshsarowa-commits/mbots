@@ -469,7 +469,8 @@ async function journey(theme, width, height) {
 
     // 1. Assert exact reconciled values including partial coverage + inferred session across ALL FOUR ranges.
     const totals = usageMain(p).getByRole('region', { name: 'Usage totals' });
-    await totals.getByText(/M Bots 4 · Imported 0/).waitFor();
+    await totals.getByText('M Bots 4 · Imported 0', { exact: true }).waitFor();
+    await totals.getByText(/1 overlap excluded/).waitFor();
     const text7d = await usageMain(p).innerText();
     assert.ok(text7d.includes('750'), `Expected 750 tokens in 7d: ${text7d}`);
     assert.ok(text7d.includes('2 measured, 1 partial, 1 unknown'), `Expected partial/unknown disclosure in 7d: ${text7d}`);
@@ -496,7 +497,8 @@ async function journey(theme, width, height) {
     await openUsageTab(p, 'Tokens');
 
     await usageMain(p).getByRole('button', { name: '30 days', exact: true }).click();
-    await totals.getByText(/M Bots 4 · Imported 1/).waitFor();
+    await totals.getByText('M Bots 4 · Imported 1 (1 session)', { exact: true }).waitFor();
+    await totals.getByText(/1 overlap excluded/).waitFor();
     assert.ok((await totals.innerText()).includes('1,150'));
     await openUsageTab(p, 'Cost');
     const cost30d = await totals.innerText();
@@ -505,7 +507,8 @@ async function journey(theme, width, height) {
     await openUsageTab(p, 'Tokens');
 
     await usageMain(p).getByRole('button', { name: '90 days', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
+    await totals.getByText('M Bots 5 · Imported 1 (1 session)', { exact: true }).waitFor();
+    await totals.getByText(/1 overlap excluded/).waitFor();
     assert.ok((await totals.innerText()).includes('1,650'));
     assert.equal(await ledgerRowCount(p), 6);
 
@@ -570,12 +573,13 @@ async function journey(theme, width, height) {
     await pickFilter('Source', /Outside imported/i);
     assert.ok((await totals.innerText()).includes('$4.00'));
     await openUsageTab(p, 'Tokens');
-    await totals.getByText(/M Bots 0 · Imported 1/).waitFor();
+    await totals.getByText('M Bots 0 · Imported 1 (1 session)', { exact: true }).waitFor();
     assert.ok((await totals.innerText()).includes('400'));
     assert.equal(await ledgerRowCount(p), 1);
 
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
+    await totals.getByText('M Bots 5 · Imported 1 (1 session)', { exact: true }).waitFor();
+    await totals.getByText(/1 overlap excluded/).waitFor();
 
     // 4. Drill down into ALL FOUR breakdown tabs (Model, Day, Account, Bot) and verify ledger row counts reconcile!
     const breakdown = usageMain(p).getByRole('region', { name: 'Usage breakdown' });
@@ -587,7 +591,8 @@ async function journey(theme, width, height) {
     await totals.getByText('M Bots 4 · Imported 0').waitFor();
     assert.equal(await ledgerRowCount(p), 4);
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
+    await totals.getByText('M Bots 5 · Imported 1 (1 session)', { exact: true }).waitFor();
+    await totals.getByText(/1 overlap excluded/).waitFor();
 
     // 4b. Day drill-down
     await breakdown.getByRole('tab', { name: 'Day', exact: true }).click();
@@ -600,7 +605,8 @@ async function journey(theme, width, height) {
     await usageMain(p).getByRole('button', { name: /Remove day:/i }).waitFor();
     assert.equal(await ledgerRowCount(p), expectedDayAttempts);
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
+    await totals.getByText('M Bots 5 · Imported 1 (1 session)', { exact: true }).waitFor();
+    await totals.getByText(/1 overlap excluded/).waitFor();
 
     // 4c. Account drill-down (verifies composite Account + Provider + Computer drill-down!)
     await breakdown.getByRole('tab', { name: 'Account', exact: true }).click();
@@ -608,10 +614,11 @@ async function journey(theme, width, height) {
     await usageMain(p).getByRole('button', { name: /Remove Account: OpenCode \(System\)/i }).waitFor();
     await usageMain(p).getByRole('button', { name: /Remove Provider: OpenCode/i }).waitFor();
     await usageMain(p).getByRole('button', { name: /Remove Environment: macbook-pro/i }).waitFor();
-    await totals.getByText(/M Bots 0 · Imported 1/).waitFor();
+    await totals.getByText('M Bots 0 · Imported 1 (1 session)', { exact: true }).waitFor();
     assert.equal(await ledgerRowCount(p), 1);
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
+    await totals.getByText('M Bots 5 · Imported 1 (1 session)', { exact: true }).waitFor();
+    await totals.getByText(/1 overlap excluded/).waitFor();
 
     // 4d. Bot drill-down (capture filtered scene)
     await breakdown.getByRole('tab', { name: 'Bot', exact: true }).click();
@@ -742,7 +749,8 @@ async function journey(theme, width, height) {
     await dialog(p).waitFor();
     await dialog(p).getByRole('button', { name: /Remove imported records/i }).click();
     await dialog(p).waitFor({ state: 'hidden' });
-    await totals.getByText(/M Bots 4 · Imported 0/).waitFor();
+    await totals.getByText('M Bots 4 · Imported 0', { exact: true }).waitFor();
+    await totals.getByText(/1 overlap excluded/).waitFor();
     assert.equal(
       await ledgerRowCount(p),
       beforeImportRows,

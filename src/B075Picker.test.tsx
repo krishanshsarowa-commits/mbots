@@ -7,6 +7,7 @@ import {
   setBrowserMockProviders,
   setMinionProviderAccount,
 } from './lib/api';
+import { useChatStore } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
 import { useProvidersStore } from './stores/providersStore';
 import { useRolesStore } from './stores/rolesStore';
@@ -14,6 +15,7 @@ import { useRolesStore } from './stores/rolesStore';
 describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
   beforeEach(() => {
     resetBrowserApiState();
+    useChatStore.getState().reset();
     useMinionsStore.getState().reset();
     useRolesStore.getState().reset();
     useProvidersStore.getState().reset();
@@ -388,5 +390,162 @@ describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
     });
     expect(failOnce).toHaveBeenCalledTimes(2);
     expect(useMinionsStore.getState().minions.find((m) => m.name === 'Bramble')?.reasoningEffort).toBe('medium');
+  });
+
+  it('isolates OpenCode capabilities per account, enforces exact-model effort on Hire and reassignment, clears Zustand effort on delete, enforces strict persistence, and blocks Profile switch during streaming', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: '/usr/local/bin/codex',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '0.118.0',
+        statusNote: 'Ready',
+        models: ['gpt-5'],
+        installHint: '',
+        loginCommand: 'codex login',
+      },
+      {
+        id: 'opencode',
+        name: 'OpenCode',
+        binaryPath: '/usr/local/bin/opencode',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '2.5.1',
+        statusNote: 'Ready',
+        models: ['vendor/m#high', 'opencode/big-pickle'],
+        verifiedFreeModels: ['opencode/big-pickle'],
+        installHint: '',
+        loginCommand: 'opencode auth login',
+      },
+    ]);
+
+    await useRolesStore.getState().loadRoles();
+    await useProvidersStore.getState().recheckAccounts();
+
+    // Create a second isolated OpenCode account -> must NOT inherit sys-opencode's variants or FREE metadata!
+    const isolatedOc = await useProvidersStore.getState().createAccount({
+      providerId: 'opencode',
+      name: 'OpenCode · Work',
+    });
+    const refreshedAccounts = await useProvidersStore.getState().recheckAccounts();
+    const sysOc = refreshedAccounts.find((a) => a.id === 'sys-opencode')!;
+    const workOc = refreshedAccounts.find((a) => a.id === isolatedOc.id)!;
+    expect(sysOc.modelVariants?.['vendor/m']).toEqual(['high']);
+    expect(sysOc.verifiedFreeModels).toEqual(['opencode/big-pickle']);
+    expect(workOc.modelVariants?.['vendor/m']).toBeUndefined();
+    expect(workOc.verifiedFreeModels).toBeUndefined();
+
+    // Hire and reassignment MUST enforce exact-account, exact-model OpenCode evidence:
+    await expect(
+      useMinionsStore.getState().hireMinion({
+        name: 'BadEffortHire',
+        roleId: 'sales',
+        characterId: 'bramble',
+        paletteId: 'sky',
+        choice: {
+          accountId: 'sys-opencode',
+          modelId: 'vendor/other',
+          reasoningEffort: 'max',
+        },
+      }),
+    ).rejects.toThrow(/not verified/i);
+
+    await expect(
+      useMinionsStore.getState().hireMinion({
+        name: 'CrossAcctHire',
+        roleId: 'sales',
+        characterId: 'bramble',
+        paletteId: 'sky',
+        choice: {
+          accountId: isolatedOc.id,
+          modelId: 'vendor/m',
+          reasoningEffort: 'high',
+        },
+      }),
+    ).rejects.toThrow(/not verified/i);
+
+    // Valid exact-account, exact-model OpenCode hire succeeds!
+    const validBot = await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'sky',
+      choice: {
+        accountId: 'sys-opencode',
+        modelId: 'vendor/m',
+        reasoningEffort: 'high',
+      },
+    });
+    expect(validBot.reasoningEffort).toBe('high');
+
+    // Reassignment to unverified model/effort is rejected!
+    await expect(
+      setMinionProviderAccount(validBot.id, 'sys-opencode', 'vendor/other', 'max'),
+    ).rejects.toThrow(/not verified/i);
+
+    // Account deletion clears reasoningEffort IMMEDIATELY in Zustand without reloading!
+    const workCodex = await useProvidersStore.getState().createAccount({
+      providerId: 'codex',
+      name: 'Codex · Temp',
+    });
+    await useMinionsStore
+      .getState()
+      .setProviderAccount(validBot.id, workCodex.id, 'gpt-5', 'high');
+    expect(
+      useMinionsStore.getState().minions.find((m) => m.id === validBot.id)?.reasoningEffort,
+    ).toBe('high');
+
+    await useProvidersStore.getState().deleteAccount(workCodex.id, false);
+    const afterDelete = useMinionsStore.getState().minions.find((m) => m.id === validBot.id)!;
+    expect(afterDelete.providerAccountId).toBeNull();
+    expect(afterDelete.modelId).toBeNull();
+    expect(afterDelete.reasoningEffort).toBeNull();
+
+    // Strict persistence: injected localStorage failure MUST reject backup saves & account removal (no silent success)!
+    const tempCodex2 = await useProvidersStore.getState().createAccount({
+      providerId: 'codex',
+      name: 'Codex · Backup',
+    });
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    try {
+      await expect(
+        useMinionsStore.getState().setBackupProviderAccount(validBot.id, tempCodex2.id, 'gpt-5'),
+      ).rejects.toThrow(/could not save|storage/i);
+      await expect(
+        useProvidersStore.getState().deleteAccount(tempCodex2.id, false),
+      ).rejects.toThrow(/could not save|storage/i);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // Profile active-turn guard: when any thread for Bramble is streaming, Profile disables primary picker!
+    await useChatStore.getState().loadThreads(validBot.id);
+    const mainThread = useChatStore.getState().threadsByMinionId[validBot.id]![0]!;
+    useChatStore.setState((s) => ({
+      streamingByThreadId: {
+        ...s.streamingByThreadId,
+        [mainThread.id]: {
+          messageId: 'msg-streaming',
+          minionId: validBot.id,
+          text: 'Working...',
+          thinking: '',
+          toolEvents: [],
+        },
+      },
+    }));
+
+    render(<App />);
+    await screen.findByRole('textbox', { name: /message bramble/i });
+    fireEvent.click(screen.getByRole('button', { name: /open bramble profile/i }));
+    const profilePrimaryBtn = await screen.findByRole('button', {
+      name: /^AI account and model for Bramble$/i,
+    });
+    expect(profilePrimaryBtn).toBeDisabled();
   });
 });

@@ -295,7 +295,7 @@ describe('B.07.5 3-tab Usage, Limits, LED meters & Briefing handoff (Task 7)', (
     rerender(<LedMeter label="Quota" percent={100} valueText="100% left" />);
     expect(screen.getByRole('meter', { name: 'Quota' })).toHaveAttribute('aria-valuenow', '100');
 
-    // Over 100%: preserves exact >100 aria-valuenow and valueText while clamping only visual bar width!
+    // Over 100%: keeps WAI-ARIA numeric range valid (0..100) while preserving exact >100% overage in aria-valuetext!
     rerender(
       <LedMeter
         label="Monthly budget"
@@ -306,7 +306,9 @@ describe('B.07.5 3-tab Usage, Limits, LED meters & Briefing handoff (Task 7)', (
       />,
     );
     const overMeter = screen.getByRole('meter', { name: 'Monthly budget' });
-    expect(overMeter).toHaveAttribute('aria-valuenow', '124.5');
+    expect(overMeter).toHaveAttribute('aria-valuemin', '0');
+    expect(overMeter).toHaveAttribute('aria-valuemax', '100');
+    expect(overMeter).toHaveAttribute('aria-valuenow', '100');
     expect(overMeter).toHaveAttribute('aria-valuetext', '124.5% used ($62.25 of $50.00)');
 
     // Expired / Unknown (null): MUST NOT render role="meter"!

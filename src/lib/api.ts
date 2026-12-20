@@ -1337,7 +1337,7 @@ function writeBrowserDbStrict(state: BrowserDbState): void {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       throw new Error(
-        'Could not save usage data to browser storage. Storage may be full or restricted.',
+        'Could not save data to browser storage. Storage may be full or restricted.',
       );
     }
   }
@@ -1353,6 +1353,8 @@ export function resetBrowserApiState(): void {
   browserMockProviders = null;
   browserProposal = null;
   memoryFallback = null;
+  const g = globalThis as { __mbotsBrowserResetEpoch?: number };
+  g.__mbotsBrowserResetEpoch = (g.__mbotsBrowserResetEpoch ?? 0) + 1;
   void import('./browserPreview').then((m) => m.resetBrowserPreviewSessions()).catch(() => {});
   if (typeof window !== 'undefined') {
     try {

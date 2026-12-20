@@ -555,11 +555,26 @@ def verify_schema8_to_12(b7_path: Path, cand_path: Path) -> dict:
             assert non_null_efforts == 0
         assert workspace_file_hashes(root / "bots") == before_files
 
-        # Reopen candidate to verify idempotent schema-12 stability.
+        # Reopen candidate and repeat FULL 16-table row + null-effort verification!
         launch(cand_path, root)
-        with closing(sqlite3.connect(data)) as reopened:
+        with closing(sqlite3.connect(backup)) as old, closing(sqlite3.connect(data)) as reopened:
             assert check_version(reopened) == 12
             verify_v12_schema_objects(reopened)
+            assert (
+                compare_tables_exact(
+                    old,
+                    reopened,
+                    16,
+                    allowed_extra_settings={
+                        ("default_provider_account_id", "sys-codex"),
+                        ("backup_provider_account_id", "sys-claude"),
+                    },
+                )
+                == counts
+            )
+            assert reopened.execute(
+                "SELECT COUNT(*) FROM minions WHERE reasoning_effort IS NOT NULL"
+            ).fetchone()[0] == 0
         assert workspace_file_hashes(root / "bots") == before_files
 
         # Clean restore of untouched schema-8 backup (no stale WAL/SHM) and relaunch REAL B7 binary!

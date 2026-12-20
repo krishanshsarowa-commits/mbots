@@ -94,7 +94,7 @@ export function LedMeter({
         aria-label={label}
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-valuenow={roundedVal ?? 0}
+        aria-valuenow={Math.max(0, Math.min(100, roundedVal ?? 0))}
         aria-valuetext={valueText}
         className={cn(
           'relative w-full overflow-hidden rounded-sm border border-border-subtle/80 bg-canvas/80',

@@ -707,4 +707,66 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
     expect(useUsageStore.getState().trendDays).toEqual([]);
     expect(useUsageStore.getState().trendProviderSeries).toEqual([]);
   });
+
+  it('clears previous dashboard and trend data when a filter scope change fails so unrelated financial data never shows under new filters', async () => {
+    recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'claude',
+      accountId: 'sys-claude',
+      accountName: 'Claude (System)',
+      modelId: 'claude-sonnet-4',
+      attemptKind: 'chat',
+      status: 'completed',
+      minionId: 'm-1',
+      minionName: 'Mochi',
+      uncachedInputTokens: 400,
+      cacheReadTokens: 0,
+      outputTokens: 100,
+      startedAt: Date.now() - 3_600_000,
+    });
+    recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'codex',
+      accountId: 'sys-codex',
+      accountName: 'Codex (System)',
+      modelId: 'gpt-5',
+      attemptKind: 'chat',
+      status: 'completed',
+      minionId: 'm-2',
+      minionName: 'Bramble',
+      uncachedInputTokens: 900,
+      cacheReadTokens: 0,
+      outputTokens: 200,
+      startedAt: Date.now() - 1_800_000,
+    });
+
+    await useUsageStore.getState().setFilters({
+      ...usageApi.emptyDashboardFilters(),
+      providerIds: ['claude'],
+    });
+    expect(useUsageStore.getState().dashboard?.records.every((r) => r.providerId === 'claude')).toBe(true);
+    expect(useUsageStore.getState().trendProviderSeries.map((s) => s.providerId)).toEqual(['claude']);
+
+    // Switch filter to Codex while backend fails -> Claude ledger rows and trends MUST NOT remain visible!
+    const failOnce = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockRejectedValueOnce(new Error('Usage query failed for Codex'));
+    await expect(
+      useUsageStore.getState().setFilters({
+        ...usageApi.emptyDashboardFilters(),
+        providerIds: ['codex'],
+      }),
+    ).rejects.toThrow(/Usage query failed for Codex/i);
+
+    const failedState = useUsageStore.getState();
+    expect(failedState.query.filters.providerIds).toEqual(['codex']);
+    expect(failedState.dashboard).toBeNull();
+    expect(failedState.trendDays).toEqual([]);
+    expect(failedState.trendProviderSeries).toEqual([]);
+    expect(failedState.dashboardError).toMatch(/Usage query failed for Codex/i);
+
+    // Retry cleanly loads matching Codex data.
+    failOnce.mockRestore();
+    await useUsageStore.getState().loadDashboard();
+    expect(useUsageStore.getState().dashboard?.records.every((r) => r.providerId === 'codex')).toBe(true);
+    expect(useUsageStore.getState().trendProviderSeries.map((s) => s.providerId)).toEqual(['codex']);
+  });
 });

@@ -87,6 +87,10 @@ describe('modelChoices effort support matrix (B.07.5 Task 3)', () => {
     ]);
     // Another model on the same OpenCode account does NOT inherit variants
     expect(supportedEfforts(ocVerified, 'opencode/big-pickle')).toEqual([]);
+    // Prototype-key model names like 'constructor' / 'toString' must never crash
+    expect(supportedEfforts(ocVerified, 'constructor')).toEqual([]);
+    expect(supportedEfforts(ocVerified, 'toString')).toEqual([]);
+    expect(getEffortSupportState(ocVerified, 'constructor', null).supported).toEqual([]);
     // Explicit #variant model locks Effort on Default
     expect(supportedEfforts(ocVerified, 'opencode/deepseek-v4.1-flash-free#fast')).toEqual([]);
     const lockedState = getEffortSupportState(

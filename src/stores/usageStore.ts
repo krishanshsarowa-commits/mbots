@@ -330,10 +330,29 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     const nextAccount =
       nextQuery.filters.accountIds.length === 1 && firstAccount ? firstAccount : null;
 
+    const nextTrendKey = makeTrendKey(nextQuery.range, nextQuery.filters);
+    const trendScopeChanged =
+      trendSnapshotKey !== '' && nextTrendKey !== trendSnapshotKey;
+    const dayScopeChanged =
+      dashboardSnapshotQuery !== null &&
+      (nextQuery.day ?? null) !== (dashboardSnapshotQuery.day ?? null);
+    if (trendScopeChanged) {
+      trendSnapshotKey = '';
+      trendSnapshotAsOfMs = null;
+      dashboardSnapshotQuery = null;
+    } else if (dayScopeChanged) {
+      dashboardSnapshotQuery = null;
+    }
+
     set({
       query: nextQuery,
       sourceFilter: nextSource,
       accountFilter: nextAccount,
+      ...(trendScopeChanged
+        ? { dashboard: null, trendDays: [], trendProviderSeries: [] }
+        : dayScopeChanged
+          ? { dashboard: null }
+          : {}),
       dashboardLoading: true,
       dashboardError: null,
       loadingMoreRecords: false,
@@ -346,7 +365,6 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       : null;
     const appliedMapFromQuery = searchEntryToMap(appliedFromQuery);
     try {
-      const nextTrendKey = makeTrendKey(nextQuery.range, nextQuery.filters);
       const canReuseTrend =
         Boolean(nextQuery.day) &&
         nextTrendKey === trendSnapshotKey &&

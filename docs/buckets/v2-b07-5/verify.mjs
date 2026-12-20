@@ -202,26 +202,18 @@ async function inspect(p, name, { checkContrast = true } = {}) {
         }
       }
 
-      // Privacy sentinel & internal filename check across Usage, Briefing, Schedules, Apps.
-      for (const sel of [
-        'main[aria-label="Usage"]',
-        'main[aria-label*="Morning Business Briefing"]',
-        'main[aria-label="Scheduled Automations"]',
-        'main[aria-label*="Connected Apps"]',
-      ]) {
-        const area = document.querySelector(sel);
-        if (!area) continue;
-        const text = area.innerText || '';
-        if (text.includes(sentinel)) problems.push(`Privacy sentinel leaked in ${sel}`);
-        if (text.includes(rawFp)) problems.push(`Raw vendor fingerprint leaked in ${sel}`);
-        if (/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|mbots\.db/.test(text)) {
-          problems.push(`Internal filename leaked in ${sel}`);
-        }
-        if (sel === 'main[aria-label="Usage"]') {
-          const statusRegions = area.querySelectorAll('[role="status"]');
-          if (statusRegions.length > 1) {
-            problems.push(`Duplicate status regions in Usage (${statusRegions.length})`);
-          }
+      // Privacy sentinel & internal filename check across ALL rendered surfaces.
+      const bodyText = document.body.innerText || '';
+      if (bodyText.includes(sentinel)) problems.push('Privacy sentinel leaked in visible UI');
+      if (bodyText.includes(rawFp)) problems.push('Raw vendor fingerprint leaked in visible UI');
+      if (/AGENTS\.md|MEMORY\.md|RUN-LOG\.md|mbots\.db/.test(bodyText)) {
+        problems.push('Internal filename leaked in visible UI');
+      }
+      const usageArea = document.querySelector('main[aria-label="Usage"]');
+      if (usageArea) {
+        const statusRegions = usageArea.querySelectorAll('[role="status"]');
+        if (statusRegions.length > 1) {
+          problems.push(`Duplicate status regions in Usage (${statusRegions.length})`);
         }
       }
 
@@ -302,23 +294,40 @@ async function inspect(p, name, { checkContrast = true } = {}) {
           return out;
         };
 
+        const effectiveOpacity = (el) => {
+          let op = 1;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            op *= parseFloat(getComputedStyle(cur).opacity) || 1;
+            cur = cur.parentElement;
+          }
+          return op;
+        };
+
         const lowContrast = [];
-        for (const el of document.querySelectorAll(
-          'h1,h2,h3,p,a,label,button,th,td,[role="tab"],[role="radio"],[role="status"],[role="alert"]',
-        )) {
+        const checkedEls = new Set();
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          const text = node.textContent?.trim();
+          if (!text) continue;
+          const el = node.parentElement;
+          if (!el || checkedEls.has(el)) continue;
+          checkedEls.add(el);
           if (!el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
-          if (el.closest('[aria-hidden="true"], .sr-only, [disabled], [aria-disabled="true"]')) continue;
-          const directText = Array.from(el.childNodes)
-            .filter((n) => n.nodeType === Node.TEXT_NODE)
-            .map((n) => n.textContent?.trim() || '')
-            .join(' ')
-            .trim();
-          if (!directText) continue;
+          if (
+            el.closest(
+              '[aria-hidden="true"], .sr-only, [disabled], [aria-disabled="true"], svg, script, style, option',
+            )
+          ) {
+            continue;
+          }
           const cs = getComputedStyle(el);
-          if (parseFloat(cs.opacity) < 0.85) continue;
+          const op = effectiveOpacity(el);
           const fgRaw = parseColor(cs.color);
+          const fgWithOpacity = [fgRaw[0], fgRaw[1], fgRaw[2], fgRaw[3] * op];
           const bg = resolveBg(el);
-          const fg = composite(fgRaw, bg);
+          const fg = composite(fgWithOpacity, bg);
           const ratio = contrastRatio(fg, bg);
           const fontSize = parseFloat(cs.fontSize) || 14;
           const weight = parseInt(cs.fontWeight, 10) || 400;
@@ -326,9 +335,9 @@ async function inspect(p, name, { checkContrast = true } = {}) {
           const minRatio = isLarge ? 3.0 : 4.5;
           if (ratio < minRatio - 0.05) {
             lowContrast.push(
-              `Contrast ${ratio.toFixed(2)} < ${minRatio} on "${directText.slice(0, 32)}" (fg=${cs.color}, bg=rgb(${bg.slice(0, 3).map(Math.round).join(',')}))`,
+              `Contrast ${ratio.toFixed(2)} < ${minRatio} on "${text.slice(0, 32)}" (fg=${cs.color}, op=${op.toFixed(2)}, bg=rgb(${bg.slice(0, 3).map(Math.round).join(',')}))`,
             );
-            if (lowContrast.length >= 6) break;
+            if (lowContrast.length >= 8) break;
           }
         }
         problems.push(...lowContrast);
@@ -391,12 +400,13 @@ async function seedB075Fixture(p) {
         },
       );
 
-      // Put privacy sentinel in Bramble's chat history to prove Usage/Briefing/Schedules never surface chat text.
+      // Keep Bramble's captured chat realistic, and store the synthetic privacy sentinel in
+      // Cobalt's uncaptured thread ('main-1') so every visible surface must exclude it cleanly.
       db.messagesByThreadId['main-0'] = [
         {
-          id: 'msg-sentinel',
+          id: 'msg-bramble-user',
           role: 'user',
-          content: sentinel,
+          content: 'Draft a concise follow-up for Northstar Studio with Studio Pro pricing.',
           threadId: 'main-0',
           thinking: null,
           toolEvents: [],
@@ -420,6 +430,22 @@ async function seedB075Fixture(p) {
           errorText: null,
           createdAt: anchorMs - 3598_000,
           completedAt: anchorMs - 3595_000,
+        },
+      ];
+      db.messagesByThreadId['main-1'] = [
+        {
+          id: 'msg-sentinel',
+          role: 'user',
+          content: sentinel,
+          threadId: 'main-1',
+          thinking: null,
+          toolEvents: [],
+          status: 'completed',
+          providerId: 'codex',
+          modelId: 'gpt-5',
+          errorText: null,
+          createdAt: anchorMs - 3600_000,
+          completedAt: anchorMs - 3599_000,
         },
       ];
 
@@ -1127,7 +1153,7 @@ async function journey(theme, width, height) {
     await check('apps');
 
     // -------------------------------------------------------------------------
-    // 7. 125% Zoom smoke check on 1100x720 (no console/page errors or broken layout)
+    // 7. 125% Zoom check on 1100x720 (overflow, clipped actions, and zero errors on Chat & Usage)
     // -------------------------------------------------------------------------
     if (width === 1100) {
       await enter(teamBtn(p));
@@ -1136,6 +1162,22 @@ async function journey(theme, width, height) {
         document.documentElement.style.zoom = '1.25';
       });
       await paint(p);
+      const zoomProblems = await p.evaluate(() => {
+        const probs = [];
+        if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 2) {
+          probs.push(
+            `125% zoom horizontal overflow (${document.documentElement.scrollWidth} > ${document.documentElement.clientWidth})`,
+          );
+        }
+        for (const btn of document.querySelectorAll('button')) {
+          if (!btn.checkVisibility({ visibilityProperty: true }) || !btn.clientWidth) continue;
+          if (btn.scrollWidth > btn.clientWidth + 2 && getComputedStyle(btn).overflowX !== 'auto') {
+            probs.push('125% zoom clipped button: ' + (btn.getAttribute('aria-label') || btn.innerText).slice(0, 40));
+          }
+        }
+        return probs;
+      });
+      assert.deepEqual(zoomProblems, [], '125% zoom layout check failed');
       assert.deepEqual(errors, [], '125% zoom must produce zero page errors');
       await p.evaluate(() => {
         document.documentElement.style.zoom = '';

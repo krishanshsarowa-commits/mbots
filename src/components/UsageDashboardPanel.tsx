@@ -356,6 +356,9 @@ export function UsageDashboardPanel({
                   {bySource ? (
                     <p className="font-mono text-[11px] text-fg-muted">
                       M Bots {bySource.mbots.attempts} · Imported {bySource.imported.attempts}
+                      {bySource.imported.attempts > 0
+                        ? ` (${bySource.imported.sessions} ${bySource.imported.sessions === 1 ? 'session' : 'sessions'})`
+                        : ''}
                     </p>
                   ) : null}
                 </div>

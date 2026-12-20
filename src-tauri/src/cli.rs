@@ -315,67 +315,276 @@ pub struct CliTurnRequest {
 const MAX_OPENCODE_CAPABILITY_ACCOUNTS: usize = 64;
 const MAX_OPENCODE_CAPABILITY_MODELS: usize = 64;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryFingerprint {
+    probe_path: String,
+    canonical_path: String,
+    len: u64,
+    modified_ns: Option<u128>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+impl BinaryFingerprint {
+    fn from_path(path: &Path) -> Option<Self> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let meta = std::fs::metadata(&canonical).ok()?;
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Some(Self {
+            probe_path: path.to_string_lossy().into_owned(),
+            canonical_path: canonical.to_string_lossy().into_owned(),
+            len: meta.len(),
+            modified_ns,
+            #[cfg(unix)]
+            dev_ino,
+        })
+    }
+}
+
+fn normalize_bin_path(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn normalize_opt_str(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[derive(Debug, Clone)]
 struct OpencodeCapabilitySnapshot {
-    #[allow(dead_code)]
+    generation: u64,
+    binary_override: Option<String>,
+    binary_path: Option<String>,
+    binary_fingerprint: Option<BinaryFingerprint>,
     version: Option<String>,
     variants_by_base: BTreeMap<String, Vec<ReasoningEffort>>,
+    last_access: u64,
 }
 
-static OPENCODE_CAPABILITY_CACHE: OnceLock<Mutex<HashMap<String, OpencodeCapabilitySnapshot>>> =
-    OnceLock::new();
-
-fn opencode_cache() -> &'static Mutex<HashMap<String, OpencodeCapabilitySnapshot>> {
-    OPENCODE_CAPABILITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Debug, Default)]
+struct OpencodeCapabilityState {
+    next_gen: u64,
+    access_seq: u64,
+    latest_gen_by_account: HashMap<String, u64>,
+    invalidated_accounts: HashMap<String, u64>,
+    snapshots: HashMap<String, OpencodeCapabilitySnapshot>,
 }
 
-pub fn record_opencode_capability_snapshot(
+impl OpencodeCapabilityState {
+    fn alloc_gen(&mut self) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1).max(1);
+        self.next_gen
+    }
+
+    fn alloc_access(&mut self) -> u64 {
+        self.access_seq = self.access_seq.saturating_add(1).max(1);
+        self.access_seq
+    }
+}
+
+static OPENCODE_CAPABILITY_CACHE: OnceLock<Mutex<OpencodeCapabilityState>> = OnceLock::new();
+
+fn opencode_cache() -> &'static Mutex<OpencodeCapabilityState> {
+    OPENCODE_CAPABILITY_CACHE.get_or_init(|| Mutex::new(OpencodeCapabilityState::default()))
+}
+
+pub fn begin_opencode_capability_probe(account_id: &str) -> u64 {
+    let Ok(mut state) = opencode_cache().lock() else {
+        return 0;
+    };
+    let gen = state.alloc_gen();
+    state
+        .latest_gen_by_account
+        .insert(account_id.to_string(), gen);
+    gen
+}
+
+pub fn record_opencode_capability_snapshot_with_context(
     account_id: &str,
+    probe_gen: u64,
+    binary_override: Option<&str>,
+    binary_path: Option<&Path>,
     version: Option<&str>,
     variants_by_base: &BTreeMap<String, Vec<ReasoningEffort>>,
-) {
-    let Ok(mut map) = opencode_cache().lock() else {
-        return;
+) -> bool {
+    let Ok(mut state) = opencode_cache().lock() else {
+        return false;
     };
-    if !map.contains_key(account_id) && map.len() >= MAX_OPENCODE_CAPABILITY_ACCOUNTS {
-        if let Some(evict_key) = map.keys().next().cloned() {
-            map.remove(&evict_key);
+    if let Some(&latest) = state.latest_gen_by_account.get(account_id) {
+        if probe_gen < latest {
+            return false;
         }
     }
+    let effective_gen = if probe_gen == 0 {
+        state.alloc_gen()
+    } else {
+        probe_gen
+    };
+    state
+        .latest_gen_by_account
+        .insert(account_id.to_string(), effective_gen);
+    state.invalidated_accounts.remove(account_id);
+
+    if !state.snapshots.contains_key(account_id)
+        && state.snapshots.len() >= MAX_OPENCODE_CAPABILITY_ACCOUNTS
+    {
+        if let Some((evict_key, evict_gen)) = state
+            .snapshots
+            .iter()
+            .min_by_key(|(_, snap)| snap.last_access)
+            .map(|(k, snap)| (k.clone(), snap.generation))
+        {
+            state.snapshots.remove(&evict_key);
+            // Evicting a previously probed account must never turn it into a cold-restart fallback.
+            state.invalidated_accounts.insert(evict_key, evict_gen);
+        }
+    }
+
     let bounded: BTreeMap<String, Vec<ReasoningEffort>> = variants_by_base
         .iter()
         .take(MAX_OPENCODE_CAPABILITY_MODELS)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    map.insert(
+    let access = state.alloc_access();
+    state.snapshots.insert(
         account_id.to_string(),
         OpencodeCapabilitySnapshot {
-            version: version.map(str::to_string),
+            generation: effective_gen,
+            binary_override: normalize_opt_str(binary_override),
+            binary_path: binary_path.map(normalize_bin_path),
+            binary_fingerprint: binary_path.and_then(BinaryFingerprint::from_path),
+            version: normalize_opt_str(version),
             variants_by_base: bounded,
+            last_access: access,
         },
+    );
+    true
+}
+
+#[cfg(test)]
+pub fn record_opencode_capability_snapshot(
+    account_id: &str,
+    version: Option<&str>,
+    variants_by_base: &BTreeMap<String, Vec<ReasoningEffort>>,
+) {
+    let gen = begin_opencode_capability_probe(account_id);
+    let _ = record_opencode_capability_snapshot_with_context(
+        account_id,
+        gen,
+        None,
+        None,
+        version,
+        variants_by_base,
     );
 }
 
-pub fn clear_opencode_capability_snapshot(account_id: &str) {
-    if let Ok(mut map) = opencode_cache().lock() {
-        map.remove(account_id);
+pub fn invalidate_opencode_capability_snapshot(account_id: &str) {
+    let Ok(mut state) = opencode_cache().lock() else {
+        return;
+    };
+    let gen = state.alloc_gen();
+    state
+        .latest_gen_by_account
+        .insert(account_id.to_string(), gen);
+    state.snapshots.remove(account_id);
+    state
+        .invalidated_accounts
+        .insert(account_id.to_string(), gen);
+}
+
+pub fn invalidate_opencode_capability_snapshot_at(account_id: &str, probe_gen: u64) {
+    let Ok(mut state) = opencode_cache().lock() else {
+        return;
+    };
+    if let Some(&latest) = state.latest_gen_by_account.get(account_id) {
+        if probe_gen < latest {
+            return;
+        }
+    }
+    let effective_gen = if probe_gen == 0 {
+        state.alloc_gen()
+    } else {
+        probe_gen
+    };
+    state
+        .latest_gen_by_account
+        .insert(account_id.to_string(), effective_gen);
+    state.snapshots.remove(account_id);
+    state
+        .invalidated_accounts
+        .insert(account_id.to_string(), effective_gen);
+}
+
+#[cfg(test)]
+pub fn reset_opencode_capability_for_cold_restart_test(account_id: &str) {
+    if let Ok(mut state) = opencode_cache().lock() {
+        state.snapshots.remove(account_id);
+        state.invalidated_accounts.remove(account_id);
+        state.latest_gen_by_account.remove(account_id);
     }
 }
 
 pub fn validate_opencode_effort_for_save(
     account_id: &str,
+    binary_override: Option<&str>,
+    expected_version: Option<&str>,
     base_model: &str,
     effort: ReasoningEffort,
 ) -> Result<(), String> {
-    let verified = opencode_cache()
-        .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(account_id)
-                .and_then(|snap| snap.variants_by_base.get(base_model))
-                .map(|variants| variants.contains(&effort))
-        })
-        .unwrap_or(false);
+    let expected_override = normalize_opt_str(binary_override);
+    let expected_ver = normalize_opt_str(expected_version);
+    let Ok(mut state) = opencode_cache().lock() else {
+        return Err("OpenCode capability cache is unavailable.".to_string());
+    };
+    let access = state.alloc_access();
+    let Some(snap) = state.snapshots.get_mut(account_id) else {
+        return Err(format!(
+            "OpenCode effort '{}' is not verified for '{}' on this account. Re-check the account in AI Providers or keep Effort on Default.",
+            effort.as_str(),
+            base_model
+        ));
+    };
+    snap.last_access = access;
+    if snap.binary_override != expected_override {
+        return Err(
+            "OpenCode executable changed since the last account check. Re-check this account in AI Providers before setting effort."
+                .to_string(),
+        );
+    }
+    if let Some(ref want_ver) = expected_ver {
+        if snap.version.as_deref() != Some(want_ver.as_str()) {
+            return Err(
+                "OpenCode CLI version changed since the last account check. Re-check this account in AI Providers before setting effort."
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(ref fp) = snap.binary_fingerprint {
+        let current = BinaryFingerprint::from_path(Path::new(&fp.probe_path));
+        if current.as_ref() != Some(fp) {
+            return Err(
+                "OpenCode binary changed on disk since the last account check. Re-check this account in AI Providers before setting effort."
+                    .to_string(),
+            );
+        }
+    }
+    let verified = snap
+        .variants_by_base
+        .get(base_model)
+        .is_some_and(|variants| variants.contains(&effort));
     if !verified {
         return Err(format!(
             "OpenCode effort '{}' is not verified for '{}' on this account. Re-check the account in AI Providers or keep Effort on Default.",
@@ -386,24 +595,74 @@ pub fn validate_opencode_effort_for_save(
     Ok(())
 }
 
-pub fn validate_opencode_effort_for_spawn(
+pub fn validate_opencode_effort_for_spawn_with_context(
     account_id: Option<&str>,
+    bin_path: Option<&Path>,
+    expected_version: Option<&str>,
     base_model: &str,
     effort: ReasoningEffort,
 ) -> Result<(), String> {
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    let snap_check = opencode_cache().lock().ok().and_then(|map| {
-        map.get(aid).map(|snap| {
-            snap.variants_by_base
-                .get(base_model)
-                .is_some_and(|variants| variants.contains(&effort))
-        })
-    });
-    // Missing snapshot on fresh restart allows the saved validated pair without probing on send;
-    // once a snapshot exists for this account, fresh evidence must still confirm the variant.
-    if snap_check == Some(false) {
+    let expected_ver = normalize_opt_str(expected_version);
+    let Ok(mut state) = opencode_cache().lock() else {
+        return Err("OpenCode capability cache is unavailable.".to_string());
+    };
+    if state.invalidated_accounts.contains_key(aid) {
+        return Err(format!(
+            "OpenCode capability evidence for '{}' on this account was invalidated or evicted. Re-check the account in AI Providers or choose Default effort.",
+            base_model
+        ));
+    }
+    let access = state.alloc_access();
+    let Some(snap) = state.snapshots.get_mut(aid) else {
+        // True cold restart (account has never been probed or invalidated in this process):
+        // allow the previously persisted validated pair without blocking sends on a live probe.
+        return Ok(());
+    };
+    snap.last_access = access;
+    if let (Some(ref cached_bin), Some(actual_bin)) = (&snap.binary_path, bin_path) {
+        if normalize_bin_path(actual_bin) != *cached_bin {
+            return Err(
+                "OpenCode executable path changed since the last account check. Re-check the account in AI Providers or choose Default effort."
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(ref fp) = snap.binary_fingerprint {
+        let check_path = bin_path.unwrap_or_else(|| Path::new(&fp.probe_path));
+        let Some(current) = BinaryFingerprint::from_path(check_path) else {
+            return Err(
+                "OpenCode binary is no longer accessible on disk. Re-check the account in AI Providers or choose Default effort."
+                    .to_string(),
+            );
+        };
+        let same_binary = current.canonical_path == fp.canonical_path
+            && current.len == fp.len
+            && current.modified_ns == fp.modified_ns;
+        #[cfg(unix)]
+        let same_binary = same_binary && current.dev_ino == fp.dev_ino;
+        if !same_binary {
+            return Err(
+                "OpenCode binary changed on disk since the last account check. Re-check the account in AI Providers or choose Default effort."
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(ref want_ver) = expected_ver {
+        if snap.version.as_deref() != Some(want_ver.as_str()) {
+            return Err(
+                "OpenCode CLI version changed since the last account check. Re-check the account in AI Providers or choose Default effort."
+                    .to_string(),
+            );
+        }
+    }
+    let verified = snap
+        .variants_by_base
+        .get(base_model)
+        .is_some_and(|variants| variants.contains(&effort));
+    if !verified {
         return Err(format!(
             "OpenCode effort '{}' is no longer verified for '{}' on this account. Choose Default or re-check the account.",
             effort.as_str(),
@@ -460,7 +719,11 @@ pub fn parse_opencode_models_output(
     (models, variants_by_base)
 }
 
-pub fn validate_cli_turn_request(req: &CliTurnRequest) -> Result<(), String> {
+pub fn validate_cli_turn_request_for_bin(
+    req: &CliTurnRequest,
+    bin_path: Option<&Path>,
+    expected_version: Option<&str>,
+) -> Result<(), String> {
     let clean_model = crate::db::validate_optional_model(req.model.as_deref())?;
     if req.provider == CliProviderId::Opencode {
         if let Some(ref m) = clean_model {
@@ -494,10 +757,21 @@ pub fn validate_cli_turn_request(req: &CliTurnRequest) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            validate_opencode_effort_for_spawn(req.account_id.as_deref(), base, effort)?;
+            validate_opencode_effort_for_spawn_with_context(
+                req.account_id.as_deref(),
+                bin_path,
+                expected_version,
+                base,
+                effort,
+            )?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub fn validate_cli_turn_request(req: &CliTurnRequest) -> Result<(), String> {
+    validate_cli_turn_request_for_bin(req, None, None)
 }
 
 #[derive(Debug, Clone)]
@@ -1366,9 +1640,15 @@ pub fn detect_single_account(
         provider.login_command().to_string()
     };
 
+    let opencode_probe_gen = if provider == CliProviderId::Opencode {
+        Some(begin_opencode_capability_probe(&account.id))
+    } else {
+        None
+    };
+
     if !account.enabled {
-        if provider == CliProviderId::Opencode {
-            clear_opencode_capability_snapshot(&account.id);
+        if let Some(gen) = opencode_probe_gen {
+            invalidate_opencode_capability_snapshot_at(&account.id, gen);
         }
         let profile_dir = if account.profile_kind == "isolated" {
             account.profile_slug.as_deref().map(|slug| {
@@ -1412,6 +1692,9 @@ pub fn detect_single_account(
     let exec_env = match resolve_account_exec_env(root, account) {
         Ok(env) => env,
         Err(reason) => {
+            if let Some(gen) = opencode_probe_gen {
+                invalidate_opencode_capability_snapshot_at(&account.id, gen);
+            }
             return ProviderAccountStatus {
                 id: account.id.clone(),
                 computer_id: account.computer_id.clone(),
@@ -1453,8 +1736,8 @@ pub fn detect_single_account(
     };
 
     let Some(bin_path) = bin_path else {
-        if provider == CliProviderId::Opencode {
-            clear_opencode_capability_snapshot(&account.id);
+        if let Some(gen) = opencode_probe_gen {
+            invalidate_opencode_capability_snapshot_at(&account.id, gen);
         }
         return ProviderAccountStatus {
             id: account.id.clone(),
@@ -1485,6 +1768,9 @@ pub fn detect_single_account(
     };
 
     let Ok(reservation) = runtime.reserve(&crate::db::generate_id()) else {
+        if let Some(gen) = opencode_probe_gen {
+            invalidate_opencode_capability_snapshot_at(&account.id, gen);
+        }
         return ProviderAccountStatus {
             id: account.id.clone(),
             computer_id: account.computer_id.clone(),
@@ -1526,7 +1812,15 @@ pub fn detect_single_account(
 
     let (login, models, model_variants) = if provider == CliProviderId::Opencode {
         let (l, m, v) = probe_opencode_with_env_detailed(run, &bin_path, &exec_env.env_vars);
-        record_opencode_capability_snapshot(&account.id, version.as_deref(), &v);
+        let gen = opencode_probe_gen.unwrap_or_else(|| begin_opencode_capability_probe(&account.id));
+        let _ = record_opencode_capability_snapshot_with_context(
+            &account.id,
+            gen,
+            account.binary_override.as_deref(),
+            Some(&bin_path),
+            version.as_deref(),
+            &v,
+        );
         (l, m, v)
     } else {
         let (l, m) = probe_login(provider, run, &bin_path, &exec_env.env_vars);
@@ -3422,7 +3716,7 @@ where
         })?
     };
 
-    validate_cli_turn_request(req)?;
+    validate_cli_turn_request_for_bin(req, Some(&bin_path), None)?;
     let (mut args, stdin_prompt) = build_cli_invocation(&bin_path, req);
 
     if let Some(id) = &req.resume_session_id {
@@ -4800,7 +5094,7 @@ exit 1
         ] {
             assert!(validate_cli_turn_request(&bad).is_err());
         }
-        clear_opencode_capability_snapshot("acct-matrix");
+        reset_opencode_capability_for_cold_restart_test("acct-matrix");
     }
 
     #[test]
@@ -4816,25 +5110,84 @@ exit 1
 
         let acct_a = "acct-oc-rt-a";
         let acct_b = "acct-oc-rt-b";
-        clear_opencode_capability_snapshot(acct_a);
-        clear_opencode_capability_snapshot(acct_b);
+        reset_opencode_capability_for_cold_restart_test(acct_a);
+        reset_opencode_capability_for_cold_restart_test(acct_b);
 
         // Save before probe fails (no invented variants).
-        assert!(validate_opencode_effort_for_save(acct_a, "vendor/m", ReasoningEffort::High).is_err());
+        assert!(validate_opencode_effort_for_save(acct_a, None, None, "vendor/m", ReasoningEffort::High).is_err());
 
         // Record probe snapshot for acct_a ONLY -> acct_a succeeds for verified High, rejects unverified Max, and acct_b stays isolated!
-        record_opencode_capability_snapshot(acct_a, Some("2.5.1"), &variants);
-        assert!(validate_opencode_effort_for_save(acct_a, "vendor/m", ReasoningEffort::High).is_ok());
-        assert!(validate_opencode_effort_for_save(acct_a, "vendor/m", ReasoningEffort::Max).is_err());
-        assert!(validate_opencode_effort_for_save(acct_a, "opencode/big-pickle", ReasoningEffort::High).is_err());
-        assert!(validate_opencode_effort_for_save(acct_b, "vendor/m", ReasoningEffort::High).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_v1 = tmp.path().join("opencode-v1");
+        let bin_v2 = tmp.path().join("opencode-v2");
+        std::fs::write(&bin_v1, "#!/bin/sh\necho v1\n").unwrap();
+        std::fs::write(&bin_v2, "#!/bin/sh\necho v2-longer\n").unwrap();
 
-        // Explicit vendor/m#fast stays byte-identical on Default, no-model emits no --model.
-        let req_explicit = CliTurnRequest {
+        let g1 = begin_opencode_capability_probe(acct_a);
+        assert!(record_opencode_capability_snapshot_with_context(
+            acct_a,
+            g1,
+            Some("/custom/opencode-v1"),
+            Some(&bin_v1),
+            Some("2.5.1"),
+            &variants,
+        ));
+        assert!(validate_opencode_effort_for_save(
+            acct_a,
+            Some("/custom/opencode-v1"),
+            Some("2.5.1"),
+            "vendor/m",
+            ReasoningEffort::High,
+        )
+        .is_ok());
+        // Mismatched binary_override or CLI version rejects save.
+        assert!(validate_opencode_effort_for_save(
+            acct_a,
+            Some("/custom/opencode-v2"),
+            Some("2.5.1"),
+            "vendor/m",
+            ReasoningEffort::High,
+        )
+        .is_err());
+        assert!(validate_opencode_effort_for_save(
+            acct_a,
+            Some("/custom/opencode-v1"),
+            Some("2.6.0"),
+            "vendor/m",
+            ReasoningEffort::High,
+        )
+        .is_err());
+        assert!(validate_opencode_effort_for_save(
+            acct_a,
+            Some("/custom/opencode-v1"),
+            Some("2.5.1"),
+            "vendor/m",
+            ReasoningEffort::Max,
+        )
+        .is_err());
+        assert!(validate_opencode_effort_for_save(
+            acct_a,
+            Some("/custom/opencode-v1"),
+            Some("2.5.1"),
+            "opencode/big-pickle",
+            ReasoningEffort::High,
+        )
+        .is_err());
+        assert!(validate_opencode_effort_for_save(
+            acct_b,
+            Some("/custom/opencode-v1"),
+            Some("2.5.1"),
+            "vendor/m",
+            ReasoningEffort::High,
+        )
+        .is_err());
+
+        // Spawn rejects mismatched binary path or version, accepts matching binary & version.
+        let req_saved = CliTurnRequest {
             provider: CliProviderId::Opencode,
             account_id: Some(acct_a.into()),
-            model: Some("vendor/m#fast".into()),
-            reasoning_effort: None,
+            model: Some("vendor/m".into()),
+            reasoning_effort: Some(ReasoningEffort::High),
             permission_level: "ask".into(),
             workspace_dir: PathBuf::from("/tmp/ws"),
             agents_md: String::new(),
@@ -4843,6 +5196,102 @@ exit 1
             resume_session_id: None,
             mcp_gateway: None,
             exec_env: None,
+        };
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v1), Some("2.5.1")).is_ok());
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v2), Some("2.5.1")).is_err());
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v1), Some("2.6.0")).is_err());
+
+        // In-place binary upgrade on disk invalidates fingerprint immediately on both save and spawn.
+        std::fs::write(&bin_v1, "#!/bin/sh\necho upgraded-in-place-binary-contents\n").unwrap();
+        assert!(validate_opencode_effort_for_save(
+            acct_a,
+            Some("/custom/opencode-v1"),
+            Some("2.5.1"),
+            "vendor/m",
+            ReasoningEffort::High,
+        )
+        .is_err());
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v1), Some("2.5.1")).is_err());
+
+        // Symlink retargeting (e.g. Homebrew/asdf/nvm binary swap) invalidates both save and spawn.
+        #[cfg(unix)]
+        {
+            let bin_link = tmp.path().join("opencode-current");
+            std::os::unix::fs::symlink(&bin_v1, &bin_link).unwrap();
+            let g_link = begin_opencode_capability_probe(acct_a);
+            assert!(record_opencode_capability_snapshot_with_context(
+                acct_a,
+                g_link,
+                None,
+                Some(&bin_link),
+                Some("2.5.1"),
+                &variants,
+            ));
+            assert!(validate_opencode_effort_for_save(
+                acct_a,
+                None,
+                Some("2.5.1"),
+                "vendor/m",
+                ReasoningEffort::High,
+            )
+            .is_ok());
+            assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_link), Some("2.5.1")).is_ok());
+            std::fs::remove_file(&bin_link).unwrap();
+            std::os::unix::fs::symlink(&bin_v2, &bin_link).unwrap();
+            assert!(validate_opencode_effort_for_save(
+                acct_a,
+                None,
+                Some("2.5.1"),
+                "vendor/m",
+                ReasoningEffort::High,
+            )
+            .is_err());
+            assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_link), Some("2.5.1")).is_err());
+        }
+
+        // Concurrent probes: older probe (old_gen) returning AFTER newer probe (new_gen) cannot overwrite newer evidence!
+        let old_gen = begin_opencode_capability_probe(acct_a);
+        let new_gen = begin_opencode_capability_probe(acct_a);
+        let mut downgraded = BTreeMap::new();
+        downgraded.insert("vendor/m".to_string(), vec![ReasoningEffort::Low]);
+        assert!(record_opencode_capability_snapshot_with_context(
+            acct_a,
+            new_gen,
+            None,
+            Some(&bin_v2),
+            Some("2.6.0"),
+            &downgraded,
+        ));
+        assert!(!record_opencode_capability_snapshot_with_context(
+            acct_a,
+            old_gen,
+            None,
+            Some(&bin_v1),
+            Some("2.5.1"),
+            &variants,
+        ));
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v2), Some("2.6.0")).is_err());
+
+        // Evicting acct_a by probing >64 other accounts must NEVER turn downgraded/invalidated acct_a into an approval!
+        let empty_v = BTreeMap::new();
+        for i in 0..70 {
+            let filler = format!("acct-oc-evict-filler-{i}");
+            record_opencode_capability_snapshot(&filler, Some("2.6.0"), &empty_v);
+        }
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v2), Some("2.6.0")).is_err());
+        for i in 0..70 {
+            reset_opencode_capability_for_cold_restart_test(&format!("acct-oc-evict-filler-{i}"));
+        }
+
+        // Explicit invalidation also rejects spawn (never treated as cold-restart approval).
+        invalidate_opencode_capability_snapshot(acct_a);
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v2), Some("2.6.0")).is_err());
+
+        // Explicit vendor/m#fast stays byte-identical on Default, no-model emits no --model.
+        let req_explicit = CliTurnRequest {
+            model: Some("vendor/m#fast".into()),
+            reasoning_effort: None,
+            ..req_saved.clone()
         };
         assert!(validate_cli_turn_request(&req_explicit).is_ok());
         let (args, _) = build_cli_invocation(Path::new("opencode"), &req_explicit);
@@ -4865,21 +5314,17 @@ exit 1
         };
         assert!(validate_cli_turn_request(&req_long).is_err());
 
-        // Simulate restart (cleared in-memory snapshot): saved validated pair reuses without probing on send.
-        clear_opencode_capability_snapshot(acct_a);
-        let req_saved = CliTurnRequest {
-            model: Some("vendor/m".into()),
-            reasoning_effort: Some(ReasoningEffort::High),
-            ..req_explicit.clone()
+        // True cold restart (account never probed/invalidated in this process) preserves saved validated pair on spawn.
+        let fresh_restart_acct = "acct-oc-cold-restart-only";
+        reset_opencode_capability_for_cold_restart_test(fresh_restart_acct);
+        let req_cold = CliTurnRequest {
+            account_id: Some(fresh_restart_acct.into()),
+            ..req_saved.clone()
         };
-        assert!(validate_cli_turn_request(&req_saved).is_ok());
+        assert!(validate_cli_turn_request(&req_cold).is_ok());
 
-        // Fresh probe on version upgrade drops `high` -> spawn is now rejected cleanly!
-        let mut downgraded = BTreeMap::new();
-        downgraded.insert("vendor/m".to_string(), vec![ReasoningEffort::Low]);
-        record_opencode_capability_snapshot(acct_a, Some("2.6.0"), &downgraded);
-        assert!(validate_cli_turn_request(&req_saved).is_err());
-
-        clear_opencode_capability_snapshot(acct_a);
+        reset_opencode_capability_for_cold_restart_test(acct_a);
+        reset_opencode_capability_for_cold_restart_test(acct_b);
+        reset_opencode_capability_for_cold_restart_test(fresh_restart_acct);
     }
 }
