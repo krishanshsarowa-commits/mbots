@@ -1,7 +1,7 @@
 # Bucket B.12 Owner Checkpoint — Contacts, Companies and Communication History
 
-- **Branch:** `b-v2-12-crm-contacts` (branched from `d5f9595` on `b-v2-11-calendar`)
-- **Status:** **Ready for Owner Checkpoint Review · 21 December 2026**
+- **Branch:** `b-v2-12-crm-contacts` (commit `f2f5feb`, branched from `d5f9595` on `b-v2-11-calendar`)
+- **Status:** **Approved by product owner · 21 December 2026**
 - **Builder:** Gemini 4 Neon (operating independently per explicit owner authorization while the owner's ChatGPT subscription is paused)
 - **Independent GPT-6.3 Astra Review:** **Deferred** — `codex` provider unavailable while owner's ChatGPT subscription is paused; no substitute model was used. Full adversarial self-audit completed below.
 - **Archived Windows Reference Binary:** `mbots-b12.exe` (schema 17, `9,612,288` bytes, SHA-256 `3403a2b92d4354c14f473d953e1513448136a8afe152971d933646c20d6a53a8`) archived alongside `mbots-b11.exe`, `mbots-b10.exe`, `mbots-b09.exe`, `mbots-b08.exe`, and `mbots-b7.exe`.
@@ -81,4 +81,4 @@
 ---
 
 ## 4. Next Step
-**STOP AT BUCKET B.12 OWNER CHECKPOINT.** Awaiting explicit product owner approval of Bucket B.12 before planning **Bucket B.13 (Leads, deals, stages and bot ownership)**. Do not merge to `main`, bump version, or publish a release without explicit approval.
+**Bucket B.12 approved by product owner on 21 December 2026.** Proposed **Bucket B.13 (Leads, deals, stages and bot ownership)** plan saved at [V2-B13-PLAN.md](V2-B13-PLAN.md) and awaiting explicit owner approval before branching `b-v2-13-crm-deals` or starting implementation. Do not merge to `main`, bump version, or publish a release without explicit approval.
