@@ -10,6 +10,7 @@ import {
   Sparkles,
   Square,
   Sun,
+  Wand2,
 } from 'lucide-react';
 import { formatApiError, type ActionApproval, type AutomationRun } from '../lib/api';
 import type { BotExpression } from '../minions';
@@ -546,9 +547,16 @@ export function MorningBriefingView({
                       <span className="rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">
                         {latestDigest.minionRoleName}
                       </span>
+                      {latestDigest.selectionMode === 'auto' ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-2 py-0.5 font-mono text-[10px] font-medium text-fg-primary">
+                          <Wand2 className="h-2.5 w-2.5" aria-hidden="true" />
+                          <span>Auto</span>
+                        </span>
+                      ) : null}
                     </div>
                     <p className="text-2xs text-fg-muted">
                       Updated {formatRunTime(latestDigest.completedAt ?? latestDigest.startedAt)}
+                      {latestDigest.selectionReason ? ` · ${latestDigest.selectionReason}` : ''}
                     </p>
                   </div>
                 </div>
@@ -658,12 +666,25 @@ export function MorningBriefingView({
                               </span>
                             ) : null}
 
-                            {run.usedBackupModel ? (
+                            {run.selectionMode === 'auto' ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-2 py-0.5 font-mono text-[10px] font-medium text-fg-primary">
+                                <Wand2 className="h-2.5 w-2.5" aria-hidden="true" />
+                                <span>Auto</span>
+                              </span>
+                            ) : null}
+
+                            {run.fallbackState === 'blocked_after_action' ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-semibold text-danger-ink">
+                                <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+                                <span>No automatic retry</span>
+                              </span>
+                            ) : run.usedBackupModel ? (
                               <span
-                                title={run.backupReason ?? 'Automatically switched to backup model'}
+                                title={run.fallbackReason ?? run.backupReason ?? 'Automatically switched to fallback model'}
                                 className="rounded-full border border-border-strong bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-primary"
                               >
-                                Backup: {run.providerId ? PROVIDER_LABELS[run.providerId] : 'fallback'}
+                                {run.fallbackState === 'used_auto_fallback' ? 'Auto fallback' : 'Backup'}:{' '}
+                                {run.providerId ? PROVIDER_LABELS[run.providerId] : 'fallback'}
                               </span>
                             ) : null}
                           </div>
@@ -711,9 +732,29 @@ export function MorningBriefingView({
                       </div>
                     </div>
 
-                    {run.backupReason ? (
+                    {run.selectionReason ? (
                       <p className="rounded-md border border-border-subtle bg-surface-2 px-3 py-1.5 text-2xs text-fg-secondary">
-                        {run.backupReason}
+                        {run.selectionReason}
+                      </p>
+                    ) : null}
+
+                    {run.fallbackState === 'blocked_after_action' ? (
+                      <div
+                        role="status"
+                        className="rounded-md border border-danger-border bg-danger-subtle px-3 py-2 text-xs text-fg-primary space-y-1"
+                      >
+                        <p className="font-semibold text-danger-ink">
+                          Stopped — no automatic retry
+                        </p>
+                        <p className="text-fg-secondary">
+                          {run.fallbackReason ??
+                            run.errorText ??
+                            'Review the action in your app before running this schedule again.'}
+                        </p>
+                      </div>
+                    ) : run.fallbackReason || run.backupReason ? (
+                      <p className="rounded-md border border-border-subtle bg-surface-2 px-3 py-1.5 text-2xs text-fg-secondary">
+                        {run.fallbackReason ?? run.backupReason}
                       </p>
                     ) : null}
 
@@ -726,7 +767,7 @@ export function MorningBriefingView({
                         </Suspense>
                       </div>
                     ) : null}
-                    {run.errorText ? (
+                    {run.errorText && run.fallbackState !== 'blocked_after_action' ? (
                       <p className="text-xs font-medium text-danger-ink">{run.errorText}</p>
                     ) : null}
                   </article>

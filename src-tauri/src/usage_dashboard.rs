@@ -479,6 +479,12 @@ pub struct UsageLedgerRow {
     pub started_at: i64,
     pub completed_at: Option<i64>,
     pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub selection_mode: Option<String>,
+    #[serde(default)]
+    pub selection_reason: Option<String>,
+    #[serde(default)]
+    pub fallback_state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1277,7 +1283,7 @@ fn aggregate_select_columns() -> String {
          COUNT(DISTINCT {SESSION_TUPLE_SQL}) AS sessions,
          COUNT(DISTINCT {INFERRED_SESSION_TUPLE_SQL}) AS inferred_sessions,
          COALESCE(SUM(CASE WHEN u.attempt_number > 1 OR u.attempt_kind = 'schedule_retry' THEN 1 ELSE 0 END), 0) AS retry_count,
-         COALESCE(SUM(CASE WHEN u.attempt_kind = 'schedule_failover' THEN 1 ELSE 0 END), 0) AS failover_count,
+         COALESCE(SUM(CASE WHEN u.attempt_kind IN ('schedule_failover', 'chat_failover', 'delegation_failover', 'channel_failover') THEN 1 ELSE 0 END), 0) AS failover_count,
          COALESCE(SUM(CASE WHEN u.usage_coverage = 'measured' THEN 1 ELSE 0 END), 0) AS measured_count,
          COALESCE(SUM(CASE WHEN u.usage_coverage = 'partial' THEN 1 ELSE 0 END), 0) AS partial_count,
          COALESCE(SUM(CASE WHEN u.usage_coverage = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_count,
@@ -1819,7 +1825,8 @@ pub fn usage_page_with_conn(
                 u.uncached_input_tokens, u.cache_read_tokens, u.cache_write_tokens,
                 u.output_tokens, u.reasoning_tokens, {ROW_TOTAL_TOKENS_SQL} AS total_tokens,
                 u.usage_coverage, u.estimated_cost_usd, u.estimated_cache_savings_usd,
-                u.reported_cost_usd, u.pricing_version, u.started_at, u.completed_at, u.duration_ms
+                u.reported_cost_usd, u.pricing_version, u.started_at, u.completed_at, u.duration_ms,
+                u.selection_mode, u.selection_reason, u.fallback_state
          FROM filtered u"
     );
     if let Some(ref cursor) = resolved.cursor {
@@ -1889,6 +1896,9 @@ pub fn usage_page_with_conn(
             started_at: row.get(23).map_err(map_err)?,
             completed_at: row.get(24).map_err(map_err)?,
             duration_ms: row.get(25).map_err(map_err)?,
+            selection_mode: row.get(26).map_err(map_err)?,
+            selection_reason: row.get(27).map_err(map_err)?,
+            fallback_state: row.get(28).map_err(map_err)?,
         });
     }
 
@@ -4424,6 +4434,9 @@ mod tests {
             started_at,
             completed_at: Some(started_at + 500),
             duration_ms: Some(500),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         };
         if source == "imported" {
             db.insert_imported_usage_record_at(&input, started_at).unwrap();
@@ -5273,6 +5286,9 @@ mod tests {
                 channel_id: None,
                 automation_run_id: None,
                 started_at: now_t,
+                selection_mode: None,
+                selection_reason: None,
+                fallback_state: None,
             },
             &CliTurnOutcome {
                 content: "SENTINEL_SECRET_NEVER_LEAK".into(),
@@ -5316,6 +5332,9 @@ mod tests {
                 channel_id: None,
                 automation_run_id: None,
                 started_at: now_t,
+                selection_mode: None,
+                selection_reason: None,
+                fallback_state: None,
             },
             &CliTurnOutcome {
                 content: "SENTINEL_SECRET_2".into(),
@@ -5632,6 +5651,9 @@ mod tests {
                     started_at: scale_now - 1000,
                     completed_at: Some(scale_now - 500),
                     duration_ms: Some(500),
+                    selection_mode: None,
+                    selection_reason: None,
+                    fallback_state: None,
                 },
                 scale_now,
             )
@@ -5847,6 +5869,9 @@ mod tests {
                     started_at: started,
                     completed_at: Some(started + 100),
                     duration_ms: Some(100),
+                    selection_mode: None,
+                    selection_reason: None,
+                    fallback_state: None,
                 },
                 started,
             )
@@ -5941,6 +5966,9 @@ mod tests {
             started_at: anchor - 1000,
             completed_at: Some(anchor - 500),
             duration_ms: Some(500),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         })
         .unwrap();
         db.create_usage_budget(
@@ -6036,6 +6064,9 @@ mod tests {
                 started_at: anchor - 10_000,
                 completed_at: Some(anchor - 9_000),
                 duration_ms: Some(1000),
+                selection_mode: None,
+                selection_reason: None,
+                fallback_state: None,
             },
             anchor - 10_000,
         )
@@ -6198,6 +6229,9 @@ mod tests {
                 started_at: anchor + 2,
                 completed_at: Some(anchor + 2),
                 duration_ms: Some(1),
+                selection_mode: None,
+                selection_reason: None,
+                fallback_state: None,
             },
             anchor + 2,
         )
@@ -6273,6 +6307,9 @@ mod tests {
             started_at: started,
             completed_at: Some(started + 10),
             duration_ms: Some(10),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         };
 
         db_a.insert_usage_record_at(&make_rec("mbots", None, 50, anchor - 3000), anchor - 3000)
@@ -6520,6 +6557,9 @@ mod tests {
             started_at: started,
             completed_at: Some(started + 10),
             duration_ms: Some(10),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         };
 
         // ---------------------------------------------------------------------

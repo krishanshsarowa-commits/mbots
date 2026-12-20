@@ -1017,6 +1017,9 @@ pub fn propose_architect_team_impl(
             channel_id: None,
             automation_run_id: None,
             started_at: arch_started,
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         },
         &outcome,
     );

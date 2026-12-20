@@ -10,8 +10,7 @@ use crate::mcp_gateway::{ActionApprovalEvent, ApprovalBroker};
 use crate::secrets::SecretStore;
 use crate::service;
 use crate::team::{
-    resolve_minion_account, run_manager_turn_with_delegation_tagged, ActionRuntimeHooks,
-    ResolvedAccount, UsageRunTag,
+    run_manager_turn_with_delegation_tagged, ActionRuntimeHooks, ResolvedAccount, UsageRunTag,
 };
 use crate::workspace::{RunLogEntry, WorkspaceRoot};
 use chrono::{
@@ -876,6 +875,7 @@ impl SchedulerRuntime {
 
         // Scheduled ticks have no UI-supplied default on a fresh installation.
         let detected = if detected_default.is_none()
+            && minion.model_selection_mode == crate::db::ModelSelectionMode::Fixed
             && minion.provider_account_id.is_none()
             && minion.provider_id.is_none()
             && ctx
@@ -900,15 +900,17 @@ impl SchedulerRuntime {
                     .db
                     .list_provider_accounts(Some(crate::db::LOCAL_COMPUTER_ID))
                     .unwrap_or_default();
-                *provider = crate::cli::detect_provider_accounts(
+                let probed = crate::cli::detect_provider_accounts(
                     &accounts,
                     &Default::default(),
                     &ctx.accounts_root,
                     &ctx.runtime,
-                )
-                .into_iter()
-                .find(|p| p.enabled && p.ready)
-                .map(|p| p.id);
+                );
+                crate::routing::update_cached_account_statuses(&probed);
+                *provider = probed
+                    .into_iter()
+                    .find(|p| p.enabled && p.ready)
+                    .map(|p| p.id);
             }
             provider.clone()
         } else {
@@ -918,38 +920,62 @@ impl SchedulerRuntime {
         if reservation.is_cancelled() {
             return fail_run("Stopped before starting.");
         }
-        let primary =
-            resolve_minion_account(&ctx.db, Some(&ctx.accounts_root), &minion, detected_default);
-        let backup_only = primary.is_err();
-        let primary_resolved = match primary {
-            Ok(resolved) => resolved,
-            Err(primary_err) => {
-                if let Some(backup_acct) =
-                    configured_backup_account(&ctx.db, Some(&ctx.accounts_root), &minion)
-                {
-                    backup_acct
-                } else if primary_err.contains("disabled") {
-                    return fail_run(&primary_err);
-                } else {
-                    return fail_run(
-                        "Connect an AI tool in AI Providers before running scheduled automations.",
-                    );
-                }
-            }
+        let turn_kind = if automation.id.is_empty() {
+            crate::routing::TurnKind::BriefingDigest
+        } else {
+            crate::routing::TurnKind::Schedule
         };
+        let has_apps = !ctx
+            .db
+            .list_minion_app_permissions(&minion.id)
+            .unwrap_or_default()
+            .is_empty();
+        let plan_res = crate::routing::plan_minion_turn(
+            &ctx.db,
+            Some(&ctx.accounts_root),
+            &minion,
+            &minion.role_id,
+            turn_kind,
+            &automation.prompt,
+            automation.workflow_id.is_some(),
+            has_apps,
+            detected_default,
+        );
+        let (backup_only, selection_mode, primary_resolved, primary_selection_reason, fallback_candidate) =
+            match plan_res {
+                Ok(plan) => (
+                    false,
+                    plan.mode,
+                    plan.primary.resolved,
+                    plan.primary.selection_reason,
+                    plan.fallback,
+                ),
+                Err(primary_err) => {
+                    if minion.model_selection_mode == crate::db::ModelSelectionMode::Fixed {
+                        if let Some(backup_acct) =
+                            configured_backup_account(&ctx.db, Some(&ctx.accounts_root), &minion)
+                        {
+                            (
+                                true,
+                                crate::db::ModelSelectionMode::Fixed,
+                                backup_acct,
+                                None,
+                                None,
+                            )
+                        } else if primary_err.contains("disabled") {
+                            return fail_run(&primary_err);
+                        } else {
+                            return fail_run(
+                                "Connect an AI tool in AI Providers before running scheduled automations.",
+                            );
+                        }
+                    } else {
+                        return fail_run(&primary_err);
+                    }
+                }
+            };
         let primary_provider = primary_resolved.provider;
         let primary_model = primary_resolved.model.clone();
-
-        let backup_opt = if backup_only {
-            None
-        } else {
-            resolve_backup_account(
-                &ctx.db,
-                Some(&ctx.accounts_root),
-                &minion,
-                &primary_resolved,
-            )
-        };
 
         // Prepare prompt with optional Show Me workflow guidance & finish-check expectations.
         let mut full_prompt = format!(
@@ -1018,17 +1044,29 @@ impl SchedulerRuntime {
         let action_seen = Arc::clone(&requested);
         let declined = Arc::new(AtomicBool::new(false));
         let interrupted = Arc::clone(&declined);
+        let run_fence = crate::routing::FallbackFence::new();
+        let fence_for_approval = run_fence.clone();
         let runtime = ctx.runtime.clone();
         let key = reservation.run_key().to_owned();
         let hooks = ActionRuntimeHooks {
             secrets: Arc::clone(&ctx.secrets),
             broker: Arc::clone(&ctx.broker),
             browser: Some(Arc::clone(&ctx.browser)),
+            fallback_fence: Some(run_fence.clone()),
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
                 // Multiple delegates can wait on separate cards at once.
                 if let Ok(mut cards) = pending.lock() {
                     let changed = if ev.kind == "requested" {
                         action_seen.store(true, Ordering::Release);
+                        let kind = if ev.approval.risk_level == "money" {
+                            crate::routing::SideEffectKind::PaymentAttempted
+                        } else {
+                            crate::routing::SideEffectKind::ExternalActionRequested
+                        };
+                        fence_for_approval.record(
+                            kind,
+                            format!("{} via {}", ev.approval.action_title, ev.approval.app_name),
+                        );
                         cards.insert(ev.approval.id.clone())
                     } else {
                         if matches!(
@@ -1036,6 +1074,10 @@ impl SchedulerRuntime {
                             "declined" | "cancelled" | "error"
                         ) {
                             interrupted.store(true, Ordering::Release);
+                            fence_for_approval.record(
+                                crate::routing::SideEffectKind::OwnerInterrupted,
+                                ev.approval.action_title.clone(),
+                            );
                             runtime.cancel_thread(&key);
                         }
                         cards.remove(&ev.approval.id)
@@ -1060,7 +1102,7 @@ impl SchedulerRuntime {
             .clone()
             .unwrap_or_else(|| format!("briefing-msg-{run_id}"));
 
-        // Execute with automatic Backup Model Failover + Finish Checks!
+        // Execute with automatic Backup / Auto Failover + unified FallbackFence + Finish Checks!
         let primary_kind = if automation.id.is_empty() {
             "briefing_digest"
         } else {
@@ -1075,7 +1117,9 @@ impl SchedulerRuntime {
             &msg_id_for_run,
             &minion,
             &primary_resolved,
-            backup_opt.as_ref(),
+            fallback_candidate.as_ref(),
+            selection_mode,
+            primary_selection_reason.as_deref(),
             detected_default,
             workspace_dir,
             agents_md,
@@ -1083,6 +1127,7 @@ impl SchedulerRuntime {
             &full_prompt,
             &automation.finish_check,
             (!automation.id.is_empty()).then_some(&hooks),
+            &run_fence,
             &requested,
             Some(run_id),
             primary_kind,
@@ -1098,6 +1143,7 @@ impl SchedulerRuntime {
             retry_count,
             content,
             err_text,
+            routing_meta,
         ) = match exec_res {
             Ok(done) => {
                 let status = if reservation.is_cancelled()
@@ -1110,51 +1156,92 @@ impl SchedulerRuntime {
                 } else {
                     "completed"
                 };
+                let effective_backup_reason = if backup_only {
+                    Some("No primary provider was available. Used your backup.".into())
+                } else {
+                    done.backup_reason
+                };
+                let effective_fb_state = if backup_only {
+                    Some("used_backup".to_string())
+                } else {
+                    done.fallback_state
+                };
+                let effective_fb_reason = if backup_only {
+                    effective_backup_reason.clone()
+                } else {
+                    done.fallback_reason.or_else(|| effective_backup_reason.clone())
+                };
+                let meta = crate::db::RoutingAuditMeta {
+                    selection_mode: Some(selection_mode.as_str().to_string()),
+                    selection_reason: done.selection_reason.or(primary_selection_reason),
+                    fallback_state: effective_fb_state.clone(),
+                    fallback_reason: effective_fb_reason.clone(),
+                };
+                let err_msg = (status == "failed").then(|| {
+                    if effective_fb_state.as_deref() == Some("blocked_after_action") {
+                        effective_fb_reason.clone().unwrap_or_else(|| {
+                            "Check the action in your app before running this schedule again."
+                                .to_string()
+                        })
+                    } else if requested.load(Ordering::Acquire) {
+                        "Check the action in your app before running this schedule again."
+                            .to_string()
+                    } else if done.outcome.status == "completed" {
+                        "The summary did not pass its finish checks.".to_string()
+                    } else {
+                        "The AI provider could not finish. Check AI Providers and try again."
+                            .to_string()
+                    }
+                });
                 (
                     status,
                     done.provider,
                     done.model,
                     backup_only || done.used_backup,
-                    if backup_only {
-                        Some("No primary provider was available. Used your backup.".into())
-                    } else {
-                        done.backup_reason
-                    },
+                    effective_backup_reason,
                     done.finish_check,
                     done.retry_count,
                     done.outcome.content,
-                    (status == "failed").then(|| {
-                        if requested.load(Ordering::Acquire) {
-                            "Check the action in your app before running this schedule again."
-                                .to_string()
-                        } else if done.outcome.status == "completed" {
-                            "The summary did not pass its finish checks.".to_string()
-                        } else {
-                            "The AI provider could not finish. Check AI Providers and try again."
-                                .to_string()
-                        }
-                    }),
+                    err_msg,
+                    meta,
                 )
             }
-            Err(_) => (
-                if reservation.is_cancelled() {
-                    "stopped"
-                } else {
-                    "failed"
-                },
-                primary_provider,
-                primary_model.clone(),
-                false,
-                None,
-                FinishCheckEvaluation {
-                    passed: false,
-                    missing_items: vec![],
-                    summary: "No summary was available to check.".into(),
-                },
-                0,
-                String::new(),
-                Some("Could not finish this run. Check AI Providers and try again.".into()),
-            ),
+            Err(_) => {
+                let blocked_msg = match run_fence.evaluate_after_failure(reservation.is_cancelled(), None) {
+                    crate::routing::FallbackDecision::Blocked { owner_message, .. } => {
+                        Some(owner_message)
+                    }
+                    _ => None,
+                };
+                let meta = crate::db::RoutingAuditMeta {
+                    selection_mode: Some(selection_mode.as_str().to_string()),
+                    selection_reason: primary_selection_reason,
+                    fallback_state: blocked_msg.as_ref().map(|_| "blocked_after_action".to_string()),
+                    fallback_reason: blocked_msg.clone(),
+                };
+                (
+                    if reservation.is_cancelled() {
+                        "stopped"
+                    } else {
+                        "failed"
+                    },
+                    primary_provider,
+                    primary_model.clone(),
+                    false,
+                    None,
+                    FinishCheckEvaluation {
+                        passed: false,
+                        missing_items: vec![],
+                        summary: "No summary was available to check.".into(),
+                    },
+                    0,
+                    String::new(),
+                    Some(blocked_msg.unwrap_or_else(|| {
+                        "Could not finish this run. Check AI Providers and try again.".into()
+                    })),
+                    meta,
+                )
+            }
         };
 
         if let Some(ref msg_id) = assistant_msg_id {
@@ -1163,7 +1250,7 @@ impl SchedulerRuntime {
                 "stopped" => "stopped",
                 _ => "error",
             };
-            let _ = ctx.db.finalize_message(
+            let _ = ctx.db.finalize_message_with_routing(
                 msg_id,
                 &content,
                 None,
@@ -1172,6 +1259,7 @@ impl SchedulerRuntime {
                 Some(used_provider.as_str()),
                 used_model.as_deref(),
                 err_text.as_deref(),
+                Some(&routing_meta),
             );
         }
 
@@ -1201,7 +1289,7 @@ impl SchedulerRuntime {
         );
 
         ctx.db
-            .finalize_automation_run(
+            .finalize_automation_run_with_routing(
                 run_id,
                 final_status,
                 Some(used_provider.as_str()),
@@ -1215,6 +1303,7 @@ impl SchedulerRuntime {
                 target_thread_id.as_deref(),
                 assistant_msg_id.as_deref(),
                 err_text.as_deref(),
+                Some(&routing_meta),
             )
             .unwrap_or_else(|_| {
                 fallback_failed_run(run_id, automation, "Could not save run results.")
@@ -1296,6 +1385,9 @@ pub struct FailoverRunOutput {
     pub model: Option<String>,
     pub used_backup: bool,
     pub backup_reason: Option<String>,
+    pub selection_reason: Option<String>,
+    pub fallback_state: Option<String>,
+    pub fallback_reason: Option<String>,
     pub finish_check: FinishCheckEvaluation,
     pub retry_count: u8,
 }
@@ -1310,7 +1402,9 @@ pub fn run_with_failover_and_finish_checks_tagged(
     parent_message_id: &str,
     minion: &Minion,
     primary: &ResolvedAccount,
-    backup: Option<&ResolvedAccount>,
+    fallback: Option<&crate::routing::PlannedCandidate>,
+    selection_mode: crate::db::ModelSelectionMode,
+    primary_selection_reason: Option<&str>,
     detected_default: Option<&str>,
     workspace_dir: PathBuf,
     agents_md: String,
@@ -1318,6 +1412,7 @@ pub fn run_with_failover_and_finish_checks_tagged(
     prompt: &str,
     finish_check: &FinishCheckConfig,
     actions: Option<&ActionRuntimeHooks>,
+    fence: &crate::routing::FallbackFence,
     requested: &AtomicBool,
     automation_run_id: Option<&str>,
     primary_kind: &'static str,
@@ -1326,6 +1421,8 @@ pub fn run_with_failover_and_finish_checks_tagged(
     let run_once = |acct: &ResolvedAccount,
                     attempt_kind: &'static str,
                     attempt_number: i64,
+                    sel_reason: Option<String>,
+                    fb_state: Option<String>,
                     msg: &str| {
         run_manager_turn_with_delegation_tagged(
             db,
@@ -1352,9 +1449,18 @@ pub fn run_with_failover_and_finish_checks_tagged(
                 attempt_kind,
                 attempt_number,
                 automation_run_id: automation_run_id.map(str::to_string),
+                selection_mode: Some(selection_mode.as_str().to_string()),
+                selection_reason: sel_reason,
+                fallback_state: fb_state,
             }),
             &|_| {},
-            &|_| delegated.store(true, Ordering::Release),
+            &|del_ev| {
+                delegated.store(true, Ordering::Release);
+                fence.record(
+                    crate::routing::SideEffectKind::DelegationDispatched,
+                    del_ev.delegation.to_minion_name.clone(),
+                );
+            },
         )
     };
 
@@ -1364,11 +1470,27 @@ pub fn run_with_failover_and_finish_checks_tagged(
     let mut active_exec_env = primary.exec_env.clone();
     let mut active_account_id = primary.account_id.clone();
     let mut active_account_name = primary.account_name.clone();
+    let mut active_selection_reason = primary_selection_reason.map(str::to_string);
     let mut used_backup = false;
     let mut backup_reason: Option<String> = None;
+    let mut fallback_state: Option<String> = None;
+    let mut fallback_reason: Option<String> = None;
 
-    let mut outcome = match run_once(primary, primary_kind, 1, prompt) {
-        Ok(out) if out.status == "completed" && !out.content.trim().is_empty() => out,
+    let mut outcome = match run_once(
+        primary,
+        primary_kind,
+        1,
+        active_selection_reason.clone(),
+        None,
+        prompt,
+    ) {
+        Ok(out) if out.status == "completed" && !out.content.trim().is_empty() => {
+            crate::routing::record_provider_success(
+                primary.account_id.as_deref(),
+                primary.model.as_deref(),
+            );
+            out
+        }
         primary_res => {
             if reservation.is_cancelled() {
                 return Ok(FailoverRunOutput {
@@ -1385,6 +1507,9 @@ pub fn run_with_failover_and_finish_checks_tagged(
                     model: primary.model.clone(),
                     used_backup: false,
                     backup_reason: None,
+                    selection_reason: active_selection_reason,
+                    fallback_state: None,
+                    fallback_reason: None,
                     finish_check: FinishCheckEvaluation {
                         passed: false,
                         missing_items: vec![],
@@ -1393,29 +1518,51 @@ pub fn run_with_failover_and_finish_checks_tagged(
                     retry_count: 0,
                 });
             }
-            // A failed provider can already have dispatched an action through a
-            // delegate, or returned partial work. Never replay that request.
-            let safe_to_repeat = !requested.load(Ordering::Acquire)
-                && !delegated.load(Ordering::Acquire)
-                && primary_res.as_ref().map_or(true, |out| {
-                    out.status != "stopped"
-                        && out.tool_events.is_empty()
-                        && out.content.trim().is_empty()
-                });
-            if let Some(backup_acct) = backup.filter(|_| safe_to_repeat) {
-                used_backup = true;
-                active_provider = backup_acct.provider;
-                active_model = backup_acct.model.clone();
-                active_effort = backup_acct.reasoning_effort;
-                active_exec_env = backup_acct.exec_env.clone();
-                active_account_id = backup_acct.account_id.clone();
-                active_account_name = backup_acct.account_name.clone();
-                backup_reason = Some(format!(
-                    "Primary {} was unavailable — switched to backup {}.",
-                    primary.account_name, backup_acct.account_name
-                ));
-                run_once(backup_acct, "schedule_failover", 2, prompt).unwrap_or_else(|_| {
-                    CliTurnOutcome {
+            if requested.load(Ordering::Acquire) {
+                fence.record(
+                    crate::routing::SideEffectKind::ExternalActionRequested,
+                    "Connected App action",
+                );
+            }
+            if delegated.load(Ordering::Acquire) {
+                fence.record(
+                    crate::routing::SideEffectKind::DelegationDispatched,
+                    "team delegation",
+                );
+            }
+            let decision = fence.evaluate_after_failure(
+                reservation.is_cancelled(),
+                primary_res.as_ref().ok(),
+            );
+            match (decision, fallback) {
+                (crate::routing::FallbackDecision::SafeToFallback, Some(fb)) => {
+                    crate::routing::record_clean_provider_failure(
+                        primary.account_id.as_deref(),
+                        primary.model.as_deref(),
+                    );
+                    used_backup = true;
+                    active_provider = fb.resolved.provider;
+                    active_model = fb.resolved.model.clone();
+                    active_effort = fb.resolved.reasoning_effort;
+                    active_exec_env = fb.resolved.exec_env.clone();
+                    active_account_id = fb.resolved.account_id.clone();
+                    active_account_name = fb.resolved.account_name.clone();
+                    if let Some(ref r) = fb.selection_reason {
+                        active_selection_reason = Some(r.clone());
+                    }
+                    let fb_msg = crate::routing::format_clean_fallback_reason(primary, fb);
+                    backup_reason = Some(fb_msg.clone());
+                    fallback_state = fb.fallback_tag.map(str::to_string);
+                    fallback_reason = Some(fb_msg);
+                    let fb_out = run_once(
+                        &fb.resolved,
+                        "schedule_failover",
+                        2,
+                        active_selection_reason.clone(),
+                        fallback_state.clone(),
+                        prompt,
+                    )
+                    .unwrap_or_else(|_| CliTurnOutcome {
                         content: String::new(),
                         thinking: None,
                         tool_events: vec![],
@@ -1423,10 +1570,42 @@ pub fn run_with_failover_and_finish_checks_tagged(
                         status: "error".into(),
                         error_text: None,
                         usage: Default::default(),
+                    });
+                    if fb_out.status == "completed" && !fb_out.content.trim().is_empty() {
+                        crate::routing::record_provider_success(
+                            fb.resolved.account_id.as_deref(),
+                            fb.resolved.model.as_deref(),
+                        );
                     }
-                })
-            } else {
-                primary_res?
+                    fb_out
+                }
+                (crate::routing::FallbackDecision::Blocked { owner_message, .. }, _) => {
+                    fallback_state = Some("blocked_after_action".into());
+                    fallback_reason = Some(owner_message.clone());
+                    match primary_res {
+                        Ok(mut out) => {
+                            out.status = "error".into();
+                            out.error_text = Some(owner_message);
+                            out
+                        }
+                        Err(_) => CliTurnOutcome {
+                            content: String::new(),
+                            thinking: None,
+                            tool_events: vec![],
+                            session_id: None,
+                            status: "error".into(),
+                            error_text: Some(owner_message),
+                            usage: Default::default(),
+                        },
+                    }
+                }
+                _ => {
+                    crate::routing::record_clean_provider_failure(
+                        primary.account_id.as_deref(),
+                        primary.model.as_deref(),
+                    );
+                    primary_res?
+                }
             }
         }
     };
@@ -1440,6 +1619,7 @@ pub fn run_with_failover_and_finish_checks_tagged(
     }
     if outcome.status == "completed"
         && !fc_eval.passed
+        && !fence.has_external_or_team_action()
         && !requested.load(Ordering::Acquire)
         && !delegated.load(Ordering::Acquire)
         && outcome.tool_events.is_empty()
@@ -1485,6 +1665,9 @@ pub fn run_with_failover_and_finish_checks_tagged(
                     channel_id: None,
                     automation_run_id: automation_run_id.map(str::to_string),
                     started_at: retry_started,
+                    selection_mode: Some(selection_mode.as_str().to_string()),
+                    selection_reason: active_selection_reason.clone(),
+                    fallback_state: fallback_state.clone(),
                 },
                 &retried,
             );
@@ -1501,6 +1684,9 @@ pub fn run_with_failover_and_finish_checks_tagged(
         model: active_model,
         used_backup,
         backup_reason,
+        selection_reason: active_selection_reason,
+        fallback_state,
+        fallback_reason,
         finish_check: fc_eval,
         retry_count,
     })
@@ -1533,6 +1719,10 @@ fn fallback_failed_run(run_id: &str, automation: &Automation, msg: &str) -> Auto
         acknowledged_at: None,
         started_at: now,
         completed_at: Some(now),
+        selection_mode: None,
+        selection_reason: None,
+        fallback_state: None,
+        fallback_reason: None,
     }
 }
 
@@ -1804,6 +1994,7 @@ fn macos_launch_agent_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::team::resolve_minion_account;
     use crate::cli::detect_providers;
     use crate::db::SaveAutomationInput;
 
@@ -2515,5 +2706,356 @@ exit 1
             content.check_instructions,
             "Name the audience and provide one draft for review."
         );
+    }
+
+    fn write_cross_platform_mock_cli(
+        dir: &std::path::Path,
+        stem: &str,
+        payload_file: Option<&std::path::Path>,
+        log_file: Option<&std::path::Path>,
+        exit_code: i32,
+    ) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{stem}.cmd"));
+            let mut body = String::from("@echo off\r\n");
+            if let Some(log) = log_file {
+                body.push_str(&format!("echo called>>\"{}\"\r\n", log.display()));
+            }
+            if let Some(payload) = payload_file {
+                body.push_str(&format!("type \"{}\"\r\n", payload.display()));
+            }
+            if exit_code != 0 {
+                body.push_str("echo provider error 1>&2\r\n");
+            }
+            body.push_str(&format!("exit /b {exit_code}\r\n"));
+            std::fs::write(&path, body).unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(format!("{stem}.sh"));
+            let mut body = String::from("#!/bin/sh\ncat >/dev/null\n");
+            if let Some(log) = log_file {
+                body.push_str(&format!("echo called >> \"{}\"\n", log.display()));
+            }
+            if let Some(payload) = payload_file {
+                body.push_str(&format!("cat \"{}\"\n", payload.display()));
+            }
+            if exit_code != 0 {
+                body.push_str("echo 'provider error' >&2\n");
+            }
+            body.push_str(&format!("exit {exit_code}\n"));
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
+    struct MockEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl MockEnvGuard {
+        fn set(pairs: &[(&'static str, &std::path::Path)]) -> Self {
+            let mut prev = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                prev.push((*k, std::env::var_os(k)));
+                unsafe {
+                    std::env::set_var(k, v);
+                }
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for MockEnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.0.drain(..) {
+                unsafe {
+                    match prev {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+            crate::routing::clear_routing_runtime_cache_for_tests();
+        }
+    }
+
+    #[test]
+    fn b08_auto_clean_failover_records_both_attempts_and_reason() {
+        let _env_lock = crate::cli::MOCK_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::routing::clear_routing_runtime_cache_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let ws = Arc::new(WorkspaceRoot::new(dir.path().join("MBots")).unwrap());
+        let runtime = Arc::new(ChatRuntime::new());
+        let secrets = Arc::new(SecretStore::new(dir.path().join("secrets")));
+        let broker = Arc::new(ApprovalBroker::new());
+        let browser = Arc::new(BrowserManager::new_for_tests(dir.path().to_path_buf()));
+
+        // Disable Claude & Antigravity so Auto deterministically ranks sys-codex (#1) -> sys-opencode (#2).
+        db.set_provider_account_enabled("sys-claude", false).unwrap();
+        db.set_provider_account_enabled("sys-antigravity", false).unwrap();
+
+        let minion =
+            service::create_minion_impl(&db, &ws, "Nova", "analyst", "cobalt", "sky", None).unwrap();
+        db.set_minion_primary_choice(
+            &minion.id,
+            crate::db::ModelSelectionMode::Auto,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let codex_calls = dir.path().join("codex-calls.log");
+        let oc_calls = dir.path().join("oc-calls.log");
+        let oc_payload = dir.path().join("oc-payload.txt");
+        std::fs::write(
+            &oc_payload,
+            "{\"type\":\"text\",\"part\":{\"text\":\"Cash reserve is $52,000 and pipeline is healthy.\"}}\n{\"type\":\"step_finish\",\"part\":{\"id\":\"p1\",\"tokens\":{\"input\":50,\"output\":25,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}}\n",
+        )
+        .unwrap();
+
+        let mock_codex = write_cross_platform_mock_cli(dir.path(), "mock-codex-fail", None, Some(&codex_calls), 1);
+        let mock_oc = write_cross_platform_mock_cli(dir.path(), "mock-oc-ok", Some(&oc_payload), Some(&oc_calls), 0);
+
+        let _env_guard = MockEnvGuard::set(&[
+            (CliProviderId::Codex.env_override_key(), &mock_codex),
+            (CliProviderId::Opencode.env_override_key(), &mock_oc),
+        ]);
+
+        let auto = db
+            .save_automation(
+                &SaveAutomationInput {
+                    id: None,
+                    minion_id: minion.id.clone(),
+                    name: "Auto cash brief".into(),
+                    prompt: "Report cash reserve.".into(),
+                    workflow_id: None,
+                    schedule_kind: "daily".into(),
+                    schedule_time: Some("07:30".into()),
+                    schedule_days: None,
+                    interval_hours: None,
+                    enabled: Some(true),
+                    catch_up_missed: Some(false),
+                    delivery_mode: Some("briefing_and_chat".into()),
+                    finish_check: Some(FinishCheckConfig {
+                        require_non_empty: true,
+                        required_terms: vec!["cash".into()],
+                        check_instructions: String::new(),
+                        max_retries: 0,
+                    }),
+                },
+                Some(now_unix_ms() + 60_000),
+            )
+            .unwrap();
+
+        let ctx = SchedulerContext {
+            db: Arc::clone(&db),
+            workspace: Arc::clone(&ws),
+            accounts_root: Arc::new(ProviderAccountsRoot::new(dir.path().to_path_buf())),
+            runtime,
+            secrets,
+            broker,
+            browser,
+            on_approval: Arc::new(|_| {}),
+            on_automation_event: Arc::new(|_| {}),
+        };
+        let sched = Arc::new(SchedulerRuntime::new());
+        let run = sched.execute_automation(&ctx, &auto, "manual", None).unwrap();
+        drop(_env_guard);
+
+        assert_eq!(run.status, "completed");
+        assert!(run.used_backup_model);
+        assert_eq!(run.provider_id.as_deref(), Some("opencode"));
+        assert_eq!(run.selection_mode.as_deref(), Some("auto"));
+        assert_eq!(run.fallback_state.as_deref(), Some("used_auto_fallback"));
+        assert!(run.selection_reason.as_deref().is_some_and(|r| r.contains("Auto chose")));
+        assert!(run.fallback_reason.as_deref().is_some_and(|r| r.contains("Auto fallback")));
+
+        assert_eq!(std::fs::read_to_string(&codex_calls).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(&oc_calls).unwrap().lines().count(), 1);
+
+        let usage_rows: Vec<_> = db
+            .list_usage_records(Some("mbots"), None, 20)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.automation_run_id.as_deref() == Some(run.id.as_str()))
+            .collect();
+        assert_eq!(usage_rows.len(), 2);
+        assert!(usage_rows
+            .iter()
+            .any(|r| r.attempt_kind == "schedule" && r.status == "error" && r.attempt_number == 1 && r.selection_mode.as_deref() == Some("auto")));
+        assert!(usage_rows
+            .iter()
+            .any(|r| r.attempt_kind == "schedule_failover" && r.status == "completed" && r.attempt_number == 2 && r.fallback_state.as_deref() == Some("used_auto_fallback")));
+
+        let resolved_q = crate::usage_dashboard::resolve_usage_window(
+            &crate::usage_dashboard::DashboardQuery {
+                range: "7d".into(),
+                filters: crate::usage_dashboard::DashboardFilters {
+                    sources: vec!["mbots".into()],
+                    ..Default::default()
+                },
+                facet_page: None,
+                day: None,
+                group_by: None,
+                group_offset: None,
+                cursor: None,
+                page_size: None,
+                as_of_ms: None,
+            },
+            crate::usage::now_ms(),
+        )
+        .unwrap();
+        let dash = db.query_usage_dashboard(&resolved_q).unwrap();
+        assert_eq!(dash.totals.failover_count, 1);
+    }
+
+    #[test]
+    fn b08_failure_after_side_effect_blocks_fallback_and_persists_across_reopen() {
+        let _env_lock = crate::cli::MOCK_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::routing::clear_routing_runtime_cache_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mbots.db");
+        let db = Arc::new(Database::open(&db_path).unwrap());
+        let ws = Arc::new(WorkspaceRoot::new(dir.path().join("MBots")).unwrap());
+        let runtime = Arc::new(ChatRuntime::new());
+        let secrets = Arc::new(SecretStore::new(dir.path().join("secrets")));
+        let broker = Arc::new(ApprovalBroker::new());
+        let browser = Arc::new(BrowserManager::new_for_tests(dir.path().to_path_buf()));
+
+        let minion =
+            service::create_minion_impl(&db, &ws, "Mochi", "cfo", "mochi", "mint", None).unwrap();
+        db.set_minion_provider_account(&minion.id, Some("sys-codex"), None, None)
+            .unwrap();
+        db.set_minion_backup_provider(&minion.id, Some("opencode"), None)
+            .unwrap();
+
+        // Primary mock emits partial output (side effect) and then crashes with exit 1!
+        let partial_payload = dir.path().join("partial-codex.txt");
+        std::fs::write(
+            &partial_payload,
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Sending invoice reminder to Acme...\"}}\n",
+        )
+        .unwrap();
+        let backup_calls = dir.path().join("backup-never-called.log");
+        let ok_payload = dir.path().join("ok-oc.txt");
+        std::fs::write(
+            &ok_payload,
+            "{\"type\":\"text\",\"part\":{\"text\":\"Duplicate run that must never happen\"}}\n",
+        )
+        .unwrap();
+
+        let mock_codex = write_cross_platform_mock_cli(
+            dir.path(),
+            "mock-codex-partial-fail",
+            Some(&partial_payload),
+            None,
+            1,
+        );
+        let mock_oc = write_cross_platform_mock_cli(
+            dir.path(),
+            "mock-oc-backup",
+            Some(&ok_payload),
+            Some(&backup_calls),
+            0,
+        );
+
+        let _env_guard = MockEnvGuard::set(&[
+            (CliProviderId::Codex.env_override_key(), &mock_codex),
+            (CliProviderId::Opencode.env_override_key(), &mock_oc),
+        ]);
+
+        let auto = db
+            .save_automation(
+                &SaveAutomationInput {
+                    id: None,
+                    minion_id: minion.id.clone(),
+                    name: "Invoice check".into(),
+                    prompt: "Review overdue invoices.".into(),
+                    workflow_id: None,
+                    schedule_kind: "daily".into(),
+                    schedule_time: Some("08:00".into()),
+                    schedule_days: None,
+                    interval_hours: None,
+                    enabled: Some(true),
+                    catch_up_missed: Some(false),
+                    delivery_mode: Some("briefing_and_chat".into()),
+                    finish_check: Some(FinishCheckConfig {
+                        require_non_empty: true,
+                        required_terms: vec![],
+                        check_instructions: String::new(),
+                        max_retries: 1,
+                    }),
+                },
+                Some(now_unix_ms() + 60_000),
+            )
+            .unwrap();
+
+        let ctx = SchedulerContext {
+            db: Arc::clone(&db),
+            workspace: Arc::clone(&ws),
+            accounts_root: Arc::new(ProviderAccountsRoot::new(dir.path().to_path_buf())),
+            runtime,
+            secrets,
+            broker,
+            browser,
+            on_approval: Arc::new(|_| {}),
+            on_automation_event: Arc::new(|_| {}),
+        };
+        let sched = Arc::new(SchedulerRuntime::new());
+        let run = sched.execute_automation(&ctx, &auto, "manual", None).unwrap();
+        drop(_env_guard);
+
+        // ZERO duplicate calls to the backup CLI!
+        assert!(!backup_calls.exists(), "Backup CLI must never be called after side effects");
+        assert_eq!(run.status, "failed");
+        assert!(!run.used_backup_model);
+        assert_eq!(run.retry_count, 0);
+        assert_eq!(run.fallback_state.as_deref(), Some("blocked_after_action"));
+        assert!(run
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("did not retry automatically")));
+
+        let target_thread_id = run.thread_id.clone().expect("chat delivery thread");
+        let run_id = run.id.clone();
+        drop(sched);
+        drop(ctx);
+        drop(db);
+
+        // Reopen SQLite from disk and verify durable blocked_after_action state everywhere.
+        let reopened = Database::open(&db_path).unwrap();
+        let saved_run = reopened
+            .list_automation_runs(Some(&auto.id), 5)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .expect("saved run");
+        assert_eq!(saved_run.fallback_state.as_deref(), Some("blocked_after_action"));
+        assert!(saved_run.fallback_reason.is_some());
+
+        let saved_msgs = reopened.list_messages(&target_thread_id, 20, None).unwrap();
+        let assistant_msg = saved_msgs
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message");
+        assert_eq!(assistant_msg.fallback_state.as_deref(), Some("blocked_after_action"));
+        assert!(assistant_msg.fallback_reason.is_some());
+
+        let saved_usage: Vec<_> = reopened
+            .list_usage_records(Some("mbots"), None, 10)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.automation_run_id.as_deref() == Some(run_id.as_str()))
+            .collect();
+        assert_eq!(saved_usage.len(), 1);
+        assert_eq!(saved_usage[0].fallback_state.as_deref(), Some("blocked_after_action"));
     }
 }

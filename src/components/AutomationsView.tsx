@@ -14,6 +14,7 @@ import {
   Square,
   Sun,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import {
   formatApiError,
@@ -572,9 +573,22 @@ export function AutomationsView({
                             {run.automationName}
                           </span>
                           <span className="text-fg-muted">· {run.minionName}</span>
-                          {run.usedBackupModel ? (
+                          {run.selectionMode === 'auto' ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-2 py-0.5 font-mono text-[10px] font-medium text-fg-primary">
+                              <Wand2 className="h-2.5 w-2.5" aria-hidden="true" />
+                              <span>Auto</span>
+                            </span>
+                          ) : null}
+                          {run.fallbackState === 'blocked_after_action' ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-2xs font-semibold text-danger-ink">
+                              <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+                              <span>No automatic retry</span>
+                            </span>
+                          ) : run.usedBackupModel ? (
                             <span className="rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">
-                              Backup model used
+                              {run.fallbackState === 'used_auto_fallback'
+                                ? 'Auto fallback used'
+                                : 'Backup model used'}
                             </span>
                           ) : null}
                           {run.status === 'needs_approval' ? (
@@ -589,8 +603,15 @@ export function AutomationsView({
                           {run.status === 'needs_approval' ? 'Review in Morning Briefing'
                             : run.status === 'stopped' ? 'Stopped'
                             : run.status === 'running' ? 'Running…'
+                            : run.fallbackState === 'blocked_after_action'
+                              ? (run.fallbackReason ?? run.errorText ?? 'Stopped — no automatic retry')
                             : run.finishCheckSummary ?? run.errorText ?? 'Completed'}
                         </span>
+                        {run.selectionReason ? (
+                          <p className="w-full text-2xs text-fg-muted pl-4">
+                            {run.selectionReason}
+                          </p>
+                        ) : null}
                       </div>
                     ))}
                   </div>

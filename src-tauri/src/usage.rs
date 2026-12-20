@@ -75,6 +75,9 @@ pub struct AttemptUsageContext {
     pub channel_id: Option<String>,
     pub automation_run_id: Option<String>,
     pub started_at: i64,
+    pub selection_mode: Option<String>,
+    pub selection_reason: Option<String>,
+    pub fallback_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +90,10 @@ struct ModelRatesPerMillion {
 
 /// Transparent published per-million-token API rates for cost & cache-savings estimation.
 /// Returns `None` for unknown, local, or free-tier models so M Bots never fabricates prices.
+pub(crate) fn model_blended_cost_per_million(model_id: &str) -> Option<f64> {
+    lookup_model_rates(model_id).map(|r| r.input * 0.65 + r.output * 0.35)
+}
+
 fn lookup_model_rates(model_id: &str) -> Option<ModelRatesPerMillion> {
     let lower = model_id.trim().to_ascii_lowercase();
     if lower.is_empty() || lower.contains("free") || lower.contains("big-pickle") {
@@ -285,6 +292,9 @@ pub fn record_mbots_attempt(
         started_at: ctx.started_at,
         completed_at: Some(completed_at),
         duration_ms: Some(duration_ms),
+        selection_mode: ctx.selection_mode.clone(),
+        selection_reason: ctx.selection_reason.clone(),
+        fallback_state: ctx.fallback_state.clone(),
     })?;
 
     if let (Some(account_id), Some(ref rl)) = (ctx.account_id.as_deref(), &outcome.usage.rate_limits)
@@ -1000,6 +1010,9 @@ fn import_codex_sessions(
                         started_at: line_ts,
                         completed_at: Some(line_ts),
                         duration_ms: None,
+                        selection_mode: None,
+                        selection_reason: None,
+                        fallback_state: None,
                     })? {
                         ImportedInsertOutcome::Inserted(_) => stats.added += 1,
                         ImportedInsertOutcome::Duplicate => stats.skipped_duplicate += 1,
@@ -1275,6 +1288,9 @@ fn import_opencode_db(
             started_at: started,
             completed_at: Some(completed),
             duration_ms: duration,
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         })? {
             ImportedInsertOutcome::Inserted(_) => stats.added += 1,
             ImportedInsertOutcome::Duplicate => stats.skipped_duplicate += 1,
@@ -1501,6 +1517,9 @@ fn import_claude_sessions(
                 started_at: entry.timestamp_ms,
                 completed_at: Some(entry.timestamp_ms),
                 duration_ms: None,
+                selection_mode: None,
+                selection_reason: None,
+                fallback_state: None,
             })? {
                 ImportedInsertOutcome::Inserted(_) => stats.added += 1,
                 ImportedInsertOutcome::Duplicate => stats.skipped_duplicate += 1,
@@ -1943,6 +1962,9 @@ mod tests {
                 channel_id: None,
                 automation_run_id: None,
                 started_at: 1_000,
+                selection_mode: None,
+                selection_reason: None,
+                fallback_state: None,
             },
             &mbots_outcome,
         )

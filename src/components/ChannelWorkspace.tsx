@@ -25,9 +25,11 @@ import {
   History,
   Loader2,
   Pencil,
+  ShieldAlert,
   Sparkles,
   Square,
   Users,
+  Wand2,
   Wrench,
 } from 'lucide-react';
 import {
@@ -202,8 +204,31 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
               <span>Handed off from {message.handoffFromName}</span>
             </span>
           ) : null}
+          {message.selectionMode === 'auto' ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] font-medium text-fg-primary">
+              <Wand2 className="h-2.5 w-2.5" aria-hidden="true" />
+              <span>Auto</span>
+            </span>
+          ) : null}
           {providerLabel ? (
-            <span className="text-2xs text-fg-muted">{providerLabel}</span>
+            <span className="text-2xs text-fg-muted">
+              {providerLabel}
+              {message.modelId ? ` · ${message.modelId}` : ''}
+            </span>
+          ) : null}
+          {message.fallbackState === 'used_backup' ? (
+            <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-fg-primary">
+              Used backup
+            </span>
+          ) : message.fallbackState === 'used_auto_fallback' ? (
+            <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-fg-primary">
+              Auto fallback
+            </span>
+          ) : message.fallbackState === 'blocked_after_action' ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-1.5 py-0.5 text-[10px] font-semibold text-danger-ink">
+              <ShieldAlert className="h-2.5 w-2.5" aria-hidden="true" />
+              <span>Stopped — no automatic retry</span>
+            </span>
           ) : null}
           {message.status === 'stopped' ? (
             <span className="rounded bg-subtle px-1.5 py-0.5 text-2xs font-medium text-fg-muted">
@@ -211,6 +236,23 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
             </span>
           ) : null}
         </div>
+
+        {message.selectionReason ? (
+          <p className="mb-1.5 text-2xs text-fg-secondary leading-snug">
+            {plainText(message.selectionReason)}
+          </p>
+        ) : null}
+
+        {message.fallbackReason &&
+        (message.fallbackState === 'used_backup' ||
+          message.fallbackState === 'used_auto_fallback') ? (
+          <p
+            role="status"
+            className="mb-1.5 rounded-md border border-border-subtle bg-surface-2 px-2.5 py-1 text-2xs text-fg-secondary"
+          >
+            {plainText(message.fallbackReason)}
+          </p>
+        ) : null}
 
         <ChannelActivityDisclosure
           thinking={message.thinking}
@@ -249,9 +291,25 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
             role="alert"
             className="mt-2 rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-fg-primary flex items-center justify-between gap-2 flex-wrap"
           >
-            <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger-ink" />
-              <span>{plainText(message.errorText ?? 'Unable to complete this reply.')}</span>
+            <div className="space-y-1 min-w-0">
+              {message.fallbackState === 'blocked_after_action' ? (
+                <div className="flex items-center gap-1.5 font-semibold text-danger-ink">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Stopped — no automatic retry</span>
+                </div>
+              ) : null}
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger-ink" />
+                <span>
+                  {plainText(
+                    message.fallbackState === 'blocked_after_action'
+                      ? (message.fallbackReason ??
+                          message.errorText ??
+                          'Stopped after an action started. Review before retrying manually.')
+                      : (message.errorText ?? 'Unable to complete this reply.'),
+                  )}
+                </span>
+              </div>
             </div>
             <div className="flex items-center gap-1.5">
               <Button variant="ghost" size="sm" onClick={onOpenProviders}>

@@ -18,6 +18,7 @@ import {
   type CreateMinionInput,
   type Minion,
   type MinionInstructions,
+  type ModelSelectionMode,
   type PermissionLevel,
   type ReasoningEffort,
   type UpdateMinionInput,
@@ -44,6 +45,7 @@ export interface MinionsState {
     accountId: string | null,
     modelId: string | null,
     reasoningEffort?: ReasoningEffort | null,
+    selectionMode?: ModelSelectionMode,
   ) => Promise<Minion>;
   setBackupProvider: (
     id: string,
@@ -127,8 +129,20 @@ export const useMinionsStore = create<MinionsState>((set) => ({
     return updated;
   },
 
-  setProviderAccount: async (id, accountId, modelId, reasoningEffort = null) => {
-    const updated = await apiSetMinionProviderAccount(id, accountId, modelId, reasoningEffort);
+  setProviderAccount: async (
+    id,
+    accountId,
+    modelId,
+    reasoningEffort = null,
+    selectionMode = 'fixed',
+  ) => {
+    const updated = await apiSetMinionProviderAccount(
+      id,
+      accountId,
+      modelId,
+      reasoningEffort,
+      selectionMode,
+    );
     set((state) => ({
       minions: state.minions.map((m) => (m.id === id && updated.id === id ? updated : m)),
     }));

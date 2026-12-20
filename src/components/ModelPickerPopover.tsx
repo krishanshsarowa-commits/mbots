@@ -18,12 +18,17 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
   formatApiError,
+  previewAutoModelSelection,
+  type AutoCostPreference,
+  type AutoSelectionPreview,
   type BotChoice,
   type CliProviderId,
+  type ModelSelectionMode,
   type ProviderAccountStatus,
   type ReasoningEffort,
 } from '../lib/api';
@@ -42,10 +47,23 @@ export interface ModelPickerPopoverProps {
   triggerRef: RefObject<HTMLButtonElement | null>;
   value: BotChoice;
   mode: 'primary' | 'hire' | 'backup';
+  minionId?: string | null;
+  roleId?: string | null;
   onApply: (choice: BotChoice) => Promise<void>;
   onClose: () => void;
   onManage: (accountId: string | null) => void;
   onProfile?: () => void;
+}
+
+function autoCostPreferenceLabel(pref: AutoCostPreference): string {
+  switch (pref) {
+    case 'save_cost':
+      return 'Save cost';
+    case 'best_quality':
+      return 'Best quality';
+    default:
+      return 'Balanced';
+  }
 }
 
 const POPOVER_MAX_WIDTH = 416;
@@ -127,6 +145,8 @@ export function ModelPickerPopover({
   triggerRef,
   value,
   mode,
+  minionId = null,
+  roleId = null,
   onApply,
   onClose,
   onManage,
@@ -142,13 +162,23 @@ export function ModelPickerPopover({
   const accounts = useProvidersStore((s) => s.accounts);
   const defaultAccountId = useProvidersStore((s) => s.defaultAccountId);
   const backupAccountId = useProvidersStore((s) => s.backupAccountId);
+  const autoCostPreference = useProvidersStore((s) => s.autoCostPreference);
   const loading = useProvidersStore((s) => s.loading);
 
-  const [draftAccountId, setDraftAccountId] = useState<string | null>(value.accountId ?? null);
-  const [draftModelId, setDraftModelId] = useState<string | null>(value.modelId ?? null);
-  const [draftEffort, setDraftEffort] = useState<ReasoningEffort | null>(
-    mode === 'backup' ? null : (value.reasoningEffort ?? null),
+  const [draftSelectionMode, setDraftSelectionMode] = useState<ModelSelectionMode>(
+    mode === 'backup' ? 'fixed' : (value.selectionMode ?? 'fixed'),
   );
+  const [draftAccountId, setDraftAccountId] = useState<string | null>(
+    mode !== 'backup' && value.selectionMode === 'auto' ? null : (value.accountId ?? null),
+  );
+  const [draftModelId, setDraftModelId] = useState<string | null>(
+    mode !== 'backup' && value.selectionMode === 'auto' ? null : (value.modelId ?? null),
+  );
+  const [draftEffort, setDraftEffort] = useState<ReasoningEffort | null>(
+    mode === 'backup' || value.selectionMode === 'auto' ? null : (value.reasoningEffort ?? null),
+  );
+  const [autoPreview, setAutoPreview] = useState<AutoSelectionPreview | null>(null);
+  const [autoPreviewLoading, setAutoPreviewLoading] = useState(false);
   const [search, setSearch] = useState('');
   const [customOpen, setCustomOpen] = useState(false);
   const [customInput, setCustomInput] = useState('');
@@ -208,9 +238,42 @@ export function ModelPickerPopover({
             staleSavedEffort: false,
             note: 'Backup accounts always run on Default effort.',
           }
-        : getEffortSupportState(selectedAccount, draftModelId, draftEffort),
-    [mode, selectedAccount, draftModelId, draftEffort],
+        : draftSelectionMode === 'auto'
+          ? {
+              supported: [] as ReasoningEffort[],
+              lockedByExplicitVariant: false,
+              requiresPinnedAccount: false,
+              requiresExplicitModel: false,
+              staleSavedEffort: false,
+              note: 'Auto always uses Default effort. Choose a fixed account to customize effort.',
+            }
+          : getEffortSupportState(selectedAccount, draftModelId, draftEffort),
+    [mode, draftSelectionMode, selectedAccount, draftModelId, draftEffort],
   );
+
+  // Live preview of what Auto would pick right now (zero LLM calls).
+  useEffect(() => {
+    if (mode === 'backup' || draftSelectionMode !== 'auto') return;
+    let active = true;
+    setAutoPreviewLoading(true);
+    void previewAutoModelSelection({
+      minionId,
+      roleId,
+      turnKind: 'chat',
+    })
+      .then((res) => {
+        if (active) setAutoPreview(res);
+      })
+      .catch(() => {
+        if (active) setAutoPreview(null);
+      })
+      .finally(() => {
+        if (active) setAutoPreviewLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, draftSelectionMode, minionId, roleId, accounts, autoCostPreference]);
 
   // Position anchored to trigger, clamping strictly within viewport with 12px gutters and flipping above if needed.
   const recomputePosition = useCallback(() => {
@@ -322,11 +385,23 @@ export function ModelPickerPopover({
     };
   }, [layerId, triggerRef]);
 
+  const handleSelectAuto = () => {
+    setErrorText(null);
+    setCustomOpen(false);
+    setCustomInput('');
+    setDraftSelectionMode('auto');
+    setDraftAccountId(null);
+    setDraftModelId(null);
+    setDraftEffort(null);
+  };
+
   const handleSelectAccount = (nextAccountId: string | null) => {
     setErrorText(null);
     setCustomOpen(false);
     setCustomInput('');
-    if (nextAccountId === draftAccountId) return;
+    const wasAuto = draftSelectionMode === 'auto';
+    setDraftSelectionMode('fixed');
+    if (!wasAuto && nextAccountId === draftAccountId) return;
     setDraftAccountId(nextAccountId);
     // Changing account clears previous model and effort overrides.
     setDraftModelId(null);
@@ -389,14 +464,33 @@ export function ModelPickerPopover({
 
   const canApply = useMemo(() => {
     if (saving) return false;
+    if (draftSelectionMode === 'auto') return true;
     if (missingAssignedAccount) return false;
     if (selectedAccount && !selectedAccount.enabled) return false;
     if (draftEffort && effortState.staleSavedEffort) return false;
     return true;
-  }, [saving, missingAssignedAccount, selectedAccount, draftEffort, effortState.staleSavedEffort]);
+  }, [saving, draftSelectionMode, missingAssignedAccount, selectedAccount, draftEffort, effortState.staleSavedEffort]);
 
   const handleApply = async () => {
     if (!canApply) return;
+    if (draftSelectionMode === 'auto' && mode !== 'backup') {
+      setSaving(true);
+      setErrorText(null);
+      try {
+        await onApply({
+          selectionMode: 'auto',
+          accountId: null,
+          modelId: null,
+          reasoningEffort: null,
+        });
+        onClose();
+      } catch (err) {
+        setErrorText(formatApiError(err));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     if (selectedAccount?.providerId === 'opencode') {
       const check = validateOpencodeModelAndEffort(draftModelId, mode === 'backup' ? null : draftEffort);
       if (!check.ok) {
@@ -408,6 +502,7 @@ export function ModelPickerPopover({
     setErrorText(null);
     try {
       await onApply({
+        selectionMode: 'fixed',
         accountId: draftAccountId,
         modelId: draftAccountId ? draftModelId : null,
         reasoningEffort: mode === 'backup' || !draftAccountId ? null : draftEffort,
@@ -429,11 +524,14 @@ export function ModelPickerPopover({
         ? `App default (${inheritedAccount.name})`
         : 'App default';
 
-  const headerTitle = selectedAccount
-    ? PROVIDER_LABELS[selectedAccount.providerId]
-    : mode === 'backup'
-      ? 'APP BACKUP'
-      : 'APP DEFAULT';
+  const headerTitle =
+    draftSelectionMode === 'auto' && mode !== 'backup'
+      ? 'AUTO'
+      : selectedAccount
+        ? PROVIDER_LABELS[selectedAccount.providerId]
+        : mode === 'backup'
+          ? 'APP BACKUP'
+          : 'APP DEFAULT';
 
   const dialogLabel =
     mode === 'backup'
@@ -483,15 +581,33 @@ export function ModelPickerPopover({
         className="flex w-14 shrink-0 flex-col items-center justify-between border-r border-border-subtle bg-surface-2 py-2.5 px-1.5"
       >
         <div className="flex w-full flex-col items-center gap-1.5 overflow-y-auto mbots-scroll">
+          {mode !== 'backup' ? (
+            <button
+              type="button"
+              title="Auto — pick the best eligible model automatically"
+              aria-label="Auto"
+              aria-pressed={draftSelectionMode === 'auto'}
+              onClick={handleSelectAuto}
+              className={cn(
+                'relative flex h-9 w-9 items-center justify-center rounded-lg border transition-colors duration-fast',
+                draftSelectionMode === 'auto'
+                  ? 'border-accent bg-accent text-accent-fg shadow-xs'
+                  : 'border-transparent text-fg-secondary hover:bg-hover hover:text-fg-primary',
+              )}
+            >
+              <Wand2 className="h-4 w-4" aria-hidden="true" />
+            </button>
+          ) : null}
+
           <button
             type="button"
             title={defaultOptionLabel}
             aria-label={defaultOptionLabel}
-            aria-pressed={draftAccountId === null}
+            aria-pressed={draftSelectionMode === 'fixed' && draftAccountId === null}
             onClick={() => handleSelectAccount(null)}
             className={cn(
               'relative flex h-9 w-9 items-center justify-center rounded-lg border transition-colors duration-fast',
-              draftAccountId === null
+              draftSelectionMode === 'fixed' && draftAccountId === null
                 ? 'border-accent bg-accent text-accent-fg shadow-xs'
                 : 'border-transparent text-fg-secondary hover:bg-hover hover:text-fg-primary',
             )}
@@ -500,7 +616,7 @@ export function ModelPickerPopover({
           </button>
 
           {visibleAccounts.map((acct) => {
-            const active = draftAccountId === acct.id;
+            const active = draftSelectionMode === 'fixed' && draftAccountId === acct.id;
             const attention = !acct.enabled || !acct.ready;
             return (
               <button
@@ -554,11 +670,13 @@ export function ModelPickerPopover({
                 <DotText text={headerTitle} label={headerTitle} height={15} />
               </div>
               <p className="mt-1 truncate font-mono text-2xs text-fg-secondary">
-                {selectedAccount
-                  ? `${selectedAccount.name} · ${safeVersionSubtitle(selectedAccount, loading)}`
-                  : missingAssignedAccount
-                    ? 'Assigned account unavailable — pick another account'
-                    : defaultOptionLabel}
+                {draftSelectionMode === 'auto' && mode !== 'backup'
+                  ? `Automatic selection · ${autoCostPreferenceLabel(autoPreview?.costPreference ?? autoCostPreference)} cost`
+                  : selectedAccount
+                    ? `${selectedAccount.name} · ${safeVersionSubtitle(selectedAccount, loading)}`
+                    : missingAssignedAccount
+                      ? 'Assigned account unavailable — pick another account'
+                      : defaultOptionLabel}
               </p>
             </div>
             <button
@@ -608,9 +726,70 @@ export function ModelPickerPopover({
           </div>
         </div>
 
-        {/* Scrollable model list or App default summary */}
+        {/* Scrollable model list, Auto summary, or App default summary */}
         <div className="min-h-0 flex-1 overflow-y-auto mbots-scroll px-3 py-2.5">
-          {!selectedAccount ? (
+          {draftSelectionMode === 'auto' && mode !== 'backup' ? (
+            <div className="space-y-2">
+              <div className="rounded-lg border border-border-subtle bg-surface-2 p-2.5 text-xs text-fg-secondary space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-semibold text-fg-primary">Automatic selection (Auto)</p>
+                  <span className="rounded-full border border-border-strong bg-surface px-2 py-0.5 font-mono text-[10px] font-medium text-fg-primary">
+                    {autoCostPreferenceLabel(autoPreview?.costPreference ?? autoCostPreference)}
+                  </span>
+                </div>
+                <p className="text-2xs leading-snug">
+                  Picks the best ready account and model by task tier, known limits, and cost preference.
+                </p>
+
+                {autoPreviewLoading ? (
+                  <p className="font-mono text-2xs text-fg-muted">Checking eligible accounts…</p>
+                ) : autoPreview ? (
+                  <div
+                    role="status"
+                    className={cn(
+                      'rounded-md border px-2.5 py-1.5 text-2xs space-y-0.5',
+                      autoPreview.available
+                        ? 'border-border-subtle bg-surface text-fg-primary'
+                        : 'border-danger-border bg-danger-subtle text-danger-ink',
+                    )}
+                  >
+                    {autoPreview.available ? (
+                      <p className="font-mono font-medium">
+                        Current pick:{' '}
+                        <span>
+                          {autoPreview.accountName}
+                          {autoPreview.modelId
+                            ? ` · ${formatModelDisplayName(autoPreview.modelId)}`
+                            : ''}
+                        </span>
+                      </p>
+                    ) : (
+                      <p className="font-semibold">No Auto-eligible account is ready right now</p>
+                    )}
+                    <p className={cn(autoPreview.available ? 'text-fg-secondary' : 'text-danger-ink')}>
+                      {autoPreview.selectionReason}
+                    </p>
+                  </div>
+                ) : null}
+
+                <p className="text-2xs text-fg-muted leading-snug">
+                  Safe fallback before side effects; stops for review once an external action starts.
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    restoreFocusRef.current = false;
+                    onClose();
+                    onManage(null);
+                  }}
+                  className="text-2xs font-medium text-fg-primary underline underline-offset-2 hover:opacity-80"
+                >
+                  Adjust Auto settings in AI Providers…
+                </button>
+              </div>
+            </div>
+          ) : !selectedAccount ? (
             <div className="space-y-2.5">
               <div className="rounded-lg border border-border-subtle bg-surface-2 p-3 text-xs text-fg-secondary space-y-1.5">
                 <p className="font-semibold text-fg-primary">{defaultOptionLabel}</p>

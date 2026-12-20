@@ -59,6 +59,7 @@ pub struct ApprovalContext {
     pub thread_id: Option<String>,
     pub channel_id: Option<String>,
     pub message_id: Option<String>,
+    pub fallback_fence: Option<crate::routing::FallbackFence>,
 }
 
 #[derive(Debug, Clone)]
@@ -974,6 +975,14 @@ fn handle_tool_call(state: &GatewayState, exposed_name: &str, args: &Value) -> V
     } else {
         humanize_tool_title(app_slug, &entry.tool.name)
     };
+    if let Some(ref fence) = state.context.fallback_fence {
+        let kind = if entry.tool.risk_level == "money" {
+            crate::routing::SideEffectKind::PaymentAttempted
+        } else {
+            crate::routing::SideEffectKind::ExternalActionRequested
+        };
+        fence.record(kind, format!("{action_title} via {}", current_app.name));
+    }
     let summary_fields = build_approval_summary_fields(args);
     let arguments_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
 
@@ -1035,6 +1044,14 @@ fn handle_tool_call(state: &GatewayState, exposed_name: &str, args: &Value) -> V
 
     match (decision, running) {
         (ApprovalDecision::Approved, Some(running)) => {
+            if let Some(ref fence) = state.context.fallback_fence {
+                let kind = if entry.tool.risk_level == "money" {
+                    crate::routing::SideEffectKind::PaymentAttempted
+                } else {
+                    crate::routing::SideEffectKind::ExternalActionDispatched
+                };
+                fence.record(kind, format!("{action_title} via {}", current_app.name));
+            }
             (state.on_approval)(ActionApprovalEvent {
                 kind: "updated".to_string(),
                 approval: running,
@@ -1096,6 +1113,12 @@ fn handle_tool_call(state: &GatewayState, exposed_name: &str, args: &Value) -> V
             }
         }
         (ApprovalDecision::Declined(note), _) => {
+            if let Some(ref fence) = state.context.fallback_fence {
+                fence.record(
+                    crate::routing::SideEffectKind::OwnerInterrupted,
+                    format!("Declined {action_title}"),
+                );
+            }
             let reason = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let summary = match reason {
                 Some(r) => format!("Declined by owner: {r}"),
@@ -1394,6 +1417,14 @@ fn handle_browser_tool_call(
 
     if !authorized() {
         return mcp_error_result("Browser access changed.");
+    }
+    if require_interactive {
+        if let Some(ref fence) = state.context.fallback_fence {
+            fence.record(
+                crate::routing::SideEffectKind::BrowserMutationAttempted,
+                format!("{tool_name} in Minion Browser"),
+            );
+        }
     }
     let automated = state.context.run_key.starts_with("auto:");
     match tool_name {
@@ -1738,6 +1769,17 @@ where
 
     match (decision, running) {
         (ApprovalDecision::Approved, Some(running)) => {
+            if let Some(ref fence) = state.context.fallback_fence {
+                let kind = if approval.risk_level == "money" {
+                    crate::routing::SideEffectKind::PaymentAttempted
+                } else {
+                    crate::routing::SideEffectKind::BrowserMutationAttempted
+                };
+                fence.record(
+                    kind,
+                    format!("{} in Minion Browser", approval.action_title),
+                );
+            }
             (state.on_approval)(ActionApprovalEvent {
                 kind: "updated".to_string(),
                 approval: running,
@@ -1803,6 +1845,12 @@ where
             }
         }
         (ApprovalDecision::Declined(note), _) => {
+            if let Some(ref fence) = state.context.fallback_fence {
+                fence.record(
+                    crate::routing::SideEffectKind::OwnerInterrupted,
+                    format!("Declined {action_title}"),
+                );
+            }
             let reason = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
             if let Ok(declined) = state.db.get_action_approval(&approval.id) {
                 (state.on_approval)(ActionApprovalEvent {
@@ -2055,6 +2103,7 @@ done
                 thread_id: Some(thread.id.clone()),
                 channel_id: None,
                 message_id: None,
+                fallback_fence: None,
             },
             Arc::new(|_| {}),
         )
@@ -2112,6 +2161,7 @@ done
                 thread_id: Some(thread.id.clone()),
                 channel_id: None,
                 message_id: None,
+                fallback_fence: None,
             },
             Arc::new(move |ev| {
                 let _ = ev_tx.send(ev);
@@ -2229,6 +2279,7 @@ done
                     thread_id: Some(thread.id.clone()),
                     channel_id: None,
                     message_id: None,
+                    fallback_fence: None,
                 },
                 Arc::new(move |ev| {
                     let _ = disc_tx.send(ev);
@@ -2319,6 +2370,7 @@ done
                 thread_id: None,
                 channel_id: None,
                 message_id: Some("briefing-example".into()),
+                fallback_fence: None,
             },
             Arc::new(move |ev| {
                 let _ = tx.send(ev);
@@ -2510,6 +2562,7 @@ done
             secrets: Arc::clone(&secrets),
             broker: Arc::clone(&broker),
             browser: None,
+            fallback_fence: None,
             on_approval: Arc::new(move |ev| {
                 let _ = ev_tx.send(ev);
             }),
@@ -2591,6 +2644,7 @@ done
                 thread_id: Some(thread.id.clone()),
                 channel_id: None,
                 message_id: None,
+                fallback_fence: None,
             },
             Arc::new(|_| {}),
         )
@@ -2614,6 +2668,7 @@ done
                 thread_id: Some(thread.id.clone()),
                 channel_id: None,
                 message_id: None,
+                fallback_fence: None,
             },
             Arc::new(|_| {}),
         )
@@ -2668,6 +2723,7 @@ done
                 thread_id: Some(thread.id.clone()),
                 channel_id: None,
                 message_id: None,
+                fallback_fence: None,
             },
             Arc::new(move |ev| {
                 let _ = ev_tx.send(ev);

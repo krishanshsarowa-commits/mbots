@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.08 Automatic Model Selection &amp; Safe Fallback review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:250px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:46px 1fr 72px;align-items:center;gap:6px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="auto-picker" data-note="Custom model picker adds Auto on the left rail alongside App default and named accounts: live Current pick skips exhausted shared-subscription accounts, displays the plain-English reason, locks Effort to Default, and links to AI Providers.">01 · Auto model picker</option>
+<option value="providers-auto" data-note="AI Providers introduces the workspace Auto cost preference segmented control (Balanced, Save cost, Best quality) and per-account Allow in Auto switches with Manual only badges when opted out.">02 · AI Providers · Auto controls</option>
+<option value="auto-reply" data-note="Auto replies display an Auto provenance pill, the chosen provider and model, and a plain-English selection reason showing task tier, cost preference, and remaining known limit without leaking prompt text or raw fingerprints.">03 · Chat · Auto selection reason</option>
+<option value="clean-fallback" data-note="When a primary account fails cleanly before any external action or partial output, M Bots safely switches once and labels the reply with Auto fallback and the plain-English fallback reason.">04 · Chat · Safe pre-action fallback</option>
+<option value="blocked-after-action" data-note="When a failure occurs after an external action (e.g. Stripe invoice) starts, the unified FallbackFence hard-stops automatic retry, showing Stopped — no automatic retry so money or messages are never sent twice.">05 · Chat · Hard stop after action</option>
+<option value="hire-auto" data-note="Hire Step 3 supports choosing Auto or a fixed account/model before creating a teammate, while preserving unsaved selections across navigation.">06 · Hire Step 3 · Auto</option>
+<option value="profile-auto" data-note="Bot Profile shows Auto on the primary picker alongside a fixed Backup AI Account &amp; Model picker (which never offers Auto).">07 · Profile · Auto &amp; Backup</option>
+<option value="briefing-safety" data-note="Morning Briefing surfaces both Auto scheduled updates (with selection reason and Auto fallback) and distinct No automatic retry callouts when a scheduled run stopped after an external action.">08 · Morning Briefing · Safety</option>
+<option value="schedules-runs" data-note="Schedules Recent runs lists Auto provenance, Auto fallback used, and No automatic retry status cleanly alongside finish checks.">09 · Schedules · Recent runs</option>
+<option value="usage-ledger" data-note="Usage Activity ledger records every provider attempt separately — failed Attempt #1, Attempt #2 · Auto fallback (with Est. and Reported USD kept separate), and No automatic retry — plus plain-English selection reasons.">10 · Usage · Activity ledger</option>
+<option value="setup-no-provider" data-note="With zero installed or ready providers, selecting Auto in the picker displays an honest unavailable notice guiding the owner to AI Providers instead of fabricating picks.">11 · No-provider Auto guidance</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="auto-picker-dark-1100" width="1100" height="720" alt="Custom model picker with Auto selected, dark theme at 1100 pixels" src="captures/auto-picker-dark-1100.png">
+<img hidden id="auto-picker-dark-760" width="760" height="520" alt="Custom model picker with Auto selected, dark theme at 760 pixels" src="captures/auto-picker-dark-760.png">
+<img hidden id="auto-picker-light-1100" width="1100" height="720" alt="Custom model picker with Auto selected, light theme at 1100 pixels" src="captures/auto-picker-light-1100.png">
+<img hidden id="auto-picker-light-760" width="760" height="520" alt="Custom model picker with Auto selected, light theme at 760 pixels" src="captures/auto-picker-light-760.png">
+<img hidden id="providers-auto-dark-1100" width="1100" height="720" alt="AI Providers Auto cost preference and Allow in Auto switches, dark theme at 1100 pixels" src="captures/providers-auto-dark-1100.png">
+<img hidden id="providers-auto-dark-760" width="760" height="520" alt="AI Providers Auto cost preference and Allow in Auto switches, dark theme at 760 pixels" src="captures/providers-auto-dark-760.png">
+<img hidden id="providers-auto-light-1100" width="1100" height="720" alt="AI Providers Auto cost preference and Allow in Auto switches, light theme at 1100 pixels" src="captures/providers-auto-light-1100.png">
+<img hidden id="providers-auto-light-760" width="760" height="520" alt="AI Providers Auto cost preference and Allow in Auto switches, light theme at 760 pixels" src="captures/providers-auto-light-760.png">
+<img hidden id="auto-reply-dark-1100" width="1100" height="720" alt="Auto chat reply with plain-English selection reason, dark theme at 1100 pixels" src="captures/auto-reply-dark-1100.png">
+<img hidden id="auto-reply-dark-760" width="760" height="520" alt="Auto chat reply with plain-English selection reason, dark theme at 760 pixels" src="captures/auto-reply-dark-760.png">
+<img hidden id="auto-reply-light-1100" width="1100" height="720" alt="Auto chat reply with plain-English selection reason, light theme at 1100 pixels" src="captures/auto-reply-light-1100.png">
+<img hidden id="auto-reply-light-760" width="760" height="520" alt="Auto chat reply with plain-English selection reason, light theme at 760 pixels" src="captures/auto-reply-light-760.png">
+<img hidden id="clean-fallback-dark-1100" width="1100" height="720" alt="Clean pre-action Auto fallback in Chat, dark theme at 1100 pixels" src="captures/clean-fallback-dark-1100.png">
+<img hidden id="clean-fallback-dark-760" width="760" height="520" alt="Clean pre-action Auto fallback in Chat, dark theme at 760 pixels" src="captures/clean-fallback-dark-760.png">
+<img hidden id="clean-fallback-light-1100" width="1100" height="720" alt="Clean pre-action Auto fallback in Chat, light theme at 1100 pixels" src="captures/clean-fallback-light-1100.png">
+<img hidden id="clean-fallback-light-760" width="760" height="520" alt="Clean pre-action Auto fallback in Chat, light theme at 760 pixels" src="captures/clean-fallback-light-760.png">
+<img hidden id="blocked-after-action-dark-1100" width="1100" height="720" alt="Stopped no automatic retry callout in Chat after external action, dark theme at 1100 pixels" src="captures/blocked-after-action-dark-1100.png">
+<img hidden id="blocked-after-action-dark-760" width="760" height="520" alt="Stopped no automatic retry callout in Chat after external action, dark theme at 760 pixels" src="captures/blocked-after-action-dark-760.png">
+<img hidden id="blocked-after-action-light-1100" width="1100" height="720" alt="Stopped no automatic retry callout in Chat after external action, light theme at 1100 pixels" src="captures/blocked-after-action-light-1100.png">
+<img hidden id="blocked-after-action-light-760" width="760" height="520" alt="Stopped no automatic retry callout in Chat after external action, light theme at 760 pixels" src="captures/blocked-after-action-light-760.png">
+<img hidden id="hire-auto-dark-1100" width="1100" height="720" alt="Hire modal step 3 with Auto selected, dark theme at 1100 pixels" src="captures/hire-auto-dark-1100.png">
+<img hidden id="hire-auto-dark-760" width="760" height="520" alt="Hire modal step 3 with Auto selected, dark theme at 760 pixels" src="captures/hire-auto-dark-760.png">
+<img hidden id="hire-auto-light-1100" width="1100" height="720" alt="Hire modal step 3 with Auto selected, light theme at 1100 pixels" src="captures/hire-auto-light-1100.png">
+<img hidden id="hire-auto-light-760" width="760" height="520" alt="Hire modal step 3 with Auto selected, light theme at 760 pixels" src="captures/hire-auto-light-760.png">
+<img hidden id="profile-auto-dark-1100" width="1100" height="720" alt="Bot profile showing Auto primary and fixed backup picker, dark theme at 1100 pixels" src="captures/profile-auto-dark-1100.png">
+<img hidden id="profile-auto-dark-760" width="760" height="520" alt="Bot profile showing Auto primary and fixed backup picker, dark theme at 760 pixels" src="captures/profile-auto-dark-760.png">
+<img hidden id="profile-auto-light-1100" width="1100" height="720" alt="Bot profile showing Auto primary and fixed backup picker, light theme at 1100 pixels" src="captures/profile-auto-light-1100.png">
+<img hidden id="profile-auto-light-760" width="760" height="520" alt="Bot profile showing Auto primary and fixed backup picker, light theme at 760 pixels" src="captures/profile-auto-light-760.png">
+<img hidden id="briefing-safety-dark-1100" width="1100" height="720" alt="Morning Briefing showing No automatic retry and Auto selection reason, dark theme at 1100 pixels" src="captures/briefing-safety-dark-1100.png">
+<img hidden id="briefing-safety-dark-760" width="760" height="520" alt="Morning Briefing showing No automatic retry and Auto selection reason, dark theme at 760 pixels" src="captures/briefing-safety-dark-760.png">
+<img hidden id="briefing-safety-light-1100" width="1100" height="720" alt="Morning Briefing showing No automatic retry and Auto selection reason, light theme at 1100 pixels" src="captures/briefing-safety-light-1100.png">
+<img hidden id="briefing-safety-light-760" width="760" height="520" alt="Morning Briefing showing No automatic retry and Auto selection reason, light theme at 760 pixels" src="captures/briefing-safety-light-760.png">
+<img hidden id="schedules-runs-dark-1100" width="1100" height="720" alt="Schedules Recent runs showing Auto fallback and No automatic retry, dark theme at 1100 pixels" src="captures/schedules-runs-dark-1100.png">
+<img hidden id="schedules-runs-dark-760" width="760" height="520" alt="Schedules Recent runs showing Auto fallback and No automatic retry, dark theme at 760 pixels" src="captures/schedules-runs-dark-760.png">
+<img hidden id="schedules-runs-light-1100" width="1100" height="720" alt="Schedules Recent runs showing Auto fallback and No automatic retry, light theme at 1100 pixels" src="captures/schedules-runs-light-1100.png">
+<img hidden id="schedules-runs-light-760" width="760" height="520" alt="Schedules Recent runs showing Auto fallback and No automatic retry, light theme at 760 pixels" src="captures/schedules-runs-light-760.png">
+<img hidden id="usage-ledger-dark-1100" width="1100" height="720" alt="Usage Activity ledger showing separate failed attempt, Auto fallback attempt, and No automatic retry row, dark theme at 1100 pixels" src="captures/usage-ledger-dark-1100.png">
+<img hidden id="usage-ledger-dark-760" width="760" height="520" alt="Usage Activity ledger showing separate failed attempt, Auto fallback attempt, and No automatic retry row, dark theme at 760 pixels" src="captures/usage-ledger-dark-760.png">
+<img hidden id="usage-ledger-light-1100" width="1100" height="720" alt="Usage Activity ledger showing separate failed attempt, Auto fallback attempt, and No automatic retry row, light theme at 1100 pixels" src="captures/usage-ledger-light-1100.png">
+<img hidden id="usage-ledger-light-760" width="760" height="520" alt="Usage Activity ledger showing separate failed attempt, Auto fallback attempt, and No automatic retry row, light theme at 760 pixels" src="captures/usage-ledger-light-760.png">
+<img hidden id="setup-no-provider-dark-1100" width="1100" height="720" alt="Auto picker with zero installed providers showing honest guidance, dark theme at 1100 pixels" src="captures/setup-no-provider-dark-1100.png">
+<img hidden id="setup-no-provider-dark-760" width="760" height="520" alt="Auto picker with zero installed providers showing honest guidance, dark theme at 760 pixels" src="captures/setup-no-provider-dark-760.png">
+<img hidden id="setup-no-provider-light-1100" width="1100" height="720" alt="Auto picker with zero installed providers showing honest guidance, light theme at 1100 pixels" src="captures/setup-no-provider-light-1100.png">
+<img hidden id="setup-no-provider-light-760" width="760" height="520" alt="Auto picker with zero installed providers showing honest guidance, light theme at 760 pixels" src="captures/setup-no-provider-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.07.5 vs B.08 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · official 5-run</h3><div class="line"><span>B.07.5</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>527 ms</b></div><div class="line"><span>B.08</span><div class="track" aria-hidden="true"><span style="width:92.79%"></span></div><b>489 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.07.5</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>399.2 MiB</b></div><div class="line"><span>B.08</span><div class="track" aria-hidden="true"><span style="width:99.81%"></span></div><b>398.5 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.07.5</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.3 ms</b></div><div class="line"><span>B.08</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.3 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.07.5</span><div class="track" aria-hidden="true"><span style="width:98.48%"></span></div><b>3.23 MiB</b></div><div class="line"><span>B.08</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.28 MiB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Same-session standalone 5-run cold start: B.07.5 533 ms vs B.08 545 ms; 10-pair alternating: B.07.5 510 ms vs B.08 563 ms; 24 s settled working set: B.07.5 399.20 MiB (mbots.exe 29.36 MiB) vs B.08 398.46 MiB (mbots.exe 29.42 MiB); main JS gzip 113.32 kB with ModelPickerPopover (6.76 kB), browserRouting (4.32 kB), and UsageView (14.15 kB) kept lazy and unrequested at Team startup.</p></details><details><summary>About this walkthrough</summary><p>Offline Chromium captures of B.08 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom check) with reduced motion enabled. Auto model selection, AI Providers cost preference and Allow in Auto opt-outs, shared-subscription limit skipping, safe pre-action fallback, hard-stop post-action protection, and separate Usage Activity rows are verified without touching real host data or vendor CLI files.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

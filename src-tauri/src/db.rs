@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 12;
+pub const LATEST_SCHEMA_VERSION: u32 = 13;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -41,15 +41,24 @@ pub const VALID_USAGE_SOURCES: &[&str] = &["mbots", "imported"];
 pub const VALID_USAGE_COVERAGE: &[&str] = &["measured", "partial", "unknown"];
 pub const VALID_ATTEMPT_KINDS: &[&str] = &[
     "chat",
+    "chat_failover",
     "delegation",
+    "delegation_failover",
     "delegation_synthesis",
     "channel",
+    "channel_failover",
     "schedule",
     "schedule_failover",
     "schedule_retry",
     "briefing_digest",
     "architect",
     "outside_cli",
+];
+pub const VALID_SELECTION_MODES: &[&str] = &["fixed", "auto"];
+pub const VALID_FALLBACK_STATES: &[&str] = &[
+    "used_backup",
+    "used_auto_fallback",
+    "blocked_after_action",
 ];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -88,6 +97,12 @@ pub struct UsageRecord {
     pub completed_at: Option<i64>,
     pub duration_ms: Option<i64>,
     pub created_at: i64,
+    #[serde(default)]
+    pub selection_mode: Option<String>,
+    #[serde(default)]
+    pub selection_reason: Option<String>,
+    #[serde(default)]
+    pub fallback_state: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +136,9 @@ pub struct NewUsageRecord {
     pub started_at: i64,
     pub completed_at: Option<i64>,
     pub duration_ms: Option<i64>,
+    pub selection_mode: Option<String>,
+    pub selection_reason: Option<String>,
+    pub fallback_state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,8 +233,79 @@ pub struct ProviderAccount {
     pub binary_override: Option<String>,
     pub default_model: Option<String>,
     pub enabled: bool,
+    pub auto_eligible: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelSelectionMode {
+    #[default]
+    Fixed,
+    Auto,
+}
+
+impl ModelSelectionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fixed" => Some(Self::Fixed),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoCostPreference {
+    #[default]
+    Balanced,
+    SaveCost,
+    BestQuality,
+}
+
+impl AutoCostPreference {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::SaveCost => "save_cost",
+            Self::BestQuality => "best_quality",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Some(Self::Balanced),
+            "save_cost" => Some(Self::SaveCost),
+            "best_quality" => Some(Self::BestQuality),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::SaveCost => "Save cost",
+            Self::BestQuality => "Best quality",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingAuditMeta {
+    pub selection_mode: Option<String>,
+    pub selection_reason: Option<String>,
+    pub fallback_state: Option<String>,
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -275,6 +364,8 @@ impl ReasoningEffort {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotChoice {
+    #[serde(default)]
+    pub selection_mode: Option<ModelSelectionMode>,
     pub account_id: Option<String>,
     pub model_id: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -291,6 +382,7 @@ pub struct Minion {
     pub folder: String,
     pub pinned_at: Option<i64>,
     pub manager_id: Option<String>,
+    pub model_selection_mode: ModelSelectionMode,
     pub provider_id: Option<String>,
     pub provider_account_id: Option<String>,
     pub model_id: Option<String>,
@@ -344,6 +436,14 @@ pub struct ChatMessage {
     pub error_text: Option<String>,
     pub created_at: i64,
     pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub selection_mode: Option<String>,
+    #[serde(default)]
+    pub selection_reason: Option<String>,
+    #[serde(default)]
+    pub fallback_state: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +513,14 @@ pub struct ChannelMessage {
     pub error_text: Option<String>,
     pub created_at: i64,
     pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub selection_mode: Option<String>,
+    #[serde(default)]
+    pub selection_reason: Option<String>,
+    #[serde(default)]
+    pub fallback_state: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -662,6 +770,14 @@ pub struct AutomationRun {
     pub acknowledged_at: Option<i64>,
     pub started_at: i64,
     pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub selection_mode: Option<String>,
+    #[serde(default)]
+    pub selection_reason: Option<String>,
+    #[serde(default)]
+    pub fallback_state: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 
@@ -911,6 +1027,7 @@ fn provider_label_for_error(provider_id: &str) -> &'static str {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ValidatedPrimaryChoice {
+    pub selection_mode: ModelSelectionMode,
     pub provider_id: Option<String>,
     pub account_id: Option<String>,
     pub model_id: Option<String>,
@@ -919,10 +1036,26 @@ pub struct ValidatedPrimaryChoice {
 
 pub fn validate_primary_choice_with_conn(
     conn: &Connection,
+    selection_mode: ModelSelectionMode,
     account_id: Option<&str>,
     model_id: Option<&str>,
     reasoning_effort: Option<ReasoningEffort>,
 ) -> Result<ValidatedPrimaryChoice, String> {
+    if selection_mode == ModelSelectionMode::Auto {
+        if reasoning_effort.is_some() {
+            return Err(
+                "Auto chooses model and effort automatically. Pin a specific AI account to customise effort."
+                    .to_string(),
+            );
+        }
+        return Ok(ValidatedPrimaryChoice {
+            selection_mode: ModelSelectionMode::Auto,
+            provider_id: None,
+            account_id: None,
+            model_id: None,
+            reasoning_effort: None,
+        });
+    }
     let clean_model = validate_optional_model(model_id)?;
     let trimmed_account = account_id.map(str::trim).filter(|s| !s.is_empty());
     let Some(aid) = trimmed_account else {
@@ -933,6 +1066,7 @@ pub fn validate_primary_choice_with_conn(
             );
         }
         return Ok(ValidatedPrimaryChoice {
+            selection_mode: ModelSelectionMode::Fixed,
             provider_id: None,
             account_id: None,
             model_id: clean_model,
@@ -989,6 +1123,7 @@ pub fn validate_primary_choice_with_conn(
         }
     }
     Ok(ValidatedPrimaryChoice {
+        selection_mode: ModelSelectionMode::Fixed,
         provider_id: Some(acct.provider_id),
         account_id: Some(acct.id),
         model_id: clean_model,
@@ -1144,7 +1279,7 @@ impl HireTransaction<'_> {
                         manager_id, provider_id, provider_account_id, model_id,
                         backup_provider_id, backup_provider_account_id, backup_model_id,
                         permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                        reasoning_effort
+                        reasoning_effort, model_selection_mode
                  FROM minions
                  ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
             )
@@ -1207,6 +1342,7 @@ impl HireTransaction<'_> {
         let account_id = clean_provider.as_deref().map(system_account_id);
         let choice = if account_id.is_some() || model_id.is_some() {
             Some(BotChoice {
+                selection_mode: Some(ModelSelectionMode::Fixed),
                 account_id,
                 model_id: model_id.map(str::to_string),
                 reasoning_effort: None,
@@ -1252,6 +1388,7 @@ impl HireTransaction<'_> {
         let validated = match choice {
             Some(c) => validate_primary_choice_with_conn(
                 conn,
+                c.selection_mode.unwrap_or(ModelSelectionMode::Fixed),
                 c.account_id.as_deref(),
                 c.model_id.as_deref(),
                 c.reasoning_effort,
@@ -1259,6 +1396,7 @@ impl HireTransaction<'_> {
             None => ValidatedPrimaryChoice::default(),
         };
         let ValidatedPrimaryChoice {
+            selection_mode: clean_mode,
             provider_id: clean_provider,
             account_id: clean_provider_account,
             model_id: clean_model,
@@ -1268,11 +1406,12 @@ impl HireTransaction<'_> {
         let id = generate_id();
         let main_thread_id = generate_id();
         let effort_str = clean_effort.map(|e| e.as_str());
+        let mode_str = clean_mode.as_str();
         conn.execute(
             "INSERT INTO minions (id, name, role_id, character_id, palette_id, folder, pinned_at,
-                                  manager_id, provider_id, provider_account_id, model_id, reasoning_effort,
+                                  manager_id, model_selection_mode, provider_id, provider_account_id, model_id, reasoning_effort,
                                   permission_level, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?13)",
             params![
                 id,
                 name,
@@ -1280,6 +1419,7 @@ impl HireTransaction<'_> {
                 character_id,
                 palette_id,
                 folder,
+                mode_str,
                 clean_provider,
                 clean_provider_account,
                 clean_model,
@@ -1306,6 +1446,7 @@ impl HireTransaction<'_> {
             folder: folder.to_string(),
             pinned_at: None,
             manager_id: None,
+            model_selection_mode: clean_mode,
             provider_id: clean_provider,
             provider_account_id: clean_provider_account,
             model_id: clean_model,
@@ -1645,7 +1786,7 @@ impl Database {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, computer_id, provider_id, name, profile_kind, profile_slug,
-                            binary_override, default_model, enabled, created_at, updated_at
+                            binary_override, default_model, enabled, created_at, updated_at, auto_eligible
                      FROM provider_accounts
                      WHERE computer_id = ?1
                      ORDER BY CASE provider_id
@@ -1669,7 +1810,7 @@ impl Database {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, computer_id, provider_id, name, profile_kind, profile_slug,
-                            binary_override, default_model, enabled, created_at, updated_at
+                            binary_override, default_model, enabled, created_at, updated_at, auto_eligible
                      FROM provider_accounts
                      ORDER BY computer_id ASC,
                               CASE provider_id
@@ -1735,8 +1876,8 @@ impl Database {
         conn.execute(
             "INSERT INTO provider_accounts
              (id, computer_id, provider_id, name, profile_kind, profile_slug,
-              binary_override, default_model, enabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'isolated', ?5, ?6, ?7, 1, ?8, ?8)",
+              binary_override, default_model, enabled, auto_eligible, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'isolated', ?5, ?6, ?7, 1, 1, ?8, ?8)",
             params![
                 id,
                 clean_computer,
@@ -1761,6 +1902,7 @@ impl Database {
             binary_override: clean_binary,
             default_model: clean_model,
             enabled: true,
+            auto_eligible: true,
             created_at: now,
             updated_at: now,
         })
@@ -1895,6 +2037,81 @@ impl Database {
             updated_at: now,
             ..existing
         })
+    }
+
+    pub fn set_provider_account_auto_eligible(
+        &self,
+        id: &str,
+        auto_eligible: bool,
+    ) -> Result<ProviderAccount, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin Auto eligibility update: {e}"))?;
+        let existing = get_provider_account_with_conn(&tx, id)?;
+        let now = now_unix_ms();
+        tx.execute(
+            "UPDATE provider_accounts SET auto_eligible = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if auto_eligible { 1 } else { 0 }, now, id],
+        )
+        .map_err(|e| format!("Failed to update Auto eligibility: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to save Auto eligibility: {e}"))?;
+        Ok(ProviderAccount {
+            auto_eligible,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn get_auto_cost_preference(&self) -> Result<AutoCostPreference, String> {
+        let raw = self.get_setting("auto_cost_preference")?;
+        Ok(raw
+            .as_deref()
+            .and_then(AutoCostPreference::parse_str)
+            .unwrap_or_default())
+    }
+
+    pub fn set_auto_cost_preference(
+        &self,
+        pref: AutoCostPreference,
+    ) -> Result<AutoCostPreference, String> {
+        self.set_setting("auto_cost_preference", pref.as_str())?;
+        Ok(pref)
+    }
+
+    pub fn list_open_budget_alert_scopes(&self) -> Result<Vec<(String, String)>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT b.scope_kind, b.scope_id
+                 FROM usage_budget_alerts a
+                 JOIN usage_budgets b ON b.id = a.budget_id
+                 WHERE a.acknowledged_at IS NULL AND b.enabled = 1",
+            )
+            .map_err(|e| format!("Failed to query open budget alerts: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("Failed to read open budget alerts: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Failed to decode open budget alert: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_collapsed_quota_windows(
+        &self,
+        now_ms_val: i64,
+    ) -> Result<Vec<crate::usage_dashboard::CollapsedQuotaLimit>, String> {
+        let conn = self.lock_conn()?;
+        crate::usage_dashboard::collapse_quota_windows_with_conn(
+            &conn,
+            &crate::usage_dashboard::NormalizedFilters::default(),
+            now_ms_val,
+        )
     }
 
     pub fn list_minions_using_account(
@@ -2369,6 +2586,7 @@ impl Database {
             folder: existing.folder,
             pinned_at: existing.pinned_at,
             manager_id: existing.manager_id,
+            model_selection_mode: existing.model_selection_mode,
             provider_id: existing.provider_id,
             provider_account_id: existing.provider_account_id,
             model_id: existing.model_id,
@@ -2421,23 +2639,50 @@ impl Database {
         model_id: Option<&str>,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<Minion, String> {
+        self.set_minion_primary_choice(
+            id,
+            ModelSelectionMode::Fixed,
+            account_id,
+            model_id,
+            reasoning_effort,
+        )
+    }
+
+    pub fn set_minion_primary_choice(
+        &self,
+        id: &str,
+        selection_mode: ModelSelectionMode,
+        account_id: Option<&str>,
+        model_id: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Result<Minion, String> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let existing = get_minion_with_conn(&tx, id)?;
         let ValidatedPrimaryChoice {
+            selection_mode: clean_mode,
             provider_id: clean_provider_id,
             account_id: clean_account_id,
             model_id: clean_model,
             reasoning_effort: clean_effort,
-        } = validate_primary_choice_with_conn(&tx, account_id, model_id, reasoning_effort)?;
+        } = validate_primary_choice_with_conn(
+            &tx,
+            selection_mode,
+            account_id,
+            model_id,
+            reasoning_effort,
+        )?;
         let now = now_unix_ms();
         let effort_str = clean_effort.map(|e| e.as_str());
+        let mode_str = clean_mode.as_str();
 
         tx.execute(
             "UPDATE minions
-             SET provider_id = ?1, provider_account_id = ?2, model_id = ?3, reasoning_effort = ?4, updated_at = ?5
-             WHERE id = ?6",
+             SET model_selection_mode = ?1, provider_id = ?2, provider_account_id = ?3,
+                 model_id = ?4, reasoning_effort = ?5, updated_at = ?6
+             WHERE id = ?7",
             params![
+                mode_str,
                 clean_provider_id,
                 clean_account_id,
                 clean_model,
@@ -2448,7 +2693,9 @@ impl Database {
         )
         .map_err(|e| format!("Failed to update minion AI account: {e}"))?;
 
-        if existing.provider_account_id != clean_account_id {
+        if existing.provider_account_id != clean_account_id
+            || existing.model_selection_mode != clean_mode
+        {
             tx.execute(
                 "UPDATE threads SET cli_provider = NULL, cli_account_id = NULL, cli_session_id = NULL
                  WHERE minion_id = ?1",
@@ -2457,6 +2704,7 @@ impl Database {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Minion {
+            model_selection_mode: clean_mode,
             provider_id: clean_provider_id,
             provider_account_id: clean_account_id,
             model_id: clean_model,
@@ -2564,7 +2812,7 @@ impl Database {
                         manager_id, provider_id, provider_account_id, model_id,
                         backup_provider_id, backup_provider_account_id, backup_model_id,
                         permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                        reasoning_effort
+                        reasoning_effort, model_selection_mode
                  FROM minions
                  WHERE manager_id = ?1
                  ORDER BY created_at DESC, rowid DESC",
@@ -2807,7 +3055,8 @@ impl Database {
                 let mut stmt = conn
                     .prepare(
                         "SELECT id, thread_id, role, content, thinking, tool_events_json,
-                                status, provider_id, model_id, error_text, created_at, completed_at
+                                status, provider_id, model_id, error_text, created_at, completed_at,
+                                selection_mode, selection_reason, fallback_state, fallback_reason
                          FROM messages
                          WHERE thread_id = ?1 AND rowid < ?2
                          ORDER BY rowid DESC
@@ -2825,7 +3074,8 @@ impl Database {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, thread_id, role, content, thinking, tool_events_json,
-                            status, provider_id, model_id, error_text, created_at, completed_at
+                            status, provider_id, model_id, error_text, created_at, completed_at,
+                            selection_mode, selection_reason, fallback_state, fallback_reason
                      FROM messages
                      WHERE thread_id = ?1
                      ORDER BY rowid DESC
@@ -2936,9 +3186,14 @@ impl Database {
             error_text: None,
             created_at: now,
             completed_at,
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
+            fallback_reason: None,
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn finalize_message(
         &self,
@@ -2951,18 +3206,49 @@ impl Database {
         model_id: Option<&str>,
         error_text: Option<&str>,
     ) -> Result<ChatMessage, String> {
+        self.finalize_message_with_routing(
+            message_id,
+            content,
+            thinking,
+            tool_events,
+            status,
+            provider_id,
+            model_id,
+            error_text,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_message_with_routing(
+        &self,
+        message_id: &str,
+        content: &str,
+        thinking: Option<&str>,
+        tool_events: &[ToolEvent],
+        status: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        error_text: Option<&str>,
+        routing: Option<&RoutingAuditMeta>,
+    ) -> Result<ChatMessage, String> {
         let conn = self.lock_conn()?;
         let now = now_unix_ms();
         let events_json = serde_json::to_string(tool_events)
             .map_err(|e| format!("Failed to serialize tool events: {e}"))?;
         let clean_thinking = thinking.filter(|t| !t.trim().is_empty());
+        let (sel_mode, sel_reason, fb_state, fb_reason) = sanitize_routing_meta(routing);
 
         conn.execute(
             "UPDATE messages
              SET content = ?1, thinking = ?2, tool_events_json = ?3, status = ?4,
                  provider_id = COALESCE(?5, provider_id), model_id = CASE WHEN ?5 IS NULL THEN COALESCE(?6, model_id) ELSE ?6 END,
-                 error_text = ?7, completed_at = ?8
-             WHERE id = ?9",
+                 error_text = ?7, completed_at = ?8,
+                 selection_mode = COALESCE(?9, selection_mode),
+                 selection_reason = COALESCE(?10, selection_reason),
+                 fallback_state = COALESCE(?11, fallback_state),
+                 fallback_reason = COALESCE(?12, fallback_reason)
+             WHERE id = ?13",
             params![
                 content,
                 clean_thinking,
@@ -2972,6 +3258,10 @@ impl Database {
                 model_id,
                 error_text,
                 now,
+                sel_mode,
+                sel_reason,
+                fb_state,
+                fb_reason,
                 message_id
             ],
         )
@@ -3355,7 +3645,8 @@ impl Database {
                                 sender_role_name, sender_character_id, sender_palette_id,
                                 handoff_from_minion_id, handoff_from_name, content, thinking,
                                 tool_events_json, status, provider_id, model_id, error_text,
-                                created_at, completed_at
+                                created_at, completed_at,
+                                selection_mode, selection_reason, fallback_state, fallback_reason
                          FROM channel_messages
                          WHERE channel_id = ?1 AND rowid < ?2
                          ORDER BY rowid DESC
@@ -3376,7 +3667,8 @@ impl Database {
                             sender_role_name, sender_character_id, sender_palette_id,
                             handoff_from_minion_id, handoff_from_name, content, thinking,
                             tool_events_json, status, provider_id, model_id, error_text,
-                            created_at, completed_at
+                            created_at, completed_at,
+                            selection_mode, selection_reason, fallback_state, fallback_reason
                      FROM channel_messages
                      WHERE channel_id = ?1
                      ORDER BY rowid DESC
@@ -3465,6 +3757,10 @@ impl Database {
             error_text: None,
             created_at: now,
             completed_at: Some(now),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
+            fallback_reason: None,
         })
     }
 
@@ -3531,9 +3827,14 @@ impl Database {
             error_text: None,
             created_at: now,
             completed_at: None,
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
+            fallback_reason: None,
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn finalize_channel_message(
         &self,
@@ -3546,18 +3847,49 @@ impl Database {
         model_id: Option<&str>,
         error_text: Option<&str>,
     ) -> Result<ChannelMessage, String> {
+        self.finalize_channel_message_with_routing(
+            message_id,
+            content,
+            thinking,
+            tool_events,
+            status,
+            provider_id,
+            model_id,
+            error_text,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_channel_message_with_routing(
+        &self,
+        message_id: &str,
+        content: &str,
+        thinking: Option<&str>,
+        tool_events: &[ToolEvent],
+        status: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        error_text: Option<&str>,
+        routing: Option<&RoutingAuditMeta>,
+    ) -> Result<ChannelMessage, String> {
         let conn = self.lock_conn()?;
         let now = now_unix_ms();
         let events_json = serde_json::to_string(tool_events)
             .map_err(|e| format!("Failed to serialize channel tool events: {e}"))?;
         let clean_thinking = thinking.filter(|t| !t.trim().is_empty());
+        let (sel_mode, sel_reason, fb_state, fb_reason) = sanitize_routing_meta(routing);
 
         conn.execute(
             "UPDATE channel_messages
              SET content = ?1, thinking = ?2, tool_events_json = ?3, status = ?4,
-                 provider_id = COALESCE(?5, provider_id), model_id = COALESCE(?6, model_id),
-                 error_text = ?7, completed_at = ?8
-             WHERE id = ?9",
+                 provider_id = COALESCE(?5, provider_id), model_id = CASE WHEN ?5 IS NULL THEN COALESCE(?6, model_id) ELSE ?6 END,
+                 error_text = ?7, completed_at = ?8,
+                 selection_mode = COALESCE(?9, selection_mode),
+                 selection_reason = COALESCE(?10, selection_reason),
+                 fallback_state = COALESCE(?11, fallback_state),
+                 fallback_reason = COALESCE(?12, fallback_reason)
+             WHERE id = ?13",
             params![
                 content,
                 clean_thinking,
@@ -3567,6 +3899,10 @@ impl Database {
                 model_id,
                 error_text,
                 now,
+                sel_mode,
+                sel_reason,
+                fb_state,
+                fb_reason,
                 message_id
             ],
         )
@@ -4600,6 +4936,42 @@ impl Database {
         message_id: Option<&str>,
         error_text: Option<&str>,
     ) -> Result<AutomationRun, String> {
+        self.finalize_automation_run_with_routing(
+            run_id,
+            status,
+            provider_id,
+            model_id,
+            used_backup_model,
+            backup_reason,
+            finish_check_passed,
+            finish_check_summary,
+            retry_count,
+            summary_markdown,
+            thread_id,
+            message_id,
+            error_text,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_automation_run_with_routing(
+        &self,
+        run_id: &str,
+        status: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        used_backup_model: bool,
+        backup_reason: Option<&str>,
+        finish_check_passed: Option<bool>,
+        finish_check_summary: Option<&str>,
+        retry_count: u8,
+        summary_markdown: &str,
+        thread_id: Option<&str>,
+        message_id: Option<&str>,
+        error_text: Option<&str>,
+        routing: Option<&RoutingAuditMeta>,
+    ) -> Result<AutomationRun, String> {
         let conn = self.lock_conn()?;
         let now = now_unix_ms();
         let clean_summary: String = summary_markdown.chars().take(12_000).collect();
@@ -4615,6 +4987,7 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(400).collect::<String>());
+        let (sel_mode, sel_reason, fb_state, fb_reason) = sanitize_routing_meta(routing);
 
         let changed = conn
             .execute(
@@ -4631,8 +5004,12 @@ impl Database {
                      thread_id = (SELECT id FROM threads WHERE id = ?10),
                      message_id = COALESCE(?11, message_id),
                      error_text = ?12,
-                     completed_at = ?13
-                 WHERE id = ?14 AND status IN ('running', 'needs_approval')" ,
+                     completed_at = ?13,
+                     selection_mode = COALESCE(?14, selection_mode),
+                     selection_reason = COALESCE(?15, selection_reason),
+                     fallback_state = COALESCE(?16, fallback_state),
+                     fallback_reason = COALESCE(?17, fallback_reason)
+                 WHERE id = ?18 AND status IN ('running', 'needs_approval')" ,
                 params![
                     status,
                     provider_id,
@@ -4647,6 +5024,10 @@ impl Database {
                     message_id,
                     clean_error,
                     now,
+                    sel_mode,
+                    sel_reason,
+                    fb_state,
+                    fb_reason,
                     run_id
                 ],
             )
@@ -4678,7 +5059,8 @@ impl Database {
                             minion_character_id, minion_palette_id, automation_name, trigger_kind,
                             status, provider_id, model_id, used_backup_model, backup_reason,
                             finish_check_passed, finish_check_summary, retry_count, summary_markdown,
-                            thread_id, message_id, error_text, acknowledged_at, started_at, completed_at
+                            thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
+                            selection_mode, selection_reason, fallback_state, fallback_reason
                      FROM automation_runs
                      WHERE automation_id = ?1
                      ORDER BY started_at DESC, rowid DESC
@@ -4697,7 +5079,8 @@ impl Database {
                             minion_character_id, minion_palette_id, automation_name, trigger_kind,
                             status, provider_id, model_id, used_backup_model, backup_reason,
                             finish_check_passed, finish_check_summary, retry_count, summary_markdown,
-                            thread_id, message_id, error_text, acknowledged_at, started_at, completed_at
+                            thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
+                            selection_mode, selection_reason, fallback_state, fallback_reason
                      FROM automation_runs
                      ORDER BY started_at DESC, rowid DESC
                      LIMIT ?1",
@@ -4724,7 +5107,8 @@ impl Database {
                         minion_character_id, minion_palette_id, automation_name, trigger_kind,
                         status, provider_id, model_id, used_backup_model, backup_reason,
                         finish_check_passed, finish_check_summary, retry_count, summary_markdown,
-                        thread_id, message_id, error_text, acknowledged_at, started_at, completed_at
+                        thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
+                        selection_mode, selection_reason, fallback_state, fallback_reason
                  FROM automation_runs
                  WHERE started_at >= ?1 OR acknowledged_at IS NULL
                  ORDER BY started_at DESC, rowid DESC
@@ -4845,7 +5229,8 @@ impl Database {
                 uncached_input_tokens, cache_read_tokens, cache_write_tokens,
                 output_tokens, reasoning_tokens, usage_coverage,
                 estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
-                pricing_version, started_at, completed_at, duration_ms, created_at
+                pricing_version, started_at, completed_at, duration_ms, created_at,
+                selection_mode, selection_reason, fallback_state
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
@@ -4854,7 +5239,8 @@ impl Database {
                 ?18, ?19, ?20,
                 ?21, ?22, ?23,
                 ?24, ?25, ?26,
-                ?27, ?28, ?29, ?30, ?31
+                ?27, ?28, ?29, ?30, ?31,
+                ?32, ?33, ?34
              )",
             params![
                 id,
@@ -4887,7 +5273,10 @@ impl Database {
                 validated.started_at,
                 validated.completed_at,
                 validated.duration_ms,
-                created_at
+                created_at,
+                validated.selection_mode,
+                validated.selection_reason,
+                validated.fallback_state
             ],
         )
         .map_err(|e| format!("Failed to record usage attempt: {e}"))?;
@@ -4991,7 +5380,8 @@ impl Database {
                     uncached_input_tokens, cache_read_tokens, cache_write_tokens,
                     output_tokens, reasoning_tokens, usage_coverage,
                     estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
-                    pricing_version, started_at, completed_at, duration_ms, created_at
+                    pricing_version, started_at, completed_at, duration_ms, created_at,
+                    selection_mode, selection_reason, fallback_state
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10,
@@ -5000,7 +5390,8 @@ impl Database {
                     ?18, ?19, ?20,
                     ?21, ?22, ?23,
                     ?24, ?25, ?26,
-                    ?27, ?28, ?29, ?30, ?31
+                    ?27, ?28, ?29, ?30, ?31,
+                    ?32, ?33, ?34
                  )",
                 params![
                     id,
@@ -5033,7 +5424,10 @@ impl Database {
                     validated.started_at,
                     validated.completed_at,
                     validated.duration_ms,
-                    created_at
+                    created_at,
+                    validated.selection_mode,
+                    validated.selection_reason,
+                    validated.fallback_state
                 ],
             )
             .map_err(|e| format!("Failed to store imported usage record: {e}"))?;
@@ -5106,7 +5500,8 @@ impl Database {
                     u.uncached_input_tokens, u.cache_read_tokens, u.cache_write_tokens,
                     u.output_tokens, u.reasoning_tokens, u.usage_coverage,
                     u.estimated_cost_usd, u.estimated_cache_savings_usd, u.reported_cost_usd,
-                    u.pricing_version, u.started_at, u.completed_at, u.duration_ms, u.created_at
+                    u.pricing_version, u.started_at, u.completed_at, u.duration_ms, u.created_at,
+                    u.selection_mode, u.selection_reason, u.fallback_state
              FROM usage_records u
              WHERE (?1 IS NULL OR u.computer_id = ?1)
                AND (?2 IS NULL OR u.source = ?2)
@@ -5174,7 +5569,7 @@ impl Database {
                     )
                 )),
                 COALESCE(SUM(CASE WHEN u.attempt_number > 1 OR u.attempt_kind = 'schedule_retry' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN u.attempt_kind = 'schedule_failover' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN u.attempt_kind IN ('schedule_failover', 'chat_failover', 'delegation_failover', 'channel_failover') THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN u.usage_coverage = 'measured' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN u.usage_coverage = 'partial' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN u.usage_coverage = 'unknown' THEN 1 ELSE 0 END), 0),
@@ -6291,6 +6686,19 @@ fn validate_usage_record(input: &NewUsageRecord) -> Result<NewUsageRecord, Strin
             trimmed.chars().take(120).collect()
         }
     };
+    let clean_sel_mode = input
+        .selection_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| VALID_SELECTION_MODES.contains(s))
+        .map(str::to_string);
+    let clean_sel_reason = clean_short(&input.selection_reason, 240);
+    let clean_fb_state = input
+        .fallback_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| VALID_FALLBACK_STATES.contains(s))
+        .map(str::to_string);
     Ok(NewUsageRecord {
         source,
         dedup_key: clean_short(&input.dedup_key, 240),
@@ -6325,7 +6733,44 @@ fn validate_usage_record(input: &NewUsageRecord) -> Result<NewUsageRecord, Strin
         started_at: input.started_at,
         completed_at: input.completed_at,
         duration_ms: clean_non_neg(input.duration_ms),
+        selection_mode: clean_sel_mode,
+        selection_reason: clean_sel_reason,
+        fallback_state: clean_fb_state,
     })
+}
+
+fn sanitize_routing_meta(
+    routing: Option<&RoutingAuditMeta>,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let Some(r) = routing else {
+        return (None, None, None, None);
+    };
+    let clean = |s: &Option<String>, max_len: usize| -> Option<String> {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.chars()
+                    .filter(|c| !c.is_control())
+                    .take(max_len)
+                    .collect()
+            })
+    };
+    let mode = r
+        .selection_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| VALID_SELECTION_MODES.contains(s))
+        .map(str::to_string);
+    let reason = clean(&r.selection_reason, 240);
+    let fb_state = r
+        .fallback_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| VALID_FALLBACK_STATES.contains(s))
+        .map(str::to_string);
+    let fb_reason = clean(&r.fallback_reason, 320);
+    (mode, reason, fb_state, fb_reason)
 }
 
 fn map_usage_record_row(row: &rusqlite::Row<'_>) -> Result<UsageRecord, rusqlite::Error> {
@@ -6361,6 +6806,9 @@ fn map_usage_record_row(row: &rusqlite::Row<'_>) -> Result<UsageRecord, rusqlite
         completed_at: row.get(28)?,
         duration_ms: row.get(29)?,
         created_at: row.get(30)?,
+        selection_mode: row.get(31)?,
+        selection_reason: row.get(32)?,
+        fallback_state: row.get(33)?,
     })
 }
 
@@ -6373,7 +6821,8 @@ fn get_usage_record_with_conn(conn: &Connection, id: &str) -> Result<UsageRecord
                 uncached_input_tokens, cache_read_tokens, cache_write_tokens,
                 output_tokens, reasoning_tokens, usage_coverage,
                 estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
-                pricing_version, started_at, completed_at, duration_ms, created_at
+                pricing_version, started_at, completed_at, duration_ms, created_at,
+                selection_mode, selection_reason, fallback_state
          FROM usage_records
          WHERE id = ?1",
         params![id],
@@ -6699,6 +7148,10 @@ fn map_automation_run_row(row: &rusqlite::Row<'_>) -> Result<AutomationRun, rusq
         acknowledged_at: row.get(21)?,
         started_at: row.get(22)?,
         completed_at: row.get(23)?,
+        selection_mode: row.get(24)?,
+        selection_reason: row.get(25)?,
+        fallback_state: row.get(26)?,
+        fallback_reason: row.get(27)?,
     })
 }
 
@@ -6708,7 +7161,8 @@ fn get_automation_run_with_conn(conn: &Connection, id: &str) -> Result<Automatio
                 minion_character_id, minion_palette_id, automation_name, trigger_kind,
                 status, provider_id, model_id, used_backup_model, backup_reason,
                 finish_check_passed, finish_check_summary, retry_count, summary_markdown,
-                thread_id, message_id, error_text, acknowledged_at, started_at, completed_at
+                thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
+                selection_mode, selection_reason, fallback_state, fallback_reason
          FROM automation_runs
          WHERE id = ?1",
         params![id],
@@ -7099,6 +7553,7 @@ fn map_role_row(row: &rusqlite::Row<'_>) -> Result<Role, rusqlite::Error> {
 
 fn map_provider_account_row(row: &rusqlite::Row<'_>) -> Result<ProviderAccount, rusqlite::Error> {
     let enabled_int: i64 = row.get(8)?;
+    let auto_eligible_int: i64 = row.get(11)?;
     Ok(ProviderAccount {
         id: row.get(0)?,
         computer_id: row.get(1)?,
@@ -7109,6 +7564,7 @@ fn map_provider_account_row(row: &rusqlite::Row<'_>) -> Result<ProviderAccount, 
         binary_override: row.get(6)?,
         default_model: row.get(7)?,
         enabled: enabled_int != 0,
+        auto_eligible: auto_eligible_int != 0,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
     })
@@ -7126,6 +7582,14 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
             )
         })?),
     };
+    let raw_mode: String = row.get(20)?;
+    let model_selection_mode = ModelSelectionMode::parse_str(&raw_mode).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            20,
+            rusqlite::types::Type::Text,
+            format!("Invalid model_selection_mode '{raw_mode}'").into(),
+        )
+    })?;
     Ok(Minion {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -7135,6 +7599,7 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
         folder: row.get(5)?,
         pinned_at: row.get(6)?,
         manager_id: row.get(7)?,
+        model_selection_mode,
         provider_id: row.get(8)?,
         provider_account_id: row.get(9)?,
         model_id: row.get(10)?,
@@ -7200,6 +7665,10 @@ fn map_channel_message_row(row: &rusqlite::Row<'_>) -> Result<ChannelMessage, ru
         error_text: row.get(16)?,
         created_at: row.get(17)?,
         completed_at: row.get(18)?,
+        selection_mode: row.get(19)?,
+        selection_reason: row.get(20)?,
+        fallback_state: row.get(21)?,
+        fallback_reason: row.get(22)?,
     })
 }
 
@@ -7238,6 +7707,10 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> Result<ChatMessage, rusqlite::Err
         error_text: row.get(9)?,
         created_at: row.get(10)?,
         completed_at: row.get(11)?,
+        selection_mode: row.get(12)?,
+        selection_reason: row.get(13)?,
+        fallback_state: row.get(14)?,
+        fallback_reason: row.get(15)?,
     })
 }
 
@@ -7257,7 +7730,7 @@ fn get_role_with_conn(conn: &Connection, id: &str) -> Result<Role, String> {
 fn get_provider_account_with_conn(conn: &Connection, id: &str) -> Result<ProviderAccount, String> {
     conn.query_row(
         "SELECT id, computer_id, provider_id, name, profile_kind, profile_slug,
-                binary_override, default_model, enabled, created_at, updated_at
+                binary_override, default_model, enabled, created_at, updated_at, auto_eligible
          FROM provider_accounts
          WHERE id = ?1",
         params![id],
@@ -7274,7 +7747,7 @@ fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
                 manager_id, provider_id, provider_account_id, model_id,
                 backup_provider_id, backup_provider_account_id, backup_model_id,
                 permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                reasoning_effort
+                reasoning_effort, model_selection_mode
          FROM minions
          WHERE id = ?1",
         params![id],
@@ -7342,7 +7815,8 @@ fn get_channel_message_with_conn(conn: &Connection, id: &str) -> Result<ChannelM
                 sender_role_name, sender_character_id, sender_palette_id,
                 handoff_from_minion_id, handoff_from_name, content, thinking,
                 tool_events_json, status, provider_id, model_id, error_text,
-                created_at, completed_at
+                created_at, completed_at,
+                selection_mode, selection_reason, fallback_state, fallback_reason
          FROM channel_messages
          WHERE id = ?1",
         params![id],
@@ -7372,7 +7846,8 @@ fn get_thread_with_conn(conn: &Connection, id: &str) -> Result<Thread, String> {
 fn get_message_with_conn(conn: &Connection, id: &str) -> Result<ChatMessage, String> {
     conn.query_row(
         "SELECT id, thread_id, role, content, thinking, tool_events_json,
-                status, provider_id, model_id, error_text, created_at, completed_at
+                status, provider_id, model_id, error_text, created_at, completed_at,
+                selection_mode, selection_reason, fallback_state, fallback_reason
          FROM messages
          WHERE id = ?1",
         params![id],
@@ -8287,6 +8762,50 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 12: {e}"))?;
     }
 
+    if version < 13 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 13: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 13: {e}"))?;
+        if version < 13 {
+            tx.execute_batch(
+                "ALTER TABLE minions ADD COLUMN model_selection_mode TEXT NOT NULL DEFAULT 'fixed'
+                   CHECK (model_selection_mode IN ('fixed', 'auto'));
+                 ALTER TABLE provider_accounts ADD COLUMN auto_eligible INTEGER NOT NULL DEFAULT 1
+                   CHECK (auto_eligible IN (0, 1));
+                 ALTER TABLE messages ADD COLUMN selection_mode TEXT
+                   CHECK (selection_mode IS NULL OR selection_mode IN ('fixed', 'auto'));
+                 ALTER TABLE messages ADD COLUMN selection_reason TEXT;
+                 ALTER TABLE messages ADD COLUMN fallback_state TEXT
+                   CHECK (fallback_state IS NULL OR fallback_state IN ('used_backup', 'used_auto_fallback', 'blocked_after_action'));
+                 ALTER TABLE messages ADD COLUMN fallback_reason TEXT;
+                 ALTER TABLE channel_messages ADD COLUMN selection_mode TEXT
+                   CHECK (selection_mode IS NULL OR selection_mode IN ('fixed', 'auto'));
+                 ALTER TABLE channel_messages ADD COLUMN selection_reason TEXT;
+                 ALTER TABLE channel_messages ADD COLUMN fallback_state TEXT
+                   CHECK (fallback_state IS NULL OR fallback_state IN ('used_backup', 'used_auto_fallback', 'blocked_after_action'));
+                 ALTER TABLE channel_messages ADD COLUMN fallback_reason TEXT;
+                 ALTER TABLE automation_runs ADD COLUMN selection_mode TEXT
+                   CHECK (selection_mode IS NULL OR selection_mode IN ('fixed', 'auto'));
+                 ALTER TABLE automation_runs ADD COLUMN selection_reason TEXT;
+                 ALTER TABLE automation_runs ADD COLUMN fallback_state TEXT
+                   CHECK (fallback_state IS NULL OR fallback_state IN ('used_backup', 'used_auto_fallback', 'blocked_after_action'));
+                 ALTER TABLE automation_runs ADD COLUMN fallback_reason TEXT;
+                 ALTER TABLE usage_records ADD COLUMN selection_mode TEXT
+                   CHECK (selection_mode IS NULL OR selection_mode IN ('fixed', 'auto'));
+                 ALTER TABLE usage_records ADD COLUMN selection_reason TEXT;
+                 ALTER TABLE usage_records ADD COLUMN fallback_state TEXT
+                   CHECK (fallback_state IS NULL OR fallback_state IN ('used_backup', 'used_auto_fallback', 'blocked_after_action'));
+                 PRAGMA user_version = 13;",
+            )
+            .map_err(|e| format!("failed to apply migration 13 schema: {e}"))?;
+            version = 13;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 13: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -8302,6 +8821,48 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drop_v13_columns(conn: &Connection) {
+        for (table, cols) in [
+            ("minions", &["model_selection_mode"][..]),
+            ("provider_accounts", &["auto_eligible"][..]),
+            (
+                "messages",
+                &[
+                    "selection_mode",
+                    "selection_reason",
+                    "fallback_state",
+                    "fallback_reason",
+                ][..],
+            ),
+            (
+                "channel_messages",
+                &[
+                    "selection_mode",
+                    "selection_reason",
+                    "fallback_state",
+                    "fallback_reason",
+                ][..],
+            ),
+            (
+                "automation_runs",
+                &[
+                    "selection_mode",
+                    "selection_reason",
+                    "fallback_state",
+                    "fallback_reason",
+                ][..],
+            ),
+            (
+                "usage_records",
+                &["selection_mode", "selection_reason", "fallback_state"][..],
+            ),
+        ] {
+            for col in cols {
+                let _ = conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {col}"), []);
+            }
+        }
+    }
 
     #[test]
     fn fresh_database_migrates_to_latest_version_and_seeds_roles() {
@@ -8584,15 +9145,17 @@ mod tests {
         db.begin_turn(&thread.id, "Preserve me", "codex", None)
             .unwrap();
         let before = db.get_minion(&a.id).unwrap();
-        db.lock_conn()
-            .unwrap()
-            .execute_batch(
+        {
+            let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
+            conn.execute_batch(
                 "DROP TABLE delegations; DROP TABLE channel_members; DROP TABLE channel_messages;
              DROP TABLE channels; DROP INDEX idx_minions_manager_id;
              ALTER TABLE minions DROP COLUMN reasoning_effort;
              ALTER TABLE minions DROP COLUMN manager_id; PRAGMA user_version = 3;",
             )
             .unwrap();
+        }
         drop(db);
         let (one, two) = std::thread::scope(|scope| {
             let other = scope.spawn(|| Database::open(&path).unwrap());
@@ -8780,9 +9343,10 @@ mod tests {
             })
             .unwrap();
         // Roll back to v4 schema and reopen to verify v4 -> v5 migration preserves data
-        db.lock_conn()
-            .unwrap()
-            .execute_batch(
+        {
+            let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
+            conn.execute_batch(
                 "DROP TABLE action_approvals;
                  DROP TABLE minion_app_permissions;
                  DROP TABLE connected_apps;
@@ -8790,6 +9354,7 @@ mod tests {
                  PRAGMA user_version = 4;",
             )
             .unwrap();
+        }
         drop(db);
 
         let db = Database::open(&path).unwrap();
@@ -8900,15 +9465,17 @@ mod tests {
             })
             .unwrap();
         // Simulate upgrading an existing v5 database
-        db.lock_conn()
-            .unwrap()
-            .execute_batch(
+        {
+            let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
+            conn.execute_batch(
                 "DROP TABLE browser_workflows;
                  DROP TABLE minion_browser_settings;
                  ALTER TABLE minions DROP COLUMN reasoning_effort;
                  PRAGMA user_version = 5;",
             )
             .unwrap();
+        }
         drop(db);
 
         let db = Database::open(&path).unwrap();
@@ -9003,6 +9570,7 @@ mod tests {
                 params![serde_json::to_string(&legacy).unwrap(), wf.id],
             )
             .unwrap();
+            drop_v13_columns(&conn);
             conn.execute_batch(
                 "ALTER TABLE minions DROP COLUMN reasoning_effort; PRAGMA user_version=6;",
             )
@@ -9069,12 +9637,18 @@ mod tests {
             .unwrap();
         let main = db.list_threads(&minion.id).unwrap().remove(0);
         db.set_minion_browser_settings(&minion.id, "read_only", true, "").unwrap();
-        db.lock_conn().unwrap().execute_batch(
-            "DROP TABLE automation_runs; DROP TABLE automations;
-             ALTER TABLE minions DROP COLUMN reasoning_effort;
-             ALTER TABLE minions DROP COLUMN backup_model_id;
-             ALTER TABLE minions DROP COLUMN backup_provider_id;
-             PRAGMA user_version = 7;").unwrap();
+        {
+            let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
+            conn.execute_batch(
+                "DROP TABLE automation_runs; DROP TABLE automations;
+                 ALTER TABLE minions DROP COLUMN reasoning_effort;
+                 ALTER TABLE minions DROP COLUMN backup_model_id;
+                 ALTER TABLE minions DROP COLUMN backup_provider_id;
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
         drop(db);
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
@@ -9209,6 +9783,7 @@ mod tests {
         // Downgrade DB explicitly to clean schema 8 state (simulating real B7 production DB).
         {
             let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  DROP TABLE IF EXISTS usage_budget_alerts;
@@ -9426,6 +10001,7 @@ mod tests {
 
         {
             let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  DROP TABLE IF EXISTS usage_budget_alerts;
@@ -9483,6 +10059,9 @@ mod tests {
                 started_at: 1_000,
                 completed_at: Some(2_500),
                 duration_ms: Some(1_500),
+                selection_mode: None,
+                selection_reason: None,
+                fallback_state: None,
             })
             .unwrap();
         assert_eq!(mbots_chat.source, "mbots");
@@ -9517,6 +10096,9 @@ mod tests {
             started_at: 3_000,
             completed_at: Some(3_400),
             duration_ms: Some(400),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         })
         .unwrap();
 
@@ -9550,6 +10132,9 @@ mod tests {
             started_at: 3_500,
             completed_at: Some(5_000),
             duration_ms: Some(1_500),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         })
         .unwrap();
 
@@ -9592,6 +10177,9 @@ mod tests {
             started_at: 6_000,
             completed_at: Some(6_900),
             duration_ms: Some(900),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         };
         assert!(matches!(
             db.insert_imported_usage_record(&imported_input).unwrap(),
@@ -9729,11 +10317,15 @@ mod tests {
             started_at: 10_000,
             completed_at: Some(11_000),
             duration_ms: Some(1_000),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         })
         .unwrap();
 
         {
             let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  DROP TABLE IF EXISTS usage_budget_alerts;
@@ -9850,9 +10442,9 @@ mod tests {
         let path = dir.path().join("mbots-v11-upgrade.db");
         let backup_path = dir.path().join("mbots-v11-backup.db");
 
-        // Fresh DB migrates cleanly to version 12.
+        // Fresh DB migrates cleanly to latest schema version.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         let work = db
             .create_provider_account(
                 LOCAL_COMPUTER_ID,
@@ -9881,6 +10473,7 @@ mod tests {
                     "legacy",
                     100,
                     Some(&BotChoice {
+                        selection_mode: None,
                         account_id: Some(work.id.clone()),
                         model_id: Some("gpt-5".into()),
                         reasoning_effort: None,
@@ -9919,9 +10512,10 @@ mod tests {
             .unwrap();
         }
 
-        // Downgrade cleanly to schema 11 by dropping reasoning_effort, back up, then upgrade concurrently.
+        // Downgrade cleanly to schema 11 by dropping v12+v13 columns, back up, then upgrade concurrently.
         {
             let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
             conn.execute_batch(
                 "ALTER TABLE minions DROP COLUMN reasoning_effort;
                  PRAGMA user_version = 11;",
@@ -9935,16 +10529,17 @@ mod tests {
         let p2 = path.clone();
         let h1 = std::thread::spawn(move || Database::open(&p1).unwrap().schema_version().unwrap());
         let h2 = std::thread::spawn(move || Database::open(&p2).unwrap().schema_version().unwrap());
-        assert_eq!(h1.join().unwrap(), 12);
-        assert_eq!(h2.join().unwrap(), 12);
+        assert_eq!(h1.join().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(h2.join().unwrap(), LATEST_SCHEMA_VERSION);
 
-        // Repeated open is idempotent and preserves existing rows with NULL reasoning_effort.
+        // Repeated open is idempotent and preserves existing rows with NULL reasoning_effort and 'fixed' selection_mode.
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         let loaded = db.get_minion(&legacy_bot.id).unwrap();
         assert_eq!(loaded.provider_account_id.as_deref(), Some(work.id.as_str()));
         assert_eq!(loaded.model_id.as_deref(), Some("gpt-5"));
         assert_eq!(loaded.reasoning_effort, None);
+        assert_eq!(loaded.model_selection_mode, ModelSelectionMode::Fixed);
 
         // CHECK constraint rejects invalid reasoning_effort directly in SQLite.
         {
@@ -9957,11 +10552,11 @@ mod tests {
                 .is_err());
         }
 
-        // Version 13 future schema is rejected cleanly.
-        let future_path = dir.path().join("mbots-v13.db");
+        // Future schema (> LATEST_SCHEMA_VERSION) is rejected cleanly.
+        let future_path = dir.path().join("mbots-v14.db");
         {
             let c = Connection::open(&future_path).unwrap();
-            c.execute_batch("PRAGMA user_version = 13;").unwrap();
+            c.execute_batch("PRAGMA user_version = 14;").unwrap();
         }
         assert!(Database::open(&future_path).is_err());
 
@@ -10066,7 +10661,7 @@ mod tests {
         // persists across restart while leaving ALL columns of B.07 budgets & budget alerts untouched.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         let reopened = db.get_minion(&legacy_bot.id).unwrap();
         assert_eq!(reopened.provider_account_id.as_deref(), Some(work.id.as_str()));
         assert_eq!(reopened.model_id.as_deref(), Some("gpt-5"));
@@ -10137,9 +10732,119 @@ mod tests {
             .set_minion_provider_account(&legacy_bot.id, Some(&work.id), None, Some(ReasoningEffort::Low))
             .is_err());
 
-        // Reopen backup copy cleanly to verify v11 -> v12 upgrade from untouched snapshot.
+        // Reopen backup copy cleanly to verify v11 -> LATEST upgrade from untouched snapshot.
         let restored = Database::open(&backup_path).unwrap();
-        assert_eq!(restored.schema_version().unwrap(), 12);
+        assert_eq!(restored.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(restored.get_minion(&legacy_bot.id).unwrap().reasoning_effort, None);
+    }
+
+    #[test]
+    fn migration_12_to_13_preserves_data_and_validates_auto_routing_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots-v12-upgrade.db");
+        let backup_path = dir.path().join("mbots-v12-backup.db");
+
+        let db = Database::open(&path).unwrap();
+        let work = db
+            .create_provider_account(LOCAL_COMPUTER_ID, "codex", "Codex · Work", Some("gpt-5"), None)
+            .unwrap();
+        let bot = db
+            .hire_transaction(|tx| {
+                tx.insert_minion_with_choice(
+                    "Bramble",
+                    "sales",
+                    "bramble",
+                    "sky",
+                    "bramble",
+                    100,
+                    Some(&BotChoice {
+                        selection_mode: Some(ModelSelectionMode::Fixed),
+                        account_id: Some(work.id.clone()),
+                        model_id: Some("gpt-5".into()),
+                        reasoning_effort: Some(ReasoningEffort::High),
+                    }),
+                    Some("full"),
+                )
+            })
+            .unwrap();
+        // Downgrade cleanly to schema 12, back up, then upgrade concurrently.
+        {
+            let conn = db.lock_conn().unwrap();
+            drop_v13_columns(&conn);
+            conn.execute_batch("PRAGMA user_version = 12;").unwrap();
+        }
+        drop(db);
+        std::fs::copy(&path, &backup_path).unwrap();
+
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let h1 = std::thread::spawn(move || Database::open(&p1).unwrap().schema_version().unwrap());
+        let h2 = std::thread::spawn(move || Database::open(&p2).unwrap().schema_version().unwrap());
+        assert_eq!(h1.join().unwrap(), 13);
+        assert_eq!(h2.join().unwrap(), 13);
+
+        let db = Database::open(&path).unwrap();
+        let upgraded = db.get_minion(&bot.id).unwrap();
+        assert_eq!(upgraded.model_selection_mode, ModelSelectionMode::Fixed);
+        assert_eq!(upgraded.provider_account_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(upgraded.model_id.as_deref(), Some("gpt-5"));
+        assert_eq!(upgraded.reasoning_effort, Some(ReasoningEffort::High));
+        assert!(db.get_provider_account(&work.id).unwrap().auto_eligible);
+        assert_eq!(db.get_auto_cost_preference().unwrap(), AutoCostPreference::Balanced);
+
+        // Toggle auto_eligible off and cost preference to save_cost -> persists across reopen.
+        let opted_out = db.set_provider_account_auto_eligible(&work.id, false).unwrap();
+        assert!(!opted_out.auto_eligible);
+        assert_eq!(
+            db.set_auto_cost_preference(AutoCostPreference::SaveCost).unwrap(),
+            AutoCostPreference::SaveCost
+        );
+
+        // Switching to Auto rejects effort override, clears pinned account/model/effort, and clears thread sessions.
+        assert!(db
+            .set_minion_primary_choice(&bot.id, ModelSelectionMode::Auto, None, None, Some(ReasoningEffort::High))
+            .is_err());
+        let thread = db.list_threads(&bot.id).unwrap().remove(0);
+        db.update_thread_account_session(&thread.id, Some("codex"), Some(&work.id), Some("sess-1"))
+            .unwrap();
+        let auto_bot = db
+            .set_minion_primary_choice(&bot.id, ModelSelectionMode::Auto, None, None, None)
+            .unwrap();
+        assert_eq!(auto_bot.model_selection_mode, ModelSelectionMode::Auto);
+        assert_eq!(auto_bot.provider_account_id, None);
+        assert_eq!(auto_bot.model_id, None);
+        assert_eq!(auto_bot.reasoning_effort, None);
+        assert_eq!(db.list_threads(&bot.id).unwrap()[0].cli_session_id, None);
+
+        // Finalize chat message with routing audit metadata and verify persistence across restart.
+        let (_, assistant) = db.begin_turn(&thread.id, "Check Q4 pipeline", "claude", Some("sonnet")).unwrap();
+        let meta = RoutingAuditMeta {
+            selection_mode: Some("auto".into()),
+            selection_reason: Some("Auto chose Claude (System) · sonnet — standard task, Save cost, limit unknown.".into()),
+            fallback_state: Some("blocked_after_action".into()),
+            fallback_reason: Some("The AI provider stopped after starting an external action (Send email via Gmail). M Bots did not retry automatically.".into()),
+        };
+        let done = db
+            .finalize_message_with_routing(&assistant.id, "", None, &[], "error", Some("claude"), Some("sonnet"), Some("Action needs review."), Some(&meta))
+            .unwrap();
+        assert_eq!(done.selection_mode.as_deref(), Some("auto"));
+        assert_eq!(done.fallback_state.as_deref(), Some("blocked_after_action"));
+
+        drop(db);
+        let reopened = Database::open(&path).unwrap();
+        assert!(!reopened.get_provider_account(&work.id).unwrap().auto_eligible);
+        assert_eq!(reopened.get_auto_cost_preference().unwrap(), AutoCostPreference::SaveCost);
+        assert_eq!(reopened.get_minion(&bot.id).unwrap().model_selection_mode, ModelSelectionMode::Auto);
+        let msgs = reopened.list_messages(&thread.id, 10, None).unwrap().messages;
+        let saved_msg = msgs.iter().find(|m| m.id == assistant.id).unwrap();
+        assert_eq!(saved_msg.selection_mode.as_deref(), Some("auto"));
+        assert_eq!(saved_msg.selection_reason.as_deref(), meta.selection_reason.as_deref());
+        assert_eq!(saved_msg.fallback_state.as_deref(), Some("blocked_after_action"));
+        assert_eq!(saved_msg.fallback_reason.as_deref(), meta.fallback_reason.as_deref());
+
+        // Backup snapshot upgrades cleanly as well.
+        let restored = Database::open(&backup_path).unwrap();
+        assert_eq!(restored.schema_version().unwrap(), 13);
+        assert_eq!(restored.get_minion(&bot.id).unwrap().model_selection_mode, ModelSelectionMode::Fixed);
     }
 }

@@ -26,10 +26,12 @@ import {
   Plug,
   RotateCcw,
   Shield,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Square,
   Users,
+  Wand2,
   Wrench,
   X,
 } from 'lucide-react';
@@ -402,10 +404,30 @@ const MessageRow = memo(function MessageRow({
       <div className="min-w-0 flex-1 max-w-[88%]">
         <div className="mb-1 flex items-center gap-2 flex-wrap">
           <span className="text-xs font-semibold text-fg-primary">{minion.name}</span>
+          {message.selectionMode === 'auto' ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] font-medium text-fg-primary">
+              <Wand2 className="h-2.5 w-2.5" aria-hidden="true" />
+              <span>Auto</span>
+            </span>
+          ) : null}
           {providerLabel ? (
             <span className="text-2xs text-fg-muted">
               {providerLabel}
               {message.modelId ? ` · ${message.modelId}` : ''}
+            </span>
+          ) : null}
+          {message.fallbackState === 'used_backup' ? (
+            <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-fg-primary">
+              Used backup
+            </span>
+          ) : message.fallbackState === 'used_auto_fallback' ? (
+            <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-fg-primary">
+              Auto fallback
+            </span>
+          ) : message.fallbackState === 'blocked_after_action' ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-1.5 py-0.5 text-[10px] font-semibold text-danger-ink">
+              <ShieldAlert className="h-2.5 w-2.5" aria-hidden="true" />
+              <span>Stopped — no automatic retry</span>
             </span>
           ) : null}
           {message.status === 'stopped' ? (
@@ -414,6 +436,23 @@ const MessageRow = memo(function MessageRow({
             </span>
           ) : null}
         </div>
+
+        {message.selectionReason ? (
+          <p className="mb-1.5 text-2xs text-fg-secondary leading-snug">
+            {plainText(message.selectionReason)}
+          </p>
+        ) : null}
+
+        {message.fallbackReason &&
+        (message.fallbackState === 'used_backup' ||
+          message.fallbackState === 'used_auto_fallback') ? (
+          <p
+            role="status"
+            className="mb-1.5 rounded-md border border-border-subtle bg-surface-2 px-2.5 py-1 text-2xs text-fg-secondary"
+          >
+            {plainText(message.fallbackReason)}
+          </p>
+        ) : null}
 
         <ActivityDisclosure
           thinking={message.thinking}
@@ -456,10 +495,22 @@ const MessageRow = memo(function MessageRow({
             role="alert"
             className="mt-2 rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-fg-primary space-y-2"
           >
+            {message.fallbackState === 'blocked_after_action' ? (
+              <div className="flex items-center gap-1.5 font-semibold text-danger-ink">
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Stopped — no automatic retry</span>
+              </div>
+            ) : null}
             <div className="flex items-start gap-2">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger-ink" />
               <p className="leading-relaxed break-words">
-                {plainText(message.errorText ?? 'Unable to complete this reply.')}
+                {plainText(
+                  message.fallbackState === 'blocked_after_action'
+                    ? (message.fallbackReason ??
+                        message.errorText ??
+                        'Stopped after an action started. Review before retrying manually.')
+                    : (message.errorText ?? 'Unable to complete this reply.'),
+                )}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -616,21 +667,31 @@ export function ChatWorkspace({
     const targetMinionName = minion.name;
     setChangingAccount(true);
     try {
-      await useMinionsStore
-        .getState()
-        .setProviderAccount(
-          targetMinionId,
-          choice.accountId,
-          choice.modelId,
-          choice.reasoningEffort,
-        );
-      const acctName = choice.accountId
-        ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
-        : 'the app default';
-      const effortSuffix = choice.reasoningEffort
-        ? ` · ${formatEffortLabel(choice.reasoningEffort)}`
-        : '';
-      showToast(`${targetMinionName} now uses ${acctName}${effortSuffix}`);
+      if (choice.selectionMode === 'auto') {
+        await useMinionsStore
+          .getState()
+          .setProviderAccount(targetMinionId, null, null, null, 'auto');
+      } else {
+        await useMinionsStore
+          .getState()
+          .setProviderAccount(
+            targetMinionId,
+            choice.accountId,
+            choice.modelId,
+            choice.reasoningEffort,
+          );
+      }
+      if (choice.selectionMode === 'auto') {
+        showToast(`${targetMinionName} now uses Auto model selection`);
+      } else {
+        const acctName = choice.accountId
+          ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
+          : 'the app default';
+        const effortSuffix = choice.reasoningEffort
+          ? ` · ${formatEffortLabel(choice.reasoningEffort)}`
+          : '';
+        showToast(`${targetMinionName} now uses ${acctName}${effortSuffix}`);
+      }
     } finally {
       if (minionIdRef.current === targetMinionId) {
         setChangingAccount(false);
@@ -994,11 +1055,14 @@ export function ChatWorkspace({
             {!threadsOpen ? (
               <ModelPickerTrigger
                 value={{
+                  selectionMode: minion.modelSelectionMode ?? 'fixed',
                   accountId: assignedAccount || null,
                   modelId: minion.modelId,
                   reasoningEffort: minion.reasoningEffort ?? null,
                 }}
                 mode="primary"
+                minionId={minion.id}
+                roleId={minion.roleId}
                 compact
                 disabled={!providersLoaded || changingAccount || sending || isBotStreaming}
                 ariaLabel={`AI account for ${minion.name}`}

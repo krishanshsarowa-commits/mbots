@@ -21,9 +21,12 @@ export type QuotaLimitStatus = 'available' | 'unknown' | 'error' | 'expired';
 
 export type AttemptKind =
   | 'chat'
+  | 'chat_failover'
   | 'delegation'
+  | 'delegation_failover'
   | 'delegation_synthesis'
   | 'channel'
+  | 'channel_failover'
   | 'schedule'
   | 'schedule_failover'
   | 'schedule_retry'
@@ -63,6 +66,9 @@ export interface UsageRecord {
   completedAt: number | null;
   durationMs: number | null;
   createdAt: number;
+  selectionMode?: 'fixed' | 'auto' | null;
+  selectionReason?: string | null;
+  fallbackState?: 'used_backup' | 'used_auto_fallback' | 'blocked_after_action' | null;
 }
 
 export interface UsageBucketTotals {
@@ -304,6 +310,9 @@ export interface UsageLedgerRow {
   startedAt: number;
   completedAt: number | null;
   durationMs: number | null;
+  selectionMode?: 'fixed' | 'auto' | null;
+  selectionReason?: string | null;
+  fallbackState?: 'used_backup' | 'used_auto_fallback' | 'blocked_after_action' | null;
 }
 
 export interface QuotaMemberRef {

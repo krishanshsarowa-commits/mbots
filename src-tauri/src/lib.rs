@@ -6,6 +6,7 @@ mod cli;
 mod db;
 mod mcp_gateway;
 mod roles;
+mod routing;
 mod scheduler;
 mod secrets;
 mod service;
@@ -58,7 +59,7 @@ use scheduler::{
 use secrets::SecretStore;
 use std::collections::BTreeMap;
 use team::{
-    pick_initial_channel_responders, resolve_minion_account, run_channel_turn,
+    pick_initial_channel_responders, run_channel_turn,
     run_manager_turn_with_delegation_tagged, should_resume_thread_session, ActionRuntimeHooks,
     UsageRunTag, CHANNEL_EVENT_NAME, TEAM_DELEGATION_EVENT_NAME,
 };
@@ -291,6 +292,12 @@ fn set_setting(
     {
         db::validate_optional_model(Some(&value))?;
     }
+    if key == "auto_cost_preference" {
+        let pref = db::AutoCostPreference::parse_str(&value)
+            .ok_or_else(|| "Choose Balanced, Save cost, or Best quality.".to_string())?;
+        db.set_auto_cost_preference(pref)?;
+        return Ok(());
+    }
     if key == "backup_provider" {
         let valid = db::validate_optional_provider(Some(&value))?;
         db.set_setting(&key, &value)?;
@@ -446,13 +453,15 @@ fn set_minion_provider(
 #[tauri::command]
 fn set_minion_provider_account(
     id: String,
+    selection_mode: Option<db::ModelSelectionMode>,
     account_id: Option<String>,
     model_id: Option<String>,
     reasoning_effort: Option<db::ReasoningEffort>,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Minion, String> {
-    db.set_minion_provider_account(
+    db.set_minion_primary_choice(
         &id,
+        selection_mode.unwrap_or(db::ModelSelectionMode::Fixed),
         account_id.as_deref(),
         model_id.as_deref(),
         reasoning_effort,
@@ -563,6 +572,9 @@ fn team_error(message: String) -> String {
         "Check the account profile",
         "Refused to use a linked",
         "Codex isolated account",
+        "All Auto-eligible",
+        "No Auto-eligible",
+        "Auto chooses",
     ]
     .iter()
     .any(|prefix| message.starts_with(prefix))
@@ -739,6 +751,7 @@ fn send_channel_message(
             secrets: secrets_arc,
             broker: broker_arc,
             browser: Some(browser_arc),
+            fallback_fence: None,
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
                 let _ = approval_app.emit(ACTIONS_EVENT_NAME, ev);
             }),
@@ -879,6 +892,7 @@ async fn detect_provider_accounts(
         let accounts = db.list_provider_accounts(Some(comp))?;
         let counts = build_affected_minion_counts(&db);
         let statuses = probe_provider_accounts(&accounts, &counts, &root, &runtime);
+        routing::update_cached_account_statuses(&statuses);
         scheduler.set_detected_provider(
             statuses
                 .iter()
@@ -937,7 +951,9 @@ async fn create_provider_account(
             let _ = db.delete_provider_account(&created.id);
             return Err(dir_err);
         }
-        Ok(probe_single_account(&created, 0, &root, &runtime))
+        let status = probe_single_account(&created, 0, &root, &runtime);
+        routing::update_cached_single_account_status(&status);
+        Ok(status)
     })
     .await
     .map_err(|e| format!("Failed to create AI account: {e}"))?
@@ -965,10 +981,61 @@ async fn update_provider_account(
             .list_minions_using_account(&updated.id)
             .map(|v| v.len())
             .unwrap_or(0);
-        Ok(probe_single_account(&updated, count, &root, &runtime))
+        let status = probe_single_account(&updated, count, &root, &runtime);
+        routing::update_cached_single_account_status(&status);
+        Ok(status)
     })
     .await
     .map_err(|e| format!("Failed to update AI account: {e}"))?
+}
+
+#[tauri::command]
+async fn set_provider_account_auto_eligible(
+    id: String,
+    auto_eligible: bool,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+) -> Result<ProviderAccountStatus, String> {
+    let db = Arc::clone(db.inner());
+    let root = Arc::clone(accounts_root.inner());
+    let runtime = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let updated = db.set_provider_account_auto_eligible(&id, auto_eligible)?;
+        let count = db
+            .list_minions_using_account(&updated.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let status = probe_single_account(&updated, count, &root, &runtime);
+        routing::update_cached_single_account_status(&status);
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("Failed to update Auto eligibility: {e}"))?
+}
+
+#[tauri::command]
+fn preview_auto_model_selection(
+    minion_id: Option<String>,
+    role_id: Option<String>,
+    turn_kind: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+) -> Result<routing::AutoSelectionPreview, String> {
+    let kind = match turn_kind.as_deref() {
+        Some("delegation") => routing::TurnKind::Delegation,
+        Some("channel") => routing::TurnKind::Channel,
+        Some("schedule") => routing::TurnKind::Schedule,
+        Some("briefing_digest") => routing::TurnKind::BriefingDigest,
+        _ => routing::TurnKind::Chat,
+    };
+    routing::preview_auto_model_selection(
+        &db,
+        Some(accounts_root.inner()),
+        minion_id.as_deref(),
+        role_id.as_deref(),
+        kind,
+    )
 }
 
 #[tauri::command]
@@ -991,7 +1058,9 @@ async fn set_provider_account_enabled(
             .list_minions_using_account(&updated.id)
             .map(|v| v.len())
             .unwrap_or(0);
-        Ok(probe_single_account(&updated, count, &root, &runtime))
+        let status = probe_single_account(&updated, count, &root, &runtime);
+        routing::update_cached_single_account_status(&status);
+        Ok(status)
     })
     .await
     .map_err(|e| format!("Failed to update account state: {e}"))?
@@ -1021,6 +1090,7 @@ async fn delete_provider_account(
                 .ok_or_else(|| "Missing isolated profile identifier.".to_string())?;
             remove_isolated_profile_dir(&root, provider, slug)
         })?;
+        routing::invalidate_cached_account_status(&id);
         Ok(())
     })
     .await
@@ -1060,7 +1130,9 @@ async fn test_provider_account(
             .list_minions_using_account(&acct.id)
             .map(|v| v.len())
             .unwrap_or(0);
-        Ok(run_test_provider_account(&acct, count, &root, &runtime))
+        let res = run_test_provider_account(&acct, count, &root, &runtime);
+        routing::update_cached_single_account_status(&res.status);
+        Ok(res)
     })
     .await
     .map_err(|e| format!("Failed to test AI account: {e}"))?
@@ -1082,7 +1154,9 @@ async fn start_account_sign_in(
             .list_minions_using_account(&acct.id)
             .map(|v| v.len())
             .unwrap_or(0);
-        Ok(run_start_account_sign_in(&acct, count, &root, &runtime))
+        let res = run_start_account_sign_in(&acct, count, &root, &runtime);
+        routing::update_cached_single_account_status(&res.status);
+        Ok(res)
     })
     .await
     .map_err(|e| format!("Failed to start sign-in: {e}"))?
@@ -1114,7 +1188,9 @@ async fn sign_out_account(
             .list_minions_using_account(&acct.id)
             .map(|v| v.len())
             .unwrap_or(0);
-        run_sign_out_account(&acct, count, &root, &runtime)
+        let res = run_sign_out_account(&acct, count, &root, &runtime)?;
+        routing::update_cached_single_account_status(&res);
+        Ok(res)
     })
     .await
     .map_err(|e| format!("Failed to sign out account: {e}"))?
@@ -1261,28 +1337,42 @@ fn send_message(
     let minion = db
         .get_minion(&thread_record.minion_id)
         .map_err(team_error)?;
-    let resolved = resolve_minion_account(
+    let has_apps = !db
+        .list_minion_app_permissions(&minion.id)
+        .unwrap_or_default()
+        .is_empty();
+    let plan = routing::plan_minion_turn(
         &db,
         Some(accounts_root.inner()),
         &minion,
+        &minion.role_id,
+        routing::TurnKind::Chat,
+        trimmed,
+        false,
+        has_apps,
         detected_default.as_deref(),
     )
     .map_err(team_error)?;
-    let provider = resolved.provider;
-    let model = resolved.model;
-    let reasoning_effort = resolved.reasoning_effort;
-    let account_id = resolved.account_id;
-    let account_name = resolved.account_name;
-    let exec_env = resolved.exec_env;
+    let primary_provider = plan.primary.resolved.provider;
+    let primary_model = plan.primary.resolved.model.clone();
+    let primary_account_id = plan.primary.resolved.account_id.clone();
     let (workspace_dir, agents_md, memory_md) =
         service::read_minion_grounding_impl(&db, &workspace, &minion.id)
             .map_err(|_| "Could not open this teammate’s work. Please try again.")?;
 
-    let resume_session_id =
-        should_resume_thread_session(&thread_record, provider, account_id.as_deref());
+    let resume_session_id = should_resume_thread_session(
+        &thread_record,
+        primary_provider,
+        primary_account_id.as_deref(),
+    );
 
     let (user_message, assistant_message) = db
-        .begin_turn(&thread_id, trimmed, provider.as_str(), model.as_deref())
+        .begin_turn(
+            &thread_id,
+            trimmed,
+            primary_provider.as_str(),
+            primary_model.as_deref(),
+        )
         .map_err(|_| "Could not save your message. Check available space and try again.")?;
 
     let db_arc = Arc::clone(db.inner());
@@ -1298,119 +1388,229 @@ fn send_message(
     let thread_title = thread_record.title.clone();
     let assistant_id = assistant_message.id.clone();
     let prompt_text = trimmed.to_string();
-    let model_clone = model.clone();
-    let account_id_for_ev = account_id.clone();
-    let account_name_for_usage = account_name;
 
     thread::spawn(move || {
+        let fence = routing::FallbackFence::new();
         let hooks = ActionRuntimeHooks {
             secrets: secrets_arc,
             broker: broker_arc,
             browser: Some(browser_arc),
+            fallback_fence: Some(fence.clone()),
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
                 let _ = approval_app.emit(ACTIONS_EVENT_NAME, ev);
             }),
         };
-        let outcome_res = run_manager_turn_with_delegation_tagged(
-            &db_arc,
-            &ws_arc,
-            Some(&accounts_arc),
-            &reservation,
-            &thread_id,
-            &assistant_id,
-            &minion,
-            provider,
-            model_clone.as_deref(),
-            reasoning_effort,
-            exec_env,
-            detected_default.as_deref(),
-            workspace_dir,
-            agents_md,
-            memory_md,
-            &prompt_text,
-            resume_session_id,
-            Some(&hooks),
-            Some(UsageRunTag {
-                account_id: account_id_for_ev.clone(),
-                account_name: account_name_for_usage,
-                attempt_kind: "chat",
-                attempt_number: 1,
-                automation_run_id: None,
-            }),
-            &|ev| match ev {
-                ParsedCliEvent::SessionId(sid) => {
-                    let _ = db_arc.update_thread_account_session(
-                        &thread_id,
-                        Some(provider.as_str()),
-                        account_id_for_ev.as_deref(),
-                        Some(&sid),
-                    );
+
+        let run_candidate = |cand: &routing::PlannedCandidate,
+                             attempt_kind: &'static str,
+                             attempt_number: i64,
+                             resume_sid: Option<String>,
+                             fb_state_opt: Option<&str>| {
+            let prov = cand.resolved.provider;
+            let acct_id_ev = cand.resolved.account_id.clone();
+            run_manager_turn_with_delegation_tagged(
+                &db_arc,
+                &ws_arc,
+                Some(&accounts_arc),
+                &reservation,
+                &thread_id,
+                &assistant_id,
+                &minion,
+                prov,
+                cand.resolved.model.as_deref(),
+                cand.resolved.reasoning_effort,
+                cand.resolved.exec_env.clone(),
+                detected_default.as_deref(),
+                workspace_dir.clone(),
+                agents_md.clone(),
+                memory_md.clone(),
+                &prompt_text,
+                resume_sid,
+                Some(&hooks),
+                Some(UsageRunTag {
+                    account_id: cand.resolved.account_id.clone(),
+                    account_name: cand.resolved.account_name.clone(),
+                    attempt_kind,
+                    attempt_number,
+                    automation_run_id: None,
+                    selection_mode: Some(plan.mode.as_str().to_string()),
+                    selection_reason: cand.selection_reason.clone(),
+                    fallback_state: fb_state_opt.map(str::to_string),
+                }),
+                &|ev| match ev {
+                    ParsedCliEvent::SessionId(sid) => {
+                        let _ = db_arc.update_thread_account_session(
+                            &thread_id,
+                            Some(prov.as_str()),
+                            acct_id_ev.as_deref(),
+                            Some(&sid),
+                        );
+                    }
+                    ParsedCliEvent::TextDelta(delta) => {
+                        let _ = app_handle.emit(
+                            CHAT_EVENT_NAME,
+                            ChatStreamEvent {
+                                kind: "delta".into(),
+                                thread_id: thread_id.clone(),
+                                minion_id: minion_id.clone(),
+                                message_id: assistant_id.clone(),
+                                delta: Some(delta),
+                                tool_event: None,
+                                message: None,
+                                error: None,
+                            },
+                        );
+                    }
+                    ParsedCliEvent::TextSnapshot(delta) => {
+                        let _ = app_handle.emit(
+                            CHAT_EVENT_NAME,
+                            ChatStreamEvent {
+                                kind: "snapshot".into(),
+                                thread_id: thread_id.clone(),
+                                minion_id: minion_id.clone(),
+                                message_id: assistant_id.clone(),
+                                delta: Some(delta),
+                                tool_event: None,
+                                message: None,
+                                error: None,
+                            },
+                        );
+                    }
+                    ParsedCliEvent::ThinkingDelta(delta) => {
+                        let _ = app_handle.emit(
+                            CHAT_EVENT_NAME,
+                            ChatStreamEvent {
+                                kind: "thinking".to_string(),
+                                thread_id: thread_id.clone(),
+                                minion_id: minion_id.clone(),
+                                message_id: assistant_id.clone(),
+                                delta: Some(delta),
+                                tool_event: None,
+                                message: None,
+                                error: None,
+                            },
+                        );
+                    }
+                    ParsedCliEvent::ToolUpdate(te) => {
+                        let _ = app_handle.emit(
+                            CHAT_EVENT_NAME,
+                            ChatStreamEvent {
+                                kind: "tool".to_string(),
+                                thread_id: thread_id.clone(),
+                                minion_id: minion_id.clone(),
+                                message_id: assistant_id.clone(),
+                                delta: None,
+                                tool_event: Some(te),
+                                message: None,
+                                error: None,
+                            },
+                        );
+                    }
+                    ParsedCliEvent::Error(_) => {}
+                },
+                &|del_ev| {
+                    let _ = app_handle.emit(TEAM_DELEGATION_EVENT_NAME, del_ev);
+                },
+            )
+        };
+
+        let mut active_provider = plan.primary.resolved.provider;
+        let mut active_model = plan.primary.resolved.model.clone();
+        let mut active_account_id = plan.primary.resolved.account_id.clone();
+        let mut active_selection_reason = plan.primary.selection_reason.clone();
+        let mut active_fb_state: Option<String> = None;
+        let mut active_fb_reason: Option<String> = None;
+
+        let primary_res = run_candidate(&plan.primary, "chat", 1, resume_session_id, None);
+        let outcome_res = match primary_res {
+            Ok(ref o) if o.status == "completed" => {
+                routing::record_provider_success(
+                    plan.primary.resolved.account_id.as_deref(),
+                    plan.primary.resolved.model.as_deref(),
+                );
+                primary_res
+            }
+            other => {
+                let decision = fence.evaluate_after_failure(
+                    reservation.is_cancelled(),
+                    other.as_ref().ok(),
+                );
+                match (decision, plan.fallback.as_ref()) {
+                    (routing::FallbackDecision::SafeToFallback, Some(fb)) => {
+                        routing::record_clean_provider_failure(
+                            plan.primary.resolved.account_id.as_deref(),
+                            plan.primary.resolved.model.as_deref(),
+                        );
+                        let _ = app_handle.emit(
+                            CHAT_EVENT_NAME,
+                            ChatStreamEvent {
+                                kind: "snapshot".into(),
+                                thread_id: thread_id.clone(),
+                                minion_id: minion_id.clone(),
+                                message_id: assistant_id.clone(),
+                                delta: Some(String::new()),
+                                tool_event: None,
+                                message: None,
+                                error: None,
+                            },
+                        );
+                        active_provider = fb.resolved.provider;
+                        active_model = fb.resolved.model.clone();
+                        active_account_id = fb.resolved.account_id.clone();
+                        if let Some(ref r) = fb.selection_reason {
+                            active_selection_reason = Some(r.clone());
+                        }
+                        active_fb_state = fb.fallback_tag.map(str::to_string);
+                        active_fb_reason = Some(routing::format_clean_fallback_reason(
+                            &plan.primary.resolved,
+                            fb,
+                        ));
+                        let fb_res =
+                            run_candidate(fb, "chat_failover", 2, None, fb.fallback_tag);
+                        if fb_res.as_ref().is_ok_and(|o| o.status == "completed") {
+                            routing::record_provider_success(
+                                fb.resolved.account_id.as_deref(),
+                                fb.resolved.model.as_deref(),
+                            );
+                        }
+                        fb_res
+                    }
+                    (routing::FallbackDecision::Blocked { owner_message, .. }, _) => {
+                        active_fb_state = Some("blocked_after_action".into());
+                        active_fb_reason = Some(owner_message.clone());
+                        Ok(cli::CliTurnOutcome {
+                            content: other
+                                .as_ref()
+                                .map(|o| o.content.clone())
+                                .unwrap_or_default(),
+                            thinking: other.as_ref().ok().and_then(|o| o.thinking.clone()),
+                            tool_events: other
+                                .as_ref()
+                                .map(|o| o.tool_events.clone())
+                                .unwrap_or_default(),
+                            session_id: None,
+                            status: "error".into(),
+                            error_text: Some(owner_message),
+                            usage: Default::default(),
+                        })
+                    }
+                    (routing::FallbackDecision::SafeToFallback, None) => {
+                        routing::record_clean_provider_failure(
+                            plan.primary.resolved.account_id.as_deref(),
+                            plan.primary.resolved.model.as_deref(),
+                        );
+                        other
+                    }
+                    (routing::FallbackDecision::Cancelled, _) => other,
                 }
-                ParsedCliEvent::TextDelta(delta) => {
-                    let _ = app_handle.emit(
-                        CHAT_EVENT_NAME,
-                        ChatStreamEvent {
-                            kind: "delta".into(),
-                            thread_id: thread_id.clone(),
-                            minion_id: minion_id.clone(),
-                            message_id: assistant_id.clone(),
-                            delta: Some(delta),
-                            tool_event: None,
-                            message: None,
-                            error: None,
-                        },
-                    );
-                }
-                ParsedCliEvent::TextSnapshot(delta) => {
-                    let _ = app_handle.emit(
-                        CHAT_EVENT_NAME,
-                        ChatStreamEvent {
-                            kind: "snapshot".into(),
-                            thread_id: thread_id.clone(),
-                            minion_id: minion_id.clone(),
-                            message_id: assistant_id.clone(),
-                            delta: Some(delta),
-                            tool_event: None,
-                            message: None,
-                            error: None,
-                        },
-                    );
-                }
-                ParsedCliEvent::ThinkingDelta(delta) => {
-                    let _ = app_handle.emit(
-                        CHAT_EVENT_NAME,
-                        ChatStreamEvent {
-                            kind: "thinking".to_string(),
-                            thread_id: thread_id.clone(),
-                            minion_id: minion_id.clone(),
-                            message_id: assistant_id.clone(),
-                            delta: Some(delta),
-                            tool_event: None,
-                            message: None,
-                            error: None,
-                        },
-                    );
-                }
-                ParsedCliEvent::ToolUpdate(te) => {
-                    let _ = app_handle.emit(
-                        CHAT_EVENT_NAME,
-                        ChatStreamEvent {
-                            kind: "tool".to_string(),
-                            thread_id: thread_id.clone(),
-                            minion_id: minion_id.clone(),
-                            message_id: assistant_id.clone(),
-                            delta: None,
-                            tool_event: Some(te),
-                            message: None,
-                            error: None,
-                        },
-                    );
-                }
-                ParsedCliEvent::Error(_) => {}
-            },
-            &|del_ev| {
-                let _ = app_handle.emit(TEAM_DELEGATION_EVENT_NAME, del_ev);
-            },
+            }
+        };
+
+        let routing_meta = routing::build_routing_audit(
+            plan.mode,
+            active_selection_reason,
+            active_fb_state.as_deref(),
+            active_fb_reason,
         );
 
         match outcome_res {
@@ -1418,21 +1618,22 @@ fn send_message(
                 if let Some(ref sid) = outcome.session_id {
                     let _ = db_arc.update_thread_account_session(
                         &thread_id,
-                        Some(provider.as_str()),
-                        account_id.as_deref(),
+                        Some(active_provider.as_str()),
+                        active_account_id.as_deref(),
                         Some(sid),
                     );
                 }
 
-                let finalized = db_arc.finalize_message(
+                let finalized = db_arc.finalize_message_with_routing(
                     &assistant_id,
                     &outcome.content,
                     outcome.thinking.as_deref(),
                     &outcome.tool_events,
                     &outcome.status,
-                    Some(provider.as_str()),
-                    model_clone.as_deref(),
+                    Some(active_provider.as_str()),
+                    active_model.as_deref(),
                     outcome.error_text.as_deref(),
+                    Some(&routing_meta),
                 );
 
                 let summary = if !outcome.content.is_empty() {
@@ -1442,14 +1643,24 @@ fn send_message(
                 } else {
                     format!("Turn {}", outcome.status)
                 };
+                let provider_label = match active_fb_state.as_deref() {
+                    Some("used_backup") => format!("{} (backup)", active_provider.display_name()),
+                    Some("used_auto_fallback") => {
+                        format!("{} (auto fallback)", active_provider.display_name())
+                    }
+                    _ if plan.mode == db::ModelSelectionMode::Auto => {
+                        format!("{} (auto)", active_provider.display_name())
+                    }
+                    _ => active_provider.display_name().to_string(),
+                };
                 let _ = service::append_minion_run_log_impl(
                     &db_arc,
                     &ws_arc,
                     &minion_id,
                     &RunLogEntry {
                         thread_title,
-                        provider_label: provider.display_name().to_string(),
-                        model: model_clone.clone(),
+                        provider_label,
+                        model: active_model.clone(),
                         status: outcome.status.clone(),
                         user_prompt: prompt_text,
                         summary,
@@ -1495,15 +1706,16 @@ fn send_message(
             Err(_) => {
                 let err =
                     "Could not finish this reply. Check AI Providers and try again.".to_string();
-                let finalized = db_arc.finalize_message(
+                let finalized = db_arc.finalize_message_with_routing(
                     &assistant_id,
                     "",
                     None,
                     &[],
                     "error",
-                    Some(provider.as_str()),
-                    model_clone.as_deref(),
+                    Some(active_provider.as_str()),
+                    active_model.as_deref(),
                     Some(&err),
+                    Some(&routing_meta),
                 );
                 let _ = service::append_minion_run_log_impl(
                     &db_arc,
@@ -1511,8 +1723,8 @@ fn send_message(
                     &minion_id,
                     &RunLogEntry {
                         thread_title,
-                        provider_label: provider.display_name().to_string(),
-                        model: model_clone,
+                        provider_label: active_provider.display_name().to_string(),
+                        model: active_model,
                         status: "error".to_string(),
                         user_prompt: prompt_text,
                         summary: format!("Error: {err}"),
@@ -1538,8 +1750,8 @@ fn send_message(
     Ok(SendMessageAck {
         user_message,
         assistant_message,
-        provider_id: provider.as_str().to_string(),
-        model_id: model,
+        provider_id: primary_provider.as_str().to_string(),
+        model_id: primary_model,
     })
 }
 
@@ -2640,6 +2852,8 @@ pub fn run(started_at: Instant) {
             detect_provider_accounts,
             create_provider_account,
             update_provider_account,
+            set_provider_account_auto_eligible,
+            preview_auto_model_selection,
             set_provider_account_enabled,
             delete_provider_account,
             set_default_provider_account,

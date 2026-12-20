@@ -636,6 +636,7 @@ pub struct ActionRuntimeHooks {
     pub secrets: Arc<crate::secrets::SecretStore>,
     pub broker: Arc<crate::mcp_gateway::ApprovalBroker>,
     pub browser: Option<Arc<crate::browser::BrowserManager>>,
+    pub fallback_fence: Option<crate::routing::FallbackFence>,
     pub on_approval: Arc<dyn Fn(crate::mcp_gateway::ActionApprovalEvent) + Send + Sync>,
 }
 
@@ -646,6 +647,9 @@ pub struct UsageRunTag {
     pub attempt_kind: &'static str,
     pub attempt_number: i64,
     pub automation_run_id: Option<String>,
+    pub selection_mode: Option<String>,
+    pub selection_reason: Option<String>,
+    pub fallback_state: Option<String>,
 }
 
 #[cfg(test)]
@@ -738,6 +742,9 @@ pub fn run_manager_turn_with_delegation_tagged(
             attempt_kind: "chat",
             attempt_number: 1,
             automation_run_id: None,
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
         }
     });
 
@@ -857,6 +864,7 @@ fn execute_delegating_minion(
                 thread_id: has_thread.then(|| thread_id.to_string()),
                 channel_id: None,
                 message_id: Some(parent_message_id.to_string()),
+                fallback_fence: hooks.fallback_fence.clone(),
             },
             Arc::clone(&hooks.on_approval),
         )?,
@@ -899,8 +907,33 @@ fn execute_delegating_minion(
         permit => permit,
     };
     let attempt1_started = crate::usage::now_ms();
-    let outcome1 = match stream_team_reply(reservation, &req1, on_chat_event) {
+    let active_fence = actions.and_then(|h| h.fallback_fence.clone());
+    let wrapped_chat_event = |ev: ParsedCliEvent| {
+        if let Some(ref fence) = active_fence {
+            match &ev {
+                ParsedCliEvent::ToolUpdate(te) => {
+                    fence.record(
+                        crate::routing::SideEffectKind::CliToolActivityObserved,
+                        te.name.clone(),
+                    );
+                }
+                ParsedCliEvent::TextDelta(t) | ParsedCliEvent::TextSnapshot(t)
+                    if !t.trim().is_empty() =>
+                {
+                    fence.record(crate::routing::SideEffectKind::PartialOutputEmitted, "");
+                }
+                _ => {}
+            }
+        }
+        on_chat_event(ev);
+    };
+    let outcome1 = match stream_team_reply(reservation, &req1, wrapped_chat_event) {
         Ok(out) => {
+            let blocked_on_err = out.status == "error"
+                && usage_tag.fallback_state.is_none()
+                && (active_fence.as_ref().is_some_and(|f| f.has_any_effect())
+                    || !out.tool_events.is_empty()
+                    || !out.content.trim().is_empty());
             let _ = crate::usage::record_mbots_attempt(
                 db,
                 &crate::usage::AttemptUsageContext {
@@ -921,12 +954,23 @@ fn execute_delegating_minion(
                     channel_id: None,
                     automation_run_id: usage_tag.automation_run_id.clone(),
                     started_at: attempt1_started,
+                    selection_mode: usage_tag.selection_mode.clone(),
+                    selection_reason: usage_tag.selection_reason.clone(),
+                    fallback_state: if blocked_on_err {
+                        Some("blocked_after_action".into())
+                    } else {
+                        usage_tag.fallback_state.clone()
+                    },
                 },
                 &out,
             );
             out
         }
         Err(err) => {
+            let blocked_on_err = !reservation.is_cancelled()
+                && active_fence
+                    .as_ref()
+                    .is_some_and(|f| f.has_any_effect());
             let err_outcome = CliTurnOutcome {
                 content: String::new(),
                 thinking: None,
@@ -961,6 +1005,13 @@ fn execute_delegating_minion(
                     channel_id: None,
                     automation_run_id: usage_tag.automation_run_id.clone(),
                     started_at: attempt1_started,
+                    selection_mode: usage_tag.selection_mode.clone(),
+                    selection_reason: usage_tag.selection_reason.clone(),
+                    fallback_state: if blocked_on_err {
+                        Some("blocked_after_action".into())
+                    } else {
+                        usage_tag.fallback_state.clone()
+                    },
                 },
                 &err_outcome,
             );
@@ -977,6 +1028,13 @@ fn execute_delegating_minion(
         parse_delegation_directives(&outcome1.content, &eligible_reports, visited_ancestors);
     if directives.is_empty() {
         return Ok(finish_reply(outcome1));
+    }
+    if let Some(ref fence) = active_fence {
+        let names: Vec<&str> = directives.iter().map(|d| d.target_name.as_str()).collect();
+        fence.record(
+            crate::routing::SideEffectKind::DelegationDispatched,
+            names.join(", "),
+        );
     }
 
     // Create DB records for all delegated tasks up front so the UI shows the full plan immediately
@@ -1089,15 +1147,25 @@ fn execute_delegating_minion(
                     return stopped;
                 };
 
-                let child_resolved = match resolve_minion_account(
+                let child_plan = match crate::routing::plan_minion_turn(
                     &db_ref,
                     accounts_root,
                     &target,
+                    &target.role_id,
+                    crate::routing::TurnKind::Delegation,
+                    &record.task,
+                    false,
+                    !db_ref
+                        .list_minion_app_permissions(&target.id)
+                        .unwrap_or_default()
+                        .is_empty(),
                     detected_default,
                 ) {
-                    Ok(resolved) => resolved,
+                    Ok(plan) => plan,
                     Err(reason) => {
-                        let err = if reason.contains("disabled") {
+                        let err = if reason.contains("disabled")
+                            || reason.contains("Auto-eligible")
+                        {
                             reason
                         } else {
                             "Check this teammate’s AI provider and try again.".to_string()
@@ -1122,16 +1190,24 @@ fn execute_delegating_minion(
                         return failed;
                     }
                 };
-                let child_provider = child_resolved.provider;
-                let child_model = child_resolved.model;
-                let child_effort = child_resolved.reasoning_effort;
-                let child_exec_env = child_resolved.exec_env;
+                let mut child_provider = child_plan.primary.resolved.provider;
+                let mut child_model = child_plan.primary.resolved.model.clone();
+                let child_effort = child_plan.primary.resolved.reasoning_effort;
+                let child_exec_env = child_plan.primary.resolved.exec_env.clone();
+                let child_fence = crate::routing::FallbackFence::new();
+                let child_actions = actions.map(|hooks| ActionRuntimeHooks {
+                    fallback_fence: Some(child_fence.clone()),
+                    ..hooks.clone()
+                });
                 let child_usage_tag = UsageRunTag {
-                    account_id: child_resolved.account_id,
-                    account_name: child_resolved.account_name,
+                    account_id: child_plan.primary.resolved.account_id.clone(),
+                    account_name: child_plan.primary.resolved.account_name.clone(),
                     attempt_kind: "delegation",
                     attempt_number: 1,
                     automation_run_id: usage_tag.automation_run_id.clone(),
+                    selection_mode: Some(child_plan.mode.as_str().to_string()),
+                    selection_reason: child_plan.primary.selection_reason.clone(),
+                    fallback_state: None,
                 };
 
                 let running = db_ref
@@ -1184,7 +1260,7 @@ fn execute_delegating_minion(
                     record.task
                 );
 
-                let child_outcome = execute_delegating_minion(
+                let primary_child_outcome = execute_delegating_minion(
                     &db_ref,
                     &ws_ref,
                     accounts_root,
@@ -1198,19 +1274,110 @@ fn execute_delegating_minion(
                     child_effort,
                     child_exec_env,
                     detected_default,
-                    child_dir,
-                    child_agents,
-                    child_memory,
+                    child_dir.clone(),
+                    child_agents.clone(),
+                    child_memory.clone(),
                     &delegated_prompt,
                     None,
                     depth + 1,
                     &child_visited,
                     false,
-                    actions,
+                    child_actions.as_ref(),
                     &child_usage_tag,
                     &|_| {},
                     on_delegation_event,
                 );
+
+                let child_outcome = match primary_child_outcome {
+                    Ok(ref out) if out.status == "completed" => {
+                        crate::routing::record_provider_success(
+                            child_plan.primary.resolved.account_id.as_deref(),
+                            child_plan.primary.resolved.model.as_deref(),
+                        );
+                        primary_child_outcome
+                    }
+                    other => {
+                        let decision = child_fence.evaluate_after_failure(
+                            child_res.is_cancelled(),
+                            other.as_ref().ok(),
+                        );
+                        match (decision, child_plan.fallback.as_ref()) {
+                            (crate::routing::FallbackDecision::SafeToFallback, Some(fb)) => {
+                                crate::routing::record_clean_provider_failure(
+                                    child_plan.primary.resolved.account_id.as_deref(),
+                                    child_plan.primary.resolved.model.as_deref(),
+                                );
+                                child_provider = fb.resolved.provider;
+                                child_model = fb.resolved.model.clone();
+                                let fb_tag = UsageRunTag {
+                                    account_id: fb.resolved.account_id.clone(),
+                                    account_name: fb.resolved.account_name.clone(),
+                                    attempt_kind: "delegation_failover",
+                                    attempt_number: 2,
+                                    automation_run_id: usage_tag.automation_run_id.clone(),
+                                    selection_mode: Some(child_plan.mode.as_str().to_string()),
+                                    selection_reason: fb
+                                        .selection_reason
+                                        .clone()
+                                        .or_else(|| child_plan.primary.selection_reason.clone()),
+                                    fallback_state: fb.fallback_tag.map(str::to_string),
+                                };
+                                let fb_res = execute_delegating_minion(
+                                    &db_ref,
+                                    &ws_ref,
+                                    accounts_root,
+                                    &child_res,
+                                    None,
+                                    &thread_id_owned,
+                                    &parent_msg_owned,
+                                    &target,
+                                    child_provider,
+                                    child_model.as_deref(),
+                                    fb.resolved.reasoning_effort,
+                                    fb.resolved.exec_env.clone(),
+                                    detected_default,
+                                    child_dir,
+                                    child_agents,
+                                    child_memory,
+                                    &delegated_prompt,
+                                    None,
+                                    depth + 1,
+                                    &child_visited,
+                                    false,
+                                    child_actions.as_ref(),
+                                    &fb_tag,
+                                    &|_| {},
+                                    on_delegation_event,
+                                );
+                                if fb_res.as_ref().is_ok_and(|o| o.status == "completed") {
+                                    crate::routing::record_provider_success(
+                                        fb.resolved.account_id.as_deref(),
+                                        fb.resolved.model.as_deref(),
+                                    );
+                                }
+                                fb_res
+                            }
+                            (crate::routing::FallbackDecision::Blocked { owner_message, .. }, _) => {
+                                Ok(CliTurnOutcome {
+                                    content: other
+                                        .as_ref()
+                                        .map(|o| o.content.clone())
+                                        .unwrap_or_default(),
+                                    thinking: other.as_ref().ok().and_then(|o| o.thinking.clone()),
+                                    tool_events: other
+                                        .as_ref()
+                                        .map(|o| o.tool_events.clone())
+                                        .unwrap_or_default(),
+                                    session_id: None,
+                                    status: "error".into(),
+                                    error_text: Some(owner_message),
+                                    usage: Default::default(),
+                                })
+                            }
+                            _ => other,
+                        }
+                    }
+                };
 
                 let final_rec = match child_outcome {
                     Ok(out) => {
@@ -1341,26 +1508,78 @@ fn execute_delegating_minion(
 
     let _synthesis_slot = reservation.acquire_team_slot()?;
     let synth_started = crate::usage::now_ms();
-    let raw_outcome2 = stream_team_reply(reservation, &req2, on_chat_event)?;
-    let _ = crate::usage::record_mbots_attempt(
-        db,
-        &crate::usage::AttemptUsageContext {
-            computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
-            provider,
-            account_id: usage_tag.account_id.clone(),
-            account_name: usage_tag.account_name.clone(),
-            requested_model: model.map(str::to_string),
-            attempt_kind: "delegation_synthesis",
-            attempt_number: 1,
-            minion_id: Some(minion.id.clone()),
-            minion_name: Some(minion.name.clone()),
-            thread_id: has_thread.then(|| thread_id.to_string()),
-            channel_id: None,
-            automation_run_id: usage_tag.automation_run_id.clone(),
-            started_at: synth_started,
-        },
-        &raw_outcome2,
-    );
+    let raw_outcome2 = match stream_team_reply(reservation, &req2, on_chat_event) {
+        Ok(out) => {
+            let synth_fb = if out.status == "error" && !reservation.is_cancelled() {
+                Some("blocked_after_action".into())
+            } else {
+                usage_tag.fallback_state.clone()
+            };
+            let _ = crate::usage::record_mbots_attempt(
+                db,
+                &crate::usage::AttemptUsageContext {
+                    computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+                    provider,
+                    account_id: usage_tag.account_id.clone(),
+                    account_name: usage_tag.account_name.clone(),
+                    requested_model: model.map(str::to_string),
+                    attempt_kind: "delegation_synthesis",
+                    attempt_number: 1,
+                    minion_id: Some(minion.id.clone()),
+                    minion_name: Some(minion.name.clone()),
+                    thread_id: has_thread.then(|| thread_id.to_string()),
+                    channel_id: None,
+                    automation_run_id: usage_tag.automation_run_id.clone(),
+                    started_at: synth_started,
+                    selection_mode: usage_tag.selection_mode.clone(),
+                    selection_reason: usage_tag.selection_reason.clone(),
+                    fallback_state: synth_fb,
+                },
+                &out,
+            );
+            out
+        }
+        Err(err) => {
+            let err_outcome = CliTurnOutcome {
+                content: String::new(),
+                thinking: None,
+                tool_events: vec![],
+                session_id: None,
+                status: if reservation.is_cancelled() {
+                    "stopped"
+                } else {
+                    "error"
+                }
+                .into(),
+                error_text: Some(err.clone()),
+                usage: Default::default(),
+            };
+            let _ = crate::usage::record_mbots_attempt(
+                db,
+                &crate::usage::AttemptUsageContext {
+                    computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+                    provider,
+                    account_id: usage_tag.account_id.clone(),
+                    account_name: usage_tag.account_name.clone(),
+                    requested_model: model.map(str::to_string),
+                    attempt_kind: "delegation_synthesis",
+                    attempt_number: 1,
+                    minion_id: Some(minion.id.clone()),
+                    minion_name: Some(minion.name.clone()),
+                    thread_id: has_thread.then(|| thread_id.to_string()),
+                    channel_id: None,
+                    automation_run_id: usage_tag.automation_run_id.clone(),
+                    started_at: synth_started,
+                    selection_mode: usage_tag.selection_mode.clone(),
+                    selection_reason: usage_tag.selection_reason.clone(),
+                    fallback_state: (!reservation.is_cancelled())
+                        .then(|| "blocked_after_action".into()),
+                },
+                &err_outcome,
+            );
+            return Err(err);
+        }
+    };
     let mut outcome2 = finish_reply(raw_outcome2);
     if outcome2.session_id.is_none() {
         outcome2.session_id = outcome1.session_id;
@@ -1496,9 +1715,26 @@ pub fn run_channel_turn<FEvent>(
             let role = roles_by_id
                 .get(&minion.role_id)
                 .map_or("Teammate", |r| r.name.as_str());
-            let resolved = resolve_minion_account(db, accounts_root, minion, detected_default);
-            let (provider, model) = resolved.as_ref().map_or((None, None), |r| {
-                (Some(r.provider.as_str()), r.model.as_deref())
+            let has_apps = !db
+                .list_minion_app_permissions(&minion.id)
+                .unwrap_or_default()
+                .is_empty();
+            let plan_res = crate::routing::plan_minion_turn(
+                db,
+                accounts_root,
+                minion,
+                &minion.role_id,
+                crate::routing::TurnKind::Channel,
+                &user_message.content,
+                false,
+                has_apps,
+                detected_default,
+            );
+            let (init_provider, init_model) = plan_res.as_ref().map_or((None, None), |p| {
+                (
+                    Some(p.primary.resolved.provider.as_str()),
+                    p.primary.resolved.model.as_deref(),
+                )
             });
             let Ok(msg) = db.begin_channel_minion_message(
                 &channel.id,
@@ -1507,8 +1743,8 @@ pub fn run_channel_turn<FEvent>(
                 handoff_from
                     .as_ref()
                     .map(|(id, name)| (id.as_str(), name.as_str())),
-                provider,
-                model,
+                init_provider,
+                init_model,
             ) else {
                 report_failure();
                 return None;
@@ -1523,20 +1759,13 @@ pub fn run_channel_turn<FEvent>(
                 message: Some(msg.clone()),
                 ..event.clone()
             });
-            let run = || -> Result<CliTurnOutcome, String> {
-                let child = reservation
-                    .reserve_child(&minion.id, &msg.id)
-                    .map_err(|_| "Stopped".to_string())?;
-                let _permit = child
-                    .acquire_team_slot()
-                    .map_err(|_| "Stopped".to_string())?;
-                let resolved_acct = resolved.as_ref().map_err(|err| {
-                    if err.contains("disabled") {
-                        err.clone()
-                    } else {
-                        "Open AI Providers to connect an AI tool.".to_string()
-                    }
-                })?;
+            let channel_fence = crate::routing::FallbackFence::new();
+            let run_candidate = |child: &Reservation,
+                                 cand: &crate::routing::PlannedCandidate,
+                                 attempt_kind: &'static str,
+                                 attempt_number: i64,
+                                 fallback_state_opt: Option<&str>|
+             -> Result<CliTurnOutcome, String> {
                 let current = db
                     .get_minion(&minion.id)
                     .map_err(|_| "Stopped".to_string())?;
@@ -1559,6 +1788,7 @@ pub fn run_channel_turn<FEvent>(
                             thread_id: None,
                             channel_id: Some(channel.id.clone()),
                             message_id: Some(msg.id.clone()),
+                            fallback_fence: Some(channel_fence.clone()),
                         },
                         Arc::clone(&hooks.on_approval),
                     )
@@ -1571,10 +1801,10 @@ pub fn run_channel_turn<FEvent>(
                     agents_md.push_str(gw.grounding_note());
                 }
                 let req = CliTurnRequest {
-                    provider: resolved_acct.provider,
-                    account_id: resolved_acct.account_id.clone(),
-                    model: resolved_acct.model.clone(),
-                    reasoning_effort: resolved_acct.reasoning_effort,
+                    provider: cand.resolved.provider,
+                    account_id: cand.resolved.account_id.clone(),
+                    model: cand.resolved.model.clone(),
+                    reasoning_effort: cand.resolved.reasoning_effort,
                     permission_level: current.permission_level,
                     workspace_dir,
                     agents_md,
@@ -1589,14 +1819,37 @@ pub fn run_channel_turn<FEvent>(
                     ),
                     resume_session_id: None,
                     mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
-                    exec_env: resolved_acct.exec_env.clone(),
+                    exec_env: cand.resolved.exec_env.clone(),
                 };
-                stream_team_reply(&child, &req, |ev| {
+                let attempt_started = crate::usage::now_ms();
+                let res = stream_team_reply(child, &req, |ev| {
                     let (kind, delta, tool_event) = match ev {
-                        ParsedCliEvent::TextDelta(text) => ("delta", Some(text), None),
-                        ParsedCliEvent::TextSnapshot(text) => ("snapshot", Some(text), None),
+                        ParsedCliEvent::TextDelta(text) => {
+                            if !text.trim().is_empty() {
+                                channel_fence.record(
+                                    crate::routing::SideEffectKind::PartialOutputEmitted,
+                                    "",
+                                );
+                            }
+                            ("delta", Some(text), None)
+                        }
+                        ParsedCliEvent::TextSnapshot(text) => {
+                            if !text.trim().is_empty() {
+                                channel_fence.record(
+                                    crate::routing::SideEffectKind::PartialOutputEmitted,
+                                    "",
+                                );
+                            }
+                            ("snapshot", Some(text), None)
+                        }
                         ParsedCliEvent::ThinkingDelta(text) => ("thinking", Some(text), None),
-                        ParsedCliEvent::ToolUpdate(tool) => ("tool", None, Some(tool)),
+                        ParsedCliEvent::ToolUpdate(tool) => {
+                            channel_fence.record(
+                                crate::routing::SideEffectKind::CliToolActivityObserved,
+                                tool.name.clone(),
+                            );
+                            ("tool", None, Some(tool))
+                        }
                         ParsedCliEvent::SessionId(_) | ParsedCliEvent::Error(_) => return,
                     };
                     on_event(ChannelStreamEvent {
@@ -1609,53 +1862,232 @@ pub fn run_channel_turn<FEvent>(
                 .map(finish_reply)
                 .map_err(|_| {
                     "Could not start this reply. Check AI Providers and try again.".to_string()
-                })
-            };
-            let channel_started = crate::usage::now_ms();
-            let out = run().unwrap_or_else(|error| {
-                let stopped = reservation.is_cancelled() || error == "Stopped";
-                CliTurnOutcome {
-                    content: String::new(),
-                    thinking: None,
-                    tool_events: vec![],
-                    session_id: None,
-                    status: if stopped { "stopped" } else { "error" }.into(),
-                    error_text: (!stopped).then_some(error),
-                    usage: Default::default(),
-                }
-            });
-            if let Ok(ref resolved_acct) = resolved {
+                });
+                let usage_out = match &res {
+                    Ok(o) => o.clone(),
+                    Err(e) => CliTurnOutcome {
+                        content: String::new(),
+                        thinking: None,
+                        tool_events: vec![],
+                        session_id: None,
+                        status: if reservation.is_cancelled() {
+                            "stopped"
+                        } else {
+                            "error"
+                        }
+                        .into(),
+                        error_text: Some(e.clone()),
+                        usage: Default::default(),
+                    },
+                };
+                let blocked_tag = (usage_out.status == "error"
+                    && attempt_number == 1
+                    && channel_fence.has_any_effect())
+                .then_some("blocked_after_action");
                 let _ = crate::usage::record_mbots_attempt(
                     db,
                     &crate::usage::AttemptUsageContext {
                         computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
-                        provider: resolved_acct.provider,
-                        account_id: resolved_acct.account_id.clone(),
-                        account_name: resolved_acct.account_name.clone(),
-                        requested_model: resolved_acct.model.clone(),
-                        attempt_kind: "channel",
-                        attempt_number: 1,
+                        provider: cand.resolved.provider,
+                        account_id: cand.resolved.account_id.clone(),
+                        account_name: cand.resolved.account_name.clone(),
+                        requested_model: cand.resolved.model.clone(),
+                        attempt_kind,
+                        attempt_number,
                         minion_id: Some(minion.id.clone()),
                         minion_name: Some(minion.name.clone()),
                         thread_id: None,
                         channel_id: Some(channel.id.clone()),
                         automation_run_id: None,
-                        started_at: channel_started,
+                        started_at: attempt_started,
+                        selection_mode: Some(cand.selection_mode.as_str().to_string()),
+                        selection_reason: cand.selection_reason.clone(),
+                        fallback_state: blocked_tag
+                            .or(fallback_state_opt)
+                            .map(str::to_string),
                     },
-                    &out,
+                    &usage_out,
                 );
-            }
+                res
+            };
+
+            let mut used_provider_str: Option<String> = init_provider.map(str::to_string);
+            let mut used_model_opt: Option<String> = init_model.map(str::to_string);
+            let mut used_account_label: String = plan_res
+                .as_ref()
+                .map_or_else(|_| "AI provider".into(), |p| p.primary.resolved.account_name.clone());
+            let mut routing_meta: Option<crate::db::RoutingAuditMeta> = None;
+
+            let out = match &plan_res {
+                Err(err) => {
+                    let msg_err = if err.contains("disabled") || err.contains("Auto-eligible") {
+                        err.clone()
+                    } else {
+                        "Open AI Providers to connect an AI tool.".to_string()
+                    };
+                    CliTurnOutcome {
+                        content: String::new(),
+                        thinking: None,
+                        tool_events: vec![],
+                        session_id: None,
+                        status: "error".into(),
+                        error_text: Some(msg_err),
+                        usage: Default::default(),
+                    }
+                }
+                Ok(plan) => {
+                    let run_res = (|| -> Result<CliTurnOutcome, String> {
+                        let child = reservation
+                            .reserve_child(&minion.id, &msg.id)
+                            .map_err(|_| "Stopped".to_string())?;
+                        let _permit = child
+                            .acquire_team_slot()
+                            .map_err(|_| "Stopped".to_string())?;
+                        let primary_res = run_candidate(&child, &plan.primary, "channel", 1, None);
+                        match primary_res {
+                            Ok(ref o) if o.status == "completed" => {
+                                crate::routing::record_provider_success(
+                                    plan.primary.resolved.account_id.as_deref(),
+                                    plan.primary.resolved.model.as_deref(),
+                                );
+                                routing_meta = Some(crate::routing::build_routing_audit(
+                                    plan.mode,
+                                    plan.primary.selection_reason.clone(),
+                                    None,
+                                    None,
+                                ));
+                                primary_res
+                            }
+                            other => {
+                                let decision = channel_fence.evaluate_after_failure(
+                                    reservation.is_cancelled(),
+                                    other.as_ref().ok(),
+                                );
+                                match (decision, plan.fallback.as_ref()) {
+                                    (crate::routing::FallbackDecision::SafeToFallback, Some(fb)) => {
+                                        crate::routing::record_clean_provider_failure(
+                                            plan.primary.resolved.account_id.as_deref(),
+                                            plan.primary.resolved.model.as_deref(),
+                                        );
+                                        on_event(ChannelStreamEvent {
+                                            kind: "snapshot".into(),
+                                            delta: Some(String::new()),
+                                            ..event.clone()
+                                        });
+                                        used_provider_str =
+                                            Some(fb.resolved.provider.as_str().to_string());
+                                        used_model_opt = fb.resolved.model.clone();
+                                        used_account_label = fb.resolved.account_name.clone();
+                                        let fb_reason = crate::routing::format_clean_fallback_reason(
+                                            &plan.primary.resolved,
+                                            fb,
+                                        );
+                                        let fb_res = run_candidate(
+                                            &child,
+                                            fb,
+                                            "channel_failover",
+                                            2,
+                                            fb.fallback_tag,
+                                        );
+                                        if fb_res.as_ref().is_ok_and(|o| o.status == "completed") {
+                                            crate::routing::record_provider_success(
+                                                fb.resolved.account_id.as_deref(),
+                                                fb.resolved.model.as_deref(),
+                                            );
+                                        }
+                                        routing_meta = Some(crate::routing::build_routing_audit(
+                                            plan.mode,
+                                            fb.selection_reason
+                                                .clone()
+                                                .or_else(|| plan.primary.selection_reason.clone()),
+                                            fb.fallback_tag,
+                                            Some(fb_reason),
+                                        ));
+                                        fb_res
+                                    }
+                                    (
+                                        crate::routing::FallbackDecision::Blocked {
+                                            owner_message,
+                                            ..
+                                        },
+                                        _,
+                                    ) => {
+                                        routing_meta = Some(crate::routing::build_routing_audit(
+                                            plan.mode,
+                                            plan.primary.selection_reason.clone(),
+                                            Some("blocked_after_action"),
+                                            Some(owner_message.clone()),
+                                        ));
+                                        Ok(CliTurnOutcome {
+                                            content: other
+                                                .as_ref()
+                                                .map(|o| o.content.clone())
+                                                .unwrap_or_default(),
+                                            thinking: other
+                                                .as_ref()
+                                                .ok()
+                                                .and_then(|o| o.thinking.clone()),
+                                            tool_events: other
+                                                .as_ref()
+                                                .map(|o| o.tool_events.clone())
+                                                .unwrap_or_default(),
+                                            session_id: None,
+                                            status: "error".into(),
+                                            error_text: Some(owner_message),
+                                            usage: Default::default(),
+                                        })
+                                    }
+                                    (
+                                        crate::routing::FallbackDecision::SafeToFallback,
+                                        None,
+                                    ) => {
+                                        crate::routing::record_clean_provider_failure(
+                                            plan.primary.resolved.account_id.as_deref(),
+                                            plan.primary.resolved.model.as_deref(),
+                                        );
+                                        routing_meta = Some(crate::routing::build_routing_audit(
+                                            plan.mode,
+                                            plan.primary.selection_reason.clone(),
+                                            None,
+                                            None,
+                                        ));
+                                        other
+                                    }
+                                    (crate::routing::FallbackDecision::Cancelled, _) => {
+                                        routing_meta = Some(crate::routing::build_routing_audit(
+                                            plan.mode,
+                                            plan.primary.selection_reason.clone(),
+                                            None,
+                                            None,
+                                        ));
+                                        other
+                                    }
+                                }
+                            }
+                        }
+                    })();
+                    run_res.unwrap_or_else(|error| {
+                        let stopped = reservation.is_cancelled() || error == "Stopped";
+                        CliTurnOutcome {
+                            content: String::new(),
+                            thinking: None,
+                            tool_events: vec![],
+                            session_id: None,
+                            status: if stopped { "stopped" } else { "error" }.into(),
+                            error_text: (!stopped).then_some(error),
+                            usage: Default::default(),
+                        }
+                    })
+                }
+            };
             let _ = service::append_minion_run_log_impl(
                 db,
                 workspace,
                 &minion.id,
                 &RunLogEntry {
                     thread_title: format!("#{}", channel.name),
-                    provider_label: resolved
-                        .as_ref()
-                        .map_or("AI provider", |r| r.account_name.as_str())
-                        .into(),
-                    model: model.map(str::to_owned),
+                    provider_label: used_account_label,
+                    model: used_model_opt.clone(),
                     status: out.status.clone(),
                     user_prompt: user_message.content.clone(),
                     summary: if out.content.is_empty() {
@@ -1666,15 +2098,16 @@ pub fn run_channel_turn<FEvent>(
                 },
             );
             let final_msg = db
-                .finalize_channel_message(
+                .finalize_channel_message_with_routing(
                     &msg.id,
                     &out.content,
                     out.thinking.as_deref(),
                     &out.tool_events,
                     &out.status,
-                    provider,
-                    model,
+                    used_provider_str.as_deref(),
+                    used_model_opt.as_deref(),
                     out.error_text.as_deref(),
+                    routing_meta.as_ref(),
                 )
                 .unwrap_or_else(|_| ChannelMessage {
                     status: "error".into(),
@@ -1685,6 +2118,15 @@ pub fn run_channel_turn<FEvent>(
                 });
             let mentions = (final_msg.status == "completed")
                 .then(|| extract_channel_mentions(&final_msg.content, members));
+            if mentions
+                .as_ref()
+                .is_some_and(|m| m.mention_all || !m.target_ids.is_empty())
+            {
+                channel_fence.record(
+                    crate::routing::SideEffectKind::ChannelHandoffDispatched,
+                    format!("#{}", channel.name),
+                );
+            }
             on_event(ChannelStreamEvent {
                 kind: if final_msg.status == "error" {
                     "error"

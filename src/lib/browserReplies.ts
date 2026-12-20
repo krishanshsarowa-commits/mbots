@@ -1,9 +1,18 @@
 // Browser-only simulated replies. Desktop sends go directly to the native runtime.
 import type {
   ActionApproval, BrowserRuntime, ChannelMessage, ChatMessage, ConnectedApp,
-  DelegationRecord, Minion, SendChannelMessageAck, SendMessageAck, Thread,
+  DelegationRecord, FallbackState, Minion, SendChannelMessageAck, SendMessageAck, Thread,
 } from './api';
-import { browserResolveAccountForMinion } from './browserProviders';
+import {
+  browserGetSimulatedTurnFailure,
+  browserPlanMinionTurn,
+  browserRecordCleanFailure,
+  browserRecordProviderSuccess,
+  browserRecordSimulatedExternalActionDispatch,
+  formatBlockedAfterActionReason,
+  formatCleanFallbackReason,
+  type BrowserRoutingPlan,
+} from './browserRouting';
 import { plainText, wordPreview } from './ownerText';
 
 function resolveBrowserChannelResponders(text: string, members: Minion[]): Minion[] {
@@ -216,11 +225,39 @@ export async function browserSendMessage(
   }
   if (!ownerMinion || !ownerThread) throw new Error('Thread was not found.');
 
-  const resolvedAccount = await browserResolveAccountForMinion(
-    runtime,
-    ownerMinion,
-    detectedDefault,
+  const hasConnectedApps = initialDb.minionAppPermissions.some(
+    (p) => p.minionId === ownerMinion.id,
   );
+  const plan = await browserPlanMinionTurn(runtime, ownerMinion, {
+    turnKind: 'chat',
+    prompt: trimmed,
+    hasConnectedApps,
+    detectedDefault,
+  });
+  const primaryCandidate = plan.primary;
+  const simFail = browserGetSimulatedTurnFailure(primaryCandidate.resolved.accountId);
+  const isBlockedAfterAction = simFail?.mode === 'after_external_action';
+  const isCleanFailover =
+    simFail?.mode === 'clean_before_action' && plan.fallback !== null;
+  const isCleanFailureWithoutFallback =
+    simFail?.mode === 'clean_before_action' && plan.fallback === null;
+
+  const activeCandidate = isCleanFailover && plan.fallback ? plan.fallback : primaryCandidate;
+  const resolvedAccount = activeCandidate.resolved;
+  const activeSelectionMode = plan.mode;
+  const activeSelectionReason =
+    activeCandidate.selectionReason ?? primaryCandidate.selectionReason;
+  const activeFallbackState: FallbackState | null = isBlockedAfterAction
+    ? 'blocked_after_action'
+    : isCleanFailover && plan.fallback
+      ? plan.fallback.fallbackTag
+      : null;
+  const activeFallbackReason: string | null = isBlockedAfterAction
+    ? formatBlockedAfterActionReason(simFail.actionLabel)
+    : isCleanFailover && plan.fallback
+      ? formatCleanFallbackReason(primaryCandidate.resolved, plan.fallback)
+      : null;
+
   const db = readBrowserDb();
   const readyProvider = {
     id: resolvedAccount.providerId,
@@ -259,6 +296,10 @@ export async function browserSendMessage(
     providerId: readyProvider.id,
     modelId: resolvedAccount.modelId,
     errorText: null,
+    selectionMode: activeSelectionMode,
+    selectionReason: activeSelectionReason,
+    fallbackState: activeFallbackState,
+    fallbackReason: activeFallbackReason,
     createdAt: now + 1,
     completedAt: null,
   };
@@ -308,6 +349,87 @@ export async function browserSendMessage(
   const minionId = ownerMinion.id;
   const minionName = ownerMinion.name;
   const threadTitle = ownerThread.title;
+
+  if (isBlockedAfterAction || isCleanFailureWithoutFallback) {
+    timers.push(
+      setTimeout(() => {
+        browserActiveTimers.delete(threadId);
+        if (isBlockedAfterAction) {
+          browserRecordSimulatedExternalActionDispatch();
+        } else {
+          browserRecordCleanFailure(
+            primaryCandidate.resolved.accountId,
+            primaryCandidate.resolved.modelId,
+          );
+        }
+        const latestDb = readBrowserDb();
+        const finishedAt = Date.now();
+        const errMsg =
+          activeFallbackReason ??
+          `Primary ${primaryCandidate.resolved.accountName} was unavailable and no fallback account is configured.`;
+        const finalMsg: ChatMessage = {
+          ...assistantMessage,
+          content: isBlockedAfterAction
+            ? `Started **${simFail?.actionLabel ?? 'external action'}** before the provider connection dropped.`
+            : '',
+          status: 'error',
+          errorText: errMsg,
+          selectionMode: activeSelectionMode,
+          selectionReason: primaryCandidate.selectionReason,
+          fallbackState: isBlockedAfterAction ? 'blocked_after_action' : null,
+          fallbackReason: isBlockedAfterAction ? activeFallbackReason : null,
+          completedAt: finishedAt,
+        };
+        const msgs = (latestDb.messagesByThreadId[threadId] ?? []).map((m) =>
+          m.id === assistantMessage.id ? finalMsg : m,
+        );
+        writeBrowserDb({
+          ...latestDb,
+          messagesByThreadId: { ...latestDb.messagesByThreadId, [threadId]: msgs },
+        });
+        emitBrowserChatEvent({
+          kind: 'error',
+          threadId,
+          minionId,
+          messageId: assistantMessage.id,
+          delta: null,
+          toolEvent: null,
+          message: finalMsg,
+          error: errMsg,
+        });
+        void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
+          recordBrowserUsageAttempt(runtime, {
+            providerId: primaryCandidate.resolved.providerId,
+            accountId: primaryCandidate.resolved.accountId,
+            accountName: primaryCandidate.resolved.accountName,
+            modelId: primaryCandidate.resolved.modelId,
+            attemptKind: 'chat',
+            attemptNumber: 1,
+            status: 'error',
+            minionId,
+            minionName,
+            threadId,
+            externalSessionId: nextSessionId,
+            uncachedInputTokens: null,
+            cacheReadTokens: null,
+            outputTokens: null,
+            startedAt: now,
+            completedAt: finishedAt,
+            selectionMode: activeSelectionMode,
+            selectionReason: primaryCandidate.selectionReason,
+            fallbackState: isBlockedAfterAction ? 'blocked_after_action' : null,
+          });
+        });
+      }, 40),
+    );
+    browserActiveTimers.set(threadId, timers);
+    return {
+      userMessage,
+      assistantMessage,
+      providerId: readyProvider.id,
+      modelId: resolvedAccount.modelId,
+    };
+  }
 
   const card = hasDelegations ? null :
     previewApproval(runtime, ownerMinion, trimmed, assistantMessage.id, threadId, null);
@@ -600,8 +722,56 @@ export async function browserSendMessage(
         message: finalMsg,
         error: null,
       });
+      if (isCleanFailover) {
+        browserRecordCleanFailure(
+          primaryCandidate.resolved.accountId,
+          primaryCandidate.resolved.modelId,
+        );
+      }
+      browserRecordProviderSuccess(resolvedAccount.accountId, resolvedAccount.modelId);
       void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
-        if (hasDelegations) {
+        if (isCleanFailover) {
+          const midAt = Math.min(now + Math.max(1, Math.floor((finishedAt - now) / 2)), finishedAt);
+          recordBrowserUsageAttempt(runtime, {
+            providerId: primaryCandidate.resolved.providerId,
+            accountId: primaryCandidate.resolved.accountId,
+            accountName: primaryCandidate.resolved.accountName,
+            modelId: primaryCandidate.resolved.modelId,
+            attemptKind: 'chat',
+            attemptNumber: 1,
+            status: 'error',
+            minionId,
+            minionName,
+            threadId,
+            externalSessionId: nextSessionId,
+            uncachedInputTokens: null,
+            cacheReadTokens: null,
+            outputTokens: null,
+            startedAt: now,
+            completedAt: midAt,
+            selectionMode: activeSelectionMode,
+            selectionReason: primaryCandidate.selectionReason,
+            fallbackState: null,
+          });
+          recordBrowserUsageAttempt(runtime, {
+            providerId: readyProvider.id,
+            accountId: resolvedAccount.accountId,
+            accountName: resolvedAccount.accountName,
+            modelId: resolvedAccount.modelId,
+            attemptKind: 'chat_failover',
+            attemptNumber: 2,
+            status: 'completed',
+            minionId,
+            minionName,
+            threadId,
+            externalSessionId: nextSessionId,
+            startedAt: midAt,
+            completedAt: finishedAt,
+            selectionMode: activeSelectionMode,
+            selectionReason: activeSelectionReason,
+            fallbackState: activeFallbackState,
+          });
+        } else if (hasDelegations) {
           const midAt = Math.min(now + Math.max(1, Math.floor((finishedAt - now) / 2)), finishedAt);
           recordBrowserUsageAttempt(runtime, {
             providerId: readyProvider.id,
@@ -620,6 +790,9 @@ export async function browserSendMessage(
             outputTokens: 115,
             startedAt: now,
             completedAt: midAt,
+            selectionMode: activeSelectionMode,
+            selectionReason: activeSelectionReason,
+            fallbackState: activeFallbackState,
           });
           recordBrowserUsageAttempt(runtime, {
             providerId: readyProvider.id,
@@ -638,6 +811,9 @@ export async function browserSendMessage(
             outputTokens: 230,
             startedAt: midAt,
             completedAt: finishedAt,
+            selectionMode: activeSelectionMode,
+            selectionReason: activeSelectionReason,
+            fallbackState: activeFallbackState,
           });
         } else {
           recordBrowserUsageAttempt(runtime, {
@@ -654,6 +830,9 @@ export async function browserSendMessage(
             externalSessionId: nextSessionId,
             startedAt: now,
             completedAt: finishedAt,
+            selectionMode: activeSelectionMode,
+            selectionReason: activeSelectionReason,
+            fallbackState: activeFallbackState,
           });
         }
       });
@@ -666,7 +845,7 @@ export async function browserSendMessage(
     userMessage,
     assistantMessage,
     providerId: readyProvider.id,
-    modelId: ownerMinion.modelId,
+    modelId: resolvedAccount.modelId,
   };
 }
 
@@ -692,15 +871,25 @@ export async function browserSendChannelMessage(
   if (members.length === 0) throw new Error('Add at least one teammate to this channel first.');
 
   const initial = resolveBrowserChannelResponders(trimmed, members);
-  const resolvedByMinionId = new Map<string, Awaited<ReturnType<typeof browserResolveAccountForMinion>>>();
+  const planByMinionId = new Map<string, BrowserRoutingPlan>();
   for (const responder of initial) {
-    resolvedByMinionId.set(
+    planByMinionId.set(
       responder.id,
-      await browserResolveAccountForMinion(runtime, responder, detectedDefault),
+      await browserPlanMinionTurn(runtime, responder, {
+        turnKind: 'channel',
+        prompt: trimmed,
+        detectedDefault,
+      }),
     );
   }
-  const primaryResolved = resolvedByMinionId.get(initial[0]?.id ?? '') ??
-    await browserResolveAccountForMinion(runtime, members[0]!, detectedDefault);
+  const fallbackMemberPlan =
+    planByMinionId.get(initial[0]?.id ?? '') ??
+    (await browserPlanMinionTurn(runtime, members[0]!, {
+      turnKind: 'channel',
+      prompt: trimmed,
+      detectedDefault,
+    }));
+  const primaryResolved = fallbackMemberPlan.primary.resolved;
   const db = readBrowserDb();
 
   const now = Date.now();
@@ -764,6 +953,8 @@ export async function browserSendChannelMessage(
   ) => {
     const roleName = db.roles.find((r) => r.id === minion.roleId)?.name ?? 'Teammate';
     const msgId = randomHexId();
+    const mPlan = planByMinionId.get(minion.id) ?? fallbackMemberPlan;
+    const mAcct = mPlan.primary.resolved;
     timers.push(
       setTimeout(() => {
         const started: ChannelMessage = {
@@ -781,9 +972,13 @@ export async function browserSendChannelMessage(
           thinking: null,
           toolEvents: [],
           status: 'streaming',
-          providerId: resolvedByMinionId.get(minion.id)?.providerId ?? primaryResolved.providerId,
-          modelId: resolvedByMinionId.get(minion.id)?.modelId ?? minion.modelId,
+          providerId: mAcct.providerId ?? primaryResolved.providerId,
+          modelId: mAcct.modelId ?? minion.modelId,
           errorText: null,
+          selectionMode: mPlan.mode,
+          selectionReason: mPlan.primary.selectionReason,
+          fallbackState: null,
+          fallbackReason: null,
           createdAt: Date.now(),
           completedAt: null,
         };
@@ -862,7 +1057,8 @@ export async function browserSendChannelMessage(
         message: doneMsg,
         error: null,
       });
-      const acct = resolvedByMinionId.get(minion.id) ?? primaryResolved;
+      const acct = planByMinionId.get(minion.id)?.primary.resolved ?? primaryResolved;
+      const acctPlan = planByMinionId.get(minion.id) ?? fallbackMemberPlan;
       void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
         recordBrowserUsageAttempt(runtime, {
           providerId: acct.providerId,
@@ -877,6 +1073,9 @@ export async function browserSendChannelMessage(
           channelId,
           startedAt: existing.createdAt,
           completedAt: finishedAt,
+          selectionMode: acctPlan.mode,
+          selectionReason: acctPlan.primary.selectionReason,
+          fallbackState: null,
         });
       });
     };

@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { ChevronDown, ChevronUp, Cpu } from 'lucide-react';
+import { ChevronDown, ChevronUp, Cpu, Wand2 } from 'lucide-react';
 import type { BotChoice } from '../lib/api';
 import { formatEffortLabel, formatModelDisplayName } from '../lib/modelChoices';
 import {
@@ -57,6 +57,8 @@ class PopoverErrorBoundary extends Component<
 export interface ModelPickerTriggerProps {
   value: BotChoice;
   mode: 'primary' | 'hire' | 'backup';
+  minionId?: string | null;
+  roleId?: string | null;
   disabled?: boolean;
   ariaLabel: string;
   compact?: boolean;
@@ -69,6 +71,8 @@ export interface ModelPickerTriggerProps {
 export function ModelPickerTrigger({
   value,
   mode,
+  minionId = null,
+  roleId = null,
   disabled = false,
   ariaLabel,
   compact = false,
@@ -94,7 +98,20 @@ export function ModelPickerTrigger({
 
   const summary = useMemo(() => {
     if (!loaded && accounts.length === 0) {
-      return { text: 'Checking…', attention: false, title: 'Checking AI accounts…' };
+      return { text: 'Checking…', attention: false, isAuto: false, title: 'Checking AI accounts…' };
+    }
+    if (mode !== 'backup' && value.selectionMode === 'auto') {
+      const hasReadyAuto = accounts.some(
+        (a) => a.enabled && a.ready && a.autoEligible !== false,
+      );
+      return {
+        text: 'Auto',
+        attention: !hasReadyAuto,
+        isAuto: true,
+        title: hasReadyAuto
+          ? 'Auto — automatically selects the best eligible AI account and model'
+          : 'Auto — allow at least one ready account in AI Providers',
+      };
     }
     const pinnedAcct = value.accountId
       ? accounts.find((a) => a.id === value.accountId) ?? null
@@ -104,6 +121,7 @@ export function ModelPickerTrigger({
       return {
         text: 'Account unavailable',
         attention: true,
+        isAuto: false,
         title: 'Previously assigned account is unavailable',
       };
     }
@@ -124,6 +142,7 @@ export function ModelPickerTrigger({
       return {
         text: display,
         attention: !pinnedAcct.enabled || !pinnedAcct.ready,
+        isAuto: false,
         title: `${pinnedAcct.name}${value.modelId ? ` · ${value.modelId}` : ''}${effortPart}`,
       };
     }
@@ -132,7 +151,12 @@ export function ModelPickerTrigger({
     const inherited = inheritedId ? accounts.find((a) => a.id === inheritedId) ?? null : null;
     if (mode === 'backup') {
       const text = inherited ? `App backup (${inherited.name})` : 'None (no automatic backup)';
-      return { text, attention: Boolean(inherited && (!inherited.enabled || !inherited.ready)), title: text };
+      return {
+        text,
+        attention: Boolean(inherited && (!inherited.enabled || !inherited.ready)),
+        isAuto: false,
+        title: text,
+      };
     }
     const text = inherited
       ? compact
@@ -142,6 +166,7 @@ export function ModelPickerTrigger({
     return {
       text,
       attention: !inherited || !inherited.enabled || !inherited.ready,
+      isAuto: false,
       title: inherited ? `App default (${inherited.name})` : 'App default — set up in AI Providers',
     };
   }, [loaded, accounts, value, mode, compact, defaultAccountId, backupAccountId]);
@@ -164,13 +189,23 @@ export function ModelPickerTrigger({
         )}
       >
         <span className="flex min-w-0 items-center gap-1.5">
-          <Cpu
-            className={cn(
-              'h-3.5 w-3.5 shrink-0',
-              summary.attention ? 'text-danger-ink' : 'text-fg-secondary',
-            )}
-            aria-hidden="true"
-          />
+          {summary.isAuto ? (
+            <Wand2
+              className={cn(
+                'h-3.5 w-3.5 shrink-0',
+                summary.attention ? 'text-danger-ink' : 'text-fg-primary',
+              )}
+              aria-hidden="true"
+            />
+          ) : (
+            <Cpu
+              className={cn(
+                'h-3.5 w-3.5 shrink-0',
+                summary.attention ? 'text-danger-ink' : 'text-fg-secondary',
+              )}
+              aria-hidden="true"
+            />
+          )}
           <span
             className={cn(
               'truncate font-mono text-xs',
@@ -210,6 +245,8 @@ export function ModelPickerTrigger({
               triggerRef={triggerRef}
               value={value}
               mode={mode}
+              minionId={minionId}
+              roleId={roleId}
               onApply={onApply}
               onClose={() => setOpen(false)}
               onManage={onManage}

@@ -6,6 +6,7 @@ import type {
   CliProviderStatus,
   CreateProviderAccountInput,
   Minion,
+  ModelSelectionMode,
   ProviderAccount,
   ProviderAccountStatus,
   ProviderCapabilities,
@@ -253,6 +254,7 @@ export function createSeedBrowserProviderAccounts(now = Date.now()): BrowserProv
     binaryOverride: null,
     defaultModel: null,
     enabled: true,
+    autoEligible: true,
     createdAt: now + idx,
     updatedAt: now + idx,
   }));
@@ -329,6 +331,7 @@ function toAccountStatus(
       binaryOverride: account.binaryOverride,
       defaultModel: account.defaultModel,
       enabled: false,
+      autoEligible: account.autoEligible ?? true,
       binaryPath: null,
       installed: false,
       signedIn: false,
@@ -364,6 +367,7 @@ function toAccountStatus(
       binaryOverride: account.binaryOverride,
       defaultModel: account.defaultModel,
       enabled: true,
+      autoEligible: account.autoEligible ?? true,
       binaryPath: null,
       installed: false,
       signedIn: false,
@@ -394,6 +398,7 @@ function toAccountStatus(
       binaryOverride: account.binaryOverride,
       defaultModel: account.defaultModel,
       enabled: true,
+      autoEligible: account.autoEligible ?? true,
       binaryPath: null,
       installed: false,
       signedIn: false,
@@ -479,6 +484,7 @@ function toAccountStatus(
     binaryOverride: account.binaryOverride,
     defaultModel: account.defaultModel,
     enabled: true,
+    autoEligible: account.autoEligible ?? true,
     binaryPath: account.binaryOverride ?? baseStatus?.binaryPath ?? meta.defaultBinaryPath,
     installed: true,
     signedIn,
@@ -555,6 +561,7 @@ export async function browserCreateProviderAccount(
     binaryOverride: cleanBinary,
     defaultModel: cleanModel,
     enabled: true,
+    autoEligible: true,
     createdAt: now,
     updatedAt: now,
     simulatedSignedIn: false,
@@ -660,6 +667,28 @@ export async function browserSetProviderAccountEnabled(
   if (existing.providerId === 'opencode' && existing.enabled !== enabled) {
     browserOpencodeCapsByAccountId.delete(id);
   }
+  const baseProviders = await runtime.detectCliProviders();
+  return toAccountStatus(updated, baseProviders, db.minions);
+}
+
+export async function browserSetProviderAccountAutoEligible(
+  runtime: BrowserRuntime,
+  id: string,
+  autoEligible: boolean,
+): Promise<ProviderAccountStatus> {
+  const accounts = ensureAccounts(runtime);
+  const existing = accounts.find((a) => a.id === id);
+  if (!existing) throw new Error(`AI provider account '${id}' was not found.`);
+  const updated: BrowserProviderAccountRecord = {
+    ...existing,
+    autoEligible,
+    updatedAt: Date.now(),
+  };
+  const db = runtime.readBrowserDb();
+  runtime.writeBrowserDbStrict({
+    ...db,
+    providerAccounts: accounts.map((a) => (a.id === id ? updated : a)),
+  });
   const baseProviders = await runtime.detectCliProviders();
   return toAccountStatus(updated, baseProviders, db.minions);
 }
@@ -1034,12 +1063,26 @@ export function browserValidatePrimaryChoice(
   accountId: string | null,
   modelId: string | null,
   reasoningEffort: ReasoningEffort | null = null,
+  selectionMode: ModelSelectionMode = 'fixed',
 ): {
+  selectionMode: ModelSelectionMode;
   providerId: CliProviderId | null;
   accountId: string | null;
   modelId: string | null;
   reasoningEffort: ReasoningEffort | null;
 } {
+  if (selectionMode === 'auto') {
+    if (reasoningEffort !== null && reasoningEffort !== undefined) {
+      throw new Error('Auto mode always uses Default effort. Pick a fixed account to customize effort.');
+    }
+    return {
+      selectionMode: 'auto',
+      providerId: null,
+      accountId: null,
+      modelId: null,
+      reasoningEffort: null,
+    };
+  }
   const cleanModel = validateOptionalModel(modelId);
   const trimmedAccount = accountId?.trim() || null;
   if (!trimmedAccount) {
@@ -1049,6 +1092,7 @@ export function browserValidatePrimaryChoice(
       );
     }
     return {
+      selectionMode: 'fixed',
       providerId: null,
       accountId: null,
       modelId: cleanModel,
@@ -1111,6 +1155,7 @@ export function browserValidatePrimaryChoice(
     }
   }
   return {
+    selectionMode: 'fixed',
     providerId,
     accountId: acct.id,
     modelId: cleanModel,
@@ -1124,14 +1169,22 @@ export function browserSetMinionProviderAccount(
   accountId: string | null,
   modelId: string | null,
   reasoningEffort: ReasoningEffort | null = null,
+  selectionMode: ModelSelectionMode = 'fixed',
 ): Minion {
   const db = runtime.readBrowserDb();
   const existing = db.minions.find((m) => m.id === minionId);
   if (!existing) throw new Error('Minion was not found.');
-  const validated = browserValidatePrimaryChoice(runtime, accountId, modelId, reasoningEffort);
+  const validated = browserValidatePrimaryChoice(
+    runtime,
+    accountId,
+    modelId,
+    reasoningEffort,
+    selectionMode,
+  );
 
   const updated: Minion = {
     ...existing,
+    modelSelectionMode: validated.selectionMode,
     providerId: validated.providerId,
     providerAccountId: validated.accountId,
     modelId: validated.modelId,
@@ -1139,7 +1192,10 @@ export function browserSetMinionProviderAccount(
     updatedAt: Date.now(),
   };
   let nextThreadsByMinion = db.threadsByMinionId;
-  if ((existing.providerAccountId ?? null) !== validated.accountId) {
+  if (
+    (existing.providerAccountId ?? null) !== validated.accountId ||
+    (existing.modelSelectionMode ?? 'fixed') !== validated.selectionMode
+  ) {
     const currentThreads = db.threadsByMinionId[minionId] ?? [];
     nextThreadsByMinion = {
       ...db.threadsByMinionId,

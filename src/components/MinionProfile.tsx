@@ -394,19 +394,27 @@ export function MinionProfile({
     const targetMinionName = minion.name;
     setChangingPrimary(true);
     try {
-      await setProviderAccount(
-        targetMinionId,
-        choice.accountId,
-        choice.modelId,
-        choice.reasoningEffort,
-      );
-      const acctName = choice.accountId
-        ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
-        : 'the default AI account';
-      const effortSuffix = choice.reasoningEffort
-        ? ` · ${formatEffortLabel(choice.reasoningEffort)}`
-        : '';
-      showToast(`${targetMinionName} now uses ${acctName}${effortSuffix}`);
+      if (choice.selectionMode === 'auto') {
+        await setProviderAccount(targetMinionId, null, null, null, 'auto');
+      } else {
+        await setProviderAccount(
+          targetMinionId,
+          choice.accountId,
+          choice.modelId,
+          choice.reasoningEffort,
+        );
+      }
+      if (choice.selectionMode === 'auto') {
+        showToast(`${targetMinionName} now uses Auto model selection`);
+      } else {
+        const acctName = choice.accountId
+          ? accounts.find((a) => a.id === choice.accountId)?.name ?? 'the selected account'
+          : 'the default AI account';
+        const effortSuffix = choice.reasoningEffort
+          ? ` · ${formatEffortLabel(choice.reasoningEffort)}`
+          : '';
+        showToast(`${targetMinionName} now uses ${acctName}${effortSuffix}`);
+      }
     } finally {
       if (minionIdRef.current === targetMinionId) {
         setChangingPrimary(false);
@@ -574,11 +582,14 @@ export function MinionProfile({
               </div>
               <ModelPickerTrigger
                 value={{
+                  selectionMode: minion.modelSelectionMode ?? 'fixed',
                   accountId: assignedPrimaryAccountId,
                   modelId: minion.modelId,
                   reasoningEffort: minion.reasoningEffort ?? null,
                 }}
                 mode="primary"
+                minionId={minion.id}
+                roleId={minion.roleId}
                 disabled={!providersLoaded || isBotStreaming || changingPrimary}
                 ariaLabel={`AI account and model for ${minion.name}`}
                 onApply={handlePrimaryChoiceApply}

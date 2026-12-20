@@ -75,6 +75,7 @@ export function HireMinionModal({ open, onClose, onOpenProviders }: HireMinionMo
   // Step 3: instructions & primary AI choice draft (preserved across Back / validation / Manage AI accounts)
   const [instructions, setInstructions] = useState('');
   const [choice, setChoice] = useState<BotChoice>({
+    selectionMode: 'fixed',
     accountId: null,
     modelId: null,
     reasoningEffort: null,
@@ -102,7 +103,7 @@ export function HireMinionModal({ open, onClose, onOpenProviders }: HireMinionMo
     setPaletteCustomized(false);
     setNameError(null);
     setInstructions(plainText(firstRole?.instructions ?? ''));
-    setChoice({ accountId: null, modelId: null, reasoningEffort: null });
+    setChoice({ selectionMode: 'fixed', accountId: null, modelId: null, reasoningEffort: null });
     setSubmitting(false);
   }, [open]);
 
@@ -561,12 +562,13 @@ export function HireMinionModal({ open, onClose, onOpenProviders }: HireMinionMo
                   AI account, model &amp; effort
                 </div>
                 <p className="mt-0.5 text-2xs text-fg-muted">
-                  Defaults to your workspace account, or pin a model and effort level before creating.
+                  Defaults to your workspace account, or choose Auto or a fixed model before creating.
                 </p>
               </div>
               <ModelPickerTrigger
                 value={choice}
                 mode="hire"
+                roleId={selectedRoleId}
                 ariaLabel={`AI account and model for ${trimmedDisplayName}`}
                 onApply={async (next) => {
                   setChoice(next);

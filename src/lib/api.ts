@@ -11,11 +11,31 @@ import type { BrowserUsageState } from './browserUsage';
 export type PermissionLevel = 'full' | 'auto_edits' | 'ask';
 export type CliProviderId = 'codex' | 'claude' | 'opencode' | 'antigravity';
 export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ModelSelectionMode = 'fixed' | 'auto';
+export type AutoCostPreference = 'balanced' | 'save_cost' | 'best_quality';
+export type FallbackState = 'used_backup' | 'used_auto_fallback' | 'blocked_after_action';
+export type AutoTurnKind = 'chat' | 'delegation' | 'channel' | 'schedule' | 'briefing_digest';
+export type AutoTaskTier = 'quick' | 'standard' | 'deep' | 'tool_action';
 
 export interface BotChoice {
+  selectionMode?: ModelSelectionMode;
   accountId: string | null;
   modelId: string | null;
   reasoningEffort: ReasoningEffort | null;
+}
+
+export interface AutoSelectionPreview {
+  available: boolean;
+  costPreference: AutoCostPreference;
+  taskTier: AutoTaskTier;
+  accountId: string | null;
+  accountName: string | null;
+  providerId: CliProviderId | null;
+  modelId: string | null;
+  selectionReason: string;
+  eligibleCount: number;
+  skippedExhaustedCount: number;
+  skippedExcludedCount: number;
 }
 
 export interface Role {
@@ -42,6 +62,7 @@ export interface Minion {
   managerId: string | null;
   providerId: CliProviderId | null;
   providerAccountId?: string | null;
+  modelSelectionMode?: ModelSelectionMode;
   modelId: string | null;
   reasoningEffort?: ReasoningEffort | null;
   backupProviderId: CliProviderId | null;
@@ -77,6 +98,7 @@ export interface ProviderAccount {
   binaryOverride: string | null;
   defaultModel: string | null;
   enabled: boolean;
+  autoEligible?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -104,6 +126,7 @@ export interface ProviderAccountStatus {
   binaryOverride: string | null;
   defaultModel: string | null;
   enabled: boolean;
+  autoEligible?: boolean;
   binaryPath: string | null;
   installed: boolean;
   signedIn: boolean;
@@ -205,6 +228,10 @@ export interface ChatMessage {
   providerId: CliProviderId | null;
   modelId: string | null;
   errorText: string | null;
+  selectionMode?: ModelSelectionMode | null;
+  selectionReason?: string | null;
+  fallbackState?: FallbackState | null;
+  fallbackReason?: string | null;
   createdAt: number;
   completedAt: number | null;
 }
@@ -291,6 +318,10 @@ export interface ChannelMessage {
   providerId: CliProviderId | null;
   modelId: string | null;
   errorText: string | null;
+  selectionMode?: ModelSelectionMode | null;
+  selectionReason?: string | null;
+  fallbackState?: FallbackState | null;
+  fallbackReason?: string | null;
   createdAt: number;
   completedAt: number | null;
 }
@@ -717,6 +748,10 @@ export interface AutomationRun {
   threadId: string | null;
   messageId: string | null;
   errorText: string | null;
+  selectionMode?: ModelSelectionMode | null;
+  selectionReason?: string | null;
+  fallbackState?: FallbackState | null;
+  fallbackReason?: string | null;
   acknowledgedAt: number | null;
   startedAt: number;
   completedAt: number | null;
@@ -1276,6 +1311,7 @@ function readBrowserDb(): BrowserDbState {
               managerId: m.managerId ?? null,
               providerId: m.providerId ?? null,
               providerAccountId: m.providerAccountId ?? (m.providerId ? `sys-${m.providerId}` : null),
+              modelSelectionMode: m.modelSelectionMode === 'auto' ? 'auto' : 'fixed',
               modelId: m.modelId ?? null,
               reasoningEffort: m.reasoningEffort ?? null,
               backupProviderId: m.backupProviderId ?? null,
@@ -1528,8 +1564,10 @@ export async function createMinion(input: CreateMinionInput): Promise<Minion> {
         input.choice.accountId,
         input.choice.modelId,
         input.choice.reasoningEffort,
+        input.choice.selectionMode ?? 'fixed',
       )
     : {
+        selectionMode: 'fixed' as ModelSelectionMode,
         providerId: null,
         accountId: null,
         modelId: null,
@@ -1545,11 +1583,13 @@ function createMinionInDraft(
   db: BrowserDbState,
   input: CreateMinionInput,
   resolvedChoice: {
+    selectionMode?: ModelSelectionMode;
     providerId: CliProviderId | null;
     accountId: string | null;
     modelId: string | null;
     reasoningEffort: ReasoningEffort | null;
   } = {
+    selectionMode: 'fixed',
     providerId: null,
     accountId: null,
     modelId: null,
@@ -1587,6 +1627,7 @@ function createMinionInDraft(
     managerId: null,
     providerId: resolvedChoice.providerId,
     providerAccountId: resolvedChoice.accountId,
+    modelSelectionMode: resolvedChoice.selectionMode ?? 'fixed',
     modelId: resolvedChoice.modelId,
     reasoningEffort: resolvedChoice.reasoningEffort,
     backupProviderId: null,
@@ -1889,6 +1930,7 @@ export async function setMinionProvider(
   if (!existing) throw new Error('Minion was not found.');
   const updated: Minion = {
     ...existing,
+    modelSelectionMode: 'fixed',
     providerId,
     providerAccountId: providerId ? `sys-${providerId}` : null,
     modelId: modelId?.trim() ? modelId.trim() : null,
@@ -1907,17 +1949,26 @@ export async function setMinionProviderAccount(
   accountId: string | null,
   modelId: string | null,
   reasoningEffort: ReasoningEffort | null = null,
+  selectionMode: ModelSelectionMode = 'fixed',
 ): Promise<Minion> {
   if (isTauriEnvironment()) {
     return invoke<Minion>('set_minion_provider_account', {
       id,
+      selectionMode,
       accountId,
       modelId,
       reasoningEffort,
     });
   }
   const { browserSetMinionProviderAccount } = await import('./browserProviders');
-  return browserSetMinionProviderAccount(browserRuntime, id, accountId, modelId, reasoningEffort);
+  return browserSetMinionProviderAccount(
+    browserRuntime,
+    id,
+    accountId,
+    modelId,
+    reasoningEffort,
+    selectionMode,
+  );
 }
 
 export async function setMinionBackupProvider(
@@ -2058,6 +2109,52 @@ export async function setProviderAccountEnabled(
   }
   const { browserSetProviderAccountEnabled } = await import('./browserProviders');
   return browserSetProviderAccountEnabled(browserRuntime, id, enabled);
+}
+
+export async function setProviderAccountAutoEligible(
+  id: string,
+  autoEligible: boolean,
+): Promise<ProviderAccountStatus> {
+  if (isTauriEnvironment()) {
+    return invoke<ProviderAccountStatus>('set_provider_account_auto_eligible', {
+      id,
+      autoEligible,
+    });
+  }
+  const { browserSetProviderAccountAutoEligible } = await import('./browserProviders');
+  return browserSetProviderAccountAutoEligible(browserRuntime, id, autoEligible);
+}
+
+export async function previewAutoModelSelection(opts?: {
+  minionId?: string | null;
+  roleId?: string | null;
+  turnKind?: AutoTurnKind | null;
+}): Promise<AutoSelectionPreview> {
+  if (isTauriEnvironment()) {
+    return invoke<AutoSelectionPreview>('preview_auto_model_selection', {
+      minionId: opts?.minionId ?? null,
+      roleId: opts?.roleId ?? null,
+      turnKind: opts?.turnKind ?? null,
+    });
+  }
+  const { browserPreviewAutoModelSelection } = await import('./browserRouting');
+  return browserPreviewAutoModelSelection(browserRuntime, opts);
+}
+
+export async function setBrowserSimulatedTurnFailure(
+  accountId: string,
+  mode: 'clean_before_action' | 'after_external_action' | null,
+  actionLabel?: string,
+): Promise<void> {
+  if (isTauriEnvironment()) return;
+  const { browserSetSimulatedTurnFailure } = await import('./browserRouting');
+  browserSetSimulatedTurnFailure(accountId, mode, actionLabel);
+}
+
+export async function getBrowserSimulatedExternalActionCount(): Promise<number> {
+  if (isTauriEnvironment()) return 0;
+  const { browserGetSimulatedExternalActionCount } = await import('./browserRouting');
+  return browserGetSimulatedExternalActionCount();
 }
 
 export async function deleteProviderAccount(

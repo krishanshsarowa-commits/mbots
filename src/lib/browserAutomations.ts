@@ -2,10 +2,11 @@
 // Desktop scheduling, failover, finish checks, and autostart live in Rust (`src-tauri/src/scheduler.rs`).
 import {
   browserDetectProviderAccounts,
-  browserResolveAccountForMinion,
   LOCAL_COMPUTER_ID,
   systemAccountId,
+  type BrowserResolvedAccount,
 } from './browserProviders';
+import type { BrowserPlannedCandidate, BrowserRoutingPlan } from './browserRouting';
 import { getSetting } from './tauri';
 import type {
   ActionApproval,
@@ -14,6 +15,8 @@ import type {
   AutostartStatus,
   BrowserRuntime,
   CliProviderId,
+  FallbackState,
+  ModelSelectionMode,
   MorningBriefingSnapshot,
   SaveAutomationInput,
   ScheduleKind,
@@ -271,14 +274,27 @@ export async function deleteAutomation(
 }
 
 function deliverSummary(db: ReturnType<BrowserRuntime['readBrowserDb']>, run: AutomationRun) {
-  if (!run.threadId || !run.messageId || run.status !== 'completed') return;
+  if (!run.threadId || !run.messageId) return;
+  if (run.status !== 'completed' && run.fallbackState !== 'blocked_after_action') return;
   const messages = db.messagesByThreadId[run.threadId];
   if (!messages || messages.some((m) => m.id === run.messageId)) return;
   db.messagesByThreadId[run.threadId] = [...messages, {
-    id: run.messageId, threadId: run.threadId, role: 'assistant',
-    content: run.summaryMarkdown, thinking: null, toolEvents: [], status: 'completed',
-    providerId: run.providerId, modelId: run.modelId, errorText: null,
-    createdAt: run.startedAt, completedAt: run.completedAt,
+    id: run.messageId,
+    threadId: run.threadId,
+    role: 'assistant',
+    content: run.summaryMarkdown,
+    thinking: null,
+    toolEvents: [],
+    status: run.status === 'completed' ? 'completed' : 'error',
+    providerId: run.providerId,
+    modelId: run.modelId,
+    errorText: run.errorText,
+    selectionMode: run.selectionMode ?? null,
+    selectionReason: run.selectionReason ?? null,
+    fallbackState: run.fallbackState ?? null,
+    fallbackReason: run.fallbackReason ?? null,
+    createdAt: run.startedAt,
+    completedAt: run.completedAt,
   }];
 }
 
@@ -306,39 +322,72 @@ export async function runAutomationNow(
   }
 
   const allAccounts = await browserDetectProviderAccounts(runtime, LOCAL_COMPUTER_ID);
-  let primaryResolved: Awaited<ReturnType<typeof browserResolveAccountForMinion>> | null = null;
+  const {
+    browserGetSimulatedTurnFailure,
+    browserPlanMinionTurn,
+    browserRecordCleanFailure,
+    browserRecordProviderSuccess,
+    browserRecordSimulatedExternalActionDispatch,
+    formatBlockedAfterActionReason,
+    formatCleanFallbackReason,
+  } = await import('./browserRouting');
+  const hasConnectedApps = initialDb.minionAppPermissions.some((p) => p.minionId === minion.id);
+  let plan: BrowserRoutingPlan | null = null;
   let primaryError: string | null = null;
   try {
-    primaryResolved = await browserResolveAccountForMinion(runtime, minion, detectedDefault);
+    plan = await browserPlanMinionTurn(runtime, minion, {
+      turnKind: 'schedule',
+      prompt: auto.prompt,
+      hasWorkflow: Boolean(auto.workflowId),
+      hasConnectedApps,
+      detectedDefault,
+    });
   } catch (err) {
     primaryError = err instanceof Error ? err.message : String(err);
   }
 
-  const savedGlobalBackupAcctId = (await getSetting('backup_provider_account_id'))?.trim() || null;
-  const savedGlobalBackupProv = (await getSetting('backup_provider'))?.trim() || null;
-  const backupCandidateId =
-    minion.backupProviderAccountId?.trim() ||
-    (minion.backupProviderId ? systemAccountId(minion.backupProviderId) : null) ||
-    savedGlobalBackupAcctId ||
-    (savedGlobalBackupProv && Object.hasOwn(PREVIEW_PROVIDER_NAMES, savedGlobalBackupProv)
-      ? systemAccountId(savedGlobalBackupProv as CliProviderId)
-      : null);
-  const backupAcct = backupCandidateId
-    ? allAccounts.find((a) => a.id === backupCandidateId && a.enabled && a.ready) ?? null
-    : null;
-  const hasMinionBackup = Boolean(minion.backupProviderAccountId || minion.backupProviderId);
-  const backupModel = backupAcct
-    ? hasMinionBackup
-      ? minion.backupModelId?.trim() || backupAcct.defaultModel || null
-      : (await getSetting(`backup_model_account:${backupAcct.id}`))?.trim() ||
-        (backupAcct.profileKind === 'system'
-          ? (await getSetting(`backup_model:${backupAcct.providerId}`))?.trim()
-          : null) ||
-        backupAcct.defaultModel ||
-        null
-    : null;
+  let primaryResolved: BrowserResolvedAccount | null = plan?.primary.resolved ?? null;
+  let fallbackCandidate: BrowserPlannedCandidate | null = plan?.fallback ?? null;
+  const selectionMode: ModelSelectionMode =
+    minion.modelSelectionMode === 'auto' ? 'auto' : 'fixed';
+  let backupOnly = false;
 
-  if (!primaryResolved && !backupAcct) {
+  if (!primaryResolved && selectionMode === 'fixed') {
+    const savedGlobalBackupAcctId = (await getSetting('backup_provider_account_id'))?.trim() || null;
+    const savedGlobalBackupProv = (await getSetting('backup_provider'))?.trim() || null;
+    const backupCandidateId =
+      minion.backupProviderAccountId?.trim() ||
+      (minion.backupProviderId ? systemAccountId(minion.backupProviderId) : null) ||
+      savedGlobalBackupAcctId ||
+      (savedGlobalBackupProv && Object.hasOwn(PREVIEW_PROVIDER_NAMES, savedGlobalBackupProv)
+        ? systemAccountId(savedGlobalBackupProv as CliProviderId)
+        : null);
+    const backupAcct = backupCandidateId
+      ? allAccounts.find((a) => a.id === backupCandidateId && a.enabled && a.ready) ?? null
+      : null;
+    if (backupAcct) {
+      const hasMinionBackup = Boolean(minion.backupProviderAccountId || minion.backupProviderId);
+      const backupModel = hasMinionBackup
+        ? minion.backupModelId?.trim() || backupAcct.defaultModel || null
+        : (await getSetting(`backup_model_account:${backupAcct.id}`))?.trim() ||
+          (backupAcct.profileKind === 'system'
+            ? (await getSetting(`backup_model:${backupAcct.providerId}`))?.trim()
+            : null) ||
+          backupAcct.defaultModel ||
+          null;
+      backupOnly = true;
+      primaryResolved = {
+        accountId: backupAcct.id,
+        accountName: backupAcct.name,
+        providerId: backupAcct.providerId,
+        modelId: backupModel,
+        status: backupAcct,
+      };
+      fallbackCandidate = null;
+    }
+  }
+
+  if (!primaryResolved) {
     throw new Error(primaryError ?? 'No AI account is ready for this schedule.');
   }
 
@@ -363,26 +412,45 @@ export async function runAutomationNow(
   }
 
   const now = Date.now();
-  const primaryProvider: CliProviderId = primaryResolved?.providerId ?? minion.providerId ?? 'codex';
-  const primaryName =
-    primaryResolved?.accountName ??
-    (minion.providerAccountId
-      ? allAccounts.find((a) => a.id === minion.providerAccountId)?.name
-      : undefined) ??
-    PREVIEW_PROVIDER_NAMES[primaryProvider];
-  const backupDiffers = Boolean(
-    backupAcct &&
-      (!primaryResolved ||
-        backupAcct.id !== primaryResolved.accountId ||
-        (backupModel ?? null) !== (primaryResolved.modelId ?? null)),
-  );
-  const useBackupPreview =
-    Boolean(backupAcct) &&
-    (!primaryResolved ||
-      (backupDiffers && /\b(backup|failover|cash)\b/i.test(auto.name + ' ' + auto.prompt)));
-  const finalProvider: CliProviderId = useBackupPreview && backupAcct ? backupAcct.providerId : primaryProvider;
-  const finalAccountName = useBackupPreview && backupAcct ? backupAcct.name : primaryName;
-  const finalModel = useBackupPreview ? backupModel : (primaryResolved?.modelId ?? minion.modelId);
+  const simFail = browserGetSimulatedTurnFailure(primaryResolved.accountId);
+  const blockedAfterAction = simFail?.mode === 'after_external_action';
+  const cleanFailoverTriggered =
+    !blockedAfterAction &&
+    fallbackCandidate !== null &&
+    (simFail?.mode === 'clean_before_action' ||
+      (selectionMode === 'fixed' &&
+        /\b(backup|failover|cash)\b/i.test(auto.name + ' ' + auto.prompt)));
+  const useBackupPreview = backupOnly || cleanFailoverTriggered;
+
+  const primaryProvider: CliProviderId = primaryResolved.providerId;
+  const primaryName = primaryResolved.accountName;
+  const finalCandidate =
+    cleanFailoverTriggered && fallbackCandidate ? fallbackCandidate : null;
+  const finalProvider: CliProviderId = finalCandidate
+    ? finalCandidate.resolved.providerId
+    : primaryProvider;
+  const finalAccountName = finalCandidate
+    ? finalCandidate.resolved.accountName
+    : primaryName;
+  const finalModel = finalCandidate
+    ? finalCandidate.resolved.modelId
+    : primaryResolved.modelId;
+  const finalSelectionReason =
+    finalCandidate?.selectionReason ?? plan?.primary.selectionReason ?? null;
+  const finalFallbackState: FallbackState | null = blockedAfterAction
+    ? 'blocked_after_action'
+    : backupOnly
+      ? 'used_backup'
+      : finalCandidate
+        ? finalCandidate.fallbackTag
+        : null;
+  const finalFallbackReason: string | null = blockedAfterAction
+    ? formatBlockedAfterActionReason(simFail.actionLabel)
+    : backupOnly
+      ? 'No primary provider was available. Used your backup.'
+      : finalCandidate
+        ? formatCleanFallbackReason(primaryResolved, finalCandidate)
+        : null;
 
   const runId = randomHexId();
   const started: AutomationRun = {
@@ -407,6 +475,10 @@ export async function runAutomationNow(
     threadId: target?.id ?? null,
     messageId: randomHexId(),
     errorText: null,
+    selectionMode,
+    selectionReason: finalSelectionReason,
+    fallbackState: finalFallbackState,
+    fallbackReason: finalFallbackReason,
     acknowledgedAt: null,
     startedAt: now,
     completedAt: null,
@@ -544,6 +616,61 @@ export async function runAutomationNow(
       }
     }
 
+    if (blockedAfterAction) {
+      browserRecordSimulatedExternalActionDispatch();
+      const finished: AutomationRun = {
+        ...started,
+        status: 'failed',
+        providerId: primaryProvider,
+        modelId: primaryResolved.modelId,
+        usedBackupModel: false,
+        backupReason: null,
+        errorText: finalFallbackReason,
+        finishCheckPassed: false,
+        finishCheckSummary: 'No finished summary to check.',
+        retryCount: 0,
+        summaryMarkdown: '',
+        selectionMode,
+        selectionReason: plan?.primary.selectionReason ?? null,
+        fallbackState: 'blocked_after_action',
+        fallbackReason: finalFallbackReason,
+        completedAt: Date.now(),
+      };
+      deliverSummary(cur, finished);
+      writeBrowserDb({
+        ...cur,
+        automations: cur.automations.map((a) =>
+          a.id === auto.id ? { ...a, lastRunAt: finished.startedAt, lastStatus: finished.status } : a,
+        ),
+        automationRuns: cur.automationRuns.map((r) => (r.id === runId ? finished : r)),
+      });
+      emitBrowserAutomationEvent({ kind: 'run_updated', run: finished });
+      void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
+        recordBrowserUsageAttempt(runtime, {
+          providerId: primaryProvider,
+          accountId: primaryResolved.accountId,
+          accountName: primaryName,
+          modelId: primaryResolved.modelId,
+          attemptKind: 'schedule',
+          attemptNumber: 1,
+          status: 'error',
+          minionId: minion.id,
+          minionName: minion.name,
+          threadId: finished.threadId,
+          automationRunId: finished.id,
+          uncachedInputTokens: null,
+          cacheReadTokens: null,
+          outputTokens: null,
+          startedAt: finished.startedAt,
+          completedAt: finished.completedAt ?? Date.now(),
+          selectionMode,
+          selectionReason: plan?.primary.selectionReason ?? null,
+          fallbackState: 'blocked_after_action',
+        });
+      });
+      return;
+    }
+
     const missingAccess = wantsOvernightApproval && !createdApproval;
     const accessError = 'No connected tool has permission for this action. Review access before retrying.';
     const finished: AutomationRun = {
@@ -551,9 +678,7 @@ export async function runAutomationNow(
       status: missingAccess ? 'failed' : createdApproval ? 'needs_approval' : 'completed',
       errorText: missingAccess ? accessError : null,
       usedBackupModel: useBackupPreview,
-      backupReason: useBackupPreview
-        ? `Primary ${primaryName} was unavailable — finished cleanly with backup ${finalAccountName}.`
-        : null,
+      backupReason: useBackupPreview ? finalFallbackReason : null,
       finishCheckPassed: createdApproval ? null : !missingAccess,
       finishCheckSummary: missingAccess ? accessError : createdApproval ? null :
         terms.length > 0
@@ -561,6 +686,10 @@ export async function runAutomationNow(
           : 'Deliverable check passed.',
       retryCount: 0,
       summaryMarkdown: missingAccess ? accessError : summaryMarkdown,
+      selectionMode,
+      selectionReason: finalSelectionReason,
+      fallbackState: finalFallbackState,
+      fallbackReason: finalFallbackReason,
       completedAt: createdApproval ? null : Date.now(),
     };
 
@@ -579,17 +708,24 @@ export async function runAutomationNow(
       emitBrowserApprovalEvent({ kind: 'requested', approval: createdApproval });
     }
     emitBrowserAutomationEvent({ kind: 'run_updated', run: finished });
+    if (cleanFailoverTriggered) {
+      browserRecordCleanFailure(primaryResolved.accountId, primaryResolved.modelId);
+    }
+    browserRecordProviderSuccess(
+      finalCandidate ? finalCandidate.resolved.accountId : primaryResolved.accountId,
+      finalModel,
+    );
     void import('./browserUsage').then(({ recordBrowserUsageAttempt }) => {
       const doneAt = finished.completedAt ?? Date.now();
-      if (useBackupPreview && backupAcct) {
+      if (cleanFailoverTriggered && finalCandidate) {
         const primaryStart = Math.min(finished.startedAt, doneAt);
         const primaryEnd = Math.min(primaryStart + Math.max(1, Math.floor((doneAt - primaryStart) / 2)), doneAt);
         const failoverStart = Math.min(primaryEnd, doneAt);
         recordBrowserUsageAttempt(runtime, {
           providerId: primaryProvider,
-          accountId: primaryResolved?.accountId ?? minion.providerAccountId ?? `sys-${primaryProvider}`,
+          accountId: primaryResolved.accountId,
           accountName: primaryName,
-          modelId: primaryResolved?.modelId ?? minion.modelId,
+          modelId: primaryResolved.modelId,
           attemptKind: 'schedule',
           attemptNumber: 1,
           status: 'error',
@@ -602,12 +738,15 @@ export async function runAutomationNow(
           outputTokens: null,
           startedAt: primaryStart,
           completedAt: primaryEnd,
+          selectionMode,
+          selectionReason: plan?.primary.selectionReason ?? null,
+          fallbackState: null,
         });
         recordBrowserUsageAttempt(runtime, {
-          providerId: backupAcct.providerId,
-          accountId: backupAcct.id,
-          accountName: backupAcct.name,
-          modelId: backupModel,
+          providerId: finalCandidate.resolved.providerId,
+          accountId: finalCandidate.resolved.accountId,
+          accountName: finalCandidate.resolved.accountName,
+          modelId: finalCandidate.resolved.modelId,
           attemptKind: 'schedule_failover',
           attemptNumber: 2,
           status: finished.status === 'failed' ? 'error' : 'completed',
@@ -617,11 +756,14 @@ export async function runAutomationNow(
           automationRunId: finished.id,
           startedAt: failoverStart,
           completedAt: doneAt,
+          selectionMode,
+          selectionReason: finalSelectionReason,
+          fallbackState: finalFallbackState,
         });
       } else {
         recordBrowserUsageAttempt(runtime, {
           providerId: finalProvider,
-          accountId: primaryResolved?.accountId ?? minion.providerAccountId ?? `sys-${finalProvider}`,
+          accountId: primaryResolved.accountId,
           accountName: finalAccountName,
           modelId: finished.modelId,
           attemptKind: 'schedule',
@@ -633,6 +775,9 @@ export async function runAutomationNow(
           automationRunId: finished.id,
           startedAt: finished.startedAt,
           completedAt: finished.completedAt ?? Date.now(),
+          selectionMode,
+          selectionReason: finalSelectionReason,
+          fallbackState: finalFallbackState,
         });
       }
     });
@@ -744,10 +889,19 @@ export async function generateMorningBriefing(
   const role = initialDb.roles.find((r) => r.id === lead.roleId);
   let resolvedProvider: CliProviderId = lead.providerId ?? 'codex';
   let resolvedModel: string | null = lead.modelId;
+  let selectionMode: ModelSelectionMode = lead.modelSelectionMode === 'auto' ? 'auto' : 'fixed';
+  let selectionReason: string | null = null;
   try {
-    const resolved = await browserResolveAccountForMinion(runtime, lead, detectedDefault);
-    resolvedProvider = resolved.providerId;
-    resolvedModel = resolved.modelId;
+    const { browserPlanMinionTurn } = await import('./browserRouting');
+    const plan = await browserPlanMinionTurn(runtime, lead, {
+      turnKind: 'briefing_digest',
+      prompt: 'Morning Executive Digest',
+      detectedDefault,
+    });
+    resolvedProvider = plan.primary.resolved.providerId;
+    resolvedModel = plan.primary.resolved.modelId;
+    selectionMode = plan.mode;
+    selectionReason = plan.primary.selectionReason;
   } catch {
     if (detectedDefault && Object.hasOwn(PREVIEW_PROVIDER_NAMES, detectedDefault)) {
       resolvedProvider = detectedDefault as CliProviderId;
@@ -778,6 +932,10 @@ export async function generateMorningBriefing(
     threadId: null,
     messageId: null,
     errorText: null,
+    selectionMode,
+    selectionReason,
+    fallbackState: null,
+    fallbackReason: null,
     acknowledgedAt: null,
     startedAt: now,
     completedAt: now + 50,

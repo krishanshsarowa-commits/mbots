@@ -913,6 +913,7 @@ mod tests {
             "sky",
             None,
             Some(&BotChoice {
+                selection_mode: None,
                 account_id: Some(work.id.clone()),
                 model_id: Some("gpt-5".into()),
                 reasoning_effort: Some(crate::db::ReasoningEffort::High),
@@ -939,6 +940,7 @@ mod tests {
             "mint",
             None,
             Some(&BotChoice {
+                selection_mode: None,
                 account_id: Some(work.id.clone()),
                 model_id: Some("gpt-5".into()),
                 reasoning_effort: Some(crate::db::ReasoningEffort::Low),
@@ -960,6 +962,7 @@ mod tests {
             "amber",
             None,
             Some(&BotChoice {
+                selection_mode: None,
                 account_id: Some("acct-missing".into()),
                 model_id: None,
                 reasoning_effort: None,

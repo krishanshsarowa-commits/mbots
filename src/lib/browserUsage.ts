@@ -427,7 +427,14 @@ function aggregateRecords(records: UsageRecord[]): UsageAggregateTotals {
     sessions.add(sid.key);
     if (sid.inferred) inferredSessions.add(sid.key);
     if (r.attemptNumber > 1 || r.attemptKind === 'schedule_retry') retryCount += 1;
-    if (r.attemptKind === 'schedule_failover') failoverCount += 1;
+    if (
+      r.attemptKind === 'schedule_failover' ||
+      r.attemptKind === 'chat_failover' ||
+      r.attemptKind === 'delegation_failover' ||
+      r.attemptKind === 'channel_failover'
+    ) {
+      failoverCount += 1;
+    }
     if (r.usageCoverage === 'measured') measuredCount += 1;
     else if (r.usageCoverage === 'partial') partialCount += 1;
     else unknownCount += 1;
@@ -795,6 +802,9 @@ export interface BrowserUsageAttemptInput {
   reportedCostUsd?: number | null;
   startedAt?: number;
   completedAt?: number | null;
+  selectionMode?: 'fixed' | 'auto' | null;
+  selectionReason?: string | null;
+  fallbackState?: 'used_backup' | 'used_auto_fallback' | 'blocked_after_action' | null;
 }
 
 export function recordBrowserUsageAttempt(
@@ -909,8 +919,11 @@ export function recordBrowserUsageAttempt(
     pricingVersion,
     startedAt,
     completedAt,
-    durationMs: Math.max(0, completedAt - startedAt),
+    durationMs: completedAt !== null ? Math.max(0, completedAt - startedAt) : null,
     createdAt: now,
+    selectionMode: input.selectionMode ?? null,
+    selectionReason: input.selectionReason ?? null,
+    fallbackState: input.fallbackState ?? null,
   };
 
   state.records = [rec, ...state.records];
@@ -2315,6 +2328,9 @@ export async function browserGetUsageDashboard(
     startedAt: r.startedAt,
     completedAt: r.completedAt,
     durationMs: r.durationMs,
+    selectionMode: r.selectionMode ?? null,
+    selectionReason: r.selectionReason ?? null,
+    fallbackState: r.fallbackState ?? null,
   }));
 
   const limits = collapseBrowserQuotas(state, byCompAndId, filters, nowMs);
@@ -2522,6 +2538,49 @@ export async function browserListUsageBudgetAlerts(
     }
   }
   return out.sort((a, b) => b.triggeredAt - a.triggeredAt || b.id.localeCompare(a.id));
+}
+
+export async function browserListCollapsedQuotaLimits(
+  runtime: BrowserRuntime,
+  nowMs = Date.now(),
+): Promise<CollapsedQuotaLimit[]> {
+  const { byCompAndId } = await getLiveAccountsMap(runtime);
+  const state = getUsageState(runtime);
+  return collapseBrowserQuotas(
+    state,
+    byCompAndId,
+    validateBrowserFilters({
+      providerIds: [],
+      accountIds: [],
+      modelIds: [],
+      minionIds: [],
+      computerIds: [],
+      sources: [],
+    }),
+    nowMs,
+  );
+}
+
+export function browserListOpenBudgetAlertScopes(
+  runtime: BrowserRuntime,
+): Array<{ scopeKind: BudgetScopeKind; scopeId: string }> {
+  const state = getUsageState(runtime);
+  const byBudgetId = new Map<string, StoredUsageBudget>();
+  for (const b of state.budgets) {
+    if (b.enabled) byBudgetId.set(b.id, b);
+  }
+  const seen = new Set<string>();
+  const out: Array<{ scopeKind: BudgetScopeKind; scopeId: string }> = [];
+  for (const a of state.budgetAlerts) {
+    if (a.acknowledgedAt !== null) continue;
+    const b = byBudgetId.get(a.budgetId);
+    if (!b) continue;
+    const key = `${b.scopeKind}\0${b.scopeId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ scopeKind: b.scopeKind, scopeId: b.scopeId });
+  }
+  return out;
 }
 
 export async function browserAcknowledgeUsageBudgetAlert(

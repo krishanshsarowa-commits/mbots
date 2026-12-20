@@ -23,11 +23,13 @@ import {
   SlidersHorizontal,
   Stethoscope,
   Trash2,
+  Wand2,
   X,
   XCircle,
 } from 'lucide-react';
 import {
   formatApiError,
+  type AutoCostPreference,
   type CliProviderId,
   type ProviderAccountState,
   type ProviderAccountStatus,
@@ -122,6 +124,7 @@ export function ProvidersView({
   const loaded = useProvidersStore((s) => s.loaded);
   const defaultAccountId = useProvidersStore((s) => s.defaultAccountId);
   const backupAccountId = useProvidersStore((s) => s.backupAccountId);
+  const autoCostPreference = useProvidersStore((s) => s.autoCostPreference);
   const defaultModels = useProvidersStore((s) => s.defaultModels);
   const backupModelsByAccountId = useProvidersStore((s) => s.backupModelsByAccountId);
   const busyAccountIds = useProvidersStore((s) => s.busyAccountIds);
@@ -133,6 +136,8 @@ export function ProvidersView({
   const createAccount = useProvidersStore((s) => s.createAccount);
   const updateAccount = useProvidersStore((s) => s.updateAccount);
   const setAccountEnabled = useProvidersStore((s) => s.setAccountEnabled);
+  const setAccountAutoEligible = useProvidersStore((s) => s.setAccountAutoEligible);
+  const setAutoCostPreference = useProvidersStore((s) => s.setAutoCostPreference);
   const deleteAccount = useProvidersStore((s) => s.deleteAccount);
   const testAccount = useProvidersStore((s) => s.testAccount);
   const signInAccount = useProvidersStore((s) => s.signInAccount);
@@ -558,6 +563,36 @@ export function ProvidersView({
     }
   };
 
+  const handleToggleAutoEligible = async (acct: ProviderAccountStatus) => {
+    const next = !(acct.autoEligible ?? true);
+    try {
+      await setAccountAutoEligible(acct.id, next);
+      showToast(
+        next
+          ? `${acct.name} allowed in Auto selection`
+          : `${acct.name} excluded from Auto (manual pinning still works)`,
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleSetAutoCostPreference = async (pref: AutoCostPreference) => {
+    if (pref === autoCostPreference) return;
+    try {
+      await setAutoCostPreference(pref);
+      const label =
+        pref === 'save_cost'
+          ? 'Save cost'
+          : pref === 'best_quality'
+            ? 'Best quality'
+            : 'Balanced';
+      showToast(`Auto cost preference set to ${label}`);
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
   const handleSaveBackupModel = async (accountId: string, model: string) => {
     const clean = model.trim() || null;
     try {
@@ -685,6 +720,11 @@ export function ProvidersView({
                   {activeModel}
                 </span>
               ) : null}
+              {acct.enabled && acct.autoEligible === false ? (
+                <span className="rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 font-mono text-[10px] text-fg-muted">
+                  Manual only
+                </span>
+              ) : null}
             </div>
 
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-fg-secondary">
@@ -737,6 +777,37 @@ export function ProvidersView({
                   <span>Sign in</span>
                 </Button>
               )
+            ) : null}
+
+            {acct.enabled ? (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={acct.autoEligible !== false}
+                aria-label={`Allow ${acct.name} in Auto`}
+                disabled={isBusy}
+                onClick={() => void handleToggleAutoEligible(acct)}
+                className={cn(
+                  'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-fast disabled:opacity-50',
+                  acct.autoEligible !== false
+                    ? 'border-border-strong bg-surface-2 text-fg-primary hover:bg-hover'
+                    : 'border-border-subtle bg-canvas text-fg-muted hover:text-fg-primary hover:bg-hover',
+                )}
+              >
+                <Wand2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Allow in Auto</span>
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'rounded-full px-1.5 py-0.5 font-mono text-[10px]',
+                    acct.autoEligible !== false
+                      ? 'bg-accent text-accent-fg'
+                      : 'border border-border-subtle bg-surface text-fg-muted',
+                  )}
+                >
+                  {acct.autoEligible !== false ? 'On' : 'Off'}
+                </span>
+              </button>
             ) : null}
 
             {acct.enabled ? (
@@ -1114,6 +1185,83 @@ export function ProvidersView({
               })}
             </div>
           )}
+
+          {/* Workspace Auto Selection Cost Preference */}
+          <section
+            aria-label="Automatic model selection"
+            className="rounded-xl border border-border-strong bg-surface-2 p-3.5 space-y-2.5"
+          >
+            <div className="flex items-start gap-2">
+              <Wand2 className="mt-0.5 h-4 w-4 shrink-0 text-fg-primary" aria-hidden="true" />
+              <div className="min-w-0">
+                <h2 className="text-xs font-semibold text-fg-primary">
+                  Automatic model selection (Auto)
+                </h2>
+                <p className="text-2xs text-fg-secondary">
+                  Applies only to teammates set to Auto. Teammates pinned to a fixed model stay
+                  strictly fixed. Turn off Allow in Auto on any account above to keep it manual-only.
+                </p>
+              </div>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="Auto cost preference"
+              className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+            >
+              {(
+                [
+                  {
+                    id: 'balanced' as const,
+                    label: 'Balanced',
+                    desc: 'Matches task complexity to model tier while balancing speed and cost.',
+                  },
+                  {
+                    id: 'save_cost' as const,
+                    label: 'Save cost',
+                    desc: 'Prefers economical models and avoids accounts with active spend warnings.',
+                  },
+                  {
+                    id: 'best_quality' as const,
+                    label: 'Best quality',
+                    desc: 'Favors frontier models for deep analysis, strategy, and complex actions.',
+                  },
+                ] as const
+              ).map((opt) => {
+                const active = autoCostPreference === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => void handleSetAutoCostPreference(opt.id)}
+                    className={cn(
+                      'rounded-lg border p-2.5 text-left transition-colors duration-fast',
+                      active
+                        ? 'border-accent bg-accent text-accent-fg shadow-xs'
+                        : 'border-border-subtle bg-surface text-fg-primary hover:border-border-strong hover:bg-hover',
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">{opt.label}</span>
+                      {active ? (
+                        <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      ) : null}
+                    </div>
+                    <p
+                      className={cn(
+                        'mt-1 text-2xs leading-snug',
+                        active ? 'text-accent-fg/85' : 'text-fg-secondary',
+                      )}
+                    >
+                      {opt.desc}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
 
           {/* Global Automatic Backup Account */}
           <section

@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md), [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md) and [B.07.5 Nothing OS & picker](buckets/V2-B07.5-CHECKPOINT.md) approved · 20 December 2026** · [Approved B.08 plan](buckets/V2-B08-PLAN.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md), [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md) and [B.07.5 Nothing OS & picker](buckets/V2-B07.5-CHECKPOINT.md) approved · 20 December 2026** · [B.08 checkpoint pending owner review](buckets/V2-B08-CHECKPOINT.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -70,7 +70,7 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 | **B.05** | [Providers by computer and account](buckets/V2-B05-PLAN.md) | B.02 | [Approved](buckets/V2-B05-CHECKPOINT.md) after review of [ten views](buckets/v2-b05/index.html), isolated accounts, binary 8 → 9 upgrade and 50-bot performance. |
 | **B.06** | [Local usage records and optional provider history](buckets/V2-B06-PLAN.md) | B.05 | [Approved](buckets/V2-B06-CHECKPOINT.md) after review of [six views](buckets/v2-b06/index.html), double-import reconciliation, non-destructive removal, binary 9 → 10 upgrade, 3-platform CI and 50-bot performance. |
 | **B.07** | [Usage dashboard, budgets and alerts](buckets/V2-B07-PLAN.md) | B.06 | [Approved](buckets/V2-B07-CHECKPOINT.md) after review of [eight views](buckets/v2-b07/index.html), 19 independent review rounds, binary 10 → 11 & 8 → 11 upgrade/rollback and 50-bot performance. |
-| **B.08** | [Automatic model selection and safe fallback](buckets/V2-B08-PLAN.md) | B.05–07.5, B7 | Choose a fixed model or Auto. See why Auto selected an eligible model. Simulate an unavailable primary and a failure after an external action. Confirm no duplicate action. |
+| **B.08** | [Automatic model selection and safe fallback](buckets/V2-B08-PLAN.md) | B.05–07.5, B7 | [Checkpoint ready for owner review](buckets/V2-B08-CHECKPOINT.md) after review of [eleven views](buckets/v2-b08/index.html), native Windows 3-binary `12 → 13 → 12` & `8 → 13 → 8` upgrade/rollback, and 50-bot performance (independent Astra review deferred during ChatGPT pause). |
 
 ### 3 · Find and reuse the team's work
 

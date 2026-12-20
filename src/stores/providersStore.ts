@@ -7,6 +7,7 @@ import {
   listProviderCapabilities as apiListProviderCapabilities,
   setBackupProviderAccount as apiSetBackupProviderAccount,
   setDefaultProviderAccount as apiSetDefaultProviderAccount,
+  setProviderAccountAutoEligible as apiSetProviderAccountAutoEligible,
   setProviderAccountEnabled as apiSetProviderAccountEnabled,
   signOutAccount as apiSignOutAccount,
   startAccountSignIn as apiStartAccountSignIn,
@@ -14,6 +15,7 @@ import {
   updateProviderAccount as apiUpdateProviderAccount,
   type AccountSignInResult,
   type AccountTestResult,
+  type AutoCostPreference,
   type CliProviderId,
   type CliProviderStatus,
   type CreateProviderAccountInput,
@@ -116,6 +118,7 @@ export interface ProvidersState {
   defaultAccountId: string | null;
   backupProviderId: CliProviderId | null;
   backupAccountId: string | null;
+  autoCostPreference: AutoCostPreference;
   defaultModels: Partial<Record<CliProviderId, string>>;
   backupModels: Partial<Record<CliProviderId, string>>;
   backupModelsByAccountId: Record<string, string>;
@@ -132,12 +135,14 @@ export interface ProvidersState {
   createAccount: (input: CreateProviderAccountInput) => Promise<ProviderAccountStatus>;
   updateAccount: (input: UpdateProviderAccountInput) => Promise<ProviderAccountStatus>;
   setAccountEnabled: (id: string, enabled: boolean) => Promise<ProviderAccountStatus>;
+  setAccountAutoEligible: (id: string, autoEligible: boolean) => Promise<ProviderAccountStatus>;
   deleteAccount: (id: string, removeProfileData?: boolean) => Promise<void>;
   testAccount: (id: string) => Promise<AccountTestResult>;
   signInAccount: (id: string) => Promise<AccountSignInResult>;
   cancelSignIn: (id: string) => Promise<void>;
   signOutAccount: (id: string) => Promise<ProviderAccountStatus>;
 
+  setAutoCostPreference: (pref: AutoCostPreference) => Promise<void>;
   setDefaultAccount: (accountId: string) => Promise<void>;
   setBackupAccount: (accountId: string | null, model?: string | null) => Promise<void>;
   setDefaultProvider: (id: CliProviderId) => Promise<void>;
@@ -159,6 +164,7 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
   defaultAccountId: null,
   backupProviderId: null,
   backupAccountId: null,
+  autoCostPreference: 'balanced',
   defaultModels: {},
   backupModels: {},
   backupModelsByAccountId: {},
@@ -185,6 +191,7 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
         savedDefaultProvider,
         savedBackupAccount,
         savedBackupProvider,
+        savedAutoCostPref,
         capabilities,
         accounts,
         ...allLegacyModels
@@ -193,6 +200,7 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
         getSetting('default_provider'),
         getSetting('backup_provider_account_id'),
         getSetting('backup_provider'),
+        getSetting('auto_cost_preference'),
         apiListProviderCapabilities(),
         apiDetectProviderAccounts(computerId),
         ...PROVIDER_IDS.map((pid) => getSetting(`default_model:${pid}`)),
@@ -275,11 +283,22 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
         ? accounts.find((a) => a.id === backupAccountId)
         : undefined;
       const backupProviderId: CliProviderId | null = backupAcctObj?.providerId ?? null;
+      const cleanPref = savedAutoCostPref?.trim().toLowerCase();
+      const autoCostPreference: AutoCostPreference =
+        cleanPref === 'save_cost'
+          ? 'save_cost'
+          : cleanPref === 'best_quality'
+            ? 'best_quality'
+            : 'balanced';
 
       set((state) => ({
         providers,
         accounts,
         capabilities,
+        autoCostPreference:
+          initial.autoCostPreference === state.autoCostPreference
+            ? autoCostPreference
+            : state.autoCostPreference,
         defaultProviderId:
           initial.defaultProviderId === state.defaultProviderId
             ? defaultProviderId
@@ -776,6 +795,37 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
     });
   },
 
+  setAccountAutoEligible: async (id, autoEligible) => {
+    refreshGeneration += 1;
+    bumpAccountGeneration(id);
+    set((state) => ({
+      busyAccountIds: { ...state.busyAccountIds, [id]: true },
+    }));
+    try {
+      const updated = await apiSetProviderAccountAutoEligible(id, autoEligible);
+      set((state) => {
+        const accounts = state.accounts.map((a) => (a.id === updated.id ? updated : a));
+        return {
+          accounts,
+          providers: deriveLegacyProviders(accounts),
+        };
+      });
+      return updated;
+    } finally {
+      set((state) => {
+        const next = { ...state.busyAccountIds };
+        delete next[id];
+        return { busyAccountIds: next };
+      });
+    }
+  },
+
+  setAutoCostPreference: async (pref) => {
+    refreshGeneration += 1;
+    await setSettingStrict('auto_cost_preference', pref);
+    set({ autoCostPreference: pref });
+  },
+
   dismissBanner: () => {
     set({ bannerDismissed: true });
   },
@@ -795,6 +845,7 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
       defaultAccountId: null,
       backupProviderId: null,
       backupAccountId: null,
+      autoCostPreference: 'balanced',
       defaultModels: {},
       backupModels: {},
       backupModelsByAccountId: {},
@@ -819,13 +870,43 @@ export interface EffectiveAccountResolution {
 }
 
 export function resolveEffectiveAccount(
-  minion: Pick<Minion, 'providerId' | 'providerAccountId' | 'modelId'>,
+  minion: Pick<Minion, 'providerId' | 'providerAccountId' | 'modelId' | 'modelSelectionMode'>,
   accounts: ProviderAccountStatus[],
   defaultAccountId: string | null,
   providers: CliProviderStatus[],
   defaultProviderId: CliProviderId | null,
   defaultModels: Partial<Record<CliProviderId, string>>,
 ): EffectiveAccountResolution {
+  if (minion.modelSelectionMode === 'auto') {
+    const autoReady = accounts.find((a) => a.enabled && a.ready && a.autoEligible !== false);
+    if (autoReady) {
+      return {
+        accountId: autoReady.id,
+        accountName: 'Auto',
+        providerId: autoReady.providerId,
+        providerName: 'Auto',
+        modelId: null,
+        ready: true,
+        disabled: false,
+        state: 'ready',
+        statusNote: 'Automatically picks the best eligible AI account and model for each task.',
+      };
+    }
+    const anyExcluded = accounts.some((a) => a.enabled && a.ready && a.autoEligible === false);
+    return {
+      accountId: null,
+      accountName: 'Auto',
+      providerId: null,
+      providerName: 'Auto',
+      modelId: null,
+      ready: false,
+      disabled: false,
+      state: 'unconfigured',
+      statusNote: anyExcluded
+        ? 'Allow at least one ready account for Auto in AI Providers.'
+        : 'Connect an AI account in AI Providers to use Auto.',
+    };
+  }
   if (accounts.length > 0) {
     const explicitAccountId =
       minion.providerAccountId ??
@@ -943,7 +1024,7 @@ export function resolveEffectiveAccount(
 }
 
 export function resolveEffectiveProvider(
-  minion: Pick<Minion, 'providerId' | 'providerAccountId' | 'modelId'>,
+  minion: Pick<Minion, 'providerId' | 'providerAccountId' | 'modelId' | 'modelSelectionMode'>,
   providers: CliProviderStatus[],
   defaultProviderId: CliProviderId | null,
   defaultModels: Partial<Record<CliProviderId, string>>,

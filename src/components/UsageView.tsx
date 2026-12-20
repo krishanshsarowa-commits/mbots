@@ -17,8 +17,10 @@ import {
   Gauge,
   Info,
   Loader2,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
+  Wand2,
   XCircle,
 } from 'lucide-react';
 import { formatApiError, type CliProviderId } from '../lib/api';
@@ -57,9 +59,12 @@ export interface UsageViewProps {
 
 const ATTEMPT_LABELS: Record<AttemptKind, string> = {
   chat: 'Chat',
+  chat_failover: 'Chat fallback',
   delegation: 'Delegation',
+  delegation_failover: 'Delegation fallback',
   delegation_synthesis: 'Synthesis',
   channel: 'Channel',
+  channel_failover: 'Channel fallback',
   schedule: 'Schedule',
   schedule_failover: 'Backup failover',
   schedule_retry: 'Finish retry',
@@ -624,7 +629,11 @@ export function UsageView({
                         <div className="space-y-2">
                           {records.map((rec: UsageLedgerRow) => {
                             const isImported = rec.source === 'imported';
-                            const isFailover = rec.attemptKind === 'schedule_failover';
+                            const isFailover =
+                              rec.attemptKind === 'schedule_failover' ||
+                              rec.attemptKind === 'chat_failover' ||
+                              rec.attemptKind === 'delegation_failover' ||
+                              rec.attemptKind === 'channel_failover';
                             const isRetry =
                               rec.attemptNumber > 1 || rec.attemptKind === 'schedule_retry';
                             return (
@@ -647,10 +656,26 @@ export function UsageView({
                                     <span className="rounded-full border border-border-subtle bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-primary">
                                       {ATTEMPT_LABELS[rec.attemptKind] ?? rec.attemptKind}
                                     </span>
+                                    {rec.selectionMode === 'auto' ? (
+                                      <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-2 py-0.5 font-mono text-[10px] font-medium text-fg-primary">
+                                        <Wand2 className="h-2.5 w-2.5" aria-hidden="true" />
+                                        <span>Auto</span>
+                                      </span>
+                                    ) : null}
                                     {isRetry ? (
                                       <span className="rounded-full border border-border-strong bg-subtle px-2 py-0.5 font-mono text-[10px] font-medium text-fg-primary">
                                         Attempt #{rec.attemptNumber}
-                                        {isFailover ? ' · Backup' : ''}
+                                        {isFailover
+                                          ? rec.fallbackState === 'used_auto_fallback'
+                                            ? ' · Auto fallback'
+                                            : ' · Backup'
+                                          : ''}
+                                      </span>
+                                    ) : null}
+                                    {rec.fallbackState === 'blocked_after_action' ? (
+                                      <span className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-[11px] font-semibold text-danger-ink">
+                                        <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+                                        <span>No automatic retry</span>
                                       </span>
                                     ) : null}
                                     {rec.status !== 'completed' ? (
@@ -726,6 +751,11 @@ export function UsageView({
                                     ) : null}
                                   </div>
                                 </div>
+                                {rec.selectionReason ? (
+                                  <p className="text-2xs text-fg-muted leading-snug">
+                                    {plainText(rec.selectionReason)}
+                                  </p>
+                                ) : null}
                               </article>
                             );
                           })}
