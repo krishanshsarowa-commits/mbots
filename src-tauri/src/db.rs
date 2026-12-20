@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 17;
+pub const LATEST_SCHEMA_VERSION: u32 = 18;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -2914,6 +2914,14 @@ impl Database {
             &existing.name,
             &role_name,
         )?;
+        tx.execute(
+            "UPDATE crm_deals
+             SET owner_minion_name_snapshot = ?1,
+                 owner_minion_role_snapshot = ?2
+             WHERE owner_minion_id = ?3",
+            params![existing.name, role_name, id],
+        )
+        .map_err(|e| format!("Failed to preserve CRM deal owner snapshot: {e}"))?;
         tx.execute("DELETE FROM minions WHERE id = ?1", params![id])
             .map_err(|e| format!("Failed to remove minion from database: {e}"))?;
         tx.commit()
@@ -9678,6 +9686,118 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 17: {e}"))?;
     }
 
+    if version < 18 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start migration 18: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to read schema version: {e}"))?;
+        if current < 18 {
+            let now = now_unix_ms();
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS crm_stages (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     normalized_name TEXT NOT NULL,
+                     sort_order INTEGER NOT NULL,
+                     default_probability INTEGER NOT NULL CHECK (default_probability >= 0 AND default_probability <= 100),
+                     outcome TEXT NOT NULL DEFAULT 'open' CHECK (outcome IN ('open', 'won', 'lost')),
+                     is_default INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS crm_deals (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     normalized_title TEXT NOT NULL,
+                     company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+                     primary_contact_id TEXT REFERENCES crm_contacts(id) ON DELETE SET NULL,
+                     stage_id TEXT NOT NULL REFERENCES crm_stages(id),
+                     stage_position INTEGER NOT NULL DEFAULT 0,
+                     amount_minor INTEGER NOT NULL DEFAULT 0 CHECK (amount_minor >= 0),
+                     currency TEXT NOT NULL DEFAULT 'USD',
+                     manual_probability INTEGER CHECK (manual_probability IS NULL OR (manual_probability >= 0 AND manual_probability <= 100)),
+                     expected_close_date TEXT,
+                     closed_at INTEGER,
+                     close_reason TEXT NOT NULL DEFAULT '',
+                     owner_minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     owner_minion_name_snapshot TEXT,
+                     owner_minion_role_snapshot TEXT,
+                     next_step TEXT NOT NULL DEFAULT '',
+                     summary TEXT NOT NULL DEFAULT '',
+                     archived INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_crm_stages_order
+                     ON crm_stages(sort_order, created_at);
+                 CREATE INDEX IF NOT EXISTS idx_crm_deals_stage_pos
+                     ON crm_deals(stage_id, stage_position, updated_at DESC)
+                     WHERE archived = 0;
+                 CREATE INDEX IF NOT EXISTS idx_crm_deals_owner
+                     ON crm_deals(owner_minion_id, archived, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_deals_company
+                     ON crm_deals(company_id, archived, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_deals_contact
+                     ON crm_deals(primary_contact_id, archived, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_deals_close_date
+                     ON crm_deals(expected_close_date, archived)
+                     WHERE expected_close_date IS NOT NULL;",
+            )
+            .map_err(|e| format!("failed to create CRM pipeline tables in migration 18: {e}"))?;
+
+            let has_deal_id: bool = tx
+                .prepare("PRAGMA table_info(crm_activities)")
+                .and_then(|mut stmt| {
+                    let cols = stmt
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(cols.iter().any(|c| c == "deal_id"))
+                })
+                .map_err(|e| format!("failed to inspect crm_activities columns: {e}"))?;
+            if !has_deal_id {
+                tx.execute(
+                    "ALTER TABLE crm_activities ADD COLUMN deal_id TEXT REFERENCES crm_deals(id) ON DELETE SET NULL",
+                    [],
+                )
+                .map_err(|e| format!("failed to add deal_id to crm_activities: {e}"))?;
+            }
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_crm_activities_deal_time
+                 ON crm_activities(deal_id, occurred_at DESC, created_at DESC)
+                 WHERE deal_id IS NOT NULL",
+                [],
+            )
+            .map_err(|e| format!("failed to index crm_activities.deal_id: {e}"))?;
+
+            let default_stages: [(&str, &str, &str, i64, i64, &str); 6] = [
+                ("stage-lead", "Lead", "lead", 10, 10, "open"),
+                ("stage-qualified", "Qualified", "qualified", 20, 25, "open"),
+                ("stage-proposal", "Proposal", "proposal", 30, 50, "open"),
+                ("stage-negotiation", "Negotiation", "negotiation", 40, 75, "open"),
+                ("stage-won", "Won", "won", 50, 100, "won"),
+                ("stage-lost", "Lost", "lost", 60, 0, "lost"),
+            ];
+            for (id, name, norm, sort_order, prob, outcome) in default_stages {
+                tx.execute(
+                    "INSERT OR IGNORE INTO crm_stages (
+                         id, name, normalized_name, sort_order, default_probability,
+                         outcome, is_default, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                    params![id, name, norm, sort_order, prob, outcome, now],
+                )
+                .map_err(|e| format!("failed to seed default CRM stage {name}: {e}"))?;
+            }
+
+            tx.execute_batch("PRAGMA user_version = 18;")
+                .map_err(|e| format!("failed to bump schema version to 18: {e}"))?;
+            version = 18;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 18: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -9694,7 +9814,17 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v18_tables_and_columns(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_crm_activities_deal_time;
+             DROP TABLE IF EXISTS crm_deals;
+             DROP TABLE IF EXISTS crm_stages;",
+        );
+        let _ = conn.execute("ALTER TABLE crm_activities DROP COLUMN deal_id", []);
+    }
+
     fn drop_v17_tables(conn: &Connection) {
+        drop_v18_tables_and_columns(conn);
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS crm_activities;
              DROP TABLE IF EXISTS crm_contacts;
@@ -12076,7 +12206,7 @@ mod tests {
         assert_eq!(upgraded.list_minions().unwrap().len(), 1);
         assert_eq!(upgraded.list_minions().unwrap()[0].id, minion.id);
 
-        // Verify all 3 CRM tables and 13 indexes exist cleanly
+        // Verify all 5 CRM tables (v17 + v18) and 20 CRM indexes exist cleanly
         let conn = upgraded.lock_conn().unwrap();
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'crm_%' ORDER BY name")
@@ -12085,7 +12215,10 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables, vec!["crm_activities", "crm_companies", "crm_contacts"]);
+        assert_eq!(
+            tables,
+            vec!["crm_activities", "crm_companies", "crm_contacts", "crm_deals", "crm_stages"]
+        );
         let idx_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_crm_%'",
@@ -12093,6 +12226,66 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(idx_count, 13);
+        assert_eq!(idx_count, 20);
+    }
+
+    #[test]
+    fn migration_17_to_18_creates_deals_stages_and_preserves_crm_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let co = db
+            .save_crm_company(&crate::crm::SaveCrmCompanyInput {
+                id: None,
+                name: "Northstar Robotics".into(),
+                domain: Some("northstar.io".into()),
+                industry: Some("Robotics".into()),
+                website: None,
+                phone: None,
+                location: None,
+                summary: None,
+                owner_minion_id: None,
+                allow_duplicate: None,
+            })
+            .unwrap();
+        let ct = db
+            .save_crm_contact(&crate::crm::SaveCrmContactInput {
+                id: None,
+                company_id: Some(co.id.clone()),
+                full_name: "Sarah Chen".into(),
+                job_title: Some("VP Operations".into()),
+                email: Some("sarah@northstar.io".into()),
+                phone: None,
+                preferred_channel: Some("email".into()),
+                consent_status: Some("opted_in".into()),
+                notes_summary: None,
+                owner_minion_id: None,
+            })
+            .unwrap();
+        drop(db);
+
+        // Downgrade to schema 17 (pre-B.13)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v18_tables_and_columns(&conn);
+            conn.execute_batch("PRAGMA user_version = 17;").unwrap();
+        }
+
+        // Reopen -> Migration 17 -> 18 applies cleanly and preserves v17 CRM records + seeds 6 default stages
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let co_after = upgraded.get_crm_company_detail(&co.id).unwrap();
+        assert_eq!(co_after.company.name, "Northstar Robotics");
+        assert_eq!(co_after.contacts.len(), 1);
+        assert_eq!(co_after.contacts[0].id, ct.id);
+
+        let stages = upgraded.list_crm_stages().unwrap();
+        assert_eq!(stages.len(), 6);
+        assert_eq!(stages[0].name, "Lead");
+        assert_eq!(stages[0].default_probability, 10);
+        assert_eq!(stages[4].name, "Won");
+        assert_eq!(stages[4].outcome, "won");
+        assert_eq!(stages[5].name, "Lost");
+        assert_eq!(stages[5].outcome, "lost");
     }
 }

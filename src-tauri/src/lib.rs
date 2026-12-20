@@ -3204,6 +3204,77 @@ fn delete_crm_activity(
     db.delete_crm_activity(&activity_id)
 }
 
+#[tauri::command]
+fn list_crm_stages(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<crm::CrmStage>, String> {
+    db.list_crm_stages()
+}
+
+#[tauri::command]
+fn save_crm_stage(
+    input: crm::SaveCrmStageInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmStage, String> {
+    db.save_crm_stage(&input)
+}
+
+#[tauri::command]
+fn reorder_crm_stages(
+    stage_ids: Vec<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<crm::CrmStage>, String> {
+    db.reorder_crm_stages(&stage_ids)
+}
+
+#[tauri::command]
+fn delete_crm_stage(
+    stage_id: String,
+    reassign_stage_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    db.delete_crm_stage(&stage_id, reassign_stage_id.as_deref())
+}
+
+#[tauri::command]
+fn list_crm_deals(
+    query: Option<crm::CrmDealQuery>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmListPage<crm::CrmDeal>, String> {
+    db.list_crm_deals(&query.unwrap_or_default())
+}
+
+#[tauri::command]
+fn get_crm_deal_detail(
+    deal_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmDealDetail, String> {
+    db.get_crm_deal_detail(&deal_id)
+}
+
+#[tauri::command]
+fn save_crm_deal(
+    input: crm::SaveCrmDealInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmDeal, String> {
+    db.save_crm_deal(&input)
+}
+
+#[tauri::command]
+fn move_crm_deal_stage(
+    input: crm::MoveCrmDealStageInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmDeal, String> {
+    db.move_crm_deal_stage(&input)
+}
+
+#[tauri::command]
+fn archive_crm_deal(
+    deal_id: String,
+    archived: bool,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    db.archive_crm_deal(&deal_id, archived)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -3450,7 +3521,16 @@ pub fn run(started_at: Instant) {
             list_crm_linkable_conversations,
             list_linkable_permitted_messages,
             link_crm_permitted_message,
-            delete_crm_activity
+            delete_crm_activity,
+            list_crm_stages,
+            save_crm_stage,
+            reorder_crm_stages,
+            delete_crm_stage,
+            list_crm_deals,
+            get_crm_deal_detail,
+            save_crm_deal,
+            move_crm_deal_stage,
+            archive_crm_deal
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

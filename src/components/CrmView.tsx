@@ -11,6 +11,7 @@ import {
   Archive,
   ArrowLeft,
   Building2,
+  Columns3,
   FileText,
   GitMerge,
   Globe,
@@ -35,6 +36,7 @@ import {
   archiveCrmContact,
   checkCrmDuplicates,
   deleteCrmActivity,
+  formatMoneyMinor,
   linkCrmConversation,
   linkCrmFile,
   linkCrmPermittedMessage,
@@ -68,6 +70,12 @@ import {
   registerOverlayLayer,
   cn,
 } from '../ui';
+import {
+  CrmDealsSection,
+  DealFormModal,
+  StageManagerModal,
+  type DealPresetContext,
+} from './CrmDealsSection';
 
 export interface CrmViewProps {
   onClose?: () => void;
@@ -106,6 +114,7 @@ function consentLabel(status: CrmConsentStatus): { text: string; tone: 'neutral'
 }
 
 function activityKindLabel(act: CrmActivity): string {
+  if (act.kind === 'stage_change') return 'Stage';
   if (act.kind === 'note') return 'Note';
   if (act.kind === 'call') return 'Call';
   if (act.kind === 'meeting') return 'Meeting';
@@ -150,6 +159,8 @@ export function CrmView({
   const contacts = useCrmStore((s) => s.contacts);
   const contactsTotal = useCrmStore((s) => s.contactsTotal);
   const contactsHasMore = useCrmStore((s) => s.contactsHasMore);
+  const stages = useCrmStore((s) => s.stages);
+  const dealsTotal = useCrmStore((s) => s.dealsTotal);
   const selected = useCrmStore((s) => s.selected);
   const companyDetail = useCrmStore((s) => s.companyDetail);
   const contactDetail = useCrmStore((s) => s.contactDetail);
@@ -164,8 +175,10 @@ export function CrmView({
   const setActivityKindFilter = useCrmStore((s) => s.setActivityKindFilter);
   const setCompanyTimelineContactFilter = useCrmStore((s) => s.setCompanyTimelineContactFilter);
   const loadDirectory = useCrmStore((s) => s.loadDirectory);
+  const loadPipeline = useCrmStore((s) => s.loadPipeline);
   const selectCompany = useCrmStore((s) => s.selectCompany);
   const selectContact = useCrmStore((s) => s.selectContact);
+  const selectDeal = useCrmStore((s) => s.selectDeal);
   const clearSelection = useCrmStore((s) => s.clearSelection);
   const refreshAll = useCrmStore((s) => s.refreshAll);
 
@@ -178,6 +191,9 @@ export function CrmView({
   const [contactModalOpen, setContactModalOpen] = useState(false);
   const [editingContact, setEditingContact] = useState<CrmContact | null>(null);
   const [contactPresetCompanyId, setContactPresetCompanyId] = useState<string>('');
+  const [dealModalOpen, setDealModalOpen] = useState(false);
+  const [dealModalPreset, setDealModalPreset] = useState<DealPresetContext | null>(null);
+  const [stageManagerOpen, setStageManagerOpen] = useState(false);
   const [mergeModal, setMergeModal] = useState<{
     kind: 'company' | 'contact';
     sourceId: string;
@@ -224,6 +240,9 @@ export function CrmView({
     }
     searchDebounceRef.current = window.setTimeout(() => {
       void loadDirectory(false);
+      if (useCrmStore.getState().tab === 'deals') {
+        void loadPipeline(false);
+      }
     }, 150);
   };
 
@@ -240,8 +259,13 @@ export function CrmView({
     setActivePanel('none');
   }, [selected?.kind, selected?.id]);
 
-  // Escape closes inline composer first, then returns to previous workspace cleanly
-  const modalOpen = companyModalOpen || contactModalOpen || mergeModal !== null;
+  // Escape closes inline composer / deal inspector first, then returns to previous workspace cleanly
+  const modalOpen =
+    companyModalOpen ||
+    contactModalOpen ||
+    dealModalOpen ||
+    stageManagerOpen ||
+    mergeModal !== null;
   useEffect(() => {
     if (!onClose) return;
     const layerId = 'crm-workspace';
@@ -255,6 +279,11 @@ export function CrmView({
         setActivePanel('none');
         return;
       }
+      if (useCrmStore.getState().selected?.kind === 'deal') {
+        e.stopPropagation();
+        clearSelection();
+        return;
+      }
       onClose();
     };
     window.addEventListener('keydown', onKey);
@@ -262,7 +291,7 @@ export function CrmView({
       window.removeEventListener('keydown', onKey);
       unregister();
     };
-  }, [activePanel, modalOpen, onClose]);
+  }, [activePanel, clearSelection, modalOpen, onClose]);
 
   const activeConnectedMessagingApps = useMemo(
     () =>
@@ -564,6 +593,11 @@ export function CrmView({
     setContactModalOpen(true);
   }, []);
 
+  const openCreateDeal = useCallback((preset?: DealPresetContext) => {
+    setDealModalPreset(preset ?? null);
+    setDealModalOpen(true);
+  }, []);
+
   return (
     <main
       aria-label="Customer CRM workspace"
@@ -577,7 +611,8 @@ export function CrmView({
               <DotText text="CRM" label="CRM" height={16} className="text-fg-primary" />
             </h1>
             <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 font-mono text-[10.5px] text-fg-secondary">
-              {contactsTotal} {contactsTotal === 1 ? 'contact' : 'contacts'} · {companiesTotal}{' '}
+              {dealsTotal} {dealsTotal === 1 ? 'deal' : 'deals'} · {contactsTotal}{' '}
+              {contactsTotal === 1 ? 'contact' : 'contacts'} · {companiesTotal}{' '}
               {companiesTotal === 1 ? 'company' : 'companies'}
             </span>
           </div>
@@ -587,9 +622,26 @@ export function CrmView({
               <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>New company</span>
             </Button>
-            <Button variant="action" size="sm" onClick={() => openCreateContact(targetCompanyId ?? '')}>
+            <Button
+              variant={tab === 'deals' ? 'secondary' : 'action'}
+              size="sm"
+              onClick={() => openCreateContact(targetCompanyId ?? '')}
+            >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               <span>New contact</span>
+            </Button>
+            <Button
+              variant={tab === 'deals' ? 'action' : 'secondary'}
+              size="sm"
+              onClick={() =>
+                openCreateDeal({
+                  companyId: targetCompanyId ?? undefined,
+                  contactId: targetContactId ?? undefined,
+                })
+              }
+            >
+              <Columns3 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>New deal</span>
             </Button>
           </div>
         </div>
@@ -601,6 +653,20 @@ export function CrmView({
             aria-label="CRM directory view"
             className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
           >
+            <button
+              type="button"
+              aria-pressed={tab === 'deals'}
+              onClick={() => void setTab('deals')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-full px-3 h-7 text-xs font-semibold transition-colors duration-fast',
+                tab === 'deals'
+                  ? 'bg-accent text-accent-fg shadow-xs'
+                  : 'text-fg-secondary hover:text-fg-primary',
+              )}
+            >
+              <Columns3 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Deals</span>
+            </button>
             <button
               type="button"
               aria-pressed={tab === 'contacts'}
@@ -639,10 +705,14 @@ export function CrmView({
               />
               <input
                 type="search"
-                aria-label="Search contacts and companies"
+                aria-label="Search deals, contacts and companies"
                 value={search}
                 onChange={(e) => handleSearchChange(e.target.value)}
-                placeholder="Search people, companies, domains…"
+                placeholder={
+                  tab === 'deals'
+                    ? 'Search deals, companies, bots…'
+                    : 'Search people, companies, domains…'
+                }
                 className="w-full h-8 rounded-full border border-border-subtle bg-canvas pl-8 pr-3 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
               />
             </div>
@@ -679,9 +749,23 @@ export function CrmView({
         </div>
       </header>
 
-      {/* Master-Detail Body */}
+      {/* Master-Detail Body or Deals Pipeline */}
       <div className="relative flex-1 min-h-0 flex overflow-hidden">
         <IndustrialBackdrop />
+
+        {tab === 'deals' ? (
+          <CrmDealsSection
+            onOpenNewDeal={openCreateDeal}
+            onOpenStageManager={() => setStageManagerOpen(true)}
+            onOpenCompany={(coId) => void selectCompany(coId)}
+            onOpenContact={(ctId) => void selectContact(ctId)}
+            onOpenLibraryItem={onOpenLibraryItem}
+            onOpenMinionChat={onOpenMinionChat}
+            onOpenChannel={onOpenChannel}
+            onOpenApps={onOpenApps}
+          />
+        ) : (
+        <>
 
         {/* Left Directory Column */}
         <section
@@ -1040,6 +1124,48 @@ export function CrmView({
                       </div>
                     )}
                   </div>
+
+                  {/* Linked Deals for this company */}
+                  {companyDetail.deals.length > 0 ? (
+                    <div className="pt-2.5 border-t border-border-subtle space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-fg-secondary">
+                          Deals ({companyDetail.deals.length})
+                        </h3>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openCreateDeal({ companyId: companyDetail.company.id })}
+                        >
+                          <Plus className="h-3 w-3" aria-hidden="true" />
+                          <span>Add deal</span>
+                        </Button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {companyDetail.deals.map((dl) => (
+                          <button
+                            key={dl.id}
+                            type="button"
+                            onClick={() => void selectDeal(dl.id)}
+                            className="flex items-center justify-between gap-2 rounded-xl border border-border-subtle bg-canvas px-3 py-2 text-left hover:border-border-strong transition-colors duration-fast"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-fg-primary truncate">
+                                {dl.title}
+                              </p>
+                              <p className="text-[10.5px] text-fg-secondary truncate">
+                                {dl.stageName}
+                                {dl.ownerMinionName ? ` · ${dl.ownerMinionName}` : ''}
+                              </p>
+                            </div>
+                            <span className="shrink-0 font-mono text-[11px] font-semibold text-fg-primary">
+                              {formatMoneyMinor(dl.amountMinor, dl.currency)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ) : selected.kind === 'contact' && contactDetail ? (
                 <div
@@ -1146,6 +1272,44 @@ export function CrmView({
                     <p className="text-xs text-fg-secondary leading-relaxed">
                       {contactDetail.contact.notesSummary}
                     </p>
+                  ) : null}
+
+                  {contactDetail.deals.length > 0 ? (
+                    <div className="pt-2.5 border-t border-border-subtle space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-fg-secondary">
+                          Linked deals ({contactDetail.deals.length})
+                        </h3>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            openCreateDeal({
+                              companyId: contactDetail.contact.companyId ?? undefined,
+                              contactId: contactDetail.contact.id,
+                            })
+                          }
+                        >
+                          <Plus className="h-3 w-3" aria-hidden="true" />
+                          <span>Add deal</span>
+                        </Button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {contactDetail.deals.map((dl) => (
+                          <button
+                            key={dl.id}
+                            type="button"
+                            onClick={() => void selectDeal(dl.id)}
+                            className="inline-flex items-center gap-2 rounded-full border border-border-subtle bg-canvas px-2.5 py-1 text-xs hover:border-border-strong transition-colors duration-fast"
+                          >
+                            <span className="font-semibold text-fg-primary">{dl.title}</span>
+                            <span className="font-mono text-[10.5px] text-fg-secondary">
+                              {dl.stageName} · {formatMoneyMinor(dl.amountMinor, dl.currency)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   ) : null}
                 </div>
               ) : null}
@@ -1658,7 +1822,44 @@ export function CrmView({
             </div>
           )}
         </section>
+        </>
+        )}
       </div>
+
+      {/* Create Deal Modal */}
+      {dealModalOpen ? (
+        <DealFormModal
+          open={dealModalOpen}
+          preset={dealModalPreset}
+          stages={stages}
+          companies={companies}
+          contacts={contacts}
+          onClose={() => {
+            setDealModalOpen(false);
+            setDealModalPreset(null);
+          }}
+          onSaved={(saved) => {
+            setDealModalOpen(false);
+            setDealModalPreset(null);
+            void useCrmStore
+              .getState()
+              .setTab('deals')
+              .then(() => selectDeal(saved.id));
+          }}
+        />
+      ) : null}
+
+      {/* Stage Manager Modal */}
+      {stageManagerOpen ? (
+        <StageManagerModal
+          open={stageManagerOpen}
+          stages={stages}
+          onClose={() => setStageManagerOpen(false)}
+          onChanged={async () => {
+            await refreshAll();
+          }}
+        />
+      ) : null}
 
       {/* Create / Edit Company Modal */}
       {companyModalOpen ? (

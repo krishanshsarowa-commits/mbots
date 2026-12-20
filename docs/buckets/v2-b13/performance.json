@@ -1,0 +1,101 @@
+{
+  "host": "Microsoft Windows 11 Home Single Language (10.0.26300) · Intel(R) Core(TM) 7 240H (16 logical CPUs) · 15.7 GiB RAM",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes (MiB). Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "All packaged-binary measurements run natively on Windows 11 with strictly scrubbed PATH (C:\\Windows\\System32;C:\\Windows plus empty mock-bin), nonexistent MBOTS_CLI_* override sentinels excluding codex, claude, opencode, and agy binaries, isolated WEBVIEW2_USER_DATA_FOLDER, and disposable MBOTS_DATA_DIR/MBOTS_MINIONS_ROOT workspaces. For archived B.12, B.13 (empty CRM), and B.13 (populated CRM + pipeline: 100 companies, 250 contacts, 150 multi-currency deals across 6 stages, 600 activities), seed a 50-bot workspace, record five standalone cold-start launches (MBOTS_PERF_EXIT=1), record 8-second and 24-second full Windows process-tree WorkingSetSize totals (mbots.exe + 6 msedgewebview2.exe processes), run 10 alternating paired cold starts (B.12 vs B.13), measure 20 warm bot switches in offline Chromium (v2-b02/verify.mjs --timing-only), and run the tracked scripts/perf/run.mjs --skip-build harness under the same scrubbed CLI isolation.",
+  "b12_same_session": {
+    "sha256": "3403a2b92d4354c14f473d953e1513448136a8afe152971d933646c20d6a53a8",
+    "binary_bytes": 9612288,
+    "nsis_installer_bytes": 3710418,
+    "nsis_installer_mib": 3.54,
+    "startup": {
+      "runs": [525, 512, 502, 471, 490],
+      "median_ms": 502
+    },
+    "idle_8s": {
+      "working_set_mib": 408.67,
+      "process_count": 7,
+      "mbots_exe_mib": 29.58
+    },
+    "idle_24s": {
+      "working_set_mib": 394.88,
+      "process_count": 7,
+      "mbots_exe_mib": 29.54
+    }
+  },
+  "b13": {
+    "sha256": "9494b8a46f166c2d5bf70828154252a6c70ae73b363273752ac228266baab350",
+    "b7_schema8_sha256": "bb2331670d67f6136fef8569b1bf5f247ee21f133663d89e980b76822de28bde",
+    "binary_bytes": 9764352,
+    "nsis_installer_bytes": 3761586,
+    "nsis_installer_mib": 3.59,
+    "nsis_installer_sha256": "7e509a6e150b755902642d59b512d2e9d8a3f15ad7163ff9aa8fd4fc562905d0",
+    "main_js_gzip_bytes": 115512,
+    "main_js_vite_gzip_kb": 115.76,
+    "main_css_gzip_kb": 10.13,
+    "lazy_chunks_gzip_bytes": {
+      "CrmView": 34247,
+      "CalendarView": 11856,
+      "LibraryView": 10037,
+      "LibraryPreviewPane": 7571,
+      "browserLibrary": 10763,
+      "ModelPickerPopover": 6972,
+      "browserRouting": 5088,
+      "UsageView": 14121,
+      "browserUsage": 12662
+    },
+    "startup_empty_crm": {
+      "runs": [547, 466, 502, 499, 495],
+      "median_ms": 499
+    },
+    "startup_populated_crm_150_deals": {
+      "companies": 100,
+      "contacts": 250,
+      "deals": 150,
+      "activities": 600,
+      "runs": [429, 488, 495, 487, 507],
+      "median_ms": 488
+    },
+    "switch_ms": {
+      "median": 33.2,
+      "p95": 34.0
+    },
+    "idle_8s_empty_crm": {
+      "working_set_mib": 401.47,
+      "process_count": 7,
+      "mbots_exe_mib": 29.56
+    },
+    "idle_24s_empty_crm": {
+      "working_set_mib": 387.25,
+      "process_count": 7,
+      "mbots_exe_mib": 29.51
+    },
+    "idle_8s_populated_crm_150_deals": {
+      "working_set_mib": 397.79,
+      "process_count": 7,
+      "mbots_exe_mib": 29.66
+    },
+    "idle_24s_populated_crm_150_deals": {
+      "working_set_mib": 386.78,
+      "process_count": 7,
+      "mbots_exe_mib": 29.45
+    },
+    "official_harness_scrubbed": {
+      "timestamp": "2026-12-20T20:48:31.267Z",
+      "bundle_mb": 3.59,
+      "startup_runs": [478, 483, 461, 512, 488],
+      "startup_median_ms": 483,
+      "idle_ram_working_set_mb": 411.32,
+      "mbots_exe_mb": 29.73,
+      "process_count": 7,
+      "passed": true
+    }
+  },
+  "paired_cold_start": {
+    "pairs": 10,
+    "b12_runs": [447, 521, 512, 450, 541, 459, 509, 458, 519, 457],
+    "b12_median_ms": 484.0,
+    "b13_runs": [483, 493, 466, 530, 450, 503, 446, 497, 430, 490],
+    "b13_median_ms": 486.5
+  }
+}

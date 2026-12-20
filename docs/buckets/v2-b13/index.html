@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.13 Leads, Deals, Stages &amp; Bot Ownership review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:270px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:62px 1fr 72px;align-items:center;gap:6px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="deals-board" data-note="Kanban pipeline board showing Northstar 50-Seat Expansion moved via keyboard (Alt+ArrowRight: Lead → Qualified → Proposal) under Sales bot Bramble alongside Cobalt (CFO) on an EU pilot deal, with currencies (€8,500 · $24,000) and Won totals ($12,000) kept strictly separate.">01 · Kanban board · Keyboard move &amp; bot ownership</option>
+<option value="deals-inspector" data-note="Deal Inspector showing Proposal · 65% manual probability (separate from stage default 50%), updated value ($36,500) and close date (2027-03-31), assigned Sales bot Bramble with one-click Chat link, linked Company/Contact chips, and automatic stage-move timeline history.">02 · Deal Inspector · Value, close date &amp; history</option>
+<option value="deals-list" data-note="Synchronized List view recovered automatically after full page reload, persisting the List toggle and exact state (Proposal stage, $36,500 USD, Mar 31, 2027 close date, Bramble owner, 65% manual probability) with inline stage selector and sorting.">03 · List view · Exact state after restart</option>
+<option value="deals-stages" data-note="Stage Manager modal allowing teams to reorder stages, tune default stage probabilities, add custom open stages, or safely delete a stage by reassigning any deals inside it.">04 · Stage manager · Customizable probabilities</option>
+<option value="deals-empty" data-note="With zero AI providers configured, the Deals workspace opens cleanly inside the lazy CRM chunk with plain-English guidance and ready New deal / Customize stages actions.">05 · Empty pipeline (no providers)</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="deals-board-dark-1100" width="1100" height="720" alt="CRM Deals Kanban board with Bramble Sales Executive and Cobalt CFO deals in dark theme at 1100 pixels" src="captures/deals-board-dark-1100.png">
+<img hidden id="deals-board-dark-760" width="760" height="520" alt="CRM Deals Kanban board in dark theme at 760 pixels" src="captures/deals-board-dark-760.png">
+<img hidden id="deals-board-light-1100" width="1100" height="720" alt="CRM Deals Kanban board in light theme at 1100 pixels" src="captures/deals-board-light-1100.png">
+<img hidden id="deals-board-light-760" width="760" height="520" alt="CRM Deals Kanban board in light theme at 760 pixels" src="captures/deals-board-light-760.png">
+<img hidden id="deals-inspector-dark-1100" width="1100" height="720" alt="Deal Inspector editing value, close date, and manual probability in dark theme at 1100 pixels" src="captures/deals-inspector-dark-1100.png">
+<img hidden id="deals-inspector-dark-760" width="760" height="520" alt="Deal Inspector in dark theme at 760 pixels" src="captures/deals-inspector-dark-760.png">
+<img hidden id="deals-inspector-light-1100" width="1100" height="720" alt="Deal Inspector editing value, close date, and manual probability in light theme at 1100 pixels" src="captures/deals-inspector-light-1100.png">
+<img hidden id="deals-inspector-light-760" width="760" height="520" alt="Deal Inspector in light theme at 760 pixels" src="captures/deals-inspector-light-760.png">
+<img hidden id="deals-list-dark-1100" width="1100" height="720" alt="Deals List view recovering exact Proposal state after reload in dark theme at 1100 pixels" src="captures/deals-list-dark-1100.png">
+<img hidden id="deals-list-dark-760" width="760" height="520" alt="Deals List view in dark theme at 760 pixels" src="captures/deals-list-dark-760.png">
+<img hidden id="deals-list-light-1100" width="1100" height="720" alt="Deals List view recovering exact Proposal state after reload in light theme at 1100 pixels" src="captures/deals-list-light-1100.png">
+<img hidden id="deals-list-light-760" width="760" height="520" alt="Deals List view in light theme at 760 pixels" src="captures/deals-list-light-760.png">
+<img hidden id="deals-stages-dark-1100" width="1100" height="720" alt="Pipeline Stages manager modal in dark theme at 1100 pixels" src="captures/deals-stages-dark-1100.png">
+<img hidden id="deals-stages-dark-760" width="760" height="520" alt="Pipeline Stages manager modal in dark theme at 760 pixels" src="captures/deals-stages-dark-760.png">
+<img hidden id="deals-stages-light-1100" width="1100" height="720" alt="Pipeline Stages manager modal in light theme at 1100 pixels" src="captures/deals-stages-light-1100.png">
+<img hidden id="deals-stages-light-760" width="760" height="520" alt="Pipeline Stages manager modal in light theme at 760 pixels" src="captures/deals-stages-light-760.png">
+<img hidden id="deals-empty-dark-1100" width="1100" height="720" alt="Empty Deals pipeline state with zero providers in dark theme at 1100 pixels" src="captures/deals-empty-dark-1100.png">
+<img hidden id="deals-empty-dark-760" width="760" height="520" alt="Empty Deals pipeline state in dark theme at 760 pixels" src="captures/deals-empty-dark-760.png">
+<img hidden id="deals-empty-light-1100" width="1100" height="720" alt="Empty Deals pipeline state with zero providers in light theme at 1100 pixels" src="captures/deals-empty-light-1100.png">
+<img hidden id="deals-empty-light-760" width="760" height="520" alt="Empty Deals pipeline state in light theme at 760 pixels" src="captures/deals-empty-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.12 vs B.13 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · 5-run median</h3><div class="line"><span>B.12</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>502 ms</b></div><div class="line"><span>B.13</span><div class="track" aria-hidden="true"><span style="width:99.40%"></span></div><b>499 ms</b></div><div class="line"><span>150 deals</span><div class="track" aria-hidden="true"><span style="width:97.21%"></span></div><b>488 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.12</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>394.9 MiB</b></div><div class="line"><span>B.13</span><div class="track" aria-hidden="true"><span style="width:98.07%"></span></div><b>387.3 MiB</b></div><div class="line"><span>150 deals</span><div class="track" aria-hidden="true"><span style="width:97.95%"></span></div><b>386.8 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.12</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.4 ms</b></div><div class="line"><span>B.13</span><div class="track" aria-hidden="true"><span style="width:99.40%"></span></div><b>33.2 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.12</span><div class="track" aria-hidden="true"><span style="width:98.61%"></span></div><b>3.54 MiB</b></div><div class="line"><span>B.13</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.59 MiB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Official scrubbed harness cold start: 483 ms median (budget &lt;= 2,000 ms). Same-session 10-pair alternating cold start: B.12 484.0 ms vs B.13 486.5 ms. Populated CRM + Pipeline (100 companies, 250 contacts, 150 multi-currency deals, 600 activities) cold start: 488 ms median, 24 s settled working set 386.78 MiB (mbots.exe 29.45 MiB). Main JS gzip 115.76 kB (0 bytes added to startup) with CrmView (34.43 kB), CalendarView (11.90 kB), LibraryView (10.07 kB), and UsageView (14.15 kB) strictly lazy and unrequested at Team startup.</p></details>
+<details><summary>About this walkthrough</summary><p>Offline Chromium captures of Bucket B.13 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom and reduced-motion checks). Assigning Sales (Bramble), keyboard Kanban stage moves (Alt+ArrowRight: Lead → Qualified → Proposal), editing value, close date, and manual probability, synchronized List view recovery after reload, separate multi-currency and Won totals, customizable stages, and zero startup CRM JS are verified without touching host data or vendor CLI files.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

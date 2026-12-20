@@ -2,28 +2,52 @@ import { create } from 'zustand';
 import {
   getCrmCompanyDetail,
   getCrmContactDetail,
+  getCrmDealDetail,
+  getSavedCrmDealsViewMode,
   listCrmCompanies,
   listCrmContacts,
+  listCrmDeals,
+  listCrmStages,
+  moveCrmDealStage,
+  saveCrmDealsViewMode,
   type CrmActivityKind,
   type CrmCompany,
   type CrmCompanyDetail,
   type CrmContact,
   type CrmContactDetail,
+  type CrmDeal,
+  type CrmDealDetail,
+  type CrmDealSortBy,
+  type CrmDealsViewMode,
+  type CrmStage,
+  type CrmStageOutcome,
 } from '../lib/crmApi';
 
-export type CrmTab = 'contacts' | 'companies';
+export type CrmTab = 'contacts' | 'companies' | 'deals';
 export type CrmSelectedEntity =
   | { kind: 'contact'; id: string }
   | { kind: 'company'; id: string }
+  | { kind: 'deal'; id: string }
   | null;
 
 interface CrmStoreState {
   tab: CrmTab;
+  dealsViewMode: CrmDealsViewMode;
+  dealsViewModeLoaded: boolean;
+
   search: string;
   companyFilterId: string;
   consentFilter: string;
   activityKindFilter: CrmActivityKind | 'all';
   companyTimelineContactFilter: string;
+
+  // Deal pipeline filters & sort
+  dealStageFilter: string;
+  dealOutcomeFilter: CrmStageOutcome | '';
+  dealOwnerFilter: string; // '' | '__unassigned__' | minionId
+  dealCurrencyFilter: string;
+  dealSortBy: CrmDealSortBy;
+  dealSortDir: 'asc' | 'desc';
 
   companies: CrmCompany[];
   companiesTotal: number;
@@ -33,40 +57,74 @@ interface CrmStoreState {
   contactsTotal: number;
   contactsHasMore: boolean;
 
+  stages: CrmStage[];
+  deals: CrmDeal[];
+  dealsTotal: number;
+  dealsHasMore: boolean;
+
   selected: CrmSelectedEntity;
   companyDetail: CrmCompanyDetail | null;
   contactDetail: CrmContactDetail | null;
+  dealDetail: CrmDealDetail | null;
 
   loadingList: boolean;
   loadingDetail: boolean;
   error: string | null;
 
+  hydrateDealsViewMode: () => Promise<void>;
   setTab: (tab: CrmTab) => Promise<void>;
+  setDealsViewMode: (mode: CrmDealsViewMode) => Promise<void>;
   setSearch: (search: string) => void;
   setCompanyFilterId: (companyId: string) => Promise<void>;
   setConsentFilter: (consent: string) => Promise<void>;
   setActivityKindFilter: (kind: CrmActivityKind | 'all') => void;
   setCompanyTimelineContactFilter: (contactId: string) => void;
 
+  setDealStageFilter: (stageId: string) => Promise<void>;
+  setDealOutcomeFilter: (outcome: CrmStageOutcome | '') => Promise<void>;
+  setDealOwnerFilter: (owner: string) => Promise<void>;
+  setDealCurrencyFilter: (currency: string) => Promise<void>;
+  setDealSort: (sortBy: CrmDealSortBy, sortDir?: 'asc' | 'desc') => Promise<void>;
+
   loadDirectory: (append?: boolean) => Promise<void>;
+  loadPipeline: (append?: boolean) => Promise<void>;
   selectCompany: (companyId: string) => Promise<void>;
   selectContact: (contactId: string) => Promise<void>;
+  selectDeal: (dealId: string) => Promise<void>;
+  moveDealToStage: (
+    dealId: string,
+    stageId: string,
+    targetPosition?: number | null,
+    closeReason?: string | null,
+  ) => Promise<CrmDeal>;
   clearSelection: () => void;
   refreshAll: () => Promise<void>;
   reset: () => void;
 }
 
 const PAGE_SIZE = 40;
+const DEALS_PAGE_SIZE = 120;
 let listRequestSeq = 0;
+let pipelineRequestSeq = 0;
 let detailRequestSeq = 0;
 
 export const useCrmStore = create<CrmStoreState>((set, get) => ({
   tab: 'contacts',
+  dealsViewMode: 'board',
+  dealsViewModeLoaded: false,
+
   search: '',
   companyFilterId: '',
   consentFilter: '',
   activityKindFilter: 'all',
   companyTimelineContactFilter: 'all',
+
+  dealStageFilter: '',
+  dealOutcomeFilter: '',
+  dealOwnerFilter: '',
+  dealCurrencyFilter: '',
+  dealSortBy: 'stage',
+  dealSortDir: 'asc',
 
   companies: [],
   companiesTotal: 0,
@@ -76,17 +134,39 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
   contactsTotal: 0,
   contactsHasMore: false,
 
+  stages: [],
+  deals: [],
+  dealsTotal: 0,
+  dealsHasMore: false,
+
   selected: null,
   companyDetail: null,
   contactDetail: null,
+  dealDetail: null,
 
   loadingList: false,
   loadingDetail: false,
   error: null,
 
+  hydrateDealsViewMode: async () => {
+    if (get().dealsViewModeLoaded) return;
+    const saved = await getSavedCrmDealsViewMode();
+    set({ dealsViewMode: saved, dealsViewModeLoaded: true });
+  },
+
   setTab: async (tab) => {
     set({ tab, error: null });
-    await get().loadDirectory(false);
+    if (tab === 'deals') {
+      await get().hydrateDealsViewMode();
+      await Promise.all([get().loadPipeline(false), get().loadDirectory(false)]);
+    } else {
+      await get().loadDirectory(false);
+    }
+  },
+
+  setDealsViewMode: async (dealsViewMode) => {
+    set({ dealsViewMode, dealsViewModeLoaded: true });
+    await saveCrmDealsViewMode(dealsViewMode);
   },
 
   setSearch: (search) => {
@@ -96,6 +176,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
   setCompanyFilterId: async (companyFilterId) => {
     set({ companyFilterId });
     await get().loadDirectory(false);
+    if (get().tab === 'deals') await get().loadPipeline(false);
   },
 
   setConsentFilter: async (consentFilter) => {
@@ -107,12 +188,47 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
   setCompanyTimelineContactFilter: (companyTimelineContactFilter) =>
     set({ companyTimelineContactFilter }),
 
+  setDealStageFilter: async (dealStageFilter) => {
+    set({ dealStageFilter });
+    await get().loadPipeline(false);
+  },
+
+  setDealOutcomeFilter: async (dealOutcomeFilter) => {
+    set({ dealOutcomeFilter });
+    await get().loadPipeline(false);
+  },
+
+  setDealOwnerFilter: async (dealOwnerFilter) => {
+    set({ dealOwnerFilter });
+    await get().loadPipeline(false);
+  },
+
+  setDealCurrencyFilter: async (dealCurrencyFilter) => {
+    set({ dealCurrencyFilter });
+    await get().loadPipeline(false);
+  },
+
+  setDealSort: async (sortBy, sortDir) => {
+    const prev = get();
+    const nextDir: 'asc' | 'desc' =
+      sortDir ??
+      (prev.dealSortBy === sortBy
+        ? prev.dealSortDir === 'asc'
+          ? 'desc'
+          : 'asc'
+        : sortBy === 'amount_minor' || sortBy === 'updated_at'
+          ? 'desc'
+          : 'asc');
+    set({ dealSortBy: sortBy, dealSortDir: nextDir });
+    await get().loadPipeline(false);
+  },
+
   loadDirectory: async (append = false) => {
     const seq = ++listRequestSeq;
     const { search, companyFilterId, consentFilter, companies, contacts } = get();
     set({ loadingList: true, error: null });
     try {
-      const [coPage, ctPage] = await Promise.all([
+      const [coPage, ctPage, stageList, dealsMeta] = await Promise.all([
         listCrmCompanies({
           search: search.trim() || undefined,
           limit: PAGE_SIZE,
@@ -125,17 +241,21 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
           limit: PAGE_SIZE,
           offset: append ? contacts.length : 0,
         }),
+        listCrmStages(),
+        listCrmDeals({ limit: 1, offset: 0 }),
       ]);
       if (seq !== listRequestSeq) return;
-      set({
-        companies: append ? [...companies, ...coPage.items] : coPage.items,
+      set((state) => ({
+        companies: append ? [...state.companies, ...coPage.items] : coPage.items,
         companiesTotal: coPage.total,
         companiesHasMore: coPage.hasMore,
-        contacts: append ? [...contacts, ...ctPage.items] : ctPage.items,
+        contacts: append ? [...state.contacts, ...ctPage.items] : ctPage.items,
         contactsTotal: ctPage.total,
         contactsHasMore: ctPage.hasMore,
+        stages: stageList,
+        dealsTotal: state.tab === 'deals' ? state.dealsTotal : dealsMeta.total,
         loadingList: false,
-      });
+      }));
     } catch (err) {
       if (seq !== listRequestSeq) return;
       set({
@@ -145,21 +265,74 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
     }
   },
 
+  loadPipeline: async (append = false) => {
+    const seq = ++pipelineRequestSeq;
+    const {
+      search,
+      companyFilterId,
+      dealStageFilter,
+      dealOutcomeFilter,
+      dealOwnerFilter,
+      dealCurrencyFilter,
+      dealSortBy,
+      dealSortDir,
+      deals,
+    } = get();
+    set({ loadingList: true, error: null });
+    try {
+      const [stages, dealPage] = await Promise.all([
+        listCrmStages(),
+        listCrmDeals({
+          search: search.trim() || undefined,
+          stageId: dealStageFilter || undefined,
+          outcome: dealOutcomeFilter || undefined,
+          ownerMinionId:
+            dealOwnerFilter && dealOwnerFilter !== '__unassigned__'
+              ? dealOwnerFilter
+              : undefined,
+          unassignedOnly: dealOwnerFilter === '__unassigned__' ? true : undefined,
+          companyId: companyFilterId || undefined,
+          currency: dealCurrencyFilter || undefined,
+          sortBy: dealSortBy,
+          sortDir: dealSortDir,
+          limit: DEALS_PAGE_SIZE,
+          offset: append ? deals.length : 0,
+        }),
+      ]);
+      if (seq !== pipelineRequestSeq) return;
+      set({
+        stages,
+        deals: append ? [...deals, ...dealPage.items] : dealPage.items,
+        dealsTotal: dealPage.total,
+        dealsHasMore: dealPage.hasMore,
+        loadingList: false,
+      });
+    } catch (err) {
+      if (seq !== pipelineRequestSeq) return;
+      set({
+        loadingList: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
   selectCompany: async (companyId) => {
     const seq = ++detailRequestSeq;
-    set({
+    set((state) => ({
+      tab: state.tab === 'deals' ? 'companies' : state.tab,
       selected: { kind: 'company', id: companyId },
       companyTimelineContactFilter: 'all',
       activityKindFilter: 'all',
       loadingDetail: true,
       error: null,
-    });
+    }));
     try {
       const detail = await getCrmCompanyDetail(companyId);
       if (seq !== detailRequestSeq) return;
       set({
         companyDetail: detail,
         contactDetail: null,
+        dealDetail: null,
         loadingDetail: false,
       });
     } catch (err) {
@@ -173,18 +346,20 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
 
   selectContact: async (contactId) => {
     const seq = ++detailRequestSeq;
-    set({
+    set((state) => ({
+      tab: state.tab === 'deals' ? 'contacts' : state.tab,
       selected: { kind: 'contact', id: contactId },
       activityKindFilter: 'all',
       loadingDetail: true,
       error: null,
-    });
+    }));
     try {
       const detail = await getCrmContactDetail(contactId);
       if (seq !== detailRequestSeq) return;
       set({
         contactDetail: detail,
         companyDetail: null,
+        dealDetail: null,
         loadingDetail: false,
       });
     } catch (err) {
@@ -196,40 +371,98 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
     }
   },
 
+  selectDeal: async (dealId) => {
+    const seq = ++detailRequestSeq;
+    set({
+      tab: 'deals',
+      selected: { kind: 'deal', id: dealId },
+      activityKindFilter: 'all',
+      loadingDetail: true,
+      error: null,
+    });
+    try {
+      const detail = await getCrmDealDetail(dealId);
+      if (seq !== detailRequestSeq) return;
+      set({
+        dealDetail: detail,
+        companyDetail: null,
+        contactDetail: null,
+        loadingDetail: false,
+      });
+    } catch (err) {
+      if (seq !== detailRequestSeq) return;
+      set({
+        loadingDetail: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  moveDealToStage: async (dealId, stageId, targetPosition = null, closeReason = null) => {
+    const updated = await moveCrmDealStage({
+      dealId,
+      stageId,
+      targetPosition,
+      closeReason,
+    });
+    await get().loadPipeline(false);
+    const sel = get().selected;
+    if (sel?.kind === 'deal' && sel.id === dealId) {
+      await get().selectDeal(dealId);
+    }
+    return updated;
+  },
+
   clearSelection: () =>
     set({
       selected: null,
       companyDetail: null,
       contactDetail: null,
+      dealDetail: null,
     }),
 
   refreshAll: async () => {
-    await get().loadDirectory(false);
+    await Promise.all([get().loadDirectory(false), get().loadPipeline(false)]);
     const sel = get().selected;
     if (sel?.kind === 'company') {
       await get().selectCompany(sel.id);
     } else if (sel?.kind === 'contact') {
       await get().selectContact(sel.id);
+    } else if (sel?.kind === 'deal') {
+      await get().selectDeal(sel.id);
     }
   },
 
   reset: () =>
     set({
       tab: 'contacts',
+      dealsViewMode: 'board',
+      dealsViewModeLoaded: false,
       search: '',
       companyFilterId: '',
       consentFilter: '',
       activityKindFilter: 'all',
       companyTimelineContactFilter: 'all',
+      dealStageFilter: '',
+      dealOutcomeFilter: '',
+      dealOwnerFilter: '',
+      dealCurrencyFilter: '',
+      dealSortBy: 'stage',
+      dealSortDir: 'asc',
       companies: [],
       companiesTotal: 0,
       companiesHasMore: false,
       contacts: [],
       contactsTotal: 0,
       contactsHasMore: false,
+      stages: [],
+      deals: [],
+      dealsTotal: 0,
+      dealsHasMore: false,
       selected: null,
       companyDetail: null,
       contactDetail: null,
+      dealDetail: null,
       loadingList: false,
       loadingDetail: false,
       error: null,

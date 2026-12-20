@@ -1,31 +1,124 @@
 import { invoke } from '@tauri-apps/api/core';
 import { browserRuntime } from './api';
-import { isTauriEnvironment } from './tauri';
+import { getSetting, isTauriEnvironment, setSetting } from './tauri';
 import {
   browserAddCrmNote,
   browserArchiveCrmCompany,
   browserArchiveCrmContact,
+  browserArchiveCrmDeal,
   browserCheckCrmDuplicates,
   browserDeleteCrmActivity,
+  browserDeleteCrmStage,
   browserGetCrmCompanyDetail,
   browserGetCrmContactDetail,
+  browserGetCrmDealDetail,
   browserLinkCrmConversation,
   browserLinkCrmFile,
   browserLinkCrmPermittedMessage,
   browserListCrmActivities,
   browserListCrmCompanies,
   browserListCrmContacts,
+  browserListCrmDeals,
   browserListCrmLinkableConversations,
+  browserListCrmStages,
   browserListLinkablePermittedMessages,
   browserMergeCrmCompanies,
   browserMergeCrmContacts,
+  browserMoveCrmDealStage,
+  browserReorderCrmStages,
   browserSaveCrmCompany,
   browserSaveCrmContact,
+  browserSaveCrmDeal,
+  browserSaveCrmStage,
 } from './browserCrm';
 
 export type CrmConsentStatus = 'unknown' | 'opted_in' | 'opted_out';
 export type CrmPreferredChannel = 'email' | 'phone' | 'slack' | 'chat';
-export type CrmActivityKind = 'note' | 'call' | 'meeting' | 'message' | 'file' | 'conversation';
+export type CrmActivityKind =
+  | 'note'
+  | 'call'
+  | 'meeting'
+  | 'message'
+  | 'file'
+  | 'conversation'
+  | 'stage_change';
+export type CrmStageOutcome = 'open' | 'won' | 'lost';
+export type CrmDealsViewMode = 'board' | 'list';
+export type CrmDealSortBy =
+  | 'stage'
+  | 'amount_minor'
+  | 'expected_close_date'
+  | 'title'
+  | 'updated_at';
+
+export const COMMON_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'INR', 'JPY'] as const;
+
+const CRM_DEALS_VIEW_MODE_KEY = 'crm_deals_view_mode';
+
+export function currencyDecimals(currency: string): number {
+  return currency.toUpperCase() === 'JPY' ? 0 : 2;
+}
+
+export function formatMoneyMinor(amountMinor: number, currency: string): string {
+  const code = (currency || 'USD').toUpperCase();
+  const decimals = currencyDecimals(code);
+  const divisor = decimals === 0 ? 1 : 100;
+  const value = amountMinor / divisor;
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: amountMinor % divisor === 0 ? 0 : decimals,
+      maximumFractionDigits: decimals,
+    }).format(value);
+  } catch {
+    return `${code} ${value.toFixed(decimals)}`;
+  }
+}
+
+export function formatMinorForInput(amountMinor: number, currency: string): string {
+  const decimals = currencyDecimals(currency);
+  if (decimals === 0) return String(Math.max(0, Math.round(amountMinor)));
+  const whole = amountMinor / 100;
+  return amountMinor % 100 === 0 ? String(whole) : whole.toFixed(2);
+}
+
+export function parseMoneyToMinor(raw: string, currency: string): number | null {
+  const cleaned = raw.replace(/[,\s$€£¥₹]/g, '').trim();
+  if (!cleaned) return 0;
+  if (!/^\d+(\.\d{0,2})?$/.test(cleaned)) return null;
+  const decimals = currencyDecimals(currency);
+  if (decimals === 0) {
+    const n = Number.parseFloat(cleaned);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.round(n);
+  }
+  const [wholeStr, fracStr = ''] = cleaned.split('.');
+  const whole = Number.parseInt(wholeStr || '0', 10);
+  const frac = Number.parseInt(fracStr.padEnd(2, '0').slice(0, 2), 10);
+  if (!Number.isFinite(whole) || !Number.isFinite(frac)) return null;
+  const minor = whole * 100 + frac;
+  if (minor < 0 || minor > 9_000_000_000_000) return null;
+  return minor;
+}
+
+export async function getSavedCrmDealsViewMode(): Promise<CrmDealsViewMode> {
+  try {
+    const raw = await getSetting(CRM_DEALS_VIEW_MODE_KEY);
+    if (raw === 'board' || raw === 'list') return raw;
+  } catch {
+    // ignore
+  }
+  return 'board';
+}
+
+export async function saveCrmDealsViewMode(mode: CrmDealsViewMode): Promise<void> {
+  try {
+    await setSetting(CRM_DEALS_VIEW_MODE_KEY, mode);
+  } catch {
+    // ignore
+  }
+}
 
 export interface CrmCompany {
   id: string;
@@ -39,6 +132,7 @@ export interface CrmCompany {
   ownerMinionId: string | null;
   archived: boolean;
   contactCount: number;
+  dealCount: number;
   activityCount: number;
   lastActivityAt: number | null;
   createdAt: number;
@@ -59,6 +153,54 @@ export interface CrmContact {
   notesSummary: string;
   ownerMinionId: string | null;
   archived: boolean;
+  dealCount: number;
+  activityCount: number;
+  lastActivityAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CrmStage {
+  id: string;
+  name: string;
+  sortOrder: number;
+  defaultProbability: number;
+  outcome: CrmStageOutcome;
+  isDefault: boolean;
+  dealCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CrmDeal {
+  id: string;
+  title: string;
+  companyId: string | null;
+  companyName: string | null;
+  primaryContactId: string | null;
+  primaryContactName: string | null;
+  primaryContactEmail: string | null;
+  stageId: string;
+  stageName: string;
+  stageOutcome: CrmStageOutcome;
+  stageDefaultProbability: number;
+  stagePosition: number;
+  amountMinor: number;
+  currency: string;
+  manualProbability: number | null;
+  effectiveProbability: number;
+  expectedCloseDate: string | null;
+  closedAt: number | null;
+  closeReason: string;
+  ownerMinionId: string | null;
+  ownerMinionName: string | null;
+  ownerMinionRoleName: string | null;
+  ownerMinionCharacterId: string | null;
+  ownerMinionPaletteId: string | null;
+  ownerMinionArchived: boolean;
+  nextStep: string;
+  summary: string;
+  archived: boolean;
   activityCount: number;
   lastActivityAt: number | null;
   createdAt: number;
@@ -71,6 +213,8 @@ export interface CrmActivity {
   companyNameSnapshot: string | null;
   contactId: string | null;
   contactNameSnapshot: string | null;
+  dealId: string | null;
+  dealTitleSnapshot: string | null;
   kind: CrmActivityKind;
   direction: string | null;
   title: string;
@@ -107,6 +251,7 @@ export interface CrmListPage<T> {
 export interface CrmCompanyDetail {
   company: CrmCompany;
   contacts: CrmContact[];
+  deals: CrmDeal[];
   activities: CrmActivity[];
   totalActivities: number;
 }
@@ -114,6 +259,16 @@ export interface CrmCompanyDetail {
 export interface CrmContactDetail {
   contact: CrmContact;
   company: CrmCompany | null;
+  deals: CrmDeal[];
+  activities: CrmActivity[];
+  totalActivities: number;
+}
+
+export interface CrmDealDetail {
+  deal: CrmDeal;
+  stage: CrmStage;
+  company: CrmCompany | null;
+  primaryContact: CrmContact | null;
   activities: CrmActivity[];
   totalActivities: number;
 }
@@ -176,9 +331,57 @@ export interface CrmListQuery {
 export interface CrmActivityQuery {
   companyId?: string | null;
   contactId?: string | null;
+  dealId?: string | null;
   kind?: CrmActivityKind | null;
   limit?: number;
   offset?: number;
+}
+
+export interface CrmDealQuery {
+  search?: string;
+  stageId?: string | null;
+  outcome?: CrmStageOutcome | null;
+  ownerMinionId?: string | null;
+  unassignedOnly?: boolean;
+  companyId?: string | null;
+  contactId?: string | null;
+  currency?: string | null;
+  includeArchived?: boolean;
+  sortBy?: CrmDealSortBy;
+  sortDir?: 'asc' | 'desc';
+  limit?: number;
+  offset?: number;
+}
+
+export interface SaveCrmStageInput {
+  id?: string | null;
+  name: string;
+  defaultProbability: number;
+  outcome: CrmStageOutcome;
+}
+
+export interface SaveCrmDealInput {
+  id?: string | null;
+  title: string;
+  companyId?: string | null;
+  primaryContactId?: string | null;
+  stageId?: string | null;
+  amountMinor?: number;
+  currency?: string;
+  manualProbability?: number | null;
+  clearManualProbability?: boolean;
+  expectedCloseDate?: string | null;
+  closeReason?: string | null;
+  ownerMinionId?: string | null;
+  nextStep?: string | null;
+  summary?: string | null;
+}
+
+export interface MoveCrmDealStageInput {
+  dealId: string;
+  stageId: string;
+  targetPosition?: number | null;
+  closeReason?: string | null;
 }
 
 export interface SaveCrmCompanyInput {
@@ -220,6 +423,7 @@ export interface CheckCrmDuplicatesInput {
 export interface AddCrmNoteInput {
   companyId?: string | null;
   contactId?: string | null;
+  dealId?: string | null;
   kind?: 'note' | 'call' | 'meeting';
   title: string;
   body: string;
@@ -229,6 +433,7 @@ export interface AddCrmNoteInput {
 export interface LinkCrmFileInput {
   companyId?: string | null;
   contactId?: string | null;
+  dealId?: string | null;
   libraryItemId: string;
   note?: string | null;
 }
@@ -236,6 +441,7 @@ export interface LinkCrmFileInput {
 export interface LinkCrmConversationInput {
   companyId?: string | null;
   contactId?: string | null;
+  dealId?: string | null;
   threadId?: string | null;
   channelId?: string | null;
   note?: string | null;
@@ -244,6 +450,7 @@ export interface LinkCrmConversationInput {
 export interface LinkCrmMessageInput {
   companyId?: string | null;
   contactId?: string | null;
+  dealId?: string | null;
   appId: string;
   externalMessageId: string;
   externalThreadRef?: string | null;
@@ -400,4 +607,75 @@ export async function deleteCrmActivity(activityId: string): Promise<void> {
     return invoke<void>('delete_crm_activity', { activityId });
   }
   browserDeleteCrmActivity(activityId);
+}
+
+export async function listCrmStages(): Promise<CrmStage[]> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmStage[]>('list_crm_stages');
+  }
+  return browserListCrmStages();
+}
+
+export async function saveCrmStage(input: SaveCrmStageInput): Promise<CrmStage> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmStage>('save_crm_stage', { input });
+  }
+  return browserSaveCrmStage(input);
+}
+
+export async function reorderCrmStages(stageIds: string[]): Promise<CrmStage[]> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmStage[]>('reorder_crm_stages', { stageIds });
+  }
+  return browserReorderCrmStages(stageIds);
+}
+
+export async function deleteCrmStage(
+  stageId: string,
+  reassignStageId?: string | null,
+): Promise<void> {
+  if (isTauriEnvironment()) {
+    return invoke<void>('delete_crm_stage', {
+      stageId,
+      reassignStageId: reassignStageId ?? null,
+    });
+  }
+  browserDeleteCrmStage(stageId, reassignStageId ?? null);
+}
+
+export async function listCrmDeals(
+  query: CrmDealQuery = {},
+): Promise<CrmListPage<CrmDeal>> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmListPage<CrmDeal>>('list_crm_deals', { query });
+  }
+  return browserListCrmDeals(browserRuntime, query);
+}
+
+export async function getCrmDealDetail(dealId: string): Promise<CrmDealDetail> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmDealDetail>('get_crm_deal_detail', { dealId });
+  }
+  return browserGetCrmDealDetail(browserRuntime, dealId);
+}
+
+export async function saveCrmDeal(input: SaveCrmDealInput): Promise<CrmDeal> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmDeal>('save_crm_deal', { input });
+  }
+  return browserSaveCrmDeal(browserRuntime, input);
+}
+
+export async function moveCrmDealStage(input: MoveCrmDealStageInput): Promise<CrmDeal> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmDeal>('move_crm_deal_stage', { input });
+  }
+  return browserMoveCrmDealStage(browserRuntime, input);
+}
+
+export async function archiveCrmDeal(dealId: string, archived: boolean): Promise<void> {
+  if (isTauriEnvironment()) {
+    return invoke<void>('archive_crm_deal', { dealId, archived });
+  }
+  browserArchiveCrmDeal(dealId, archived);
 }

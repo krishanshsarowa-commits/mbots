@@ -1,6 +1,7 @@
 // Browser preview fallback for Bucket B.12 Contacts, Companies & Communication History.
 // Mirrors src-tauri/src/crm.rs strictly (kept lazy inside CrmView chunk).
 import type { BrowserRuntime } from './api';
+import { browserRuntime } from './api';
 import type {
   AddCrmNoteInput,
   CheckCrmDuplicatesInput,
@@ -11,17 +12,25 @@ import type {
   CrmConsentStatus,
   CrmContact,
   CrmContactDetail,
+  CrmDeal,
+  CrmDealDetail,
+  CrmDealQuery,
   CrmDuplicateCandidate,
   CrmLinkableConversations,
   CrmListPage,
   CrmListQuery,
   CrmPreferredChannel,
+  CrmStage,
+  CrmStageOutcome,
   LinkCrmConversationInput,
   LinkCrmFileInput,
   LinkCrmMessageInput,
   LinkablePermittedMessage,
+  MoveCrmDealStageInput,
   SaveCrmCompanyInput,
   SaveCrmContactInput,
+  SaveCrmDealInput,
+  SaveCrmStageInput,
 } from './crmApi';
 
 export const BROWSER_CRM_STORAGE_KEY = 'mbots-v2-crm-preview-v1';
@@ -63,10 +72,59 @@ interface StoredContact {
   updatedAt: number;
 }
 
+interface StoredStage {
+  id: string;
+  name: string;
+  normalizedName: string;
+  sortOrder: number;
+  defaultProbability: number;
+  outcome: CrmStageOutcome;
+  isDefault: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface StoredDeal {
+  id: string;
+  title: string;
+  normalizedTitle: string;
+  companyId: string | null;
+  primaryContactId: string | null;
+  stageId: string;
+  stagePosition: number;
+  amountMinor: number;
+  currency: string;
+  manualProbability: number | null;
+  expectedCloseDate: string | null;
+  closedAt: number | null;
+  closeReason: string;
+  ownerMinionId: string | null;
+  ownerMinionNameSnapshot: string | null;
+  ownerMinionRoleSnapshot: string | null;
+  nextStep: string;
+  summary: string;
+  archived: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
 interface StoredCrmState {
   companies: StoredCompany[];
   contacts: StoredContact[];
+  stages: StoredStage[];
+  deals: StoredDeal[];
   activities: CrmActivity[];
+}
+
+function defaultStagesSeed(now: number): StoredStage[] {
+  return [
+    { id: 'stage-lead', name: 'Lead', normalizedName: 'lead', sortOrder: 10, defaultProbability: 10, outcome: 'open', isDefault: true, createdAt: now, updatedAt: now },
+    { id: 'stage-qualified', name: 'Qualified', normalizedName: 'qualified', sortOrder: 20, defaultProbability: 25, outcome: 'open', isDefault: true, createdAt: now, updatedAt: now },
+    { id: 'stage-proposal', name: 'Proposal', normalizedName: 'proposal', sortOrder: 30, defaultProbability: 50, outcome: 'open', isDefault: true, createdAt: now, updatedAt: now },
+    { id: 'stage-negotiation', name: 'Negotiation', normalizedName: 'negotiation', sortOrder: 40, defaultProbability: 75, outcome: 'open', isDefault: true, createdAt: now, updatedAt: now },
+    { id: 'stage-won', name: 'Won', normalizedName: 'won', sortOrder: 50, defaultProbability: 100, outcome: 'won', isDefault: true, createdAt: now, updatedAt: now },
+    { id: 'stage-lost', name: 'Lost', normalizedName: 'lost', sortOrder: 60, defaultProbability: 0, outcome: 'lost', isDefault: true, createdAt: now, updatedAt: now },
+  ];
 }
 
 function createId(prefix: string): string {
@@ -77,17 +135,38 @@ function createId(prefix: string): string {
 }
 
 function readState(): StoredCrmState {
+  const now = Date.now();
   try {
     const raw = window.localStorage.getItem(BROWSER_CRM_STORAGE_KEY);
-    if (!raw) return { companies: [], contacts: [], activities: [] };
+    if (!raw) {
+      return {
+        companies: [],
+        contacts: [],
+        stages: defaultStagesSeed(now),
+        deals: [],
+        activities: [],
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<StoredCrmState>;
+    const stages =
+      Array.isArray(parsed.stages) && parsed.stages.length > 0
+        ? parsed.stages
+        : defaultStagesSeed(now);
     return {
       companies: Array.isArray(parsed.companies) ? parsed.companies : [],
       contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
+      stages,
+      deals: Array.isArray(parsed.deals) ? parsed.deals : [],
       activities: Array.isArray(parsed.activities) ? parsed.activities : [],
     };
   } catch {
-    return { companies: [], contacts: [], activities: [] };
+    return {
+      companies: [],
+      contacts: [],
+      stages: defaultStagesSeed(now),
+      deals: [],
+      activities: [],
+    };
   }
 }
 
@@ -173,8 +252,36 @@ function consentRank(c: CrmConsentStatus): number {
   return 1;
 }
 
+function validateCurrency(raw?: string | null): string {
+  const code = (raw ?? '').trim().toUpperCase() || 'USD';
+  if (!/^[A-Z]{3}$/.test(code)) {
+    throw new Error('Use a 3-letter currency code such as USD, EUR, or GBP.');
+  }
+  return code;
+}
+
+function validateCloseDate(raw?: string | null): string | null {
+  const s = (raw ?? '').trim();
+  if (!s) return null;
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) throw new Error('Use YYYY-MM-DD for expected close date.');
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (y < 1970 || y > 2100 || mo < 1 || mo > 12) {
+    throw new Error('Enter a valid expected close date.');
+  }
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const maxDay = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo] ?? 0;
+  if (d < 1 || d > maxDay) {
+    throw new Error('Enter a valid calendar day for expected close date.');
+  }
+  return `${String(y).padStart(4, '0')}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
 function hydrateCompany(state: StoredCrmState, co: StoredCompany): CrmCompany {
   const contactCount = state.contacts.filter((c) => !c.archived && c.companyId === co.id).length;
+  const dealCount = state.deals.filter((d) => !d.archived && d.companyId === co.id).length;
   const acts = state.activities.filter((a) => a.companyId === co.id);
   const lastActivityAt = acts.length > 0 ? Math.max(...acts.map((a) => a.occurredAt)) : null;
   return {
@@ -189,6 +296,7 @@ function hydrateCompany(state: StoredCrmState, co: StoredCompany): CrmCompany {
     ownerMinionId: co.ownerMinionId,
     archived: co.archived,
     contactCount,
+    dealCount,
     activityCount: acts.length,
     lastActivityAt,
     createdAt: co.createdAt,
@@ -198,6 +306,7 @@ function hydrateCompany(state: StoredCrmState, co: StoredCompany): CrmCompany {
 
 function hydrateContact(state: StoredCrmState, ct: StoredContact): CrmContact {
   const co = ct.companyId ? state.companies.find((x) => x.id === ct.companyId) ?? null : null;
+  const dealCount = state.deals.filter((d) => !d.archived && d.primaryContactId === ct.id).length;
   const acts = state.activities.filter((a) => a.contactId === ct.id);
   const lastActivityAt = acts.length > 0 ? Math.max(...acts.map((a) => a.occurredAt)) : null;
   return {
@@ -214,6 +323,7 @@ function hydrateContact(state: StoredCrmState, ct: StoredContact): CrmContact {
     notesSummary: ct.notesSummary,
     ownerMinionId: ct.ownerMinionId,
     archived: ct.archived,
+    dealCount,
     activityCount: acts.length,
     lastActivityAt,
     createdAt: ct.createdAt,
@@ -221,11 +331,89 @@ function hydrateContact(state: StoredCrmState, ct: StoredContact): CrmContact {
   };
 }
 
+function hydrateStage(state: StoredCrmState, s: StoredStage): CrmStage {
+  const dealCount = state.deals.filter((d) => !d.archived && d.stageId === s.id).length;
+  return {
+    id: s.id,
+    name: s.name,
+    sortOrder: s.sortOrder,
+    defaultProbability: s.defaultProbability,
+    outcome: s.outcome,
+    isDefault: s.isDefault,
+    dealCount,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+  };
+}
+
+function hydrateDeal(
+  runtime: BrowserRuntime,
+  state: StoredCrmState,
+  d: StoredDeal,
+): CrmDeal {
+  const stage =
+    state.stages.find((s) => s.id === d.stageId) ?? state.stages[0] ?? defaultStagesSeed(Date.now())[0]!;
+  const co = d.companyId ? state.companies.find((x) => x.id === d.companyId) ?? null : null;
+  const ct = d.primaryContactId
+    ? state.contacts.find((x) => x.id === d.primaryContactId) ?? null
+    : null;
+  const db = runtime.readBrowserDb();
+  const liveMinion = d.ownerMinionId
+    ? db.minions.find((m) => m.id === d.ownerMinionId) ?? null
+    : null;
+  const liveRole = liveMinion
+    ? db.roles.find((r) => r.id === liveMinion.roleId)?.name ?? liveMinion.roleId
+    : null;
+  const hasSnapshot = Boolean((d.ownerMinionNameSnapshot ?? '').trim());
+  const ownerMinionId = liveMinion ? liveMinion.id : null;
+  const ownerMinionArchived = !liveMinion && hasSnapshot;
+  const acts = state.activities.filter((a) => a.dealId === d.id);
+  const lastActivityAt = acts.length > 0 ? Math.max(...acts.map((a) => a.occurredAt)) : null;
+
+  return {
+    id: d.id,
+    title: d.title,
+    companyId: d.companyId,
+    companyName: co?.name ?? null,
+    primaryContactId: d.primaryContactId,
+    primaryContactName: ct?.fullName ?? null,
+    primaryContactEmail: ct?.email ?? null,
+    stageId: stage.id,
+    stageName: stage.name,
+    stageOutcome: stage.outcome,
+    stageDefaultProbability: stage.defaultProbability,
+    stagePosition: d.stagePosition,
+    amountMinor: d.amountMinor,
+    currency: d.currency,
+    manualProbability: d.manualProbability,
+    effectiveProbability: d.manualProbability ?? stage.defaultProbability,
+    expectedCloseDate: d.expectedCloseDate,
+    closedAt: d.closedAt,
+    closeReason: d.closeReason,
+    ownerMinionId,
+    ownerMinionName: liveMinion?.name ?? d.ownerMinionNameSnapshot ?? null,
+    ownerMinionRoleName: liveRole ?? d.ownerMinionRoleSnapshot ?? null,
+    ownerMinionCharacterId: liveMinion?.characterId ?? null,
+    ownerMinionPaletteId: liveMinion?.paletteId ?? null,
+    ownerMinionArchived,
+    nextStep: d.nextStep,
+    summary: d.summary,
+    archived: d.archived,
+    activityCount: acts.length,
+    lastActivityAt,
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
+  };
+}
+
 function hydrateActivity(state: StoredCrmState, a: CrmActivity): CrmActivity {
   const co = a.companyId ? state.companies.find((x) => x.id === a.companyId) ?? null : null;
   const ct = a.contactId ? state.contacts.find((x) => x.id === a.contactId) ?? null : null;
+  const dl = a.dealId ? state.deals.find((x) => x.id === a.dealId) ?? null : null;
   return {
     ...a,
+    dealId: a.dealId ?? null,
+    dealTitleSnapshot: dl?.title ?? a.dealTitleSnapshot ?? null,
     companyNameSnapshot: co?.name ?? a.companyNameSnapshot ?? null,
     contactNameSnapshot: ct?.fullName ?? a.contactNameSnapshot ?? null,
   };
@@ -235,10 +423,18 @@ function resolveTarget(
   state: StoredCrmState,
   companyId?: string | null,
   contactId?: string | null,
-): { companyId: string | null; contactId: string | null } {
-  const cid = (contactId ?? '').trim() || null;
+  dealId?: string | null,
+): { companyId: string | null; contactId: string | null; dealId: string | null } {
+  const did = (dealId ?? '').trim() || null;
+  let cid = (contactId ?? '').trim() || null;
   let coId = (companyId ?? '').trim() || null;
-  if (!cid && !coId) throw new Error('Choose a contact or company first.');
+  if (!did && !cid && !coId) throw new Error('Choose a deal, contact, or company first.');
+  if (did) {
+    const foundDeal = state.deals.find((d) => d.id === did);
+    if (!foundDeal) throw new Error('Selected deal does not exist.');
+    if (!coId) coId = foundDeal.companyId;
+    if (!cid) cid = foundDeal.primaryContactId;
+  }
   if (cid) {
     const found = state.contacts.find((c) => c.id === cid);
     if (!found) throw new Error('Selected contact does not exist.');
@@ -247,7 +443,7 @@ function resolveTarget(
   if (coId && !state.companies.some((c) => c.id === coId)) {
     throw new Error('Selected company does not exist.');
   }
-  return { companyId: coId, contactId: cid };
+  return { companyId: coId, contactId: cid, dealId: did };
 }
 
 export function browserListCrmCompanies(query: CrmListQuery = {}): CrmListPage<CrmCompany> {
@@ -307,7 +503,8 @@ export function browserListCrmActivities(query: CrmActivityQuery = {}): CrmListP
   const limit = Math.max(1, Math.min(200, query.limit ?? 50));
   const offset = Math.max(0, query.offset ?? 0);
   let list = [...state.activities];
-  if (query.contactId) list = list.filter((a) => a.contactId === query.contactId);
+  if (query.dealId) list = list.filter((a) => a.dealId === query.dealId);
+  else if (query.contactId) list = list.filter((a) => a.contactId === query.contactId);
   else if (query.companyId) list = list.filter((a) => a.companyId === query.companyId);
   if (query.kind) list = list.filter((a) => a.kind === query.kind);
   list.sort((a, b) => b.occurredAt - a.occurredAt || b.createdAt - a.createdAt);
@@ -324,10 +521,12 @@ export function browserGetCrmCompanyDetail(companyId: string): CrmCompanyDetail 
     .filter((c) => !c.archived && c.companyId === companyId)
     .sort((a, b) => a.fullName.localeCompare(b.fullName))
     .map((c) => hydrateContact(state, c));
+  const deals = browserListCrmDeals(browserRuntime, { companyId, limit: 50, offset: 0 }).items;
   const acts = browserListCrmActivities({ companyId, limit: 100, offset: 0 });
   return {
     company: hydrateCompany(state, co),
     contacts,
+    deals,
     activities: acts.items,
     totalActivities: acts.total,
   };
@@ -338,10 +537,12 @@ export function browserGetCrmContactDetail(contactId: string): CrmContactDetail 
   const ct = state.contacts.find((c) => c.id === contactId);
   if (!ct) throw new Error('Contact not found.');
   const co = ct.companyId ? state.companies.find((c) => c.id === ct.companyId) ?? null : null;
+  const deals = browserListCrmDeals(browserRuntime, { contactId, limit: 50, offset: 0 }).items;
   const acts = browserListCrmActivities({ contactId, limit: 100, offset: 0 });
   return {
     contact: hydrateContact(state, ct),
     company: co ? hydrateCompany(state, co) : null,
+    deals,
     activities: acts.items,
     totalActivities: acts.total,
   };
@@ -658,6 +859,13 @@ export function browserMergeCrmContacts(sourceId: string, targetId: string): Crm
       act.updatedAt = now;
     }
   }
+  for (const dl of state.deals) {
+    if (dl.primaryContactId === sourceId) {
+      dl.primaryContactId = targetId;
+      dl.companyId = target.companyId ?? dl.companyId;
+      dl.updatedAt = now;
+    }
+  }
   state.contacts = state.contacts.filter((c) => c.id !== sourceId);
   writeState(state);
   return hydrateContact(state, target);
@@ -697,6 +905,12 @@ export function browserMergeCrmCompanies(sourceId: string, targetId: string): Cr
       act.updatedAt = now;
     }
   }
+  for (const dl of state.deals) {
+    if (dl.companyId === sourceId) {
+      dl.companyId = targetId;
+      dl.updatedAt = now;
+    }
+  }
   state.companies = state.companies.filter((c) => c.id !== sourceId);
   writeState(state);
   return hydrateCompany(state, target);
@@ -707,7 +921,12 @@ export function browserAddCrmNote(input: AddCrmNoteInput): CrmActivity {
   const body = input.body.trim();
   if (!title && !body) throw new Error('Write a note title or summary first.');
   const state = readState();
-  const { companyId, contactId } = resolveTarget(state, input.companyId, input.contactId);
+  const { companyId, contactId, dealId } = resolveTarget(
+    state,
+    input.companyId,
+    input.contactId,
+    input.dealId,
+  );
   const now = Date.now();
   const act: CrmActivity = {
     id: createId('act'),
@@ -715,6 +934,8 @@ export function browserAddCrmNote(input: AddCrmNoteInput): CrmActivity {
     companyNameSnapshot: null,
     contactId,
     contactNameSnapshot: null,
+    dealId,
+    dealTitleSnapshot: null,
     kind: input.kind ?? 'note',
     direction: 'internal',
     title: (title || body).slice(0, 160),
@@ -742,14 +963,19 @@ export function browserAddCrmNote(input: AddCrmNoteInput): CrmActivity {
     updatedAt: now,
   };
   state.activities.push(act);
-  touchTargets(state, companyId, contactId, now);
+  touchTargets(state, companyId, contactId, dealId, now);
   writeState(state);
   return hydrateActivity(state, act);
 }
 
 export function browserLinkCrmFile(input: LinkCrmFileInput): CrmActivity {
   const state = readState();
-  const { companyId, contactId } = resolveTarget(state, input.companyId, input.contactId);
+  const { companyId, contactId, dealId } = resolveTarget(
+    state,
+    input.companyId,
+    input.contactId,
+    input.dealId,
+  );
   interface BrowserLibRef {
     id: string;
     title: string;
@@ -776,7 +1002,8 @@ export function browserLinkCrmFile(input: LinkCrmFileInput): CrmActivity {
       a.kind === 'file' &&
       a.libraryItemId === libItem.id &&
       a.contactId === contactId &&
-      a.companyId === companyId,
+      a.companyId === companyId &&
+      (a.dealId ?? null) === dealId,
   );
   if (existing) {
     existing.libraryVersionNumber = version;
@@ -784,7 +1011,7 @@ export function browserLinkCrmFile(input: LinkCrmFileInput): CrmActivity {
     existing.title = `${libItem.title} (${libItem.filename})`;
     if (noteBody) existing.body = noteBody;
     existing.updatedAt = now;
-    touchTargets(state, companyId, contactId, now);
+    touchTargets(state, companyId, contactId, dealId, now);
     writeState(state);
     return hydrateActivity(state, existing);
   }
@@ -795,6 +1022,8 @@ export function browserLinkCrmFile(input: LinkCrmFileInput): CrmActivity {
     companyNameSnapshot: null,
     contactId,
     contactNameSnapshot: null,
+    dealId,
+    dealTitleSnapshot: null,
     kind: 'file',
     direction: 'internal',
     title: `${libItem.title} (${libItem.filename})`,
@@ -822,7 +1051,7 @@ export function browserLinkCrmFile(input: LinkCrmFileInput): CrmActivity {
     updatedAt: now,
   };
   state.activities.push(act);
-  touchTargets(state, companyId, contactId, now);
+  touchTargets(state, companyId, contactId, dealId, now);
   writeState(state);
   return hydrateActivity(state, act);
 }
@@ -864,7 +1093,12 @@ export function browserLinkCrmConversation(
   input: LinkCrmConversationInput,
 ): CrmActivity {
   const state = readState();
-  const { companyId, contactId } = resolveTarget(state, input.companyId, input.contactId);
+  const { companyId, contactId, dealId } = resolveTarget(
+    state,
+    input.companyId,
+    input.contactId,
+    input.dealId,
+  );
   const db = runtime.readBrowserDb();
   let minionId: string | null = null;
   let title = '';
@@ -896,14 +1130,15 @@ export function browserLinkCrmConversation(
       a.threadId === threadId &&
       a.channelId === channelId &&
       a.contactId === contactId &&
-      a.companyId === companyId,
+      a.companyId === companyId &&
+      (a.dealId ?? null) === dealId,
   );
   if (existing) {
     existing.title = title;
     existing.conversationTitleSnapshot = title;
     if (noteBody) existing.body = noteBody;
     existing.updatedAt = now;
-    touchTargets(state, companyId, contactId, now);
+    touchTargets(state, companyId, contactId, dealId, now);
     writeState(state);
     return hydrateActivity(state, existing);
   }
@@ -914,6 +1149,8 @@ export function browserLinkCrmConversation(
     companyNameSnapshot: null,
     contactId,
     contactNameSnapshot: null,
+    dealId,
+    dealTitleSnapshot: null,
     kind: 'conversation',
     direction: 'internal',
     title,
@@ -941,7 +1178,7 @@ export function browserLinkCrmConversation(
     updatedAt: now,
   };
   state.activities.push(act);
-  touchTargets(state, companyId, contactId, now);
+  touchTargets(state, companyId, contactId, dealId, now);
   writeState(state);
   return hydrateActivity(state, act);
 }
@@ -1030,7 +1267,12 @@ export function browserLinkCrmPermittedMessage(
   }
 
   const state = readState();
-  const { companyId, contactId } = resolveTarget(state, input.companyId, input.contactId);
+  const { companyId, contactId, dealId } = resolveTarget(
+    state,
+    input.companyId,
+    input.contactId,
+    input.dealId,
+  );
 
   const existing = state.activities.find(
     (a) =>
@@ -1039,7 +1281,14 @@ export function browserLinkCrmPermittedMessage(
       a.contactId === contactId &&
       (contactId !== null || a.companyId === companyId),
   );
-  if (existing) return hydrateActivity(state, existing);
+  if (existing) {
+    if (dealId && !existing.dealId) {
+      existing.dealId = dealId;
+      existing.updatedAt = Date.now();
+      writeState(state);
+    }
+    return hydrateActivity(state, existing);
+  }
 
   const now = Date.now();
   const direction = input.direction === 'outbound' ? 'outbound' : 'inbound';
@@ -1049,6 +1298,8 @@ export function browserLinkCrmPermittedMessage(
     companyNameSnapshot: null,
     contactId,
     contactNameSnapshot: null,
+    dealId,
+    dealTitleSnapshot: null,
     kind: 'message',
     direction,
     title: subject.slice(0, 200),
@@ -1076,7 +1327,7 @@ export function browserLinkCrmPermittedMessage(
     updatedAt: now,
   };
   state.activities.push(act);
-  touchTargets(state, companyId, contactId, now);
+  touchTargets(state, companyId, contactId, dealId, now);
   writeState(state);
   return hydrateActivity(state, act);
 }
@@ -1089,12 +1340,464 @@ export function browserDeleteCrmActivity(activityId: string): void {
   writeState(state);
 }
 
+// ---- Pipeline Stages & Deals (B.13) ----
+
+export function browserListCrmStages(): CrmStage[] {
+  const state = readState();
+  return [...state.stages]
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt)
+    .map((s) => hydrateStage(state, s));
+}
+
+export function browserSaveCrmStage(input: SaveCrmStageInput): CrmStage {
+  const name = input.name.trim().slice(0, 48);
+  if (!name) throw new Error('Stage name is required.');
+  const norm = normalizePersonName(name);
+  if (!['open', 'won', 'lost'].includes(input.outcome)) {
+    throw new Error('Stage outcome must be open, won, or lost.');
+  }
+  const prob = Math.round(input.defaultProbability);
+  if (!Number.isFinite(prob) || prob < 0 || prob > 100) {
+    throw new Error('Default stage probability must be between 0 and 100.');
+  }
+
+  const state = readState();
+  const dup = state.stages.find((s) => s.normalizedName === norm && s.id !== input.id);
+  if (dup) throw new Error('A pipeline stage with that name already exists.');
+
+  const now = Date.now();
+  if (input.id) {
+    const existing = state.stages.find((s) => s.id === input.id);
+    if (!existing) throw new Error('Pipeline stage not found.');
+    if (existing.outcome !== input.outcome) {
+      const remainingSame = state.stages.filter(
+        (s) => s.outcome === existing.outcome && s.id !== existing.id,
+      ).length;
+      if (remainingSame === 0) {
+        throw new Error(`Keep at least one '${existing.outcome}' stage in the pipeline.`);
+      }
+    }
+    existing.name = name;
+    existing.normalizedName = norm;
+    existing.defaultProbability = prob;
+    existing.outcome = input.outcome;
+    existing.updatedAt = now;
+    writeState(state);
+    return hydrateStage(state, existing);
+  }
+
+  const maxOrder = state.stages.reduce((m, s) => Math.max(m, s.sortOrder), 0);
+  const created: StoredStage = {
+    id: createId('stage'),
+    name,
+    normalizedName: norm,
+    sortOrder: maxOrder + 10,
+    defaultProbability: prob,
+    outcome: input.outcome,
+    isDefault: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.stages.push(created);
+  writeState(state);
+  return hydrateStage(state, created);
+}
+
+export function browserReorderCrmStages(stageIds: string[]): CrmStage[] {
+  const state = readState();
+  const now = Date.now();
+  let order = 10;
+  const seen = new Set<string>();
+  for (const id of stageIds) {
+    const clean = id.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    const s = state.stages.find((x) => x.id === clean);
+    if (s) {
+      s.sortOrder = order;
+      s.updatedAt = now;
+      order += 10;
+    }
+  }
+  writeState(state);
+  return browserListCrmStages();
+}
+
+export function browserDeleteCrmStage(stageId: string, reassignStageId: string | null): void {
+  const state = readState();
+  const target = state.stages.find((s) => s.id === stageId);
+  if (!target) throw new Error('Pipeline stage not found.');
+  const remainingSame = state.stages.filter(
+    (s) => s.outcome === target.outcome && s.id !== target.id,
+  ).length;
+  if (remainingSame === 0) {
+    throw new Error(
+      `Cannot delete '${target.name}' because at least one '${target.outcome}' stage is required.`,
+    );
+  }
+  const affected = state.deals.filter((d) => d.stageId === stageId);
+  if (affected.length > 0) {
+    const destId = (reassignStageId ?? '').trim();
+    if (!destId || destId === stageId) {
+      throw new Error(
+        `Choose a replacement stage for the ${affected.length} deal(s) currently in '${target.name}'.`,
+      );
+    }
+    const dest = state.stages.find((s) => s.id === destId);
+    if (!dest) throw new Error('Replacement stage not found.');
+    const now = Date.now();
+    for (const d of affected) {
+      d.stageId = dest.id;
+      d.closedAt = dest.outcome === 'open' ? null : d.closedAt ?? now;
+      d.updatedAt = now;
+    }
+  }
+  state.stages = state.stages.filter((s) => s.id !== stageId);
+  writeState(state);
+}
+
+export function browserListCrmDeals(
+  runtime: BrowserRuntime,
+  query: CrmDealQuery = {},
+): CrmListPage<CrmDeal> {
+  const state = readState();
+  const limit = Math.max(1, Math.min(300, query.limit ?? 100));
+  const offset = Math.max(0, query.offset ?? 0);
+  const q = (query.search ?? '').trim().toLowerCase();
+  const stageOrder = new Map(state.stages.map((s) => [s.id, s.sortOrder]));
+
+  let list = state.deals
+    .filter((d) => (query.includeArchived ? true : !d.archived))
+    .map((d) => hydrateDeal(runtime, state, d));
+
+  if (query.stageId) list = list.filter((d) => d.stageId === query.stageId);
+  if (query.outcome) list = list.filter((d) => d.stageOutcome === query.outcome);
+  if (query.unassignedOnly) list = list.filter((d) => d.ownerMinionId === null);
+  else if (query.ownerMinionId) list = list.filter((d) => d.ownerMinionId === query.ownerMinionId);
+  if (query.companyId) list = list.filter((d) => d.companyId === query.companyId);
+  if (query.contactId) list = list.filter((d) => d.primaryContactId === query.contactId);
+  if (query.currency) {
+    const cur = query.currency.trim().toUpperCase();
+    list = list.filter((d) => d.currency.toUpperCase() === cur);
+  }
+  if (q) {
+    list = list.filter(
+      (d) =>
+        d.title.toLowerCase().includes(q) ||
+        (d.companyName ?? '').toLowerCase().includes(q) ||
+        (d.primaryContactName ?? '').toLowerCase().includes(q) ||
+        (d.ownerMinionName ?? '').toLowerCase().includes(q) ||
+        d.nextStep.toLowerCase().includes(q) ||
+        d.summary.toLowerCase().includes(q),
+    );
+  }
+
+  const mul = query.sortDir === 'asc' ? 1 : -1;
+  list.sort((a, b) => {
+    switch (query.sortBy) {
+      case 'amount_minor':
+        return (a.amountMinor - b.amountMinor) * mul || b.updatedAt - a.updatedAt;
+      case 'expected_close_date': {
+        if (!a.expectedCloseDate && !b.expectedCloseDate) return b.updatedAt - a.updatedAt;
+        if (!a.expectedCloseDate) return 1;
+        if (!b.expectedCloseDate) return -1;
+        return a.expectedCloseDate.localeCompare(b.expectedCloseDate) * mul;
+      }
+      case 'title':
+        return a.title.localeCompare(b.title) * mul;
+      case 'updated_at':
+        return (a.updatedAt - b.updatedAt) * mul;
+      case 'stage': {
+        const oa = stageOrder.get(a.stageId) ?? 0;
+        const ob = stageOrder.get(b.stageId) ?? 0;
+        return (oa - ob) * mul || a.stagePosition - b.stagePosition || b.updatedAt - a.updatedAt;
+      }
+      default: {
+        const oa = stageOrder.get(a.stageId) ?? 0;
+        const ob = stageOrder.get(b.stageId) ?? 0;
+        return oa - ob || a.stagePosition - b.stagePosition || b.updatedAt - a.updatedAt;
+      }
+    }
+  });
+
+  const total = list.length;
+  const items = list.slice(offset, offset + limit);
+  return { items, total, hasMore: offset + items.length < total };
+}
+
+export function browserGetCrmDealDetail(runtime: BrowserRuntime, dealId: string): CrmDealDetail {
+  const state = readState();
+  const d = state.deals.find((x) => x.id === dealId);
+  if (!d) throw new Error('Deal not found.');
+  const deal = hydrateDeal(runtime, state, d);
+  const st = state.stages.find((s) => s.id === deal.stageId) ?? state.stages[0]!;
+  const co = deal.companyId ? state.companies.find((x) => x.id === deal.companyId) ?? null : null;
+  const ct = deal.primaryContactId
+    ? state.contacts.find((x) => x.id === deal.primaryContactId) ?? null
+    : null;
+  const acts = browserListCrmActivities({ dealId, limit: 100, offset: 0 });
+  return {
+    deal,
+    stage: hydrateStage(state, st),
+    company: co ? hydrateCompany(state, co) : null,
+    primaryContact: ct ? hydrateContact(state, ct) : null,
+    activities: acts.items,
+    totalActivities: acts.total,
+  };
+}
+
+function appendStageChangeActivity(
+  state: StoredCrmState,
+  deal: StoredDeal,
+  fromName: string,
+  toName: string,
+  closeReason: string,
+  now: number,
+): void {
+  state.activities.push({
+    id: createId('act'),
+    companyId: deal.companyId,
+    companyNameSnapshot: null,
+    contactId: deal.primaryContactId,
+    contactNameSnapshot: null,
+    dealId: deal.id,
+    dealTitleSnapshot: deal.title,
+    kind: 'stage_change',
+    direction: 'internal',
+    title: `Moved from ${fromName} to ${toName}`,
+    body: closeReason.trim() ? `Reason: ${closeReason.trim()}` : '',
+    authorKind: 'owner',
+    authorName: 'Owner',
+    minionId: null,
+    appId: null,
+    appSlug: null,
+    appNameSnapshot: null,
+    externalMessageId: null,
+    externalThreadRef: null,
+    senderRef: null,
+    recipientRef: null,
+    libraryItemId: null,
+    libraryVersionNumber: null,
+    libraryTitleSnapshot: null,
+    threadId: null,
+    channelId: null,
+    messageId: null,
+    conversationTitleSnapshot: null,
+    permissionCheckedAt: null,
+    occurredAt: now,
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
+export function browserSaveCrmDeal(runtime: BrowserRuntime, input: SaveCrmDealInput): CrmDeal {
+  const title = input.title.trim().slice(0, 160);
+  if (!title) throw new Error('Deal title is required.');
+  const amountMinor = Math.round(input.amountMinor ?? 0);
+  if (!Number.isFinite(amountMinor) || amountMinor < 0) {
+    throw new Error('Deal value cannot be negative.');
+  }
+  const currency = validateCurrency(input.currency);
+  if (
+    input.manualProbability !== undefined &&
+    input.manualProbability !== null &&
+    (input.manualProbability < 0 || input.manualProbability > 100)
+  ) {
+    throw new Error('Manual probability must be between 0 and 100.');
+  }
+  const expectedCloseDate = validateCloseDate(input.expectedCloseDate);
+  const state = readState();
+  const now = Date.now();
+
+  let companyId = optTrimmed(input.companyId, 80);
+  const primaryContactId = optTrimmed(input.primaryContactId, 80);
+  if (primaryContactId) {
+    const ct = state.contacts.find((c) => c.id === primaryContactId);
+    if (!ct) throw new Error('Selected contact does not exist.');
+    if (!companyId) companyId = ct.companyId;
+  }
+  if (companyId && !state.companies.some((c) => c.id === companyId)) {
+    throw new Error('Selected company does not exist.');
+  }
+
+  const stage = input.stageId
+    ? state.stages.find((s) => s.id === input.stageId)
+    : [...state.stages]
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .find((s) => s.outcome === 'open');
+  if (!stage) throw new Error('Pipeline stage not found.');
+
+  const ownerMinionId = optTrimmed(input.ownerMinionId, 80);
+  let ownerNameSnap: string | null = null;
+  let ownerRoleSnap: string | null = null;
+  if (ownerMinionId) {
+    const db = runtime.readBrowserDb();
+    const m = db.minions.find((x) => x.id === ownerMinionId);
+    if (!m) throw new Error('Selected bot is no longer on the team.');
+    const r = db.roles.find((x) => x.id === m.roleId);
+    ownerNameSnap = m.name;
+    ownerRoleSnap = r?.name ?? m.roleId;
+  }
+
+  const closeReasonInput = (input.closeReason ?? '').trim().slice(0, 240);
+  const nextStep = (input.nextStep ?? '').trim().slice(0, 240);
+  const summary = (input.summary ?? '').trim().slice(0, 2000);
+
+  if (input.id) {
+    const existing = state.deals.find((d) => d.id === input.id);
+    if (!existing) throw new Error('Deal not found.');
+    const prevStage = state.stages.find((s) => s.id === existing.stageId);
+    const stageChanged = existing.stageId !== stage.id;
+    existing.title = title;
+    existing.normalizedTitle = normalizePersonName(title);
+    existing.companyId = companyId;
+    existing.primaryContactId = primaryContactId;
+    if (stageChanged) {
+      const maxPos = state.deals
+        .filter((d) => !d.archived && d.stageId === stage.id && d.id !== existing.id)
+        .reduce((m, d) => Math.max(m, d.stagePosition), -10);
+      existing.stageId = stage.id;
+      existing.stagePosition = maxPos + 10;
+    }
+    existing.amountMinor = amountMinor;
+    existing.currency = currency;
+    if (input.clearManualProbability) {
+      existing.manualProbability = null;
+    } else if (input.manualProbability !== undefined && input.manualProbability !== null) {
+      existing.manualProbability = Math.round(input.manualProbability);
+    }
+    existing.expectedCloseDate = expectedCloseDate;
+    if (stage.outcome === 'open') {
+      existing.closedAt = null;
+      existing.closeReason = '';
+    } else {
+      existing.closedAt = existing.closedAt ?? now;
+      if (closeReasonInput) existing.closeReason = closeReasonInput;
+    }
+    existing.ownerMinionId = ownerMinionId;
+    existing.ownerMinionNameSnapshot = ownerNameSnap;
+    existing.ownerMinionRoleSnapshot = ownerRoleSnap;
+    existing.nextStep = nextStep;
+    existing.summary = summary;
+    existing.updatedAt = now;
+
+    if (stageChanged && prevStage) {
+      appendStageChangeActivity(
+        state,
+        existing,
+        prevStage.name,
+        stage.name,
+        existing.closeReason,
+        now,
+      );
+    }
+    touchTargets(state, companyId, primaryContactId, existing.id, now);
+    writeState(state);
+    return hydrateDeal(runtime, state, existing);
+  }
+
+  const maxPos = state.deals
+    .filter((d) => !d.archived && d.stageId === stage.id)
+    .reduce((m, d) => Math.max(m, d.stagePosition), -10);
+  const created: StoredDeal = {
+    id: createId('deal'),
+    title,
+    normalizedTitle: normalizePersonName(title),
+    companyId,
+    primaryContactId,
+    stageId: stage.id,
+    stagePosition: maxPos + 10,
+    amountMinor,
+    currency,
+    manualProbability: input.clearManualProbability
+      ? null
+      : input.manualProbability !== undefined && input.manualProbability !== null
+        ? Math.round(input.manualProbability)
+        : null,
+    expectedCloseDate,
+    closedAt: stage.outcome === 'open' ? null : now,
+    closeReason: stage.outcome === 'open' ? '' : closeReasonInput,
+    ownerMinionId,
+    ownerMinionNameSnapshot: ownerNameSnap,
+    ownerMinionRoleSnapshot: ownerRoleSnap,
+    nextStep,
+    summary,
+    archived: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.deals.push(created);
+  touchTargets(state, companyId, primaryContactId, created.id, now);
+  writeState(state);
+  return hydrateDeal(runtime, state, created);
+}
+
+export function browserMoveCrmDealStage(
+  runtime: BrowserRuntime,
+  input: MoveCrmDealStageInput,
+): CrmDeal {
+  const state = readState();
+  const deal = state.deals.find((d) => d.id === input.dealId.trim());
+  if (!deal) throw new Error('Deal not found.');
+  const dest = state.stages.find((s) => s.id === input.stageId.trim());
+  if (!dest) throw new Error('Pipeline stage not found.');
+  const prevStage = state.stages.find((s) => s.id === deal.stageId);
+  const now = Date.now();
+
+  const siblings = state.deals
+    .filter((d) => !d.archived && d.stageId === dest.id && d.id !== deal.id)
+    .sort((a, b) => a.stagePosition - b.stagePosition || b.updatedAt - a.updatedAt);
+
+  const idx =
+    input.targetPosition !== undefined && input.targetPosition !== null && input.targetPosition >= 0
+      ? Math.min(input.targetPosition, siblings.length)
+      : siblings.length;
+  siblings.splice(idx, 0, deal);
+
+  const stageChanged = deal.stageId !== dest.id;
+  deal.stageId = dest.id;
+  if (dest.outcome === 'open') {
+    deal.closedAt = null;
+    deal.closeReason = '';
+  } else {
+    deal.closedAt = deal.closedAt ?? now;
+    const reason = (input.closeReason ?? '').trim().slice(0, 240);
+    if (reason) deal.closeReason = reason;
+  }
+  deal.updatedAt = now;
+
+  siblings.forEach((d, i) => {
+    d.stagePosition = i * 10;
+  });
+
+  if (stageChanged && prevStage) {
+    appendStageChangeActivity(state, deal, prevStage.name, dest.name, deal.closeReason, now);
+  }
+  touchTargets(state, deal.companyId, deal.primaryContactId, deal.id, now);
+  writeState(state);
+  return hydrateDeal(runtime, state, deal);
+}
+
+export function browserArchiveCrmDeal(dealId: string, archived: boolean): void {
+  const state = readState();
+  const d = state.deals.find((x) => x.id === dealId);
+  if (!d) throw new Error('Deal not found.');
+  d.archived = archived;
+  d.updatedAt = Date.now();
+  writeState(state);
+}
+
 function touchTargets(
   state: StoredCrmState,
   companyId: string | null,
   contactId: string | null,
+  dealId: string | null,
   now: number,
 ): void {
+  if (dealId) {
+    const dl = state.deals.find((d) => d.id === dealId);
+    if (dl) dl.updatedAt = now;
+  }
   if (contactId) {
     const ct = state.contacts.find((c) => c.id === contactId);
     if (ct) ct.updatedAt = now;
