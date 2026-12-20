@@ -236,6 +236,12 @@ export function UsageLimitsPanel({
               <div className="flex flex-wrap items-center gap-1.5">
                 {refreshableLocalAccounts.map((acct) => {
                   const busy = Boolean(busyAccountIds[acct.accountId]);
+                  const hasDuplicateProvider =
+                    refreshableLocalAccounts.filter((other) => other.providerId === acct.providerId)
+                      .length > 1;
+                  const label = hasDuplicateProvider
+                    ? acct.accountName
+                    : (PROVIDER_LABELS[acct.providerId] ?? acct.accountName);
                   return (
                     <Button
                       key={acct.accountId}
@@ -250,7 +256,7 @@ export function UsageLimitsPanel({
                       ) : (
                         <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
-                      <span>Refresh {PROVIDER_LABELS[acct.providerId]}</span>
+                      <span className="max-w-[180px] truncate">Refresh {label}</span>
                     </Button>
                   );
                 })}

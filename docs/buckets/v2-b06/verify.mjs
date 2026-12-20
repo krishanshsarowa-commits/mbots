@@ -100,6 +100,7 @@ async function journey(theme, width, height) {
       await p.reload();
       await enter(usageBtn(p));
       await workspace(p).waitFor();
+      await enter(button(workspace(p), /Activity ledger/i));
       await workspace(p).getByText('No usage records yet').waitFor();
       await check('setup');
       return;
@@ -182,17 +183,13 @@ async function journey(theme, width, height) {
 
     await enter(usageBtn(p));
     await workspace(p).waitFor();
+    await enter(button(workspace(p), /Activity ledger/i));
     await workspace(p).getByText('Backup failover', { exact: true }).waitFor();
     assert.ok(!(await workspace(p).innerText()).includes('PRIVATE_LAUNCH_NOTE_99'));
     await check('overview');
 
-    // Toggle filter rail on compact or desktop to ensure both states render cleanly.
-    const filterToggle = button(p, /Hide usage filters|Show usage filters/i).first();
-    await enter(filterToggle);
-    await check();
-    await enter(filterToggle);
-
-    // 3. Enable outside history for Codex (System) and import overlapping history TWICE.
+    // 3. Expand Outside history disclosure, enable for Codex (System), and import overlapping history TWICE.
+    await enter(button(workspace(p), /Outside history/i));
     await enter(button(p, /Allow outside history for Codex \(System\)/i));
     const importBtn = button(p, /Import outside history for Codex \(System\)/i);
     await importBtn.waitFor();
@@ -205,30 +202,32 @@ async function journey(theme, width, height) {
       .getByText(/Imported 0 · skipped \d+ already in M Bots · skipped 2 duplicates/i)
       .waitFor();
 
-    // Check Antigravity honest status & quota check.
+    // Check Antigravity honest status & quota check on Limits tab.
     await enter(button(p, /Check quota for Antigravity \(System\)/i));
+    const usageTabs = workspace(p).getByRole('tablist', { name: /Usage sections/i });
+    await usageTabs.getByRole('tab', { name: 'Limits' }).click();
     await workspace(p).getByText(/Sign in to Antigravity/i).waitFor();
+    await usageTabs.getByRole('tab', { name: 'Tokens' }).click();
     await workspace(p).evaluate((el) => {
       const scroller = el.querySelector('.mbots-scroll');
       if (scroller) scroller.scrollTop = 0;
     });
     await check('reconciled');
-    await workspace(p).getByRole('heading', { name: /Recorded attempts/i }).scrollIntoViewIfNeeded();
+    await workspace(p).getByRole('region', { name: /Activity ledger/i }).scrollIntoViewIfNeeded();
     await check('ledger');
 
-    // Verify source filter counts (Outside imported vs M Bots only).
-    if (width < 900) {
-      await enter(button(p, /Show usage filters/i));
-    }
-    await enter(button(p, /Outside imported/i));
+    // Verify source filter via top toolbar More filters -> Source dropdown (Outside imported vs Clear all).
+    await enter(button(workspace(p), /^More filters$/i));
+    await button(workspace(p), /^Filter by Source/i).click();
+    const srcMenu = workspace(p).getByRole('region', { name: 'Source filter options' });
+    await srcMenu.getByLabel(/Outside imported/i).click();
+    await srcMenu.getByRole('button', { name: 'Done', exact: true }).click();
     assert.equal(
       (await readDb(p)).usageState.records.filter((r) => r.source === 'imported').length,
       2,
     );
-    await enter(button(p, /All records/i));
-    if (width < 900) {
-      await enter(button(p, /Hide usage filters/i));
-    }
+    await button(workspace(p), 'Clear all filters').click();
+    await enter(button(workspace(p), /^More filters$/i));
 
     // 4. Disable access and open Remove imported confirmation modal.
     await enter(button(p, /Turn off outside history for Codex \(System\)/i));

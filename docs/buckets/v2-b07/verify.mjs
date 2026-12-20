@@ -392,8 +392,21 @@ async function scrollUsageTo(p, locator) {
   await paint(p);
 }
 
+async function ensureSectionOpen(p, btnRegex) {
+  const btn = usageMain(p).getByRole('button', { name: btnRegex }).first();
+  if ((await btn.getAttribute('aria-expanded')) !== 'true') {
+    await btn.click();
+  }
+}
+
+async function openUsageTab(p, tabName) {
+  const tabs = usageMain(p).getByRole('tablist', { name: /Usage sections/i });
+  await tabs.getByRole('tab', { name: tabName, exact: true }).click();
+}
+
 async function ledgerRowCount(p) {
-  return usageMain(p).getByRole('region', { name: 'Usage ledger' }).locator('article').count();
+  await ensureSectionOpen(p, /Activity ledger/i);
+  return usageMain(p).getByRole('region', { name: 'Activity ledger' }).locator('article').count();
 }
 
 async function journey(theme, width, height) {
@@ -407,10 +420,12 @@ async function journey(theme, width, height) {
       await enter(usageBtn(p));
       await usageMain(p).waitFor();
       await usageMain(p).getByRole('figure', { name: /Daily usage trend/i }).waitFor();
+      await ensureSectionOpen(p, /Activity ledger/i);
       await usageMain(p).getByText('No usage records yet').waitFor();
       await check('setup');
 
-      // 1. Verify recoverable inline validation on invalid budget input.
+      // 1. Verify recoverable inline validation on invalid budget input (on Limits tab).
+      await openUsageTab(p, 'Limits');
       await usageMain(p).getByRole('button', { name: /Add budget/i }).click();
       await dialog(p).waitFor();
       await dialog(p).getByLabel(/Budget limit \(USD\)/i).fill('0');
@@ -420,6 +435,7 @@ async function journey(theme, width, height) {
       await dialog(p).waitFor({ state: 'hidden' });
 
       // 2. Verify a genuine recoverable read failure + Retry recovery!
+      await openUsageTab(p, 'Tokens');
       await p.evaluate(() => {
         window.isTauri = true;
         window.__TAURI_INTERNALS__ = {
@@ -428,7 +444,7 @@ async function journey(theme, width, height) {
           },
         };
       });
-      await usageMain(p).getByRole('button', { name: '24h', exact: true }).click();
+      await usageMain(p).getByRole('button', { name: 'Past 24h', exact: true }).click();
       const alertBox = usageMain(p).getByRole('alert');
       await alertBox.waitFor();
       assert.match(await alertBox.innerText(), /Usage database temporarily busy/i);
@@ -450,55 +466,62 @@ async function journey(theme, width, height) {
     await enter(usageBtn(p));
     await usageMain(p).waitFor();
     await usageMain(p).getByRole('figure', { name: /Daily usage trend/i }).waitFor();
-    await usageMain(p).getByRole('region', { name: /Budgets and warnings/i }).waitFor();
 
     // 1. Assert exact reconciled values including partial coverage + inferred session across ALL FOUR ranges.
     const totals = usageMain(p).getByRole('region', { name: 'Usage totals' });
-    await totals.getByText(/M Bots 4 · Imported 0 · 1 overlap excluded/).waitFor();
-    const text7d = await totals.innerText();
+    await totals.getByText(/M Bots 4 · Imported 0/).waitFor();
+    const text7d = await usageMain(p).innerText();
     assert.ok(text7d.includes('750'), `Expected 750 tokens in 7d: ${text7d}`);
-    assert.ok(text7d.includes('2 measured · 1 partial · 1 unknown'), `Expected partial/unknown disclosure in 7d: ${text7d}`);
+    assert.ok(text7d.includes('2 measured, 1 partial, 1 unknown'), `Expected partial/unknown disclosure in 7d: ${text7d}`);
     assert.ok(text7d.includes('3 sessions (1 inferred)'), `Expected inferred session disclosure in 7d: ${text7d}`);
-    assert.ok(text7d.includes('$6.00'), `Expected $6.00 est in 7d: ${text7d}`);
-    assert.ok(text7d.includes('$0.80'), `Expected $0.80 rep in 7d: ${text7d}`);
+    assert.ok(text7d.includes('1 overlap excluded'), `Expected overlap disclosure in 7d: ${text7d}`);
+    await openUsageTab(p, 'Cost');
+    const cost7d = await totals.innerText();
+    assert.ok(cost7d.includes('$6.00'), `Expected $6.00 est in 7d: ${cost7d}`);
+    assert.ok(cost7d.includes('$0.80'), `Expected $0.80 rep in 7d: ${cost7d}`);
+    await openUsageTab(p, 'Tokens');
     await usageMain(p).evaluate((el) => {
       const s = el.querySelector('.mbots-scroll');
       if (s) s.scrollTop = 0;
     });
     await check('overview');
 
-    await usageMain(p).getByRole('button', { name: '24h', exact: true }).click();
+    await usageMain(p).getByRole('button', { name: 'Past 24h', exact: true }).click();
     await totals.getByText('M Bots 2 · Imported 0').waitFor();
-    const text24h = await totals.innerText();
-    assert.ok(text24h.includes('300'));
-    assert.ok(text24h.includes('$3.00'));
-    assert.ok(text24h.includes('$0.80'));
+    assert.ok((await totals.innerText()).includes('300'));
+    await openUsageTab(p, 'Cost');
+    const cost24h = await totals.innerText();
+    assert.ok(cost24h.includes('$3.00'));
+    assert.ok(cost24h.includes('$0.80'));
+    await openUsageTab(p, 'Tokens');
 
-    await usageMain(p).getByRole('button', { name: '30d', exact: true }).click();
-    await totals.getByText(/M Bots 4 · Imported 1 \(1 session\) · 1 overlap excluded/).waitFor();
-    const text30d = await totals.innerText();
-    assert.ok(text30d.includes('1,150'));
-    assert.ok(text30d.includes('$6.00'));
-    assert.ok(text30d.includes('$4.80'));
+    await usageMain(p).getByRole('button', { name: '30 days', exact: true }).click();
+    await totals.getByText(/M Bots 4 · Imported 1/).waitFor();
+    assert.ok((await totals.innerText()).includes('1,150'));
+    await openUsageTab(p, 'Cost');
+    const cost30d = await totals.innerText();
+    assert.ok(cost30d.includes('$6.00'));
+    assert.ok(cost30d.includes('$4.80'));
+    await openUsageTab(p, 'Tokens');
 
-    await usageMain(p).getByRole('button', { name: '90d', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1 \(1 session\) · 1 overlap excluded/).waitFor();
-    const text90d = await totals.innerText();
-    assert.ok(text90d.includes('1,650'));
-    assert.ok(text90d.includes('$11.00'));
-    assert.ok(text90d.includes('$4.80'));
+    await usageMain(p).getByRole('button', { name: '90 days', exact: true }).click();
+    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
+    assert.ok((await totals.innerText()).includes('1,650'));
     assert.equal(await ledgerRowCount(p), 6);
 
-    // 2. Switch chart to Cost on 90d -> verify separate Estimated/Reported USD marks & zero overflow.
-    await usageMain(p).getByRole('button', { name: 'Cost', exact: true }).click();
-    await usageMain(p).getByText('Estimated USD').waitFor();
-    await usageMain(p).getByText('Reported USD').waitFor();
+    // 2. Switch to Cost tab on 90 days -> verify separate Estimated/Reported USD & zero overflow.
+    await openUsageTab(p, 'Cost');
+    const cost90d = await totals.innerText();
+    assert.ok(cost90d.includes('$11.00'));
+    assert.ok(cost90d.includes('$4.80'));
+    await usageMain(p).getByText('Estimated USD').first().waitFor();
+    await usageMain(p).getByText('Reported USD').first().waitFor();
     await scrollUsageTo(p, usageMain(p).getByRole('figure', { name: /Daily usage trend/i }));
     await check('cost');
 
     // Keyboard chart navigation + HTML Daily values table + Coverage column + Escape clears active day without leaving Usage.
     const trendFig = usageMain(p).getByRole('figure', { name: /Daily usage trend/i });
-    const listbox = trendFig.getByRole('listbox', { name: /Inspect daily usage bars/i });
+    const listbox = trendFig.getByRole('listbox', { name: /Inspect daily usage/i });
     await listbox.focus();
     await p.keyboard.press('End');
     await p.keyboard.press('Enter');
@@ -521,19 +544,17 @@ async function journey(theme, width, height) {
     await tableSummary.click();
 
     // 3. Test Escape inside an open filter dropdown closes ONLY the dropdown and restores focus to its trigger.
-    if (width < 900) {
-      await usageMain(p).getByRole('button', { name: /^Filters/i }).click();
-    }
-    const providerTrigger = usageMain(p).getByRole('button', { name: /^Filter by Provider/ });
+    const providerTrigger = usageMain(p).getByRole('button', { name: /^Filter by Providers/ });
     await providerTrigger.click();
-    const providerMenu = usageMain(p).getByRole('region', { name: 'Provider filter options' });
+    const providerMenu = usageMain(p).getByRole('region', { name: 'Providers filter options' });
     await providerMenu.waitFor();
     await p.keyboard.press('Escape');
     await providerMenu.waitFor({ state: 'hidden' });
     assert.ok(await usageMain(p).isVisible(), 'Escape on open filter dropdown must keep Usage open');
     await focusCheck(providerTrigger);
 
-    // Combine all 6 filters on 90d (OpenCode + OpenCode (System) + Unknown model + Outside/no bot + macbook-pro + Outside imported).
+    // Combine all 6 filters on 90 days (OpenCode + OpenCode (System) + Unknown model + Outside/no bot + macbook-pro + Outside imported).
+    await ensureSectionOpen(p, /^More filters$/i);
     const pickFilter = async (label, optionRegex) => {
       const btn = usageMain(p).getByRole('button', { name: new RegExp(`^Filter by ${label}`) });
       await btn.click();
@@ -541,19 +562,20 @@ async function journey(theme, width, height) {
       await region.getByLabel(optionRegex).click();
       await region.getByRole('button', { name: 'Done', exact: true }).click();
     };
-    await pickFilter('Provider', /OpenCode/i);
+    await pickFilter('Providers', /OpenCode/i);
     await pickFilter('Account', /OpenCode \(System\)/i);
     await pickFilter('Model', /Unknown model/i);
     await pickFilter('Bot', /Outside \/ no bot/i);
-    await pickFilter('Computer', /macbook-pro/i);
+    await pickFilter('All environments', /macbook-pro/i);
     await pickFilter('Source', /Outside imported/i);
-    await totals.getByText(/M Bots 0 · Imported 1 \(1 session\)/).waitFor();
-    assert.ok((await totals.innerText()).includes('400'));
     assert.ok((await totals.innerText()).includes('$4.00'));
+    await openUsageTab(p, 'Tokens');
+    await totals.getByText(/M Bots 0 · Imported 1/).waitFor();
+    assert.ok((await totals.innerText()).includes('400'));
     assert.equal(await ledgerRowCount(p), 1);
 
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1 \(1 session\) · 1 overlap excluded/).waitFor();
+    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
 
     // 4. Drill down into ALL FOUR breakdown tabs (Model, Day, Account, Bot) and verify ledger row counts reconcile!
     const breakdown = usageMain(p).getByRole('region', { name: 'Usage breakdown' });
@@ -565,7 +587,7 @@ async function journey(theme, width, height) {
     await totals.getByText('M Bots 4 · Imported 0').waitFor();
     assert.equal(await ledgerRowCount(p), 4);
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1 \(1 session\) · 1 overlap excluded/).waitFor();
+    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
 
     // 4b. Day drill-down
     await breakdown.getByRole('tab', { name: 'Day', exact: true }).click();
@@ -578,18 +600,18 @@ async function journey(theme, width, height) {
     await usageMain(p).getByRole('button', { name: /Remove day:/i }).waitFor();
     assert.equal(await ledgerRowCount(p), expectedDayAttempts);
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1 \(1 session\) · 1 overlap excluded/).waitFor();
+    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
 
     // 4c. Account drill-down (verifies composite Account + Provider + Computer drill-down!)
     await breakdown.getByRole('tab', { name: 'Account', exact: true }).click();
     await breakdown.getByRole('button', { name: /OpenCode \(System\)/i }).first().click();
     await usageMain(p).getByRole('button', { name: /Remove Account: OpenCode \(System\)/i }).waitFor();
     await usageMain(p).getByRole('button', { name: /Remove Provider: OpenCode/i }).waitFor();
-    await usageMain(p).getByRole('button', { name: /Remove Computer: macbook-pro/i }).waitFor();
-    await totals.getByText(/M Bots 0 · Imported 1 \(1 session\)/).waitFor();
+    await usageMain(p).getByRole('button', { name: /Remove Environment: macbook-pro/i }).waitFor();
+    await totals.getByText(/M Bots 0 · Imported 1/).waitFor();
     assert.equal(await ledgerRowCount(p), 1);
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await totals.getByText(/M Bots 5 · Imported 1 \(1 session\) · 1 overlap excluded/).waitFor();
+    await totals.getByText(/M Bots 5 · Imported 1/).waitFor();
 
     // 4d. Bot drill-down (capture filtered scene)
     await breakdown.getByRole('tab', { name: 'Bot', exact: true }).click();
@@ -597,12 +619,12 @@ async function journey(theme, width, height) {
     await usageMain(p).getByRole('button', { name: /Remove Bot: Bramble/i }).waitFor();
     await totals.getByText('M Bots 4 · Imported 0').waitFor();
     assert.equal(await ledgerRowCount(p), 4);
-    await scrollUsageTo(p, usageMain(p).getByRole('region', { name: 'Dashboard filters' }));
     await check('filtered');
     await usageMain(p).getByRole('button', { name: 'Clear all filters', exact: true }).click();
-    await usageMain(p).getByRole('button', { name: '7d', exact: true }).click();
+    await usageMain(p).getByRole('button', { name: '7 days', exact: true }).click();
 
-    // 5. Shared subscription limits (verified collapse + expired + Antigravity error + zero raw fingerprint).
+    // 5. Open Limits tab -> Shared subscription limits (verified collapse + expired + Antigravity error + zero raw fingerprint).
+    await openUsageTab(p, 'Limits');
     const limitsSection = usageMain(p).getByRole('region', { name: 'Subscription limits' });
     await limitsSection.getByText(/Shared subscription across 2 accounts/i).first().waitFor();
     await limitsSection.getByText(/62% used/i).waitFor();
@@ -698,6 +720,8 @@ async function journey(theme, width, height) {
 
     await enter(usageBtn(p));
     await usageMain(p).waitFor();
+    await openUsageTab(p, 'Tokens');
+    await ensureSectionOpen(p, /Outside history/i);
     await usageMain(p).getByRole('button', { name: /Allow outside history for Codex \(System\)/i }).click();
     const importBtn = usageMain(p).getByRole('button', { name: /Import outside history for Codex \(System\)/i });
     await importBtn.waitFor();
@@ -718,7 +742,7 @@ async function journey(theme, width, height) {
     await dialog(p).waitFor();
     await dialog(p).getByRole('button', { name: /Remove imported records/i }).click();
     await dialog(p).waitFor({ state: 'hidden' });
-    await totals.getByText(/M Bots 4 · Imported 0 · 1 overlap excluded/).waitFor();
+    await totals.getByText(/M Bots 4 · Imported 0/).waitFor();
     assert.equal(
       await ledgerRowCount(p),
       beforeImportRows,
@@ -742,8 +766,9 @@ async function journey(theme, width, height) {
       'Removing imported history must preserve every original M Bots record ID across all date ranges',
     );
 
-    // 12. True usage-driven threshold crossing & next-period warning rollover:
+    // 12. True usage-driven threshold crossing & next-period warning rollover (on Limits tab):
     // Create a daily measured-token budget above today's usage (limit 1,000 @ 80% = 800; today has 300 -> 0 warnings).
+    await openUsageTab(p, 'Limits');
     await usageMain(p).getByRole('button', { name: /Add budget/i }).click();
     await dialog(p).waitFor();
     await dialog(p).getByLabel(/Budget measurement/i).selectOption('tokens');

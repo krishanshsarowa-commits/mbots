@@ -254,12 +254,17 @@ export function UsageView({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (removingAccount || document.querySelector('[role="dialog"]')) return;
+      if (query.day) {
+        event.preventDefault();
+        void setActiveDay(null).catch(() => toastCurrentDashboardError());
+        return;
+      }
       event.preventDefault();
       onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, removingAccount]);
+  }, [onClose, query.day, removingAccount, setActiveDay, toastCurrentDashboardError]);
 
   const handleRefresh = async () => {
     try {

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.07.5 Nothing OS, Model Picker, 3-Tab Usage &amp; Six Starters review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:230px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="chat-bramble" data-note="Bramble chat with Nothing OS ceramic light / graphite dark surfaces, static perforated speaker rings, custom model/effort picker trigger, and red Send action while keeping familiar pixel faces.">01 · Chat · Bramble</option>
+<option value="chat-mochi" data-note="Mochi chat workspace confirming consistent Nothing OS surfaces, speaker-ring backdrop, composer layout, and theme contrast across teammates.">02 · Chat · Mochi</option>
+<option value="picker" data-note="Custom AI account, model, and effort popover: left provider rail, DotText provider title and CLI version, Search models, inverted selected row with red check, no fabricated FREE badges on unverified -free names, and pinned Effort radio group.">03 · Model &amp; effort picker</option>
+<option value="hire" data-note="Hire modal Step 3 integrates the same custom account, model, and effort picker alongside the red Create agent button while preserving selections across Back/Next.">04 · Hire Step 3</option>
+<option value="profile" data-note="Bot Profile shows the primary picker with effort alongside the scheduled Backup AI account and model picker (which stays on Default effort).">05 · Profile primary &amp; backup</option>
+<option value="usage-tokens" data-note="Redesigned Usage Tokens tab removes the Usage-only left rail, showing top filters, 3-tab switcher, Hero summary, multi-series solid/dashed/dotted provider lines, 5-cell summary strip, Breakdown, and Tokens by type.">06 · Usage · Tokens</option>
+<option value="usage-cost" data-note="Usage Cost tab keeps Estimated USD and provider-reported USD strictly separate (preserving reported $0.00) with Spend by source and multi-series daily lines.">07 · Usage · Cost</option>
+<option value="usage-ledger" data-note="Drilling down on a Breakdown row or chart day automatically expands and focuses the matching filtered Activity ledger rows.">08 · Filtered ledger</option>
+<option value="usage-limits" data-note="Usage Limits tab pairs Subscription limits (shared verified account collapse, LED dot-matrix remaining meters, Expired &amp; Unknown states without fake meters, manual Refresh) with Spend Budgets &amp; Warnings.">09 · Usage · Limits</option>
+<option value="usage-warning" data-note="Crossing a $50 monthly budget at 80% ($40) displays a single warn-only status banner with one-click dismissal while work continues uninterrupted.">10 · Budget warning</option>
+<option value="briefing" data-note="Morning Briefing surfaces a calm Review in Usage handoff card that jumps directly to Limits and focuses Budgets, then returns to Briefing on Escape.">11 · Briefing handoff</option>
+<option value="schedules" data-note="Schedules shows All/Active/Paused KPI filter pills, red + New automation CTA, and all six single-button mini-flow starter cards (including Support inbox triage and Weekly content draft).">12 · Schedules &amp; 6 starters</option>
+<option value="schedule-editor" data-note="Opening Support inbox triage pre-fills the existing AutomationEditorModal with cadence, prompt, finish terms, and review-only guidance without creating anything until saved.">13 · Prefilled starter editor</option>
+<option value="apps" data-note="Connected Apps shares the Nothing OS industrial backdrop, DotText heading, and red + Add custom CTA.">14 · Connected Apps</option>
+<option value="setup" data-note="First run with no providers or team displays honest setup guidance, zero counts, and Unknown usage with zero fake meters.">15 · First run</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="chat-bramble-dark-1100" width="1100" height="720" alt="Bramble chat, dark theme at 1100 pixels" src="captures/chat-bramble-dark-1100.png">
+<img hidden id="chat-bramble-dark-760" width="760" height="520" alt="Bramble chat, dark theme at 760 pixels" src="captures/chat-bramble-dark-760.png">
+<img hidden id="chat-bramble-light-1100" width="1100" height="720" alt="Bramble chat, light theme at 1100 pixels" src="captures/chat-bramble-light-1100.png">
+<img hidden id="chat-bramble-light-760" width="760" height="520" alt="Bramble chat, light theme at 760 pixels" src="captures/chat-bramble-light-760.png">
+<img hidden id="chat-mochi-dark-1100" width="1100" height="720" alt="Mochi chat, dark theme at 1100 pixels" src="captures/chat-mochi-dark-1100.png">
+<img hidden id="chat-mochi-dark-760" width="760" height="520" alt="Mochi chat, dark theme at 760 pixels" src="captures/chat-mochi-dark-760.png">
+<img hidden id="chat-mochi-light-1100" width="1100" height="720" alt="Mochi chat, light theme at 1100 pixels" src="captures/chat-mochi-light-1100.png">
+<img hidden id="chat-mochi-light-760" width="760" height="520" alt="Mochi chat, light theme at 760 pixels" src="captures/chat-mochi-light-760.png">
+<img hidden id="picker-dark-1100" width="1100" height="720" alt="Custom model and effort picker, dark theme at 1100 pixels" src="captures/picker-dark-1100.png">
+<img hidden id="picker-dark-760" width="760" height="520" alt="Custom model and effort picker, dark theme at 760 pixels" src="captures/picker-dark-760.png">
+<img hidden id="picker-light-1100" width="1100" height="720" alt="Custom model and effort picker, light theme at 1100 pixels" src="captures/picker-light-1100.png">
+<img hidden id="picker-light-760" width="760" height="520" alt="Custom model and effort picker, light theme at 760 pixels" src="captures/picker-light-760.png">
+<img hidden id="hire-dark-1100" width="1100" height="720" alt="Hire modal step 3 with custom picker, dark theme at 1100 pixels" src="captures/hire-dark-1100.png">
+<img hidden id="hire-dark-760" width="760" height="520" alt="Hire modal step 3 with custom picker, dark theme at 760 pixels" src="captures/hire-dark-760.png">
+<img hidden id="hire-light-1100" width="1100" height="720" alt="Hire modal step 3 with custom picker, light theme at 1100 pixels" src="captures/hire-light-1100.png">
+<img hidden id="hire-light-760" width="760" height="520" alt="Hire modal step 3 with custom picker, light theme at 760 pixels" src="captures/hire-light-760.png">
+<img hidden id="profile-dark-1100" width="1100" height="720" alt="Bot profile primary and backup pickers, dark theme at 1100 pixels" src="captures/profile-dark-1100.png">
+<img hidden id="profile-dark-760" width="760" height="520" alt="Bot profile primary and backup pickers, dark theme at 760 pixels" src="captures/profile-dark-760.png">
+<img hidden id="profile-light-1100" width="1100" height="720" alt="Bot profile primary and backup pickers, light theme at 1100 pixels" src="captures/profile-light-1100.png">
+<img hidden id="profile-light-760" width="760" height="520" alt="Bot profile primary and backup pickers, light theme at 760 pixels" src="captures/profile-light-760.png">
+<img hidden id="usage-tokens-dark-1100" width="1100" height="720" alt="Usage Tokens tab with multi-series provider trend, dark theme at 1100 pixels" src="captures/usage-tokens-dark-1100.png">
+<img hidden id="usage-tokens-dark-760" width="760" height="520" alt="Usage Tokens tab with multi-series provider trend, dark theme at 760 pixels" src="captures/usage-tokens-dark-760.png">
+<img hidden id="usage-tokens-light-1100" width="1100" height="720" alt="Usage Tokens tab with multi-series provider trend, light theme at 1100 pixels" src="captures/usage-tokens-light-1100.png">
+<img hidden id="usage-tokens-light-760" width="760" height="520" alt="Usage Tokens tab with multi-series provider trend, light theme at 760 pixels" src="captures/usage-tokens-light-760.png">
+<img hidden id="usage-cost-dark-1100" width="1100" height="720" alt="Usage Cost tab separating estimated and reported USD, dark theme at 1100 pixels" src="captures/usage-cost-dark-1100.png">
+<img hidden id="usage-cost-dark-760" width="760" height="520" alt="Usage Cost tab separating estimated and reported USD, dark theme at 760 pixels" src="captures/usage-cost-dark-760.png">
+<img hidden id="usage-cost-light-1100" width="1100" height="720" alt="Usage Cost tab separating estimated and reported USD, light theme at 1100 pixels" src="captures/usage-cost-light-1100.png">
+<img hidden id="usage-cost-light-760" width="760" height="520" alt="Usage Cost tab separating estimated and reported USD, light theme at 760 pixels" src="captures/usage-cost-light-760.png">
+<img hidden id="usage-ledger-dark-1100" width="1100" height="720" alt="Filtered Activity ledger drill-down, dark theme at 1100 pixels" src="captures/usage-ledger-dark-1100.png">
+<img hidden id="usage-ledger-dark-760" width="760" height="520" alt="Filtered Activity ledger drill-down, dark theme at 760 pixels" src="captures/usage-ledger-dark-760.png">
+<img hidden id="usage-ledger-light-1100" width="1100" height="720" alt="Filtered Activity ledger drill-down, light theme at 1100 pixels" src="captures/usage-ledger-light-1100.png">
+<img hidden id="usage-ledger-light-760" width="760" height="520" alt="Filtered Activity ledger drill-down, light theme at 760 pixels" src="captures/usage-ledger-light-760.png">
+<img hidden id="usage-limits-dark-1100" width="1100" height="720" alt="Usage Limits tab with LED dot-matrix meters and shared quota collapse, dark theme at 1100 pixels" src="captures/usage-limits-dark-1100.png">
+<img hidden id="usage-limits-dark-760" width="760" height="520" alt="Usage Limits tab with LED dot-matrix meters and shared quota collapse, dark theme at 760 pixels" src="captures/usage-limits-dark-760.png">
+<img hidden id="usage-limits-light-1100" width="1100" height="720" alt="Usage Limits tab with LED dot-matrix meters and shared quota collapse, light theme at 1100 pixels" src="captures/usage-limits-light-1100.png">
+<img hidden id="usage-limits-light-760" width="760" height="520" alt="Usage Limits tab with LED dot-matrix meters and shared quota collapse, light theme at 760 pixels" src="captures/usage-limits-light-760.png">
+<img hidden id="usage-warning-dark-1100" width="1100" height="720" alt="Active budget warning banner on Limits tab, dark theme at 1100 pixels" src="captures/usage-warning-dark-1100.png">
+<img hidden id="usage-warning-dark-760" width="760" height="520" alt="Active budget warning banner on Limits tab, dark theme at 760 pixels" src="captures/usage-warning-dark-760.png">
+<img hidden id="usage-warning-light-1100" width="1100" height="720" alt="Active budget warning banner on Limits tab, light theme at 1100 pixels" src="captures/usage-warning-light-1100.png">
+<img hidden id="usage-warning-light-760" width="760" height="520" alt="Active budget warning banner on Limits tab, light theme at 760 pixels" src="captures/usage-warning-light-760.png">
+<img hidden id="briefing-dark-1100" width="1100" height="720" alt="Morning Briefing budget warning handoff, dark theme at 1100 pixels" src="captures/briefing-dark-1100.png">
+<img hidden id="briefing-dark-760" width="760" height="520" alt="Morning Briefing budget warning handoff, dark theme at 760 pixels" src="captures/briefing-dark-760.png">
+<img hidden id="briefing-light-1100" width="1100" height="720" alt="Morning Briefing budget warning handoff, light theme at 1100 pixels" src="captures/briefing-light-1100.png">
+<img hidden id="briefing-light-760" width="760" height="520" alt="Morning Briefing budget warning handoff, light theme at 760 pixels" src="captures/briefing-light-760.png">
+<img hidden id="schedules-dark-1100" width="1100" height="720" alt="Schedules with six mini-flow starter cards, dark theme at 1100 pixels" src="captures/schedules-dark-1100.png">
+<img hidden id="schedules-dark-760" width="760" height="520" alt="Schedules with six mini-flow starter cards, dark theme at 760 pixels" src="captures/schedules-dark-760.png">
+<img hidden id="schedules-light-1100" width="1100" height="720" alt="Schedules with six mini-flow starter cards, light theme at 1100 pixels" src="captures/schedules-light-1100.png">
+<img hidden id="schedules-light-760" width="760" height="520" alt="Schedules with six mini-flow starter cards, light theme at 760 pixels" src="captures/schedules-light-760.png">
+<img hidden id="schedule-editor-dark-1100" width="1100" height="720" alt="Prefilled Support inbox triage schedule editor, dark theme at 1100 pixels" src="captures/schedule-editor-dark-1100.png">
+<img hidden id="schedule-editor-dark-760" width="760" height="520" alt="Prefilled Support inbox triage schedule editor, dark theme at 760 pixels" src="captures/schedule-editor-dark-760.png">
+<img hidden id="schedule-editor-light-1100" width="1100" height="720" alt="Prefilled Support inbox triage schedule editor, light theme at 1100 pixels" src="captures/schedule-editor-light-1100.png">
+<img hidden id="schedule-editor-light-760" width="760" height="520" alt="Prefilled Support inbox triage schedule editor, light theme at 760 pixels" src="captures/schedule-editor-light-760.png">
+<img hidden id="apps-dark-1100" width="1100" height="720" alt="Connected Apps with Nothing OS backdrop and red Add custom CTA, dark theme at 1100 pixels" src="captures/apps-dark-1100.png">
+<img hidden id="apps-dark-760" width="760" height="520" alt="Connected Apps with Nothing OS backdrop and red Add custom CTA, dark theme at 760 pixels" src="captures/apps-dark-760.png">
+<img hidden id="apps-light-1100" width="1100" height="720" alt="Connected Apps with Nothing OS backdrop and red Add custom CTA, light theme at 1100 pixels" src="captures/apps-light-1100.png">
+<img hidden id="apps-light-760" width="760" height="520" alt="Connected Apps with Nothing OS backdrop and red Add custom CTA, light theme at 760 pixels" src="captures/apps-light-760.png">
+<img hidden id="setup-dark-1100" width="1100" height="720" alt="First run setup with no providers, dark theme at 1100 pixels" src="captures/setup-dark-1100.png">
+<img hidden id="setup-dark-760" width="760" height="520" alt="First run setup with no providers, dark theme at 760 pixels" src="captures/setup-dark-760.png">
+<img hidden id="setup-light-1100" width="1100" height="720" alt="First run setup with no providers, light theme at 1100 pixels" src="captures/setup-light-1100.png">
+<img hidden id="setup-light-760" width="760" height="520" alt="First run setup with no providers, light theme at 760 pixels" src="captures/setup-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details><summary>About this walkthrough</summary><p>Offline captures of the B.07.5 desktop app with reduced motion across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520. Custom model/effort selection, multi-provider usage trends, shared subscription fingerprints, LED dot-matrix meters, spend warnings, Morning Briefing handoff, six mini-flow schedule starters, and first-run setup are verified without touching real CLI files.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

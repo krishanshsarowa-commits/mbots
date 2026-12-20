@@ -98,6 +98,7 @@ export function StarterFlowCard({ template, onSelect }: StarterFlowCardProps): R
   return (
     <button
       type="button"
+      data-starter-card={template.id}
       onClick={() => onSelect(template)}
       className="group flex flex-col justify-between text-left rounded-xl border border-border-subtle bg-surface p-3.5 shadow-xs hover:border-border-strong hover:bg-surface-2 transition-colors duration-fast focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
@@ -117,15 +118,15 @@ export function StarterFlowCard({ template, onSelect }: StarterFlowCardProps): R
           {/* Neutral step node */}
           <span className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-mono text-fg-primary shadow-xs min-w-0">
             <StepIcon className="h-3.5 w-3.5 shrink-0 text-fg-secondary" />
-            <span className="truncate max-w-[96px]">{meta.stepLabel}</span>
+            <span className="truncate">{meta.stepLabel}</span>
           </span>
 
-          <span className="h-px flex-1 bg-border-strong" />
+          <span className="h-px flex-1 min-w-[8px] bg-border-strong" />
 
           {/* Inverted output node */}
           <span className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-2 py-1.5 text-[11px] font-mono font-semibold text-accent-fg shadow-xs min-w-0">
             <OutputIcon className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate max-w-[92px]">{meta.outputLabel}</span>
+            <span className="truncate">{meta.outputLabel}</span>
           </span>
         </div>
       </div>

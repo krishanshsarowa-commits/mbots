@@ -26,21 +26,21 @@ export function getProviderStrokeStyle(providerId: CliProviderId): ProviderStrok
       };
     case 'antigravity':
       return {
-        stroke: 'var(--fg-primary)',
+        stroke: 'var(--text-primary)',
         dashArray: '6 4',
         strokeWidth: 1.8,
         label: PROVIDER_LABELS.antigravity,
       };
     case 'opencode':
       return {
-        stroke: 'var(--fg-secondary)',
+        stroke: 'var(--text-secondary)',
         dashArray: '2 3',
         strokeWidth: 1.8,
         label: PROVIDER_LABELS.opencode,
       };
     case 'claude':
       return {
-        stroke: 'var(--fg-primary)',
+        stroke: 'var(--text-primary)',
         dashArray: '8 3 2 3',
         strokeWidth: 1.7,
         label: PROVIDER_LABELS.claude,

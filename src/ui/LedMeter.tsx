@@ -50,13 +50,13 @@ export function LedMeter({
   const trackColor =
     tone === 'alert'
       ? 'color-mix(in srgb, var(--action-red) 22%, transparent)'
-      : 'color-mix(in srgb, var(--fg-primary) 16%, transparent)';
+      : 'color-mix(in srgb, var(--text-primary) 16%, transparent)';
   const fillColor =
     tone === 'alert'
       ? 'var(--action-red)'
       : tone === 'muted'
-        ? 'var(--fg-muted)'
-        : 'var(--fg-primary)';
+        ? 'var(--text-muted)'
+        : 'var(--text-primary)';
 
   const trackPattern = {
     backgroundImage: `radial-gradient(circle, ${trackColor} ${dotRadius}, transparent calc(${dotRadius} + 0.4px))`,
@@ -113,7 +113,6 @@ export function LedMeter({
           />
         ) : null}
       </div>
-      <p className="sr-only">{valueText}</p>
     </div>
   );
 }
