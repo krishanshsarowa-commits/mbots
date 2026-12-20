@@ -15,6 +15,7 @@ import {
   Search,
   Sparkles,
   Sun,
+  Users,
   X,
 } from 'lucide-react';
 import type { Channel, Minion, Role } from '../lib/api';
@@ -45,13 +46,14 @@ import {
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
-  activeWorkspace?: 'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null;
+  activeWorkspace?: 'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null;
   listCollapsed?: boolean;
   onToggleListCollapsed?: () => void;
   onOpenTeam?: () => void;
   onOpenBriefing?: () => void;
   onOpenCalendar?: () => void;
   onOpenAutomations?: () => void;
+  onOpenCrm?: () => void;
   onOpenLibrary?: () => void;
   onOpenUsage?: () => void;
   onOpenHire: () => void;
@@ -255,6 +257,7 @@ export function Sidebar({
   onOpenBriefing,
   onOpenCalendar,
   onOpenAutomations,
+  onOpenCrm,
   onOpenLibrary,
   onOpenUsage,
   onOpenHire,
@@ -478,7 +481,7 @@ export function Sidebar({
   };
 
   const railBtnBase =
-    'relative w-full flex flex-col items-center justify-center gap-0.5 min-[900px]:gap-1 rounded-md py-1.5 min-[900px]:py-2 transition-colors duration-fast ease-out select-none';
+    'relative w-full flex flex-col items-center justify-center gap-0.5 min-[900px]:gap-1 rounded-md py-1 min-[900px]:py-1.5 transition-colors duration-fast ease-out select-none';
 
   return (
     <aside
@@ -489,11 +492,12 @@ export function Sidebar({
       {/* Primary Section Rail — 72px desktop / 60px compact */}
       <nav
         aria-label="Primary navigation"
-        className="w-rail shrink-0 h-full flex flex-col items-center px-0.5 min-[900px]:px-1 py-2 min-[900px]:py-3 gap-1 min-[900px]:gap-1.5 bg-rail border-r border-border-subtle"
+        className="w-rail shrink-0 h-full flex flex-col items-center px-0.5 min-[900px]:px-1 py-1.5 min-[900px]:py-2.5 gap-0.5 min-[900px]:gap-1 bg-rail border-r border-border-subtle"
       >
         {/* Expand button when team list is collapsed */}
         {isCollapsed &&
         activeWorkspace !== 'calendar' &&
+        activeWorkspace !== 'crm' &&
         activeWorkspace !== 'library' &&
         activeWorkspace !== 'apps' &&
         activeWorkspace !== 'providers' &&
@@ -505,14 +509,14 @@ export function Sidebar({
             title="Expand team list"
             size="sm"
             onClick={toggleCollapse}
-            className="mb-1"
+            className="mb-0.5"
           >
             <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
           </IconButton>
         ) : (
           <div
             aria-hidden="true"
-            className="mb-1 flex h-7 w-7 items-center justify-center rounded-full border border-border-subtle bg-surface"
+            className="mb-0.5 flex h-6 w-6 min-[900px]:h-7 min-[900px]:w-7 items-center justify-center rounded-full border border-border-subtle bg-surface"
           >
             <span className="h-2 w-2 rounded-full bg-danger" />
           </div>
@@ -628,6 +632,27 @@ export function Sidebar({
           </button>
         ) : null}
 
+        {onOpenCrm ? (
+          <button
+            type="button"
+            aria-label="CRM — Open Contacts and Companies"
+            aria-current={activeWorkspace === 'crm' ? 'page' : undefined}
+            title="CRM"
+            onClick={onOpenCrm}
+            className={cn(
+              railBtnBase,
+              activeWorkspace === 'crm'
+                ? 'bg-accent text-accent-fg'
+                : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+            )}
+          >
+            <Users className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+            <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+              CRM
+            </span>
+          </button>
+        ) : null}
+
         {onOpenLibrary ? (
           <button
             type="button"
@@ -717,6 +742,7 @@ export function Sidebar({
       {/* Collapsible Contextual Team List — 240px desktop / 186px compact */}
       {!isCollapsed &&
       activeWorkspace !== 'calendar' &&
+      activeWorkspace !== 'crm' &&
       activeWorkspace !== 'library' &&
       activeWorkspace !== 'apps' &&
       activeWorkspace !== 'providers' &&

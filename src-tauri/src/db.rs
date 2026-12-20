@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 16;
+pub const LATEST_SCHEMA_VERSION: u32 = 17;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -1774,7 +1774,7 @@ impl Database {
         read_user_version(&conn).map_err(|e| format!("failed to read user_version: {e}"))
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         self.conn
             .lock()
             .map_err(|_| "database mutex poisoned".to_string())
@@ -9565,6 +9565,119 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 16: {e}"))?;
     }
 
+    if version < 17 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 17: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 17: {e}"))?;
+        if version < 17 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS crm_companies (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     normalized_name TEXT NOT NULL,
+                     domain TEXT,
+                     normalized_domain TEXT,
+                     industry TEXT,
+                     website TEXT,
+                     phone TEXT,
+                     location TEXT,
+                     summary TEXT NOT NULL DEFAULT '',
+                     owner_minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     archived INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS crm_contacts (
+                     id TEXT PRIMARY KEY,
+                     company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+                     full_name TEXT NOT NULL,
+                     normalized_name TEXT NOT NULL,
+                     job_title TEXT,
+                     email TEXT,
+                     normalized_email TEXT,
+                     phone TEXT,
+                     normalized_phone TEXT,
+                     preferred_channel TEXT,
+                     consent_status TEXT NOT NULL DEFAULT 'unknown',
+                     notes_summary TEXT NOT NULL DEFAULT '',
+                     owner_minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     archived INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS crm_activities (
+                     id TEXT PRIMARY KEY,
+                     company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+                     contact_id TEXT REFERENCES crm_contacts(id) ON DELETE SET NULL,
+                     kind TEXT NOT NULL,
+                     direction TEXT,
+                     title TEXT NOT NULL,
+                     body TEXT NOT NULL DEFAULT '',
+                     author_kind TEXT NOT NULL DEFAULT 'owner',
+                     author_name TEXT NOT NULL DEFAULT 'Owner',
+                     minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     app_id TEXT REFERENCES connected_apps(id) ON DELETE SET NULL,
+                     app_slug TEXT,
+                     app_name_snapshot TEXT,
+                     external_message_id TEXT,
+                     external_thread_ref TEXT,
+                     sender_ref TEXT,
+                     recipient_ref TEXT,
+                     library_item_id TEXT REFERENCES library_items(id) ON DELETE SET NULL,
+                     library_version_number INTEGER,
+                     library_title_snapshot TEXT,
+                     thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                     channel_id TEXT REFERENCES channels(id) ON DELETE SET NULL,
+                     message_id TEXT,
+                     conversation_title_snapshot TEXT,
+                     permission_checked_at INTEGER,
+                     occurred_at INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_crm_companies_norm_domain
+                     ON crm_companies(normalized_domain)
+                     WHERE normalized_domain IS NOT NULL AND archived = 0;
+                 CREATE INDEX IF NOT EXISTS idx_crm_companies_norm_name
+                     ON crm_companies(normalized_name)
+                     WHERE archived = 0;
+                 CREATE INDEX IF NOT EXISTS idx_crm_companies_updated
+                     ON crm_companies(archived, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_contacts_company
+                     ON crm_contacts(company_id, archived, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_contacts_norm_email
+                     ON crm_contacts(normalized_email)
+                     WHERE normalized_email IS NOT NULL AND archived = 0;
+                 CREATE INDEX IF NOT EXISTS idx_crm_contacts_norm_phone
+                     ON crm_contacts(normalized_phone)
+                     WHERE normalized_phone IS NOT NULL AND archived = 0;
+                 CREATE INDEX IF NOT EXISTS idx_crm_contacts_norm_name
+                     ON crm_contacts(normalized_name)
+                     WHERE archived = 0;
+                 CREATE INDEX IF NOT EXISTS idx_crm_contacts_updated
+                     ON crm_contacts(archived, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_activities_contact_time
+                     ON crm_activities(contact_id, occurred_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_activities_company_time
+                     ON crm_activities(company_id, occurred_at DESC);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_activities_external_dedup
+                     ON crm_activities(app_id, external_message_id, contact_id)
+                     WHERE external_message_id IS NOT NULL AND contact_id IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_crm_activities_library_item
+                     ON crm_activities(library_item_id);
+                 CREATE INDEX IF NOT EXISTS idx_crm_activities_thread
+                     ON crm_activities(thread_id);
+                 PRAGMA user_version = 17;",
+            )
+            .map_err(|e| format!("failed to apply migration 17 schema: {e}"))?;
+            version = 17;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 17: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -9581,7 +9694,16 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v17_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS crm_activities;
+             DROP TABLE IF EXISTS crm_contacts;
+             DROP TABLE IF EXISTS crm_companies;",
+        );
+    }
+
     fn drop_v16_columns(conn: &Connection) {
+        drop_v17_tables(conn);
         let _ = conn.execute_batch(
             "DROP INDEX IF EXISTS idx_automation_runs_occurrence;
              DROP INDEX IF EXISTS idx_automation_runs_scheduled_for;",
@@ -11927,5 +12049,50 @@ mod tests {
             .list_recent_briefing_runs(due_at - 60_000, 50)
             .unwrap();
         assert!(briefing_runs.is_empty());
+    }
+
+    #[test]
+    fn migration_16_to_17_creates_crm_tables_and_preserves_existing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Bramble", "sales", "bramble", "sky", "bramble", 1, None, None, None)
+            })
+            .unwrap();
+        drop(db);
+
+        // Downgrade to schema 16 (pre-B.12)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v17_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 16;").unwrap();
+        }
+
+        // Reopen -> Migration 16 -> 17 applies cleanly and preserves prior minions
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(upgraded.list_minions().unwrap().len(), 1);
+        assert_eq!(upgraded.list_minions().unwrap()[0].id, minion.id);
+
+        // Verify all 3 CRM tables and 13 indexes exist cleanly
+        let conn = upgraded.lock_conn().unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'crm_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(tables, vec!["crm_activities", "crm_companies", "crm_contacts"]);
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_crm_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 13);
     }
 }

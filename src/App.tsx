@@ -73,6 +73,9 @@ const AutomationsView = lazy(() =>
 const CalendarView = lazy(() =>
   import('./components/CalendarView').then((m) => ({ default: m.CalendarView })),
 );
+const CrmView = lazy(() =>
+  import('./components/CrmView').then((m) => ({ default: m.CrmView })),
+);
 const LibraryView = lazy(() =>
   import('./components/LibraryView').then((m) => ({ default: m.LibraryView })),
 );
@@ -175,17 +178,19 @@ export function App() {
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [providersModalInitialAccountId, setProvidersModalInitialAccountId] = useState<string | null>(null);
-  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
   const [libraryTargetItemId, setLibraryTargetItemId] = useState<string | null>(null);
-  const calendarReturnView = useRef<'briefing' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const calendarReturnView = useRef<'briefing' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
   const calendarReturnFocusRef = useRef<HTMLElement | null>(null);
-  const libraryReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'apps' | 'providers' | 'usage' | null>(null);
+  const crmReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const crmReturnFocusRef = useRef<HTMLElement | null>(null);
+  const libraryReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'crm' | 'apps' | 'providers' | 'usage' | null>(null);
   const libraryReturnFocusRef = useRef<HTMLElement | null>(null);
-  const appsReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'providers' | 'usage' | null>(null);
+  const appsReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'providers' | 'usage' | null>(null);
   const appsReturnFocusRef = useRef<HTMLElement | null>(null);
-  const providersReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'usage' | null>(null);
+  const providersReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'usage' | null>(null);
   const providersReturnFocusRef = useRef<HTMLElement | null>(null);
-  const usageReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | null>(null);
+  const usageReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | null>(null);
   const usageReturnFocusRef = useRef<HTMLElement | null>(null);
   const usageReturnFromBriefingLinkRef = useRef(false);
   const [usageFocusSection, setUsageFocusSection] = useState<'budgets' | null>(null);
@@ -213,6 +218,36 @@ export function App() {
       }
     });
   }, []);
+  const openCrmWorkspace = useCallback(() => {
+    if (workspaceView === 'crm') return;
+    crmReturnView.current = workspaceView;
+    crmReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeProfile();
+    setWorkspaceView('crm');
+  }, [closeProfile, workspaceView]);
+  const closeCrmWorkspace = useCallback(() => {
+    setWorkspaceView(crmReturnView.current);
+    requestAnimationFrame(() => {
+      const target = crmReturnFocusRef.current;
+      if (target && document.contains(target)) {
+        target.focus();
+      }
+    });
+  }, []);
+  const openChannelById = useCallback(
+    (channelId: string) => {
+      const exists = useChannelsStore.getState().channels.some((c) => c.id === channelId);
+      if (!exists) {
+        showToast('This channel is no longer available.');
+        return;
+      }
+      setWorkspaceView(null);
+      selectChannel(channelId);
+      closeProfile();
+    },
+    [closeProfile, selectChannel, showToast],
+  );
   const openLibraryWorkspace = useCallback(() => {
     if (workspaceView === 'library') return;
     libraryReturnView.current = workspaceView;
@@ -620,6 +655,7 @@ export function App() {
           closeProfile();
           setWorkspaceView('automations');
         }}
+        onOpenCrm={openCrmWorkspace}
         onOpenLibrary={openLibraryWorkspace}
         onOpenUsage={openUsageWorkspace}
         onOpenHire={() => setHireModalOpen(true)}
@@ -675,6 +711,16 @@ export function App() {
             onOpenCalendar={openCalendarWorkspace}
             onOpenMinionChat={(id) => void openMinionChat(id)}
             onOpenHire={() => setHireModalOpen(true)}
+          />
+        </Suspense>
+      ) : workspaceView === 'crm' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <CrmView
+            onClose={closeCrmWorkspace}
+            onOpenLibraryItem={openLibraryItem}
+            onOpenMinionChat={(id, threadId) => void openMinionChat(id, threadId)}
+            onOpenChannel={openChannelById}
+            onOpenApps={openAppsWorkspace}
           />
         </Suspense>
       ) : workspaceView === 'library' ? (

@@ -3,6 +3,7 @@ mod architect;
 mod browser;
 mod cdp;
 mod cli;
+mod crm;
 mod db;
 mod library;
 mod mcp_gateway;
@@ -3047,6 +3048,162 @@ fn open_library_item_folder(
         .map_err(|e| format!("Failed to show file in folder: {e}"))
 }
 
+#[tauri::command]
+fn list_crm_companies(
+    query: Option<crm::CrmListQuery>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmListPage<crm::CrmCompany>, String> {
+    db.list_crm_companies(&query.unwrap_or_default())
+}
+
+#[tauri::command]
+fn list_crm_contacts(
+    query: Option<crm::CrmListQuery>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmListPage<crm::CrmContact>, String> {
+    db.list_crm_contacts(&query.unwrap_or_default())
+}
+
+#[tauri::command]
+fn list_crm_activities(
+    query: Option<crm::CrmActivityQuery>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmListPage<crm::CrmActivity>, String> {
+    db.list_crm_activities(&query.unwrap_or_default())
+}
+
+#[tauri::command]
+fn get_crm_company_detail(
+    company_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmCompanyDetail, String> {
+    db.get_crm_company_detail(&company_id)
+}
+
+#[tauri::command]
+fn get_crm_contact_detail(
+    contact_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmContactDetail, String> {
+    db.get_crm_contact_detail(&contact_id)
+}
+
+#[tauri::command]
+fn check_crm_duplicates(
+    input: crm::CheckCrmDuplicatesInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<crm::CrmDuplicateCandidate>, String> {
+    db.check_crm_duplicates(&input)
+}
+
+#[tauri::command]
+fn save_crm_company(
+    input: crm::SaveCrmCompanyInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmCompany, String> {
+    db.save_crm_company(&input)
+}
+
+#[tauri::command]
+fn save_crm_contact(
+    input: crm::SaveCrmContactInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmContact, String> {
+    db.save_crm_contact(&input)
+}
+
+#[tauri::command]
+fn archive_crm_company(
+    company_id: String,
+    archived: bool,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    db.archive_crm_company(&company_id, archived)
+}
+
+#[tauri::command]
+fn archive_crm_contact(
+    contact_id: String,
+    archived: bool,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    db.archive_crm_contact(&contact_id, archived)
+}
+
+#[tauri::command]
+fn merge_crm_companies(
+    source_id: String,
+    target_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmCompany, String> {
+    db.merge_crm_companies(&source_id, &target_id)
+}
+
+#[tauri::command]
+fn merge_crm_contacts(
+    source_id: String,
+    target_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmContact, String> {
+    db.merge_crm_contacts(&source_id, &target_id)
+}
+
+#[tauri::command]
+fn add_crm_note(
+    input: crm::AddCrmNoteInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmActivity, String> {
+    db.add_crm_note(&input)
+}
+
+#[tauri::command]
+fn link_crm_file(
+    input: crm::LinkCrmFileInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmActivity, String> {
+    db.link_crm_file(&input)
+}
+
+#[tauri::command]
+fn link_crm_conversation(
+    input: crm::LinkCrmConversationInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmActivity, String> {
+    db.link_crm_conversation(&input)
+}
+
+#[tauri::command]
+fn list_crm_linkable_conversations(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmLinkableConversations, String> {
+    db.list_crm_linkable_conversations()
+}
+
+#[tauri::command]
+fn list_linkable_permitted_messages(
+    contact_id: Option<String>,
+    company_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<crm::LinkablePermittedMessage>, String> {
+    db.list_linkable_permitted_messages(contact_id.as_deref(), company_id.as_deref())
+}
+
+#[tauri::command]
+fn link_crm_permitted_message(
+    input: crm::LinkCrmMessageInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmActivity, String> {
+    db.link_crm_permitted_message(&input)
+}
+
+#[tauri::command]
+fn delete_crm_activity(
+    activity_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    db.delete_crm_activity(&activity_id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -3274,7 +3431,26 @@ pub fn run(started_at: Instant) {
             update_library_item,
             delete_library_item,
             open_library_item_external,
-            open_library_item_folder
+            open_library_item_folder,
+            list_crm_companies,
+            list_crm_contacts,
+            list_crm_activities,
+            get_crm_company_detail,
+            get_crm_contact_detail,
+            check_crm_duplicates,
+            save_crm_company,
+            save_crm_contact,
+            archive_crm_company,
+            archive_crm_contact,
+            merge_crm_companies,
+            merge_crm_contacts,
+            add_crm_note,
+            link_crm_file,
+            link_crm_conversation,
+            list_crm_linkable_conversations,
+            list_linkable_permitted_messages,
+            link_crm_permitted_message,
+            delete_crm_activity
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

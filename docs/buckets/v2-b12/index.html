@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.12 Contacts, Companies &amp; Communication History review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:260px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:56px 1fr 72px;align-items:center;gap:6px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="crm-contact-history" data-note="Contact profile for Sarah Chen under Northstar Robotics linking all four history sources directly to her timeline: a Call note, a permitted B.04 Gmail message, a B.09/B.10 Library price sheet (with version badge and Open in Library jump), and a Bramble chat conversation.">01 · Contact · All four history types</option>
+<option value="crm-company-overview" data-note="Company overview for Northstar Robotics showing both distinct contacts (Sarah Chen and Marcus Rivera) and a rolled-up attributed company timeline while keeping each coworker's personal history strictly isolated.">02 · Company · Two contacts &amp; roll-up</option>
+<option value="crm-duplicate-guard" data-note="Live duplicate detection catches normalized exact email matches (SARAH@northstar.io → sarah@northstar.io) before save, preventing silent duplicate contacts and offering Open existing or Merge.">03 · Live duplicate guard</option>
+<option value="crm-merged-history" data-note="Non-destructive merge combines duplicate contacts atomically in SQLite, preserving Sarah's email, strictest Opted out consent status, and all five linked timeline items across restarts.">04 · Non-destructive merge &amp; opt-out</option>
+<option value="crm-empty" data-note="With zero installed AI providers, CRM opens cleanly from the 8-item primary rail with zero vertical clipping at 760 × 520 and ready New company / New contact actions.">05 · Empty CRM (no providers)</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="crm-contact-history-dark-1100" width="1100" height="720" alt="Sarah Chen contact profile with note, permitted Gmail message, Library file, and conversation in dark theme at 1100 pixels" src="captures/crm-contact-history-dark-1100.png">
+<img hidden id="crm-contact-history-dark-760" width="760" height="520" alt="Sarah Chen contact profile with all four history types in dark theme at 760 pixels" src="captures/crm-contact-history-dark-760.png">
+<img hidden id="crm-contact-history-light-1100" width="1100" height="720" alt="Sarah Chen contact profile with all four history types in light theme at 1100 pixels" src="captures/crm-contact-history-light-1100.png">
+<img hidden id="crm-contact-history-light-760" width="760" height="520" alt="Sarah Chen contact profile with all four history types in light theme at 760 pixels" src="captures/crm-contact-history-light-760.png">
+<img hidden id="crm-company-overview-dark-1100" width="1100" height="720" alt="Northstar Robotics company overview with two contacts and combined timeline in dark theme at 1100 pixels" src="captures/crm-company-overview-dark-1100.png">
+<img hidden id="crm-company-overview-dark-760" width="760" height="520" alt="Northstar Robotics company overview with two contacts in dark theme at 760 pixels" src="captures/crm-company-overview-dark-760.png">
+<img hidden id="crm-company-overview-light-1100" width="1100" height="720" alt="Northstar Robotics company overview with two contacts and combined timeline in light theme at 1100 pixels" src="captures/crm-company-overview-light-1100.png">
+<img hidden id="crm-company-overview-light-760" width="760" height="520" alt="Northstar Robotics company overview with two contacts in light theme at 760 pixels" src="captures/crm-company-overview-light-760.png">
+<img hidden id="crm-duplicate-guard-dark-1100" width="1100" height="720" alt="Live exact-email duplicate guard disabling creation in dark theme at 1100 pixels" src="captures/crm-duplicate-guard-dark-1100.png">
+<img hidden id="crm-duplicate-guard-dark-760" width="760" height="520" alt="Live exact-email duplicate guard in dark theme at 760 pixels" src="captures/crm-duplicate-guard-dark-760.png">
+<img hidden id="crm-duplicate-guard-light-1100" width="1100" height="720" alt="Live exact-email duplicate guard disabling creation in light theme at 1100 pixels" src="captures/crm-duplicate-guard-light-1100.png">
+<img hidden id="crm-duplicate-guard-light-760" width="760" height="520" alt="Live exact-email duplicate guard in light theme at 760 pixels" src="captures/crm-duplicate-guard-light-760.png">
+<img hidden id="crm-merged-history-dark-1100" width="1100" height="720" alt="Merged Sarah Chen contact preserving opt-out consent and all five timeline items in dark theme at 1100 pixels" src="captures/crm-merged-history-dark-1100.png">
+<img hidden id="crm-merged-history-dark-760" width="760" height="520" alt="Merged Sarah Chen contact in dark theme at 760 pixels" src="captures/crm-merged-history-dark-760.png">
+<img hidden id="crm-merged-history-light-1100" width="1100" height="720" alt="Merged Sarah Chen contact preserving opt-out consent and all five timeline items in light theme at 1100 pixels" src="captures/crm-merged-history-light-1100.png">
+<img hidden id="crm-merged-history-light-760" width="760" height="520" alt="Merged Sarah Chen contact in light theme at 760 pixels" src="captures/crm-merged-history-light-760.png">
+<img hidden id="crm-empty-dark-1100" width="1100" height="720" alt="Empty CRM workspace with zero AI providers in dark theme at 1100 pixels" src="captures/crm-empty-dark-1100.png">
+<img hidden id="crm-empty-dark-760" width="760" height="520" alt="Empty CRM workspace with zero AI providers in dark theme at 760 pixels" src="captures/crm-empty-dark-760.png">
+<img hidden id="crm-empty-light-1100" width="1100" height="720" alt="Empty CRM workspace with zero AI providers in light theme at 1100 pixels" src="captures/crm-empty-light-1100.png">
+<img hidden id="crm-empty-light-760" width="760" height="520" alt="Empty CRM workspace with zero AI providers in light theme at 760 pixels" src="captures/crm-empty-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.11 vs B.12 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · 5-run median</h3><div class="line"><span>B.11</span><div class="track" aria-hidden="true"><span style="width:91.34%"></span></div><b>485 ms</b></div><div class="line"><span>B.12</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>531 ms</b></div><div class="line"><span>950 CRM</span><div class="track" aria-hidden="true"><span style="width:93.22%"></span></div><b>495 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.11</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>398.2 MiB</b></div><div class="line"><span>B.12</span><div class="track" aria-hidden="true"><span style="width:97.33%"></span></div><b>387.6 MiB</b></div><div class="line"><span>950 CRM</span><div class="track" aria-hidden="true"><span style="width:98.28%"></span></div><b>391.4 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.11</span><div class="track" aria-hidden="true"><span style="width:99.40%"></span></div><b>33.2 ms</b></div><div class="line"><span>B.12</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.4 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.11</span><div class="track" aria-hidden="true"><span style="width:97.74%"></span></div><b>3.46 MiB</b></div><div class="line"><span>B.12</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.54 MiB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Official scrubbed harness cold start: 504 ms median (budget &lt;= 2,000 ms). Same-session 10-pair alternating cold start: B.11 469.5 ms vs B.12 497.5 ms. Populated CRM (100 companies, 250 contacts, 600 activities) cold start: 495 ms median, 24 s settled working set 391.36 MiB (mbots.exe 29.50 MiB). Main JS gzip 115.76 kB with CrmView (17.85 kB), CalendarView (11.95 kB), LibraryView (10.14 kB), and UsageView (14.15 kB) kept strictly lazy and unrequested at Team startup.</p></details>
+<details><summary>About this walkthrough</summary><p>Offline Chromium captures of Bucket B.12 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom and reduced-motion checks). Company + multi-contact isolation, notes, permitted B.04 Gmail messages, B.09/B.10 Library file links with Open in Library jump, Team conversation links, live duplicate prevention, non-destructive merge preserving strictest opt-out consent, reload persistence, 8-item primary rail vertical fit, and zero startup CRM JS are verified without touching host data or vendor CLI files.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>
