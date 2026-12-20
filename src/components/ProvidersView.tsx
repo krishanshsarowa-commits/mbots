@@ -1143,6 +1143,15 @@ export function ProvidersView({
             <div className="space-y-4">
               {groupedProviders.map((group) => {
                 const supportsMulti = group.capability?.supportsIsolatedAccounts ?? group.providerId !== 'antigravity';
+                const supportsKnowledgeIsolation =
+                  group.capability?.supportsKnowledgeIsolation ??
+                  (group.providerId === 'claude' || group.providerId === 'opencode');
+                const isolationTitle =
+                  group.capability?.knowledgeIsolationMechanism ??
+                  group.capability?.knowledgeIsolationUnsupportedReason ??
+                  (supportsKnowledgeIsolation
+                    ? 'Runs in verified isolated mode when restricted Library files exist.'
+                    : 'Local CLI can read files directly; blocked while restricted Library files exist.');
                 return (
                   <section
                     key={group.providerId}
@@ -1156,6 +1165,19 @@ export function ProvidersView({
                         </h2>
                         <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-fg-muted">
                           {supportsMulti ? 'Isolated accounts' : 'Single account'}
+                        </span>
+                        <span
+                          title={isolationTitle}
+                          className={cn(
+                            'rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium',
+                            supportsKnowledgeIsolation
+                              ? 'border-border-strong bg-surface-2 text-fg-primary'
+                              : 'border-border-subtle bg-subtle text-fg-muted',
+                          )}
+                        >
+                          {supportsKnowledgeIsolation
+                            ? 'Isolated knowledge'
+                            : 'Blocked on restricted files'}
                         </span>
                       </div>
 

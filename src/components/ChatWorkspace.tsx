@@ -19,6 +19,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FileText,
   FolderPlus,
   GitFork,
   History,
@@ -94,6 +95,7 @@ export interface ChatWorkspaceProps {
   onOpenMinionApps?: () => void;
   onOpenMinionBrowser?: () => void;
   onOpenProviders: (accountId?: string | null) => void;
+  onOpenLibraryItem?: (itemId: string) => void;
   onOpenOrgChart?: () => void;
   onManageApprovalPermissions?: (approval: ActionApproval) => void;
 }
@@ -353,6 +355,7 @@ interface MessageRowProps {
   pendingApprovalMinionIds: Set<string>;
   onRetry?: () => void;
   onOpenProviders: () => void;
+  onOpenLibraryItem?: (itemId: string) => void;
 }
 
 const MessageRow = memo(function MessageRow({
@@ -363,6 +366,7 @@ const MessageRow = memo(function MessageRow({
   pendingApprovalMinionIds,
   onRetry,
   onOpenProviders,
+  onOpenLibraryItem,
 }: MessageRowProps) {
   const isUser = message.role === 'user';
   const isStreaming = message.status === 'streaming';
@@ -512,7 +516,39 @@ const MessageRow = memo(function MessageRow({
                 aria-label="Generating reply"
               />
             ) : message.status === 'completed' ? (
-              <div className="mt-2 pt-2 border-t border-border-subtle/70 flex items-center justify-end">
+              <div className="mt-2 pt-2 border-t border-border-subtle/70 flex flex-wrap items-center justify-between gap-2">
+                {message.knowledgeCitations && message.knowledgeCitations.length > 0 ? (
+                  <div
+                    data-testid="knowledge-citations"
+                    className="flex flex-wrap items-center gap-1.5 min-w-0"
+                  >
+                    <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-fg-muted">
+                      Sources used:
+                    </span>
+                    {message.knowledgeCitations.map((cite) => {
+                      const verLabel = cite.restoredFromVersion
+                        ? `v${cite.versionNumber} (from v${cite.restoredFromVersion})`
+                        : `v${cite.versionNumber}`;
+                      return (
+                        <button
+                          key={`${cite.itemId}:v${cite.versionNumber}`}
+                          type="button"
+                          onClick={() => onOpenLibraryItem?.(cite.itemId)}
+                          title={`Open ${cite.title} (${cite.filename}) · ${verLabel} in Library`}
+                          className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg-primary hover:bg-hover transition-colors duration-fast"
+                        >
+                          <FileText className="h-3 w-3 shrink-0 text-fg-muted" aria-hidden="true" />
+                          <span className="truncate max-w-[180px]">{cite.title}</span>
+                          <span className="font-mono text-[10px] text-fg-secondary shrink-0">
+                            {verLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <span />
+                )}
                 <button
                   type="button"
                   disabled={savingToLibrary}
@@ -590,6 +626,7 @@ export function ChatWorkspace({
   onOpenMinionApps,
   onOpenMinionBrowser,
   onOpenProviders,
+  onOpenLibraryItem,
   onOpenOrgChart,
   onManageApprovalPermissions,
 }: ChatWorkspaceProps) {
@@ -697,6 +734,7 @@ export function ChatWorkspace({
   const [showLatest, setShowLatest] = useState(false);
   const [sending, setSending] = useState(false);
   const [changingAccount, setChangingAccount] = useState(false);
+  const [isolationBlockError, setIsolationBlockError] = useState<string | null>(null);
   const minionIdRef = useRef(minion.id);
   minionIdRef.current = minion.id;
   const assignedAccount = minion.providerAccountId ?? (minion.providerId ? `sys-${minion.providerId}` : '');
@@ -796,6 +834,10 @@ export function ChatWorkspace({
   }, [minion.id, loadThreads, showToast]);
 
   useEffect(openConversation, [openConversation]);
+
+  useEffect(() => {
+    setIsolationBlockError(null);
+  }, [minion.id, effectiveProvider.accountId, minion.modelSelectionMode]);
 
   useEffect(() => {
     if (!activeThreadId) return;
@@ -902,12 +944,18 @@ export function ChatWorkspace({
         return;
       }
       setSending(true);
+      setIsolationBlockError(null);
       stickToBottomRef.current = true;
       try {
         await sendMessage(minion.id, targetThreadId, trimmed);
         if (useChatStore.getState().drafts[targetThreadId] === text) setDraft(targetThreadId, '');
       } catch (err) {
-        showToast(formatApiError(err));
+        const msg = formatApiError(err);
+        if (/protected\s+(library\s+)?knowledge/i.test(msg)) {
+          setIsolationBlockError(msg);
+        } else {
+          showToast(msg);
+        }
       } finally {
         setSending(false);
       }
@@ -1288,6 +1336,7 @@ export function ChatWorkspace({
                         pendingApprovalMinionIds={pendingApprovalMinionIds}
                         onRetry={retryHandler}
                         onOpenProviders={() => onOpenProviders(effectiveProvider.accountId)}
+                        onOpenLibraryItem={onOpenLibraryItem}
                       />
                       {msgApprovals.length > 0 ? (
                         <div className="lg:pl-11 space-y-2">
@@ -1333,6 +1382,34 @@ export function ChatWorkspace({
         {/* Composer */}
         <footer className="shrink-0 border-t border-border-subtle bg-surface px-2.5 min-[900px]:px-5 py-2.5 min-[900px]:py-3">
           <div className="max-w-3xl mx-auto">
+            {isolationBlockError ? (
+              <div
+                role="alert"
+                data-testid="chat-isolation-blocked-banner"
+                className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger-border bg-danger-subtle px-3 py-2 text-xs text-fg-primary"
+              >
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-danger-ink" aria-hidden="true" />
+                  <p className="leading-snug break-words">{isolationBlockError}</p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => onOpenProviders(effectiveProvider.accountId)}
+                  >
+                    Switch AI account
+                  </Button>
+                  <IconButton
+                    aria-label="Dismiss protected knowledge notice"
+                    size="sm"
+                    onClick={() => setIsolationBlockError(null)}
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </IconButton>
+                </div>
+              </div>
+            ) : null}
             <div className="flex items-end gap-2 rounded-xl border border-border-strong bg-canvas px-3 py-1.5 focus-within:border-border-focus transition-colors duration-fast">
               <textarea
                 ref={composerRef}

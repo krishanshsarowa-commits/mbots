@@ -509,12 +509,48 @@ export async function browserSendMessage(
     };
   }
 
+  let knowledgeCitations: import('./api').KnowledgeCitation[] = [];
+  let knowledgeChunks: string[] | null = null;
+  if (
+    typeof window !== 'undefined' &&
+    window.localStorage.getItem('mbots-v2-library-preview-v1')
+  ) {
+    const { browserEvaluateKnowledgeForPrompt } = await import('./browserLibrary');
+    const evalRes = browserEvaluateKnowledgeForPrompt(
+      runtime,
+      ownerMinion.id,
+      trimmed,
+      readyProvider.id,
+      threadId,
+      assistantMessage.id,
+    );
+    if (evalRes.citations.length > 0) {
+      knowledgeCitations = evalRes.citations;
+      const summaryLines = evalRes.permittedSnippets.map(
+        (s) =>
+          `Based on **${s.title}** (**${s.versionLabel}**):\n\n\`\`\`\n${s.content.slice(0, 320)}\n\`\`\`\n`,
+      );
+      knowledgeChunks = [
+        `I checked your shared Company Knowledge in Library:\n\n`,
+        ...summaryLines,
+        `\nSource cited: ${evalRes.permittedSnippets.map((s) => `${s.title} (${s.versionLabel})`).join(', ')}.`,
+      ];
+    } else if (evalRes.deniedTitles.length > 0) {
+      knowledgeChunks = [
+        `Access denied: I do not have permission to read restricted Library documents for this request.\n\n`,
+        `Ask the owner to grant **${ownerMinion.name}** or the **${roleName}** role access in Library if you want me to use that file.`,
+      ];
+    }
+  }
+
   let streamOffsetMs = 60;
   const launch = /\blaunch\b/i.test(trimmed);
   const taskFor = (rep: Minion) => launch
     ? rep.roleId === 'sales' ? 'Plan the first round of customer outreach.' : 'Identify the priorities for launch week.'
     : wordPreview(trimmed, 100);
-  const replyChunks = hasDelegations
+  const replyChunks = knowledgeChunks
+    ? knowledgeChunks
+    : hasDelegations
     ? [
         launch ? 'I recommend a **small pilot before the full launch**. That gives us time to fix issues before inviting everyone.\n\n'
           : `I reviewed **${wordPreview(trimmed, 100)}** with the team.\n\n`,
@@ -689,6 +725,7 @@ export async function browserSendMessage(
           ? `Coordinating direct reports (${directReports.map((r) => r.name).join(', ')}) and combining their recommendations.`
           : `Reviewing ${roleName} priorities and recent notes to give a concise recommendation.`,
         status: 'completed',
+        knowledgeCitations: knowledgeCitations.length > 0 ? knowledgeCitations : undefined,
         completedAt: finishedAt,
       };
       const msgs = (latestDb.messagesByThreadId[threadId] ?? []).map((m) =>

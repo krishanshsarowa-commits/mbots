@@ -21,6 +21,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FileText,
   Hash,
   History,
   Loader2,
@@ -141,6 +142,7 @@ interface ChannelMessageRowProps {
   roleToneMap: Map<string, Role>;
   hasPendingApproval: boolean;
   onOpenProviders: () => void;
+  onOpenLibraryItem?: (itemId: string) => void;
 }
 
 const ChannelMessageRow = memo(function ChannelMessageRow({
@@ -148,6 +150,7 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
   roleToneMap,
   hasPendingApproval,
   onOpenProviders,
+  onOpenLibraryItem,
 }: ChannelMessageRowProps) {
   const isStreaming = message.status === 'streaming';
   const livePhase = useBotActivityStore((state) =>
@@ -277,6 +280,35 @@ const ChannelMessageRow = memo(function ChannelMessageRow({
                 className="mt-1 inline-block h-2 w-2 rounded-full bg-fg-primary motion-safe:animate-pulse"
                 aria-label="Generating reply"
               />
+            ) : message.knowledgeCitations && message.knowledgeCitations.length > 0 ? (
+              <div
+                data-testid="knowledge-citations"
+                className="mt-2 pt-2 border-t border-border-subtle/70 flex flex-wrap items-center gap-1.5"
+              >
+                <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-fg-muted">
+                  Sources used:
+                </span>
+                {message.knowledgeCitations.map((cite) => {
+                  const verLabel = cite.restoredFromVersion
+                    ? `v${cite.versionNumber} (from v${cite.restoredFromVersion})`
+                    : `v${cite.versionNumber}`;
+                  return (
+                    <button
+                      key={`${cite.itemId}:v${cite.versionNumber}`}
+                      type="button"
+                      onClick={() => onOpenLibraryItem?.(cite.itemId)}
+                      title={`Open ${cite.title} (${cite.filename}) · ${verLabel} in Library`}
+                      className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg-primary hover:bg-hover transition-colors duration-fast"
+                    >
+                      <FileText className="h-3 w-3 shrink-0 text-fg-muted" aria-hidden="true" />
+                      <span className="truncate max-w-[180px]">{cite.title}</span>
+                      <span className="font-mono text-[10px] text-fg-secondary shrink-0">
+                        {verLabel}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             ) : null}
           </div>
         ) : isStreaming ? (
@@ -337,6 +369,7 @@ export interface ChannelWorkspaceProps {
   channel: Channel;
   onEditChannel: (channel: Channel) => void;
   onOpenProviders: (accountId?: string | null) => void;
+  onOpenLibraryItem?: (itemId: string) => void;
   onManageApprovalPermissions?: (approval: ActionApproval) => void;
 }
 
@@ -344,6 +377,7 @@ export function ChannelWorkspace({
   channel,
   onEditChannel,
   onOpenProviders,
+  onOpenLibraryItem,
   onManageApprovalPermissions,
 }: ChannelWorkspaceProps) {
   const allMinions = useMinionsStore((state) => state.minions);
@@ -746,6 +780,7 @@ export function ChannelWorkspace({
                       roleToneMap={roleByNameLower}
                       hasPendingApproval={msgApprovals.some((a) => a.status === 'pending')}
                       onOpenProviders={() => onOpenProviders(null)}
+                      onOpenLibraryItem={onOpenLibraryItem}
                     />
                     {msgApprovals.length > 0 ? (
                       <div className="lg:pl-11 space-y-2">

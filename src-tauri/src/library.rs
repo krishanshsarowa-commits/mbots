@@ -15,9 +15,11 @@ use std::time::UNIX_EPOCH;
 
 pub const LIBRARY_DIR: &str = ".library";
 pub const LIBRARY_UPLOADS_DIR: &str = "uploads";
+pub const LIBRARY_VERSIONS_DIR: &str = "versions";
 pub const LIBRARY_REMOVED_DIR: &str = ".removed";
 pub const MAX_LIBRARY_UPLOAD_BYTES: usize = 50 * 1024 * 1024; // 50 MiB
 pub const MAX_TEXT_PREVIEW_BYTES: u64 = 512 * 1024; // 512 KiB
+pub const MAX_KNOWLEDGE_READ_BYTES: u64 = 128 * 1024; // 128 KiB
 pub const MAX_IMAGE_PREVIEW_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 pub const MAX_MEDIA_PREVIEW_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 pub const MAX_SNIPPET_READ_BYTES: u64 = 64 * 1024; // 64 KiB
@@ -41,6 +43,7 @@ pub const VALID_LIBRARY_STORAGE_KINDS: &[&str] = &[
     "minion_workspace",
     "archived_workspace",
 ];
+pub const VALID_KNOWLEDGE_SCOPES: &[&str] = &["private", "selected", "team"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,9 +88,129 @@ pub struct LibraryItem {
     pub workflow_name_snapshot: Option<String>,
     pub snippet: String,
     pub missing_on_disk: bool,
+    #[serde(default = "default_version_one")]
+    pub current_version: i64,
+    #[serde(default = "default_private_scope")]
+    pub knowledge_scope: String, // "private" | "selected" | "team"
+    #[serde(default)]
+    pub requires_isolation: bool,
+    #[serde(default)]
+    pub grants: Vec<LibraryAccessGrant>,
     pub created_at: i64,
     pub updated_at: i64,
     pub modified_at: i64,
+}
+
+fn default_version_one() -> i64 {
+    1
+}
+
+fn default_private_scope() -> String {
+    "private".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItemVersion {
+    pub id: String,
+    pub item_id: String,
+    pub version_number: i64,
+    pub filename: String,
+    pub ext: String,
+    pub file_category: String,
+    pub mime_type: String,
+    pub byte_size: i64,
+    pub sha256: Option<String>,
+    pub storage_kind: String,
+    pub rel_path: String,
+    pub snippet: String,
+    pub change_note: String,
+    pub restored_from_version: Option<i64>,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryAccessGrant {
+    pub id: String,
+    pub item_id: String,
+    pub grant_kind: String, // "role" | "minion"
+    pub target_id: String,
+    pub target_name: String,
+    pub target_role_name: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryAccessEvent {
+    pub id: String,
+    pub item_id: Option<String>,
+    pub item_title_snapshot: Option<String>,
+    pub version_number: Option<i64>,
+    pub minion_id: Option<String>,
+    pub minion_name_snapshot: Option<String>,
+    pub role_name_snapshot: Option<String>,
+    pub action: String, // "search" | "preview" | "read" | "answer" | "transfer" | "publish" | "revoke" | "replace" | "restore" | "blocked_provider"
+    pub outcome: String, // "allowed" | "denied" | "blocked" | "recorded"
+    pub provider_id: Option<String>,
+    pub reason: String,
+    pub thread_id: Option<String>,
+    pub message_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeCitation {
+    pub item_id: String,
+    pub title: String,
+    pub filename: String,
+    pub version_number: i64,
+    pub restored_from_version: Option<i64>,
+    pub sha256_prefix: Option<String>,
+    pub knowledge_scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItemKnowledgeDetail {
+    pub item: LibraryItem,
+    pub versions: Vec<LibraryItemVersion>,
+    pub grants: Vec<LibraryAccessGrant>,
+    pub recent_events: Vec<LibraryAccessEvent>,
+    pub workspace_isolation_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeAccessDecision {
+    pub permitted: bool,
+    pub item: Option<LibraryItem>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibraryFileInput {
+    pub item_id: String,
+    pub filename: String,
+    pub title: Option<String>,
+    pub change_note: Option<String>,
+    pub source_path: Option<String>,
+    pub content_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLibraryAccessInput {
+    pub item_id: String,
+    pub knowledge_scope: String, // "private" | "selected" | "team"
+    #[serde(default)]
+    pub role_ids: Vec<String>,
+    #[serde(default)]
+    pub minion_ids: Vec<String>,
+    pub requires_isolation: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +242,12 @@ pub struct LibraryCategoryCounts {
     pub uploads: i64,
     pub bot_outputs: i64,
     pub archived: i64,
+    #[serde(default)]
+    pub shared_knowledge: i64,
+    #[serde(default)]
+    pub restricted: i64,
+    #[serde(default)]
+    pub private_only: i64,
     pub document: i64,
     pub spreadsheet: i64,
     pub image: i64,
@@ -132,6 +261,7 @@ pub struct LibraryCategoryCounts {
 pub struct LibraryQuery {
     pub search: Option<String>,
     pub view: Option<String>,
+    pub access_filter: Option<String>,
     pub folder_id: Option<String>,
     pub file_category: Option<String>,
     pub bot_key: Option<String>,
@@ -172,6 +302,14 @@ pub struct LibraryPreview {
     pub truncated_rows: Option<bool>,
     pub truncated_cols: Option<bool>,
     pub notice: Option<String>,
+    #[serde(default)]
+    pub version_number: Option<i64>,
+    #[serde(default)]
+    pub current_version: Option<i64>,
+    #[serde(default)]
+    pub is_historical: bool,
+    #[serde(default)]
+    pub restored_from_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,10 +620,22 @@ pub fn validate_rel_path(storage_kind: &str, rel_path: &str) -> Result<String, S
 
     match storage_kind {
         "managed_upload" => {
-            if parts.len() != 4 || parts[0] != LIBRARY_DIR || parts[1] != LIBRARY_UPLOADS_DIR {
+            let is_upload = parts.len() == 4
+                && parts[0] == LIBRARY_DIR
+                && parts[1] == LIBRARY_UPLOADS_DIR
+                && !parts[2].starts_with('.');
+            let is_version = parts.len() == 5
+                && parts[0] == LIBRARY_DIR
+                && parts[1] == LIBRARY_VERSIONS_DIR
+                && !parts[2].starts_with('.')
+                && parts[3]
+                    .strip_prefix('v')
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            if !is_upload && !is_version {
                 return Err("Uploaded file must stay inside the managed Library folder.".to_string());
             }
-            if is_excluded_filename(parts[3]) {
+            let filename_part = parts[parts.len() - 1];
+            if is_excluded_filename(filename_part) {
                 return Err("Internal or credential files are excluded from Library.".to_string());
             }
         }
@@ -903,22 +1053,11 @@ pub fn resolve_safe_rel_path(
     Ok(canonical_target)
 }
 
-pub fn upload_library_file_impl(
-    db: &Database,
-    workspace: &WorkspaceRoot,
-    input: UploadLibraryFileInput,
-) -> Result<LibraryItem, String> {
-    if let Some(ref fid) = input.folder_id {
-        if !fid.trim().is_empty() {
-            let folders = db.list_library_folders()?;
-            if !folders.iter().any(|f| f.id == fid.trim()) {
-                return Err("Selected Library folder does not exist.".to_string());
-            }
-        }
-    }
-
-    let safe_filename = sanitize_upload_filename(&input.filename)?;
-    let bytes = match (input.source_path.as_deref(), input.content_base64.as_deref()) {
+fn read_upload_bytes(
+    source_path: Option<&str>,
+    content_base64: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    match (source_path, content_base64) {
         (Some(raw_path), _) if !raw_path.trim().is_empty() => {
             let src = Path::new(raw_path.trim());
             if !src.is_absolute()
@@ -945,31 +1084,106 @@ pub fn upload_library_file_impl(
             if buf.len() > MAX_LIBRARY_UPLOAD_BYTES {
                 return Err("Keep uploaded files under 50 MB.".to_string());
             }
-            buf
+            Ok(buf)
         }
-        (_, Some(b64)) => base64_decode_bounded(b64, MAX_LIBRARY_UPLOAD_BYTES)?,
-        _ => return Err("Provide a file to upload.".to_string()),
-    };
+        (_, Some(b64)) => base64_decode_bounded(b64, MAX_LIBRARY_UPLOAD_BYTES),
+        _ => Err("Provide a file to upload.".to_string()),
+    }
+}
 
-    let item_id = generate_id();
+fn write_version_snapshot_file(
+    workspace: &WorkspaceRoot,
+    item_id: &str,
+    version_number: i64,
+    safe_filename: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    if version_number < 1 {
+        return Err("Invalid Library version number.".to_string());
+    }
     let canonical_root = workspace.canonical_root()?;
-    let rel_path = format!("{LIBRARY_DIR}/{LIBRARY_UPLOADS_DIR}/{item_id}/{safe_filename}");
+    let rel_path =
+        format!("{LIBRARY_DIR}/{LIBRARY_VERSIONS_DIR}/{item_id}/v{version_number}/{safe_filename}");
     validate_rel_path("managed_upload", &rel_path)?;
 
-    let upload_dir = canonical_root
+    let ver_dir = canonical_root
         .join(LIBRARY_DIR)
-        .join(LIBRARY_UPLOADS_DIR)
-        .join(&item_id);
-    fs::create_dir_all(&upload_dir)
-        .map_err(|e| format!("Failed to prepare Library upload folder: {e}"))?;
-    let canonical_upload_dir = fs::canonicalize(&upload_dir)
-        .map_err(|e| format!("Failed to resolve Library upload folder: {e}"))?;
-    if !canonical_upload_dir.starts_with(&canonical_root) {
-        return Err("Library upload folder escapes workspace root.".to_string());
+        .join(LIBRARY_VERSIONS_DIR)
+        .join(item_id)
+        .join(format!("v{version_number}"));
+    fs::create_dir_all(&ver_dir)
+        .map_err(|e| format!("Failed to prepare Library version folder: {e}"))?;
+    let canonical_ver_dir = fs::canonicalize(&ver_dir)
+        .map_err(|e| format!("Failed to resolve Library version folder: {e}"))?;
+    if !canonical_ver_dir.starts_with(&canonical_root) {
+        return Err("Library version folder escapes workspace root.".to_string());
+    }
+    let dest_path = canonical_ver_dir.join(safe_filename);
+    atomic_write_library_file(&dest_path, bytes)?;
+    Ok(rel_path)
+}
+
+fn ensure_current_version_snapshotted(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    item: &LibraryItem,
+) -> Result<(), String> {
+    let current_ver = item.current_version.max(1);
+    let existing_ver = db.get_library_item_version(&item.id, current_ver).ok();
+    let expected_prefix = format!("{LIBRARY_DIR}/{LIBRARY_VERSIONS_DIR}/{}/v{current_ver}/", item.id);
+    if let Some(ref v) = existing_ver {
+        if v.storage_kind == "managed_upload" && v.rel_path.starts_with(&expected_prefix) {
+            return Ok(());
+        }
+    }
+    // Snapshot the existing current file into immutable .library/versions/<id>/v<N>/ so replacing
+    // or restoring never loses prior versions even for pre-B.10 uploads or workspace deliverables.
+    if let Ok(path) = resolve_safe_rel_path(workspace, &item.storage_kind, &item.rel_path) {
+        if let Ok(file) = open_document(&path, false) {
+            let mut buf = Vec::new();
+            if file
+                .take((MAX_LIBRARY_UPLOAD_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && buf.len() <= MAX_LIBRARY_UPLOAD_BYTES
+            {
+                let safe_name = sanitize_upload_filename(&item.filename)
+                    .unwrap_or_else(|_| format!("version-{current_ver}"));
+                if let Ok(snap_rel) =
+                    write_version_snapshot_file(workspace, &item.id, current_ver, &safe_name, &buf)
+                {
+                    let _ = db.update_library_version_location(
+                        &item.id,
+                        current_ver,
+                        "managed_upload",
+                        &snap_rel,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn upload_library_file_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    input: UploadLibraryFileInput,
+) -> Result<LibraryItem, String> {
+    if let Some(ref fid) = input.folder_id {
+        if !fid.trim().is_empty() {
+            let folders = db.list_library_folders()?;
+            if !folders.iter().any(|f| f.id == fid.trim()) {
+                return Err("Selected Library folder does not exist.".to_string());
+            }
+        }
     }
 
-    let dest_path = canonical_upload_dir.join(&safe_filename);
-    atomic_write_library_file(&dest_path, &bytes)?;
+    let safe_filename = sanitize_upload_filename(&input.filename)?;
+    let bytes = read_upload_bytes(input.source_path.as_deref(), input.content_base64.as_deref())?;
+
+    let item_id = generate_id();
+    let rel_path = write_version_snapshot_file(workspace, &item_id, 1, &safe_filename, &bytes)?;
 
     let (ext, file_category, mime_type) = classify_file(&safe_filename);
     let title = match input.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1015,6 +1229,257 @@ pub fn upload_library_file_impl(
         snippet,
         modified_at: now,
     })
+}
+
+pub fn replace_library_file_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    input: ReplaceLibraryFileInput,
+) -> Result<LibraryItemKnowledgeDetail, String> {
+    let existing = db.get_library_item(&input.item_id)?;
+    let safe_filename = sanitize_upload_filename(&input.filename)?;
+    let bytes = read_upload_bytes(input.source_path.as_deref(), input.content_base64.as_deref())?;
+
+    ensure_current_version_snapshotted(db, workspace, &existing)?;
+
+    let next_version = db.next_library_version_number(&existing.id)?;
+    let rel_path =
+        write_version_snapshot_file(workspace, &existing.id, next_version, &safe_filename, &bytes)?;
+
+    let (ext, file_category, mime_type) = classify_file(&safe_filename);
+    let next_title = match input.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(validate_library_item_title(t)?),
+        None => None,
+    };
+    let clean_note: String = input
+        .change_note
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
+    let hash = sha256_hex(&bytes);
+    let snippet = extract_text_snippet(&ext, &bytes);
+
+    db.commit_library_version(
+        &existing.id,
+        next_version,
+        next_title.as_deref(),
+        &safe_filename,
+        &ext,
+        file_category,
+        mime_type,
+        bytes.len() as i64,
+        Some(&hash),
+        "managed_upload",
+        &rel_path,
+        &snippet,
+        &clean_note,
+        None,
+        "owner",
+        "replace",
+    )?;
+
+    get_library_item_knowledge_detail_impl(db, &existing.id)
+}
+
+pub fn restore_library_version_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    item_id: &str,
+    target_version: i64,
+    change_note: Option<&str>,
+) -> Result<LibraryItemKnowledgeDetail, String> {
+    if target_version < 1 {
+        return Err("Select a valid version to restore.".to_string());
+    }
+    let existing = db.get_library_item(item_id)?;
+    let source_ver = db.get_library_item_version(item_id, target_version)?;
+    let source_path =
+        resolve_safe_rel_path(workspace, &source_ver.storage_kind, &source_ver.rel_path)
+            .map_err(|_| "That version's file could not be found on disk.".to_string())?;
+    let file = open_document(&source_path, false)
+        .map_err(|_| "Refusing to restore symbolic link or unreadable version.".to_string())?;
+    let mut bytes = Vec::new();
+    file.take((MAX_LIBRARY_UPLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read version v{target_version}: {e}"))?;
+    if bytes.len() > MAX_LIBRARY_UPLOAD_BYTES {
+        return Err("Version file exceeds the 50 MB size limit.".to_string());
+    }
+
+    ensure_current_version_snapshotted(db, workspace, &existing)?;
+
+    let next_version = db.next_library_version_number(&existing.id)?;
+    let safe_filename = sanitize_upload_filename(&source_ver.filename)?;
+    let rel_path =
+        write_version_snapshot_file(workspace, &existing.id, next_version, &safe_filename, &bytes)?;
+
+    let (ext, file_category, mime_type) = classify_file(&safe_filename);
+    let hash = sha256_hex(&bytes);
+    let snippet = extract_text_snippet(&ext, &bytes);
+    let note: String = match change_note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.chars().filter(|c| !c.is_control()).take(240).collect(),
+        None => format!("Restored from v{target_version}"),
+    };
+
+    db.commit_library_version(
+        &existing.id,
+        next_version,
+        None,
+        &safe_filename,
+        &ext,
+        file_category,
+        mime_type,
+        bytes.len() as i64,
+        Some(&hash),
+        "managed_upload",
+        &rel_path,
+        &snippet,
+        &note,
+        Some(target_version),
+        "owner",
+        "restore",
+    )?;
+
+    get_library_item_knowledge_detail_impl(db, &existing.id)
+}
+
+pub fn get_library_item_knowledge_detail_impl(
+    db: &Database,
+    item_id: &str,
+) -> Result<LibraryItemKnowledgeDetail, String> {
+    let item = db.get_library_item(item_id)?;
+    let versions = db.list_library_item_versions(item_id)?;
+    let grants = db.list_library_item_grants(item_id)?;
+    let recent_events = db.list_library_access_events(Some(item_id), 30)?;
+    let workspace_isolation_active = db.workspace_requires_knowledge_isolation()?;
+    Ok(LibraryItemKnowledgeDetail {
+        item,
+        versions,
+        grants,
+        recent_events,
+        workspace_isolation_active,
+    })
+}
+
+pub fn read_knowledge_content_for_minion_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    minion_id: &str,
+    item_id: &str,
+    thread_id: Option<&str>,
+    message_id: Option<&str>,
+    provider_id: Option<&str>,
+) -> Result<(KnowledgeCitation, String), String> {
+    let decision = db.check_library_access_for_minion(
+        minion_id,
+        item_id,
+        "read",
+        thread_id,
+        message_id,
+        provider_id,
+        true,
+    )?;
+    if !decision.permitted {
+        return Err("Access denied: you do not have permission to read this Library document.".to_string());
+    }
+    let item = decision.item.ok_or_else(|| {
+        "Access denied: you do not have permission to read this Library document.".to_string()
+    })?;
+    let current_ver = db.get_library_item_version(&item.id, item.current_version).ok();
+    let restored_from = current_ver.as_ref().and_then(|v| v.restored_from_version);
+
+    let path = resolve_safe_rel_path(workspace, &item.storage_kind, &item.rel_path)
+        .map_err(|_| "This Library file is currently unavailable on disk.".to_string())?;
+    let mut file = open_document(&path, false)
+        .map_err(|_| "Refusing to read symbolic link or unreadable Library file.".to_string())?;
+    let actual_size = file
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(item.byte_size.max(0) as u64);
+
+    let ext = item.ext.as_str();
+    let is_readable_text = matches!(
+        ext,
+        "md" | "markdown"
+            | "txt"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "html"
+            | "css"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "py"
+            | "rs"
+            | "go"
+            | "java"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "sh"
+            | "ps1"
+            | "sql"
+            | "graphql"
+    );
+
+    let body = if is_readable_text {
+        let (bytes, truncated) = read_bounded_bytes(&mut file, actual_size, MAX_KNOWLEDGE_READ_BYTES)?;
+        if bytes.contains(&0) {
+            format!(
+                "[Binary file metadata only: {} ({}, {} bytes)]",
+                item.filename, item.mime_type, actual_size
+            )
+        } else {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if truncated {
+                format!("{text}\n\n[Truncated at 128 KB]")
+            } else {
+                text
+            }
+        }
+    } else {
+        format!(
+            "[Non-text file metadata only: {} ({}, {} bytes). Ask the owner to upload a text/CSV/Markdown version if you need its contents.]",
+            item.filename, item.mime_type, actual_size
+        )
+    };
+
+    let version_label = match restored_from {
+        Some(orig) => format!("v{} (restored from v{orig})", item.current_version),
+        None => format!("v{}", item.current_version),
+    };
+    let citation = KnowledgeCitation {
+        item_id: item.id.clone(),
+        title: item.title.clone(),
+        filename: item.filename.clone(),
+        version_number: item.current_version,
+        restored_from_version: restored_from,
+        sha256_prefix: item.sha256.as_deref().map(|h| h.chars().take(12).collect()),
+        knowledge_scope: item.knowledge_scope.clone(),
+    };
+    let formatted = format!(
+        "[Company Knowledge Source: \"{}\" ({}) · {} · id={}]\n\
+         Always cite this document title and version ({}) in your answer when using facts from it.\n\
+         ---\n\
+         {}",
+        item.title, item.filename, version_label, item.id, version_label, body
+    );
+    Ok((citation, formatted))
 }
 
 pub fn save_deliverable_to_library_impl(
@@ -1159,6 +1624,19 @@ pub fn delete_library_item_impl(
     let Ok(canonical_root) = workspace.canonical_root() else {
         return Ok(());
     };
+    // Remove any versioned snapshots stored under .library/versions/<id>/
+    let versions_root = canonical_root.join(LIBRARY_DIR).join(LIBRARY_VERSIONS_DIR);
+    let item_versions_dir = versions_root.join(&item.id);
+    if let Ok(meta) = fs::symlink_metadata(&item_versions_dir) {
+        if meta.is_dir() && !is_link(&meta) {
+            if let Ok(canon_dir) = fs::canonicalize(&item_versions_dir) {
+                if canon_dir.starts_with(&versions_root) && canon_dir != versions_root {
+                    let _ = fs::remove_dir_all(&canon_dir);
+                }
+            }
+        }
+    }
+
     let Ok(path) = resolve_safe_rel_path(workspace, &item.storage_kind, &item.rel_path) else {
         return Ok(());
     };
@@ -1195,15 +1673,82 @@ pub fn read_library_item_preview_impl(
     workspace: &WorkspaceRoot,
     item_id: &str,
 ) -> Result<LibraryPreview, String> {
+    read_library_version_preview_impl(db, workspace, item_id, None)
+}
+
+pub fn read_library_version_preview_impl(
+    db: &Database,
+    workspace: &WorkspaceRoot,
+    item_id: &str,
+    version_number: Option<i64>,
+) -> Result<LibraryPreview, String> {
     let item = db.get_library_item(item_id)?;
-    let path = match resolve_safe_rel_path(workspace, &item.storage_kind, &item.rel_path) {
+    let target_ver_num = version_number.unwrap_or(item.current_version);
+    let version_row = db.get_library_item_version(&item.id, target_ver_num).ok();
+    if version_number.is_some() && version_row.is_none() {
+        return Err(format!("Version v{target_ver_num} was not found."));
+    }
+
+    let (storage_kind, rel_path, ext_str, file_category, mime_type, byte_size, restored_from) =
+        if let Some(ref v) = version_row {
+            (
+                v.storage_kind.clone(),
+                v.rel_path.clone(),
+                v.ext.clone(),
+                v.file_category.clone(),
+                v.mime_type.clone(),
+                v.byte_size,
+                v.restored_from_version,
+            )
+        } else {
+            (
+                item.storage_kind.clone(),
+                item.rel_path.clone(),
+                item.ext.clone(),
+                item.file_category.clone(),
+                item.mime_type.clone(),
+                item.byte_size,
+                None,
+            )
+        };
+    let is_historical = target_ver_num != item.current_version;
+
+    let mut preview = read_preview_from_disk(
+        workspace,
+        &item.id,
+        &storage_kind,
+        &rel_path,
+        &ext_str,
+        &file_category,
+        &mime_type,
+        byte_size,
+    )?;
+    preview.version_number = Some(target_ver_num);
+    preview.current_version = Some(item.current_version);
+    preview.is_historical = is_historical;
+    preview.restored_from_version = restored_from;
+    Ok(preview)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_preview_from_disk(
+    workspace: &WorkspaceRoot,
+    item_id: &str,
+    storage_kind: &str,
+    rel_path: &str,
+    ext: &str,
+    file_category: &str,
+    mime_type: &str,
+    recorded_byte_size: i64,
+) -> Result<LibraryPreview, String> {
+    let path = match resolve_safe_rel_path(workspace, storage_kind, rel_path) {
         Ok(p) => p,
         Err(_) => {
             return Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "missing".to_string(),
-                mime_type: item.mime_type,
-                byte_size: item.byte_size,
+                mime_type: mime_type.to_string(),
+                byte_size: recorded_byte_size,
                 truncated: false,
                 text: None,
                 language: None,
@@ -1218,6 +1763,10 @@ pub fn read_library_item_preview_impl(
                     "This file was moved or removed on disk. You can remove the entry from Library or restore the file in its folder."
                         .to_string(),
                 ),
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             });
         }
     };
@@ -1227,17 +1776,16 @@ pub fn read_library_item_preview_impl(
     let actual_size = file
         .metadata()
         .map(|m| m.len())
-        .unwrap_or(item.byte_size.max(0) as u64);
+        .unwrap_or(recorded_byte_size.max(0) as u64);
 
-    let ext = item.ext.as_str();
     match ext {
         "md" | "markdown" => {
             let (bytes, truncated) = read_bounded_bytes(&mut file, actual_size, MAX_TEXT_PREVIEW_BYTES)?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
             Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "markdown".to_string(),
-                mime_type: item.mime_type,
+                mime_type: mime_type.to_string(),
                 byte_size: actual_size as i64,
                 truncated,
                 text: Some(text),
@@ -1253,15 +1801,19 @@ pub fn read_library_item_preview_impl(
                     "Showing the first 512 KB of this document. Open in your default app to view the full file."
                         .to_string()
                 }),
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             })
         }
         "txt" | "log" => {
             let (bytes, truncated) = read_bounded_bytes(&mut file, actual_size, MAX_TEXT_PREVIEW_BYTES)?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
             Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "text".to_string(),
-                mime_type: item.mime_type,
+                mime_type: mime_type.to_string(),
                 byte_size: actual_size as i64,
                 truncated,
                 text: Some(text),
@@ -1277,6 +1829,10 @@ pub fn read_library_item_preview_impl(
                     "Showing the first 512 KB of this text file. Open in your default app to view the full file."
                         .to_string()
                 }),
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             })
         }
         "csv" | "tsv" => {
@@ -1296,9 +1852,9 @@ pub fn read_library_item_preview_impl(
                 None
             };
             Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "table".to_string(),
-                mime_type: item.mime_type,
+                mime_type: mime_type.to_string(),
                 byte_size: actual_size as i64,
                 truncated: truncated || parsed.truncated_rows || parsed.truncated_cols,
                 text: None,
@@ -1311,22 +1867,27 @@ pub fn read_library_item_preview_impl(
                 truncated_rows: Some(parsed.truncated_rows),
                 truncated_cols: Some(parsed.truncated_cols),
                 notice,
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             })
         }
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "avif" => {
             if actual_size > MAX_IMAGE_PREVIEW_BYTES {
                 return Ok(unsupported_preview(
-                    &item,
+                    item_id,
+                    mime_type,
                     actual_size as i64,
                     "This image is larger than 10 MB. Open it in your default app to inspect at full resolution.",
                 ));
             }
             let (bytes, _) = read_bounded_bytes(&mut file, actual_size, MAX_IMAGE_PREVIEW_BYTES)?;
-            let data_url = format!("data:{};base64,{}", item.mime_type, base64_encode(&bytes));
+            let data_url = format!("data:{mime_type};base64,{}", base64_encode(&bytes));
             Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "image".to_string(),
-                mime_type: item.mime_type,
+                mime_type: mime_type.to_string(),
                 byte_size: actual_size as i64,
                 truncated: false,
                 text: None,
@@ -1339,12 +1900,17 @@ pub fn read_library_item_preview_impl(
                 truncated_rows: None,
                 truncated_cols: None,
                 notice: None,
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             })
         }
         "svg" => {
             if actual_size > MAX_TEXT_PREVIEW_BYTES {
                 return Ok(unsupported_preview(
-                    &item,
+                    item_id,
+                    mime_type,
                     actual_size as i64,
                     "This SVG graphic is larger than 512 KB. Open it in your default app to inspect it.",
                 ));
@@ -1353,7 +1919,7 @@ pub fn read_library_item_preview_impl(
             let data_url = format!("data:image/svg+xml;base64,{}", base64_encode(&bytes));
             let source = String::from_utf8_lossy(&bytes).into_owned();
             Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "svg".to_string(),
                 mime_type: "image/svg+xml".to_string(),
                 byte_size: actual_size as i64,
@@ -1370,15 +1936,19 @@ pub fn read_library_item_preview_impl(
                 notice: Some(
                     "Rendered safely as a static image with scripts disabled.".to_string(),
                 ),
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             })
         }
-        _ if item.file_category == "code" => {
+        _ if file_category == "code" => {
             let (bytes, truncated) = read_bounded_bytes(&mut file, actual_size, MAX_TEXT_PREVIEW_BYTES)?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
             Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "code".to_string(),
-                mime_type: item.mime_type,
+                mime_type: mime_type.to_string(),
                 byte_size: actual_size as i64,
                 truncated,
                 text: Some(text),
@@ -1394,26 +1964,31 @@ pub fn read_library_item_preview_impl(
                     "Showing the first 512 KB of this source file. Open in your default app to view all lines."
                         .to_string()
                 }),
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             })
         }
         "mp3" | "wav" | "ogg" | "m4a" | "flac" => {
             if actual_size > MAX_MEDIA_PREVIEW_BYTES {
                 return Ok(unsupported_preview(
-                    &item,
+                    item_id,
+                    mime_type,
                     actual_size as i64,
                     "This audio file is larger than 10 MB. Open it in your default app to play.",
                 ));
             }
             let (bytes, _) = read_bounded_bytes(&mut file, actual_size, MAX_MEDIA_PREVIEW_BYTES)?;
             Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "audio".to_string(),
-                mime_type: item.mime_type.clone(),
+                mime_type: mime_type.to_string(),
                 byte_size: actual_size as i64,
                 truncated: false,
                 text: None,
                 language: None,
-                data_url: Some(format!("data:{};base64,{}", item.mime_type, base64_encode(&bytes))),
+                data_url: Some(format!("data:{mime_type};base64,{}", base64_encode(&bytes))),
                 headers: None,
                 rows: None,
                 total_rows: None,
@@ -1421,26 +1996,31 @@ pub fn read_library_item_preview_impl(
                 truncated_rows: None,
                 truncated_cols: None,
                 notice: None,
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             })
         }
         "mp4" | "webm" => {
             if actual_size > MAX_MEDIA_PREVIEW_BYTES {
                 return Ok(unsupported_preview(
-                    &item,
+                    item_id,
+                    mime_type,
                     actual_size as i64,
                     "This video is larger than 10 MB. Open it in your default app to play.",
                 ));
             }
             let (bytes, _) = read_bounded_bytes(&mut file, actual_size, MAX_MEDIA_PREVIEW_BYTES)?;
             Ok(LibraryPreview {
-                item_id: item.id,
+                item_id: item_id.to_string(),
                 kind: "video".to_string(),
-                mime_type: item.mime_type.clone(),
+                mime_type: mime_type.to_string(),
                 byte_size: actual_size as i64,
                 truncated: false,
                 text: None,
                 language: None,
-                data_url: Some(format!("data:{};base64,{}", item.mime_type, base64_encode(&bytes))),
+                data_url: Some(format!("data:{mime_type};base64,{}", base64_encode(&bytes))),
                 headers: None,
                 rows: None,
                 total_rows: None,
@@ -1448,6 +2028,10 @@ pub fn read_library_item_preview_impl(
                 truncated_rows: None,
                 truncated_cols: None,
                 notice: None,
+                version_number: None,
+                current_version: None,
+                is_historical: false,
+                restored_from_version: None,
             })
         }
         _ => {
@@ -1463,16 +2047,16 @@ pub fn read_library_item_preview_impl(
                     "Built-in preview isn’t available for this file format. Open in your default app or show it in its folder."
                 }
             };
-            Ok(unsupported_preview(&item, actual_size as i64, label))
+            Ok(unsupported_preview(item_id, mime_type, actual_size as i64, label))
         }
     }
 }
 
-fn unsupported_preview(item: &LibraryItem, byte_size: i64, notice: &str) -> LibraryPreview {
+fn unsupported_preview(item_id: &str, mime_type: &str, byte_size: i64, notice: &str) -> LibraryPreview {
     LibraryPreview {
-        item_id: item.id.clone(),
+        item_id: item_id.to_string(),
         kind: "unsupported".to_string(),
-        mime_type: item.mime_type.clone(),
+        mime_type: mime_type.to_string(),
         byte_size,
         truncated: false,
         text: None,
@@ -1485,6 +2069,10 @@ fn unsupported_preview(item: &LibraryItem, byte_size: i64, notice: &str) -> Libr
         truncated_rows: None,
         truncated_cols: None,
         notice: Some(notice.to_string()),
+        version_number: None,
+        current_version: None,
+        is_historical: false,
+        restored_from_version: None,
     }
 }
 
@@ -1968,9 +2556,13 @@ fn map_library_item_row(row: &rusqlite::Row<'_>) -> Result<LibraryItem, rusqlite
         workflow_name_snapshot: row.get(26)?,
         snippet: row.get(27)?,
         missing_on_disk: row.get::<_, i64>(28)? != 0,
-        created_at: row.get(29)?,
-        updated_at: row.get(30)?,
-        modified_at: row.get(31)?,
+        current_version: row.get(29)?,
+        knowledge_scope: row.get(30)?,
+        requires_isolation: row.get::<_, i64>(31)? != 0,
+        grants: Vec::new(),
+        created_at: row.get(32)?,
+        updated_at: row.get(33)?,
+        modified_at: row.get(34)?,
     })
 }
 
@@ -2005,6 +2597,9 @@ const LIBRARY_ITEM_SELECT_SQL: &str = "
         COALESCE(bw.name, li.workflow_name_snapshot) AS workflow_name_snapshot,
         li.snippet,
         li.missing_on_disk,
+        li.current_version,
+        li.knowledge_scope,
+        li.requires_isolation,
         li.created_at,
         li.updated_at,
         li.modified_at
@@ -2149,10 +2744,13 @@ pub(crate) fn delete_library_folder_with_conn(conn: &Connection, id: &str) -> Re
 
 pub(crate) fn get_library_item_with_conn(conn: &Connection, id: &str) -> Result<LibraryItem, String> {
     let sql = format!("{LIBRARY_ITEM_SELECT_SQL} WHERE li.id = ?1");
-    conn.query_row(&sql, params![id], map_library_item_row)
+    let mut item = conn
+        .query_row(&sql, params![id], map_library_item_row)
         .optional()
         .map_err(|e| format!("Failed to read Library item: {e}"))?
-        .ok_or_else(|| "Library item was not found.".to_string())
+        .ok_or_else(|| "Library item was not found.".to_string())?;
+    item.grants = list_library_item_grants_with_conn(conn, &item.id)?;
+    Ok(item)
 }
 
 pub(crate) fn upsert_library_item_with_conn(
@@ -2285,6 +2883,44 @@ pub(crate) fn upsert_library_item_with_conn(
         ],
     )
     .map_err(|e| format!("Failed to insert Library item: {e}"))?;
+
+    let ver_id = generate_id();
+    let created_by = if input.source_kind == "bot_output" {
+        input
+            .minion_name_snapshot
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("bot")
+    } else {
+        "owner"
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO library_item_versions (
+            id, item_id, version_number, filename, ext, file_category, mime_type,
+            byte_size, sha256, storage_kind, rel_path, snippet, change_note,
+            restored_from_version, created_by, created_at
+        ) VALUES (
+            ?1, ?2, 1, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11, 'Initial version',
+            NULL, ?12, ?13
+        )",
+        params![
+            ver_id,
+            id,
+            input.filename,
+            input.ext,
+            input.file_category,
+            input.mime_type,
+            input.byte_size.max(0),
+            input.sha256,
+            input.storage_kind,
+            clean_rel,
+            input.snippet,
+            created_by,
+            now,
+        ],
+    )
+    .map_err(|e| format!("Failed to record initial Library version: {e}"))?;
 
     get_library_item_with_conn(conn, &id)
 }
@@ -2500,8 +3136,39 @@ pub(crate) fn archive_minion_library_items_in_tx(
             params![id, name_snap, role_snap, next_storage, next_rel, now],
         )
         .map_err(|e| format!("Failed to preserve archived bot deliverable: {e}"))?;
+
+        if let Some(arch_prefix) = archived_rel_prefix {
+            let mut vstmt = conn
+                .prepare(
+                    "SELECT id, rel_path FROM library_item_versions
+                     WHERE item_id = ?1 AND storage_kind = 'minion_workspace'",
+                )
+                .map_err(|e| format!("Failed to inspect version paths for archival: {e}"))?;
+            let vrows: Vec<(String, String)> = vstmt
+                .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| format!("Failed to read version paths for archival: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to collect version paths for archival: {e}"))?;
+            for (vid, vrel) in vrows {
+                if let Some(rest) = vrel.strip_prefix(&folder_prefix) {
+                    let archived_vrel = format!("{arch_prefix}/{rest}");
+                    conn.execute(
+                        "UPDATE library_item_versions
+                         SET storage_kind = 'archived_workspace', rel_path = ?2
+                         WHERE id = ?1",
+                        params![vid, archived_vrel],
+                    )
+                    .map_err(|e| format!("Failed to remap archived version path: {e}"))?;
+                }
+            }
+        }
         updated += 1;
     }
+    conn.execute(
+        "DELETE FROM library_item_grants WHERE grant_kind = 'minion' AND target_id = ?1",
+        params![minion_id],
+    )
+    .map_err(|e| format!("Failed to clean up archived bot Library grants: {e}"))?;
     Ok(updated)
 }
 
@@ -2532,6 +3199,17 @@ pub(crate) fn list_library_items_with_conn(
         "uploads" => clauses.push("li.source_kind = 'upload'".to_string()),
         "bot_outputs" => clauses.push("li.source_kind = 'bot_output'".to_string()),
         "archived" => clauses.push("li.minion_archived = 1".to_string()),
+        "shared" => clauses.push("li.knowledge_scope IN ('selected', 'team')".to_string()),
+        "restricted" => clauses.push("(li.knowledge_scope = 'selected' OR li.requires_isolation = 1)".to_string()),
+        "private" => clauses.push("li.knowledge_scope = 'private'".to_string()),
+        _ => {}
+    }
+
+    match query.access_filter.as_deref().unwrap_or("all") {
+        "shared" => clauses.push("li.knowledge_scope IN ('selected', 'team')".to_string()),
+        "restricted" => clauses.push("(li.knowledge_scope = 'selected' OR li.requires_isolation = 1)".to_string()),
+        "team" => clauses.push("li.knowledge_scope = 'team'".to_string()),
+        "private" => clauses.push("li.knowledge_scope = 'private'".to_string()),
         _ => {}
     }
 
@@ -2678,9 +3356,11 @@ pub(crate) fn list_library_items_with_conn(
     let rows = stmt
         .query_map(rusqlite::params_from_iter(page_params.iter()), map_library_item_row)
         .map_err(|e| format!("Failed to load Library items: {e}"))?;
-    let items: Vec<LibraryItem> = rows
+    let mut items: Vec<LibraryItem> = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Failed to collect Library items: {e}"))?;
+
+    hydrate_grants_for_items_with_conn(conn, &mut items)?;
 
     let has_more = offset + (items.len() as i64) < total_count;
     let folders = list_library_folders_with_conn(conn)?;
@@ -2707,6 +3387,9 @@ fn build_library_facets_with_conn(
                 COALESCE(SUM(CASE WHEN source_kind = 'upload' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN source_kind = 'bot_output' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN minion_archived = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN knowledge_scope IN ('selected', 'team') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN knowledge_scope = 'selected' OR requires_isolation = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN knowledge_scope = 'private' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN file_category = 'document' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN file_category = 'spreadsheet' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN file_category = 'image' THEN 1 ELSE 0 END), 0),
@@ -2721,12 +3404,15 @@ fn build_library_facets_with_conn(
                     uploads: r.get(1)?,
                     bot_outputs: r.get(2)?,
                     archived: r.get(3)?,
-                    document: r.get(4)?,
-                    spreadsheet: r.get(5)?,
-                    image: r.get(6)?,
-                    code: r.get(7)?,
-                    media: r.get(8)?,
-                    other: r.get(9)?,
+                    shared_knowledge: r.get(4)?,
+                    restricted: r.get(5)?,
+                    private_only: r.get(6)?,
+                    document: r.get(7)?,
+                    spreadsheet: r.get(8)?,
+                    image: r.get(9)?,
+                    code: r.get(10)?,
+                    media: r.get(11)?,
+                    other: r.get(12)?,
                 })
             },
         )
@@ -2862,6 +3548,897 @@ fn build_library_facets_with_conn(
     });
 
     Ok((counts, bots_map.into_values().collect(), workflows))
+}
+
+// ---- Bucket B.10 · Versions, Shared Company Knowledge & Live Access Control ----
+
+fn map_library_version_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<LibraryItemVersion, rusqlite::Error> {
+    Ok(LibraryItemVersion {
+        id: row.get(0)?,
+        item_id: row.get(1)?,
+        version_number: row.get(2)?,
+        filename: row.get(3)?,
+        ext: row.get(4)?,
+        file_category: row.get(5)?,
+        mime_type: row.get(6)?,
+        byte_size: row.get(7)?,
+        sha256: row.get(8)?,
+        storage_kind: row.get(9)?,
+        rel_path: row.get(10)?,
+        snippet: row.get(11)?,
+        change_note: row.get(12)?,
+        restored_from_version: row.get(13)?,
+        created_by: row.get(14)?,
+        created_at: row.get(15)?,
+    })
+}
+
+fn map_library_grant_row(row: &rusqlite::Row<'_>) -> Result<LibraryAccessGrant, rusqlite::Error> {
+    Ok(LibraryAccessGrant {
+        id: row.get(0)?,
+        item_id: row.get(1)?,
+        grant_kind: row.get(2)?,
+        target_id: row.get(3)?,
+        target_name: row.get(4)?,
+        target_role_name: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+fn map_library_access_event_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<LibraryAccessEvent, rusqlite::Error> {
+    Ok(LibraryAccessEvent {
+        id: row.get(0)?,
+        item_id: row.get(1)?,
+        item_title_snapshot: row.get(2)?,
+        version_number: row.get(3)?,
+        minion_id: row.get(4)?,
+        minion_name_snapshot: row.get(5)?,
+        role_name_snapshot: row.get(6)?,
+        action: row.get(7)?,
+        outcome: row.get(8)?,
+        provider_id: row.get(9)?,
+        reason: row.get(10)?,
+        thread_id: row.get(11)?,
+        message_id: row.get(12)?,
+        created_at: row.get(13)?,
+    })
+}
+
+pub(crate) fn list_library_item_grants_with_conn(
+    conn: &Connection,
+    item_id: &str,
+) -> Result<Vec<LibraryAccessGrant>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                g.id,
+                g.item_id,
+                g.grant_kind,
+                g.target_id,
+                CASE
+                    WHEN g.grant_kind = 'role' THEN COALESCE(r.name, g.target_id)
+                    ELSE COALESCE(m.name, g.target_id)
+                END AS target_name,
+                CASE
+                    WHEN g.grant_kind = 'minion' THEN mr.name
+                    ELSE NULL
+                END AS target_role_name,
+                g.created_at
+             FROM library_item_grants g
+             LEFT JOIN roles r ON g.grant_kind = 'role' AND r.id = g.target_id
+             LEFT JOIN minions m ON g.grant_kind = 'minion' AND m.id = g.target_id
+             LEFT JOIN roles mr ON mr.id = m.role_id
+             WHERE g.item_id = ?1
+             ORDER BY g.grant_kind DESC, LOWER(target_name) ASC",
+        )
+        .map_err(|e| format!("Failed to prepare Library grants query: {e}"))?;
+    let rows = stmt
+        .query_map(params![item_id], map_library_grant_row)
+        .map_err(|e| format!("Failed to load Library grants: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to read Library grants: {e}"))
+}
+
+fn hydrate_grants_for_items_with_conn(
+    conn: &Connection,
+    items: &mut [LibraryItem],
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut grants_by_item: HashMap<String, Vec<LibraryAccessGrant>> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                g.id,
+                g.item_id,
+                g.grant_kind,
+                g.target_id,
+                CASE
+                    WHEN g.grant_kind = 'role' THEN COALESCE(r.name, g.target_id)
+                    ELSE COALESCE(m.name, g.target_id)
+                END AS target_name,
+                CASE
+                    WHEN g.grant_kind = 'minion' THEN mr.name
+                    ELSE NULL
+                END AS target_role_name,
+                g.created_at
+             FROM library_item_grants g
+             LEFT JOIN roles r ON g.grant_kind = 'role' AND r.id = g.target_id
+             LEFT JOIN minions m ON g.grant_kind = 'minion' AND m.id = g.target_id
+             LEFT JOIN roles mr ON mr.id = m.role_id
+             ORDER BY g.grant_kind DESC, LOWER(target_name) ASC",
+        )
+        .map_err(|e| format!("Failed to prepare Library grants batch query: {e}"))?;
+    let rows = stmt
+        .query_map([], map_library_grant_row)
+        .map_err(|e| format!("Failed to load Library grants batch: {e}"))?;
+    for row in rows {
+        let g = row.map_err(|e| format!("Failed to read Library grant: {e}"))?;
+        grants_by_item.entry(g.item_id.clone()).or_default().push(g);
+    }
+    for item in items.iter_mut() {
+        if let Some(grants) = grants_by_item.remove(&item.id) {
+            item.grants = grants;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn list_library_item_versions_with_conn(
+    conn: &Connection,
+    item_id: &str,
+) -> Result<Vec<LibraryItemVersion>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, item_id, version_number, filename, ext, file_category, mime_type,
+                    byte_size, sha256, storage_kind, rel_path, snippet, change_note,
+                    restored_from_version, created_by, created_at
+             FROM library_item_versions
+             WHERE item_id = ?1
+             ORDER BY version_number DESC",
+        )
+        .map_err(|e| format!("Failed to prepare Library versions query: {e}"))?;
+    let rows = stmt
+        .query_map(params![item_id], map_library_version_row)
+        .map_err(|e| format!("Failed to load Library versions: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to read Library versions: {e}"))
+}
+
+pub(crate) fn get_library_item_version_with_conn(
+    conn: &Connection,
+    item_id: &str,
+    version_number: i64,
+) -> Result<LibraryItemVersion, String> {
+    conn.query_row(
+        "SELECT id, item_id, version_number, filename, ext, file_category, mime_type,
+                byte_size, sha256, storage_kind, rel_path, snippet, change_note,
+                restored_from_version, created_by, created_at
+         FROM library_item_versions
+         WHERE item_id = ?1 AND version_number = ?2",
+        params![item_id, version_number],
+        map_library_version_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load Library version: {e}"))?
+    .ok_or_else(|| format!("Version v{version_number} was not found."))
+}
+
+pub(crate) fn next_library_version_number_with_conn(
+    conn: &Connection,
+    item_id: &str,
+) -> Result<i64, String> {
+    let max_ver: i64 = conn
+        .query_row(
+            "SELECT MAX(v) FROM (
+                SELECT COALESCE(MAX(version_number), 0) AS v FROM library_item_versions WHERE item_id = ?1
+                UNION ALL
+                SELECT COALESCE(current_version, 1) AS v FROM library_items WHERE id = ?1
+            )",
+            params![item_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .map_err(|e| format!("Failed to determine next Library version: {e}"))?
+        .unwrap_or(1);
+    Ok(max_ver.max(1) + 1)
+}
+
+pub(crate) fn update_library_version_location_with_conn(
+    conn: &Connection,
+    item_id: &str,
+    version_number: i64,
+    storage_kind: &str,
+    rel_path: &str,
+) -> Result<(), String> {
+    let clean_rel = validate_rel_path(storage_kind, rel_path)?;
+    conn.execute(
+        "UPDATE library_item_versions
+         SET storage_kind = ?3, rel_path = ?4
+         WHERE item_id = ?1 AND version_number = ?2",
+        params![item_id, version_number, storage_kind, clean_rel],
+    )
+    .map_err(|e| format!("Failed to update Library version snapshot path: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn invalidate_threads_for_library_item_with_conn(
+    conn: &Connection,
+    item_id: &str,
+) -> Result<usize, String> {
+    // Clear cached vendor CLI sessions on any thread that previously accessed this item
+    // so revoked bots or updated/restored versions cannot answer from stale resumed context.
+    let changed = conn
+        .execute(
+            "UPDATE threads
+             SET cli_session_id = NULL
+             WHERE id IN (
+                 SELECT DISTINCT thread_id FROM library_access_events
+                 WHERE item_id = ?1 AND outcome = 'allowed' AND thread_id IS NOT NULL
+             )
+             OR minion_id IN (
+                 SELECT DISTINCT minion_id FROM library_access_events
+                 WHERE item_id = ?1 AND outcome = 'allowed' AND minion_id IS NOT NULL
+             )",
+            params![item_id],
+        )
+        .map_err(|e| format!("Failed to invalidate cached sessions for Library item: {e}"))?;
+    Ok(changed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_library_version_with_conn(
+    conn: &mut Connection,
+    item_id: &str,
+    version_number: i64,
+    next_title: Option<&str>,
+    filename: &str,
+    ext: &str,
+    file_category: &str,
+    mime_type: &str,
+    byte_size: i64,
+    sha256: Option<&str>,
+    storage_kind: &str,
+    rel_path: &str,
+    snippet: &str,
+    change_note: &str,
+    restored_from_version: Option<i64>,
+    created_by: &str,
+    audit_action: &str,
+) -> Result<LibraryItem, String> {
+    let clean_rel = validate_rel_path(storage_kind, rel_path)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Failed to start Library version transaction: {e}"))?;
+    let existing = get_library_item_with_conn(&tx, item_id)?;
+    let now = now_unix_ms();
+    let final_title = match next_title {
+        Some(t) => validate_library_item_title(t)?,
+        None => existing.title.clone(),
+    };
+    let ver_id = generate_id();
+
+    tx.execute(
+        "INSERT INTO library_item_versions (
+            id, item_id, version_number, filename, ext, file_category, mime_type,
+            byte_size, sha256, storage_kind, rel_path, snippet, change_note,
+            restored_from_version, created_by, created_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16
+        )",
+        params![
+            ver_id,
+            item_id,
+            version_number,
+            filename,
+            ext,
+            file_category,
+            mime_type,
+            byte_size.max(0),
+            sha256,
+            storage_kind,
+            clean_rel,
+            snippet,
+            change_note,
+            restored_from_version,
+            created_by,
+            now,
+        ],
+    )
+    .map_err(|e| format!("Failed to record Library version v{version_number}: {e}"))?;
+
+    tx.execute(
+        "UPDATE library_items
+         SET title = ?2,
+             filename = ?3,
+             ext = ?4,
+             file_category = ?5,
+             mime_type = ?6,
+             byte_size = ?7,
+             sha256 = ?8,
+             storage_kind = ?9,
+             rel_path = ?10,
+             snippet = ?11,
+             missing_on_disk = 0,
+             current_version = ?12,
+             updated_at = ?13,
+             modified_at = ?13
+         WHERE id = ?1",
+        params![
+            item_id,
+            final_title,
+            filename,
+            ext,
+            file_category,
+            mime_type,
+            byte_size.max(0),
+            sha256,
+            storage_kind,
+            clean_rel,
+            snippet,
+            version_number,
+            now,
+        ],
+    )
+    .map_err(|e| format!("Failed to advance Library item to v{version_number}: {e}"))?;
+
+    let reason = if let Some(orig) = restored_from_version {
+        format!("Restored version v{orig} as v{version_number}")
+    } else if change_note.trim().is_empty() {
+        format!("Uploaded replacement version v{version_number}")
+    } else {
+        format!("Uploaded v{version_number}: {}", change_note.trim())
+    };
+    record_library_access_event_with_conn(
+        &tx,
+        Some(item_id),
+        Some(&final_title),
+        Some(version_number),
+        None,
+        None,
+        None,
+        audit_action,
+        "recorded",
+        None,
+        &reason,
+        None,
+        None,
+    )?;
+
+    let _ = invalidate_threads_for_library_item_with_conn(&tx, item_id);
+    let updated = get_library_item_with_conn(&tx, item_id)?;
+    tx.commit()
+        .map_err(|e| format!("Failed to commit Library version v{version_number}: {e}"))?;
+    Ok(updated)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_library_access_event_with_conn(
+    conn: &Connection,
+    item_id: Option<&str>,
+    item_title_snapshot: Option<&str>,
+    version_number: Option<i64>,
+    minion_id: Option<&str>,
+    minion_name_snapshot: Option<&str>,
+    role_name_snapshot: Option<&str>,
+    action: &str,
+    outcome: &str,
+    provider_id: Option<&str>,
+    reason: &str,
+    thread_id: Option<&str>,
+    message_id: Option<&str>,
+) -> Result<LibraryAccessEvent, String> {
+    let id = generate_id();
+    let now = now_unix_ms();
+    let clean_reason: String = reason
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    conn.execute(
+        "INSERT INTO library_access_events (
+            id, item_id, item_title_snapshot, version_number,
+            minion_id, minion_name_snapshot, role_name_snapshot,
+            action, outcome, provider_id, reason, thread_id, message_id, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            id,
+            item_id,
+            item_title_snapshot,
+            version_number,
+            minion_id,
+            minion_name_snapshot,
+            role_name_snapshot,
+            action,
+            outcome,
+            provider_id,
+            clean_reason,
+            thread_id,
+            message_id,
+            now,
+        ],
+    )
+    .map_err(|e| format!("Failed to record Library access event: {e}"))?;
+
+    Ok(LibraryAccessEvent {
+        id,
+        item_id: item_id.map(str::to_string),
+        item_title_snapshot: item_title_snapshot.map(str::to_string),
+        version_number,
+        minion_id: minion_id.map(str::to_string),
+        minion_name_snapshot: minion_name_snapshot.map(str::to_string),
+        role_name_snapshot: role_name_snapshot.map(str::to_string),
+        action: action.to_string(),
+        outcome: outcome.to_string(),
+        provider_id: provider_id.map(str::to_string),
+        reason: clean_reason,
+        thread_id: thread_id.map(str::to_string),
+        message_id: message_id.map(str::to_string),
+        created_at: now,
+    })
+}
+
+pub(crate) fn list_library_access_events_with_conn(
+    conn: &Connection,
+    item_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<LibraryAccessEvent>, String> {
+    let cap = limit.clamp(1, 200) as i64;
+    if let Some(iid) = item_id {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, item_id, item_title_snapshot, version_number,
+                        minion_id, minion_name_snapshot, role_name_snapshot,
+                        action, outcome, provider_id, reason, thread_id, message_id, created_at
+                 FROM library_access_events
+                 WHERE item_id = ?1
+                    OR (item_id IS NULL AND outcome = 'blocked' AND EXISTS (
+                        SELECT 1 FROM library_items li
+                        WHERE li.id = ?1 AND (li.knowledge_scope = 'selected' OR li.requires_isolation = 1)
+                    ))
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("Failed to prepare Library access events query: {e}"))?;
+        let rows = stmt
+            .query_map(params![iid, cap], map_library_access_event_row)
+            .map_err(|e| format!("Failed to load Library access events: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read Library access events: {e}"))
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, item_id, item_title_snapshot, version_number,
+                        minion_id, minion_name_snapshot, role_name_snapshot,
+                        action, outcome, provider_id, reason, thread_id, message_id, created_at
+                 FROM library_access_events
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("Failed to prepare recent Library access events query: {e}"))?;
+        let rows = stmt
+            .query_map(params![cap], map_library_access_event_row)
+            .map_err(|e| format!("Failed to load recent Library access events: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read recent Library access events: {e}"))
+    }
+}
+
+pub(crate) fn set_library_item_access_with_conn(
+    conn: &mut Connection,
+    input: &SetLibraryAccessInput,
+) -> Result<LibraryItem, String> {
+    let scope = input.knowledge_scope.trim().to_ascii_lowercase();
+    if !VALID_KNOWLEDGE_SCOPES.contains(&scope.as_str()) {
+        return Err("Choose Owner only, Selected roles & bots, or All bots.".to_string());
+    }
+
+    let mut clean_roles: Vec<String> = input
+        .role_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    clean_roles.sort();
+    clean_roles.dedup();
+
+    let mut clean_minions: Vec<String> = input
+        .minion_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    clean_minions.sort();
+    clean_minions.dedup();
+
+    if scope == "selected" && clean_roles.is_empty() && clean_minions.is_empty() {
+        return Err(
+            "Choose at least one role or teammate to share with, or switch access to Owner only."
+                .to_string(),
+        );
+    }
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Failed to begin Library access update: {e}"))?;
+    let existing = get_library_item_with_conn(&tx, &input.item_id)?;
+
+    let mut role_labels = Vec::new();
+    if scope == "selected" {
+        for rid in &clean_roles {
+            let name: Option<String> = tx
+                .query_row("SELECT name FROM roles WHERE id = ?1", params![rid], |r| r.get(0))
+                .optional()
+                .map_err(|e| format!("Failed to verify role grant: {e}"))?;
+            let Some(rname) = name else {
+                return Err(format!("Role '{rid}' was not found."));
+            };
+            role_labels.push(rname);
+        }
+        for mid in &clean_minions {
+            let name: Option<String> = tx
+                .query_row("SELECT name FROM minions WHERE id = ?1", params![mid], |r| r.get(0))
+                .optional()
+                .map_err(|e| format!("Failed to verify teammate grant: {e}"))?;
+            let Some(mname) = name else {
+                return Err(format!("Teammate '{mid}' was not found."));
+            };
+            role_labels.push(mname);
+        }
+    }
+
+    let next_requires_isolation = match scope.as_str() {
+        "selected" => true,
+        "team" => input.requires_isolation.unwrap_or(false),
+        _ => {
+            // Revoking from 'selected' keeps isolation ON by default so an unrestricted local
+            // CLI cannot read a newly revoked file off disk unless the owner explicitly lowers it.
+            match input.requires_isolation {
+                Some(explicit) => explicit,
+                None => existing.knowledge_scope == "selected" || existing.requires_isolation,
+            }
+        }
+    };
+
+    let now = now_unix_ms();
+    tx.execute(
+        "DELETE FROM library_item_grants WHERE item_id = ?1",
+        params![existing.id],
+    )
+    .map_err(|e| format!("Failed to clear old Library grants: {e}"))?;
+
+    if scope == "selected" {
+        for rid in &clean_roles {
+            tx.execute(
+                "INSERT INTO library_item_grants (id, item_id, grant_kind, target_id, created_at)
+                 VALUES (?1, ?2, 'role', ?3, ?4)",
+                params![generate_id(), existing.id, rid, now],
+            )
+            .map_err(|e| format!("Failed to save role access grant: {e}"))?;
+        }
+        for mid in &clean_minions {
+            tx.execute(
+                "INSERT INTO library_item_grants (id, item_id, grant_kind, target_id, created_at)
+                 VALUES (?1, ?2, 'minion', ?3, ?4)",
+                params![generate_id(), existing.id, mid, now],
+            )
+            .map_err(|e| format!("Failed to save teammate access grant: {e}"))?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE library_items
+         SET knowledge_scope = ?2,
+             requires_isolation = ?3,
+             updated_at = ?4
+         WHERE id = ?1",
+        params![
+            existing.id,
+            scope,
+            i64::from(next_requires_isolation),
+            now
+        ],
+    )
+    .map_err(|e| format!("Failed to update Library access policy: {e}"))?;
+
+    let (action, reason) = match scope.as_str() {
+        "private" => {
+            let was_shared = existing.knowledge_scope != "private";
+            (
+                if was_shared { "revoke" } else { "publish" },
+                if was_shared {
+                    if next_requires_isolation {
+                        "Revoked bot access (owner-only, protected from unrestricted providers)"
+                            .to_string()
+                    } else {
+                        "Revoked bot access (owner-only)".to_string()
+                    }
+                } else if next_requires_isolation {
+                    "Marked private file protected from unrestricted providers".to_string()
+                } else {
+                    "Set access to Owner only".to_string()
+                },
+            )
+        }
+        "team" => (
+            "publish",
+            "Published to all active teammates (company-wide knowledge)".to_string(),
+        ),
+        _ => (
+            "publish",
+            format!("Published to {}", role_labels.join(", ")),
+        ),
+    };
+
+    record_library_access_event_with_conn(
+        &tx,
+        Some(&existing.id),
+        Some(&existing.title),
+        Some(existing.current_version),
+        None,
+        None,
+        None,
+        action,
+        "recorded",
+        None,
+        &reason,
+        None,
+        None,
+    )?;
+
+    // Invalidate cached provider sessions whenever access tightens, changes, or is revoked.
+    let _ = invalidate_threads_for_library_item_with_conn(&tx, &existing.id);
+
+    let updated = get_library_item_with_conn(&tx, &existing.id)?;
+    tx.commit()
+        .map_err(|e| format!("Failed to commit Library access update: {e}"))?;
+    Ok(updated)
+}
+
+pub(crate) fn revoke_library_item_access_with_conn(
+    conn: &mut Connection,
+    item_id: &str,
+) -> Result<LibraryItem, String> {
+    set_library_item_access_with_conn(
+        conn,
+        &SetLibraryAccessInput {
+            item_id: item_id.to_string(),
+            knowledge_scope: "private".to_string(),
+            role_ids: Vec::new(),
+            minion_ids: Vec::new(),
+            requires_isolation: Some(true),
+        },
+    )
+}
+
+pub(crate) fn cleanup_role_grants_with_conn(conn: &Connection, role_id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM library_item_grants WHERE grant_kind = 'role' AND target_id = ?1",
+        params![role_id],
+    )
+    .map_err(|e| format!("Failed to clean up role Library grants: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn workspace_requires_knowledge_isolation_with_conn(
+    conn: &Connection,
+) -> Result<bool, String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM library_items
+                WHERE knowledge_scope = 'selected' OR requires_isolation = 1
+            )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("Failed to check Library isolation state: {e}"))?;
+    Ok(exists != 0)
+}
+
+pub(crate) fn workspace_has_knowledge_tools_with_conn(conn: &Connection) -> Result<bool, String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM library_items
+                WHERE knowledge_scope IN ('selected', 'team') OR requires_isolation = 1
+            )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("Failed to check shared Library knowledge: {e}"))?;
+    Ok(exists != 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_library_access_for_minion_with_conn(
+    conn: &Connection,
+    minion_id: &str,
+    item_id: &str,
+    action: &str,
+    thread_id: Option<&str>,
+    message_id: Option<&str>,
+    provider_id: Option<&str>,
+    record_audit: bool,
+) -> Result<KnowledgeAccessDecision, String> {
+    let minion_info: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT m.name, m.role_id, COALESCE(r.name, m.role_id)
+             FROM minions m
+             LEFT JOIN roles r ON r.id = m.role_id
+             WHERE m.id = ?1",
+            params![minion_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to verify teammate identity: {e}"))?;
+    let Some((minion_name, role_id, role_name)) = minion_info else {
+        return Ok(KnowledgeAccessDecision {
+            permitted: false,
+            item: None,
+            reason: "Teammate does not exist.".to_string(),
+        });
+    };
+
+    let item = match get_library_item_with_conn(conn, item_id) {
+        Ok(it) => it,
+        Err(_) => {
+            if record_audit {
+                let _ = record_library_access_event_with_conn(
+                    conn,
+                    None,
+                    None,
+                    None,
+                    Some(minion_id),
+                    Some(&minion_name),
+                    Some(&role_name),
+                    action,
+                    "denied",
+                    provider_id,
+                    "Requested Library item was not found or not shared",
+                    thread_id,
+                    message_id,
+                );
+            }
+            return Ok(KnowledgeAccessDecision {
+                permitted: false,
+                item: None,
+                reason: "Access denied.".to_string(),
+            });
+        }
+    };
+
+    let (permitted, reason) = match item.knowledge_scope.as_str() {
+        "team" => (true, "Permitted (published to all teammates)".to_string()),
+        "selected" => {
+            let matched: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM library_item_grants
+                        WHERE item_id = ?1
+                          AND ((grant_kind = 'role' AND target_id = ?2)
+                            OR (grant_kind = 'minion' AND target_id = ?3))
+                    )",
+                    params![item.id, role_id, minion_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("Failed to evaluate Library access grant: {e}"))?;
+            if matched != 0 {
+                (
+                    true,
+                    format!("Permitted for {minion_name} ({role_name})"),
+                )
+            } else {
+                (
+                    false,
+                    format!("{minion_name} ({role_name}) does not have access to this restricted document"),
+                )
+            }
+        }
+        _ => (
+            false,
+            "This file is Owner only and not shared with teammates".to_string(),
+        ),
+    };
+
+    if record_audit {
+        let _ = record_library_access_event_with_conn(
+            conn,
+            Some(&item.id),
+            Some(&item.title),
+            Some(item.current_version),
+            Some(minion_id),
+            Some(&minion_name),
+            Some(&role_name),
+            action,
+            if permitted { "allowed" } else { "denied" },
+            provider_id,
+            &reason,
+            thread_id,
+            message_id,
+        );
+    }
+
+    Ok(KnowledgeAccessDecision {
+        permitted,
+        item: if permitted { Some(item) } else { None },
+        reason,
+    })
+}
+
+pub(crate) fn list_permitted_knowledge_for_minion_with_conn(
+    conn: &Connection,
+    minion_id: &str,
+    search: Option<&str>,
+    limit: usize,
+) -> Result<Vec<LibraryItem>, String> {
+    let role_id: Option<String> = conn
+        .query_row(
+            "SELECT role_id FROM minions WHERE id = ?1",
+            params![minion_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to look up teammate role: {e}"))?;
+    let Some(role_id) = role_id else {
+        return Ok(Vec::new());
+    };
+
+    let cap = limit.clamp(1, 100) as i64;
+    let mut clauses = vec![
+        "li.missing_on_disk = 0".to_string(),
+        "(li.knowledge_scope = 'team'
+          OR (li.knowledge_scope = 'selected'
+              AND EXISTS (
+                  SELECT 1 FROM library_item_grants g
+                  WHERE g.item_id = li.id
+                    AND ((g.grant_kind = 'role' AND g.target_id = ?1)
+                      OR (g.grant_kind = 'minion' AND g.target_id = ?2))
+              )))"
+        .to_string(),
+    ];
+    let mut bound: Vec<Value> = vec![Value::Text(role_id), Value::Text(minion_id.to_string())];
+
+    if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let pattern = format!("%{}%", escape_like(&q.to_ascii_lowercase()));
+        let p = bound.len() + 1;
+        bound.push(Value::Text(pattern));
+        clauses.push(format!(
+            "(LOWER(li.title) LIKE ?{p} ESCAPE '\\'
+              OR LOWER(li.filename) LIKE ?{p} ESCAPE '\\'
+              OR LOWER(li.snippet) LIKE ?{p} ESCAPE '\\'
+              OR LOWER(COALESCE(lf.name, '')) LIKE ?{p} ESCAPE '\\')"
+        ));
+    }
+
+    let limit_idx = bound.len() + 1;
+    bound.push(Value::Integer(cap));
+
+    let sql = format!(
+        "{LIBRARY_ITEM_SELECT_SQL}
+         WHERE {}
+         ORDER BY li.modified_at DESC, li.updated_at DESC
+         LIMIT ?{limit_idx}",
+        clauses.join(" AND ")
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("Failed to prepare permitted knowledge query: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bound.iter()), map_library_item_row)
+        .map_err(|e| format!("Failed to load permitted knowledge: {e}"))?;
+    let mut items: Vec<LibraryItem> = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to collect permitted knowledge: {e}"))?;
+    hydrate_grants_for_items_with_conn(conn, &mut items)?;
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -3201,5 +4778,213 @@ mod tests {
                 .total_count,
             1
         );
+    }
+
+    #[test]
+    fn b10_versions_replace_restore_publish_deny_revoke_and_session_invalidation() {
+        let (_dir, db, ws) = test_env();
+        let sales_bot = create_minion_impl(&db, &ws, "Bramble", "sales", "bramble", "sky", None)
+            .expect("hire sales bot");
+        let finance_bot = create_minion_impl(&db, &ws, "Mochi", "cfo", "mochi", "lilac", None)
+            .expect("hire finance bot");
+        let sales_thread = db.list_threads(&sales_bot.id).unwrap().remove(0);
+
+        // 1. Upload v1 price sheet (starts Owner only, workspace isolation inactive)
+        assert!(!db.workspace_requires_knowledge_isolation().unwrap());
+        let v1_csv = b"Plan,Annual Price\nStarter,4800\nEnterprise,18000\n";
+        let item = upload_library_file_impl(
+            &db,
+            &ws,
+            UploadLibraryFileInput {
+                filename: "northstar-price-sheet.csv".into(),
+                title: Some("Northstar Price Sheet".into()),
+                folder_id: None,
+                source_path: None,
+                content_base64: Some(base64_encode(v1_csv)),
+            },
+        )
+        .expect("upload v1");
+        assert_eq!(item.current_version, 1);
+        assert_eq!(item.knowledge_scope, "private");
+        assert!(!item.requires_isolation);
+        assert!(db
+            .list_permitted_knowledge_for_minion(&sales_bot.id, None, 20)
+            .unwrap()
+            .is_empty());
+
+        // 2. Publish to Sales role only -> activates workspace isolation
+        let published = db
+            .set_library_item_access(&SetLibraryAccessInput {
+                item_id: item.id.clone(),
+                knowledge_scope: "selected".into(),
+                role_ids: vec!["sales".into()],
+                minion_ids: vec![],
+                requires_isolation: None,
+            })
+            .expect("publish to sales");
+        assert_eq!(published.knowledge_scope, "selected");
+        assert!(published.requires_isolation);
+        assert!(db.workspace_requires_knowledge_isolation().unwrap());
+
+        // 3. Permitted Sales bot can search & read v1; denied Finance bot sees nothing & read fails
+        let sales_list = db
+            .list_permitted_knowledge_for_minion(&sales_bot.id, Some("Northstar"), 20)
+            .unwrap();
+        assert_eq!(sales_list.len(), 1);
+        assert_eq!(sales_list[0].current_version, 1);
+
+        let (cite_v1, text_v1) = read_knowledge_content_for_minion_impl(
+            &db,
+            &ws,
+            &sales_bot.id,
+            &item.id,
+            Some(&sales_thread.id),
+            None,
+            Some("claude"),
+        )
+        .expect("sales reads v1");
+        assert_eq!(cite_v1.version_number, 1);
+        assert_eq!(cite_v1.restored_from_version, None);
+        assert!(text_v1.contains("18000"));
+        assert!(text_v1.contains("v1"));
+
+        assert!(db
+            .list_permitted_knowledge_for_minion(&finance_bot.id, None, 20)
+            .unwrap()
+            .is_empty());
+        let denied = read_knowledge_content_for_minion_impl(
+            &db,
+            &ws,
+            &finance_bot.id,
+            &item.id,
+            None,
+            None,
+            Some("claude"),
+        );
+        assert!(denied.is_err());
+        assert!(denied.unwrap_err().contains("Access denied"));
+
+        // Transfer check to unpermitted Finance bot is denied & audited
+        let transfer_check = db
+            .check_library_access_for_minion(
+                &finance_bot.id,
+                &item.id,
+                "transfer",
+                Some(&sales_thread.id),
+                None,
+                Some("claude"),
+                true,
+            )
+            .unwrap();
+        assert!(!transfer_check.permitted);
+
+        // 4. Persist a cached CLI session on Sales thread, then Replace file -> v2 invalidates session
+        db.update_thread_account_session(
+            &sales_thread.id,
+            Some("claude"),
+            None,
+            Some("sess-v1-cached"),
+        )
+        .unwrap();
+        let v2_csv = b"Plan,Annual Price\nStarter,5400\nEnterprise,22000\n";
+        let detail_v2 = replace_library_file_impl(
+            &db,
+            &ws,
+            ReplaceLibraryFileInput {
+                item_id: item.id.clone(),
+                filename: "northstar-price-sheet.csv".into(),
+                title: None,
+                change_note: Some("Q1 2027 rate update".into()),
+                source_path: None,
+                content_base64: Some(base64_encode(v2_csv)),
+            },
+        )
+        .expect("replace with v2");
+        assert_eq!(detail_v2.item.current_version, 2);
+        assert_eq!(detail_v2.versions.len(), 2);
+        assert_eq!(
+            db.get_thread(&sales_thread.id).unwrap().cli_session_id,
+            None,
+            "replacing a cited file must invalidate cached vendor CLI sessions"
+        );
+
+        // Historical preview of v1 still shows 18000 while current v2 shows 22000
+        let prev_v1 = read_library_version_preview_impl(&db, &ws, &item.id, Some(1)).unwrap();
+        assert!(prev_v1.is_historical);
+        assert_eq!(prev_v1.version_number, Some(1));
+        assert_eq!(prev_v1.current_version, Some(2));
+        assert_eq!(prev_v1.rows.unwrap()[1][1], "18000");
+
+        let (cite_v2, text_v2) = read_knowledge_content_for_minion_impl(
+            &db,
+            &ws,
+            &sales_bot.id,
+            &item.id,
+            Some(&sales_thread.id),
+            None,
+            Some("claude"),
+        )
+        .expect("sales reads v2");
+        assert_eq!(cite_v2.version_number, 2);
+        assert!(text_v2.contains("22000"));
+
+        // 5. Restore v1 -> creates immutable v3 (restored from v1), keeps v2 intact
+        let detail_v3 =
+            restore_library_version_impl(&db, &ws, &item.id, 1, None).expect("restore v1");
+        assert_eq!(detail_v3.item.current_version, 3);
+        assert_eq!(detail_v3.versions.len(), 3);
+        assert_eq!(detail_v3.versions[0].version_number, 3);
+        assert_eq!(detail_v3.versions[0].restored_from_version, Some(1));
+
+        let (cite_v3, text_v3) = read_knowledge_content_for_minion_impl(
+            &db,
+            &ws,
+            &sales_bot.id,
+            &item.id,
+            Some(&sales_thread.id),
+            None,
+            Some("claude"),
+        )
+        .expect("sales reads restored v3");
+        assert_eq!(cite_v3.version_number, 3);
+        assert_eq!(cite_v3.restored_from_version, Some(1));
+        assert!(text_v3.contains("18000"));
+        assert!(text_v3.contains("v3 (restored from v1)"));
+
+        // 6. Revoke access -> Sales immediately denied, session cleared, isolation stays ON
+        db.update_thread_account_session(
+            &sales_thread.id,
+            Some("claude"),
+            None,
+            Some("sess-v3-cached"),
+        )
+        .unwrap();
+        let revoked = db.revoke_library_item_access(&item.id).expect("revoke");
+        assert_eq!(revoked.knowledge_scope, "private");
+        assert!(
+            revoked.requires_isolation,
+            "revoked confidential file must remain protected from unrestricted CLIs"
+        );
+        assert!(db.workspace_requires_knowledge_isolation().unwrap());
+        assert_eq!(db.get_thread(&sales_thread.id).unwrap().cli_session_id, None);
+        assert!(read_knowledge_content_for_minion_impl(
+            &db,
+            &ws,
+            &sales_bot.id,
+            &item.id,
+            Some(&sales_thread.id),
+            None,
+            Some("claude"),
+        )
+        .is_err());
+
+        // Audit trail captured publish, allowed, denied, transfer, replace, restore, revoke
+        let events = db.list_library_access_events(Some(&item.id), 50).unwrap();
+        let actions: HashSet<&str> = events.iter().map(|e| e.action.as_str()).collect();
+        for expected in ["publish", "read", "transfer", "replace", "restore", "revoke"] {
+            assert!(actions.contains(expected), "missing audit action {expected}");
+        }
+        assert!(events.iter().any(|e| e.action == "read" && e.outcome == "denied"));
+        assert!(events.iter().any(|e| e.action == "transfer" && e.outcome == "denied"));
     }
 }

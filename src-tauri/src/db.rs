@@ -1,10 +1,20 @@
 use crate::library::{
-    archive_minion_library_items_in_tx, create_library_folder_with_conn,
-    delete_library_folder_with_conn, delete_library_item_with_conn, get_library_item_with_conn,
-    library_item_signatures_with_conn, list_library_folders_with_conn,
-    list_library_items_with_conn, mark_missing_library_items_with_conn,
-    rename_library_folder_with_conn, update_library_item_with_conn, upsert_library_item_with_conn,
-    LibraryFolder, LibraryItem, LibraryPage, LibraryQuery, UpsertLibraryItemInput,
+    archive_minion_library_items_in_tx, check_library_access_for_minion_with_conn,
+    cleanup_role_grants_with_conn, commit_library_version_with_conn,
+    create_library_folder_with_conn, delete_library_folder_with_conn,
+    delete_library_item_with_conn, get_library_item_version_with_conn, get_library_item_with_conn,
+    library_item_signatures_with_conn, list_library_access_events_with_conn,
+    list_library_folders_with_conn, list_library_item_grants_with_conn,
+    list_library_item_versions_with_conn, list_library_items_with_conn,
+    list_permitted_knowledge_for_minion_with_conn, mark_missing_library_items_with_conn,
+    next_library_version_number_with_conn, record_library_access_event_with_conn,
+    rename_library_folder_with_conn, revoke_library_item_access_with_conn,
+    set_library_item_access_with_conn, update_library_item_with_conn,
+    update_library_version_location_with_conn, upsert_library_item_with_conn,
+    workspace_has_knowledge_tools_with_conn, workspace_requires_knowledge_isolation_with_conn,
+    KnowledgeAccessDecision, KnowledgeCitation, LibraryAccessEvent, LibraryAccessGrant,
+    LibraryFolder, LibraryItem, LibraryItemVersion, LibraryPage, LibraryQuery,
+    SetLibraryAccessInput, UpsertLibraryItemInput,
 };
 use crate::roles::{
     find_builtin_role, is_builtin_role_modified, validate_role_fields, Role, BUILTIN_ROLES,
@@ -29,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 14;
+pub const LATEST_SCHEMA_VERSION: u32 = 15;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -452,6 +462,8 @@ pub struct ChatMessage {
     pub fallback_state: Option<String>,
     #[serde(default)]
     pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub knowledge_citations: Vec<KnowledgeCitation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +541,8 @@ pub struct ChannelMessage {
     pub fallback_state: Option<String>,
     #[serde(default)]
     pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub knowledge_citations: Vec<KnowledgeCitation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -786,6 +800,8 @@ pub struct AutomationRun {
     pub fallback_state: Option<String>,
     #[serde(default)]
     pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub knowledge_citations: Vec<KnowledgeCitation>,
 }
 
 
@@ -2539,6 +2555,7 @@ impl Database {
             ));
         }
 
+        let _ = cleanup_role_grants_with_conn(&conn, id);
         conn.execute("DELETE FROM roles WHERE id = ?1", params![id])
             .map_err(|e| format!("Failed to delete role: {e}"))?;
         Ok(())
@@ -3095,7 +3112,8 @@ impl Database {
                     .prepare(
                         "SELECT id, thread_id, role, content, thinking, tool_events_json,
                                 status, provider_id, model_id, error_text, created_at, completed_at,
-                                selection_mode, selection_reason, fallback_state, fallback_reason
+                                selection_mode, selection_reason, fallback_state, fallback_reason,
+                                knowledge_citations_json
                          FROM messages
                          WHERE thread_id = ?1 AND rowid < ?2
                          ORDER BY rowid DESC
@@ -3114,7 +3132,8 @@ impl Database {
                 .prepare(
                     "SELECT id, thread_id, role, content, thinking, tool_events_json,
                             status, provider_id, model_id, error_text, created_at, completed_at,
-                            selection_mode, selection_reason, fallback_state, fallback_reason
+                            selection_mode, selection_reason, fallback_state, fallback_reason,
+                            knowledge_citations_json
                      FROM messages
                      WHERE thread_id = ?1
                      ORDER BY rowid DESC
@@ -3229,7 +3248,30 @@ impl Database {
             selection_reason: None,
             fallback_state: None,
             fallback_reason: None,
+            knowledge_citations: Vec::new(),
         })
+    }
+
+    pub fn set_message_knowledge_citations(
+        &self,
+        message_id: &str,
+        citations: &[KnowledgeCitation],
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let json = if citations.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(citations)
+                    .map_err(|e| format!("Failed to serialize knowledge citations: {e}"))?,
+            )
+        };
+        conn.execute(
+            "UPDATE messages SET knowledge_citations_json = ?2 WHERE id = ?1",
+            params![message_id, json],
+        )
+        .map_err(|e| format!("Failed to save message knowledge citations: {e}"))?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -3685,7 +3727,8 @@ impl Database {
                                 handoff_from_minion_id, handoff_from_name, content, thinking,
                                 tool_events_json, status, provider_id, model_id, error_text,
                                 created_at, completed_at,
-                                selection_mode, selection_reason, fallback_state, fallback_reason
+                                selection_mode, selection_reason, fallback_state, fallback_reason,
+                                knowledge_citations_json
                          FROM channel_messages
                          WHERE channel_id = ?1 AND rowid < ?2
                          ORDER BY rowid DESC
@@ -3707,7 +3750,8 @@ impl Database {
                             handoff_from_minion_id, handoff_from_name, content, thinking,
                             tool_events_json, status, provider_id, model_id, error_text,
                             created_at, completed_at,
-                            selection_mode, selection_reason, fallback_state, fallback_reason
+                            selection_mode, selection_reason, fallback_state, fallback_reason,
+                            knowledge_citations_json
                      FROM channel_messages
                      WHERE channel_id = ?1
                      ORDER BY rowid DESC
@@ -3800,6 +3844,7 @@ impl Database {
             selection_reason: None,
             fallback_state: None,
             fallback_reason: None,
+            knowledge_citations: Vec::new(),
         })
     }
 
@@ -3870,7 +3915,30 @@ impl Database {
             selection_reason: None,
             fallback_state: None,
             fallback_reason: None,
+            knowledge_citations: Vec::new(),
         })
+    }
+
+    pub fn set_channel_message_knowledge_citations(
+        &self,
+        message_id: &str,
+        citations: &[KnowledgeCitation],
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let json = if citations.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(citations)
+                    .map_err(|e| format!("Failed to serialize channel knowledge citations: {e}"))?,
+            )
+        };
+        conn.execute(
+            "UPDATE channel_messages SET knowledge_citations_json = ?2 WHERE id = ?1",
+            params![message_id, json],
+        )
+        .map_err(|e| format!("Failed to save channel knowledge citations: {e}"))?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -5084,6 +5152,28 @@ impl Database {
         Ok(run)
     }
 
+    pub fn set_automation_run_knowledge_citations(
+        &self,
+        run_id: &str,
+        citations: &[KnowledgeCitation],
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let json = if citations.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(citations)
+                    .map_err(|e| format!("Failed to serialize run knowledge citations: {e}"))?,
+            )
+        };
+        conn.execute(
+            "UPDATE automation_runs SET knowledge_citations_json = ?2 WHERE id = ?1",
+            params![run_id, json],
+        )
+        .map_err(|e| format!("Failed to save automation run knowledge citations: {e}"))?;
+        Ok(())
+    }
+
     pub fn list_automation_runs(
         &self,
         automation_id: Option<&str>,
@@ -5099,7 +5189,8 @@ impl Database {
                             status, provider_id, model_id, used_backup_model, backup_reason,
                             finish_check_passed, finish_check_summary, retry_count, summary_markdown,
                             thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
-                            selection_mode, selection_reason, fallback_state, fallback_reason
+                            selection_mode, selection_reason, fallback_state, fallback_reason,
+                            knowledge_citations_json
                      FROM automation_runs
                      WHERE automation_id = ?1
                      ORDER BY started_at DESC, rowid DESC
@@ -5119,7 +5210,8 @@ impl Database {
                             status, provider_id, model_id, used_backup_model, backup_reason,
                             finish_check_passed, finish_check_summary, retry_count, summary_markdown,
                             thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
-                            selection_mode, selection_reason, fallback_state, fallback_reason
+                            selection_mode, selection_reason, fallback_state, fallback_reason,
+                            knowledge_citations_json
                      FROM automation_runs
                      ORDER BY started_at DESC, rowid DESC
                      LIMIT ?1",
@@ -5147,7 +5239,8 @@ impl Database {
                         status, provider_id, model_id, used_backup_model, backup_reason,
                         finish_check_passed, finish_check_summary, retry_count, summary_markdown,
                         thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
-                        selection_mode, selection_reason, fallback_state, fallback_reason
+                        selection_mode, selection_reason, fallback_state, fallback_reason,
+                        knowledge_citations_json
                  FROM automation_runs
                  WHERE started_at >= ?1 OR acknowledged_at IS NULL
                  ORDER BY started_at DESC, rowid DESC
@@ -6729,6 +6822,191 @@ impl Database {
         let conn = self.lock_conn()?;
         mark_missing_library_items_with_conn(&conn, storage_kind, rel_prefix, seen_rel_paths)
     }
+
+    // ---- Library Versions & Shared Company Knowledge (Bucket B.10) ----
+
+    pub fn list_library_item_versions(&self, item_id: &str) -> Result<Vec<LibraryItemVersion>, String> {
+        let conn = self.lock_conn()?;
+        list_library_item_versions_with_conn(&conn, item_id)
+    }
+
+    pub fn get_library_item_version(
+        &self,
+        item_id: &str,
+        version_number: i64,
+    ) -> Result<LibraryItemVersion, String> {
+        let conn = self.lock_conn()?;
+        get_library_item_version_with_conn(&conn, item_id, version_number)
+    }
+
+    pub fn next_library_version_number(&self, item_id: &str) -> Result<i64, String> {
+        let conn = self.lock_conn()?;
+        next_library_version_number_with_conn(&conn, item_id)
+    }
+
+    pub fn update_library_version_location(
+        &self,
+        item_id: &str,
+        version_number: i64,
+        storage_kind: &str,
+        rel_path: &str,
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        update_library_version_location_with_conn(
+            &conn,
+            item_id,
+            version_number,
+            storage_kind,
+            rel_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_library_version(
+        &self,
+        item_id: &str,
+        version_number: i64,
+        next_title: Option<&str>,
+        filename: &str,
+        ext: &str,
+        file_category: &str,
+        mime_type: &str,
+        byte_size: i64,
+        sha256: Option<&str>,
+        storage_kind: &str,
+        rel_path: &str,
+        snippet: &str,
+        change_note: &str,
+        restored_from_version: Option<i64>,
+        created_by: &str,
+        audit_action: &str,
+    ) -> Result<LibraryItem, String> {
+        let mut conn = self.lock_conn()?;
+        commit_library_version_with_conn(
+            &mut conn,
+            item_id,
+            version_number,
+            next_title,
+            filename,
+            ext,
+            file_category,
+            mime_type,
+            byte_size,
+            sha256,
+            storage_kind,
+            rel_path,
+            snippet,
+            change_note,
+            restored_from_version,
+            created_by,
+            audit_action,
+        )
+    }
+
+    pub fn list_library_item_grants(&self, item_id: &str) -> Result<Vec<LibraryAccessGrant>, String> {
+        let conn = self.lock_conn()?;
+        list_library_item_grants_with_conn(&conn, item_id)
+    }
+
+    pub fn set_library_item_access(
+        &self,
+        input: &SetLibraryAccessInput,
+    ) -> Result<LibraryItem, String> {
+        let mut conn = self.lock_conn()?;
+        set_library_item_access_with_conn(&mut conn, input)
+    }
+
+    pub fn revoke_library_item_access(&self, item_id: &str) -> Result<LibraryItem, String> {
+        let mut conn = self.lock_conn()?;
+        revoke_library_item_access_with_conn(&mut conn, item_id)
+    }
+
+    pub fn list_library_access_events(
+        &self,
+        item_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LibraryAccessEvent>, String> {
+        let conn = self.lock_conn()?;
+        list_library_access_events_with_conn(&conn, item_id, limit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_library_access_event(
+        &self,
+        item_id: Option<&str>,
+        item_title_snapshot: Option<&str>,
+        version_number: Option<i64>,
+        minion_id: Option<&str>,
+        minion_name_snapshot: Option<&str>,
+        role_name_snapshot: Option<&str>,
+        action: &str,
+        outcome: &str,
+        provider_id: Option<&str>,
+        reason: &str,
+        thread_id: Option<&str>,
+        message_id: Option<&str>,
+    ) -> Result<LibraryAccessEvent, String> {
+        let conn = self.lock_conn()?;
+        record_library_access_event_with_conn(
+            &conn,
+            item_id,
+            item_title_snapshot,
+            version_number,
+            minion_id,
+            minion_name_snapshot,
+            role_name_snapshot,
+            action,
+            outcome,
+            provider_id,
+            reason,
+            thread_id,
+            message_id,
+        )
+    }
+
+    pub fn workspace_requires_knowledge_isolation(&self) -> Result<bool, String> {
+        let conn = self.lock_conn()?;
+        workspace_requires_knowledge_isolation_with_conn(&conn)
+    }
+
+    pub fn workspace_has_knowledge_tools(&self) -> Result<bool, String> {
+        let conn = self.lock_conn()?;
+        workspace_has_knowledge_tools_with_conn(&conn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_library_access_for_minion(
+        &self,
+        minion_id: &str,
+        item_id: &str,
+        action: &str,
+        thread_id: Option<&str>,
+        message_id: Option<&str>,
+        provider_id: Option<&str>,
+        record_audit: bool,
+    ) -> Result<KnowledgeAccessDecision, String> {
+        let conn = self.lock_conn()?;
+        check_library_access_for_minion_with_conn(
+            &conn,
+            minion_id,
+            item_id,
+            action,
+            thread_id,
+            message_id,
+            provider_id,
+            record_audit,
+        )
+    }
+
+    pub fn list_permitted_knowledge_for_minion(
+        &self,
+        minion_id: &str,
+        search: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LibraryItem>, String> {
+        let conn = self.lock_conn()?;
+        list_permitted_knowledge_for_minion_with_conn(&conn, minion_id, search, limit)
+    }
 }
 
 fn drain_pending_removal_reconcile_in_tx(
@@ -7233,10 +7511,17 @@ fn get_automation_with_conn(conn: &Connection, id: &str) -> Result<Automation, S
     .ok_or_else(|| "Automation was not found.".to_string())
 }
 
+fn parse_knowledge_citations(raw: Option<String>) -> Vec<KnowledgeCitation> {
+    raw.as_deref()
+        .and_then(|json| serde_json::from_str::<Vec<KnowledgeCitation>>(json).ok())
+        .unwrap_or_default()
+}
+
 fn map_automation_run_row(row: &rusqlite::Row<'_>) -> Result<AutomationRun, rusqlite::Error> {
     let used_backup_int: i64 = row.get(12)?;
     let fc_passed: Option<i64> = row.get(14)?;
     let retry_raw: i64 = row.get(16)?;
+    let raw_citations: Option<String> = row.get(28)?;
     Ok(AutomationRun {
         id: row.get(0)?,
         automation_id: row.get(1)?,
@@ -7266,6 +7551,7 @@ fn map_automation_run_row(row: &rusqlite::Row<'_>) -> Result<AutomationRun, rusq
         selection_reason: row.get(25)?,
         fallback_state: row.get(26)?,
         fallback_reason: row.get(27)?,
+        knowledge_citations: parse_knowledge_citations(raw_citations),
     })
 }
 
@@ -7276,7 +7562,8 @@ fn get_automation_run_with_conn(conn: &Connection, id: &str) -> Result<Automatio
                 status, provider_id, model_id, used_backup_model, backup_reason,
                 finish_check_passed, finish_check_summary, retry_count, summary_markdown,
                 thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
-                selection_mode, selection_reason, fallback_state, fallback_reason
+                selection_mode, selection_reason, fallback_state, fallback_reason,
+                knowledge_citations_json
          FROM automation_runs
          WHERE id = ?1",
         params![id],
@@ -7759,6 +8046,7 @@ fn map_channel_message_row(row: &rusqlite::Row<'_>) -> Result<ChannelMessage, ru
         .as_deref()
         .and_then(|json| serde_json::from_str::<Vec<ToolEvent>>(json).ok())
         .unwrap_or_default();
+    let raw_citations: Option<String> = row.get(23)?;
     Ok(ChannelMessage {
         id: row.get(0)?,
         channel_id: row.get(1)?,
@@ -7783,6 +8071,7 @@ fn map_channel_message_row(row: &rusqlite::Row<'_>) -> Result<ChannelMessage, ru
         selection_reason: row.get(20)?,
         fallback_state: row.get(21)?,
         fallback_reason: row.get(22)?,
+        knowledge_citations: parse_knowledge_citations(raw_citations),
     })
 }
 
@@ -7808,6 +8097,7 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> Result<ChatMessage, rusqlite::Err
         .as_deref()
         .and_then(|json| serde_json::from_str::<Vec<ToolEvent>>(json).ok())
         .unwrap_or_default();
+    let raw_citations: Option<String> = row.get(16)?;
     Ok(ChatMessage {
         id: row.get(0)?,
         thread_id: row.get(1)?,
@@ -7825,6 +8115,7 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> Result<ChatMessage, rusqlite::Err
         selection_reason: row.get(13)?,
         fallback_state: row.get(14)?,
         fallback_reason: row.get(15)?,
+        knowledge_citations: parse_knowledge_citations(raw_citations),
     })
 }
 
@@ -7930,7 +8221,8 @@ fn get_channel_message_with_conn(conn: &Connection, id: &str) -> Result<ChannelM
                 handoff_from_minion_id, handoff_from_name, content, thinking,
                 tool_events_json, status, provider_id, model_id, error_text,
                 created_at, completed_at,
-                selection_mode, selection_reason, fallback_state, fallback_reason
+                selection_mode, selection_reason, fallback_state, fallback_reason,
+                knowledge_citations_json
          FROM channel_messages
          WHERE id = ?1",
         params![id],
@@ -7961,7 +8253,8 @@ fn get_message_with_conn(conn: &Connection, id: &str) -> Result<ChatMessage, Str
     conn.query_row(
         "SELECT id, thread_id, role, content, thinking, tool_events_json,
                 status, provider_id, model_id, error_text, created_at, completed_at,
-                selection_mode, selection_reason, fallback_state, fallback_reason
+                selection_mode, selection_reason, fallback_state, fallback_reason,
+                knowledge_citations_json
          FROM messages
          WHERE id = ?1",
         params![id],
@@ -8998,6 +9291,113 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 14: {e}"))?;
     }
 
+    if version < 15 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 15: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 15: {e}"))?;
+        if version < 15 {
+            tx.execute_batch(
+                "ALTER TABLE library_items ADD COLUMN current_version INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE library_items ADD COLUMN knowledge_scope TEXT NOT NULL DEFAULT 'private'
+                     CHECK (knowledge_scope IN ('private', 'selected', 'team'));
+                 ALTER TABLE library_items ADD COLUMN requires_isolation INTEGER NOT NULL DEFAULT 0
+                     CHECK (requires_isolation IN (0, 1));
+                 ALTER TABLE messages ADD COLUMN knowledge_citations_json TEXT;
+                 ALTER TABLE channel_messages ADD COLUMN knowledge_citations_json TEXT;
+                 ALTER TABLE automation_runs ADD COLUMN knowledge_citations_json TEXT;
+                 CREATE TABLE IF NOT EXISTS library_item_versions (
+                     id TEXT PRIMARY KEY,
+                     item_id TEXT NOT NULL REFERENCES library_items(id) ON DELETE CASCADE,
+                     version_number INTEGER NOT NULL CHECK (version_number >= 1),
+                     filename TEXT NOT NULL,
+                     ext TEXT NOT NULL DEFAULT '',
+                     file_category TEXT NOT NULL
+                         CHECK (file_category IN ('document', 'spreadsheet', 'image', 'code', 'media', 'other')),
+                     mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                     byte_size INTEGER NOT NULL DEFAULT 0,
+                     sha256 TEXT,
+                     storage_kind TEXT NOT NULL
+                         CHECK (storage_kind IN ('managed_upload', 'minion_workspace', 'archived_workspace')),
+                     rel_path TEXT NOT NULL,
+                     snippet TEXT NOT NULL DEFAULT '',
+                     change_note TEXT NOT NULL DEFAULT '',
+                     restored_from_version INTEGER,
+                     created_by TEXT NOT NULL DEFAULT 'owner',
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(item_id, version_number)
+                 );
+                 CREATE TABLE IF NOT EXISTS library_item_grants (
+                     id TEXT PRIMARY KEY,
+                     item_id TEXT NOT NULL REFERENCES library_items(id) ON DELETE CASCADE,
+                     grant_kind TEXT NOT NULL CHECK (grant_kind IN ('role', 'minion')),
+                     target_id TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(item_id, grant_kind, target_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS library_access_events (
+                     id TEXT PRIMARY KEY,
+                     item_id TEXT,
+                     item_title_snapshot TEXT,
+                     version_number INTEGER,
+                     minion_id TEXT,
+                     minion_name_snapshot TEXT,
+                     role_name_snapshot TEXT,
+                     action TEXT NOT NULL
+                         CHECK (action IN ('search', 'preview', 'read', 'answer', 'transfer', 'publish', 'revoke', 'replace', 'restore', 'blocked_provider')),
+                     outcome TEXT NOT NULL
+                         CHECK (outcome IN ('allowed', 'denied', 'blocked', 'recorded')),
+                     provider_id TEXT,
+                     reason TEXT NOT NULL DEFAULT '',
+                     thread_id TEXT,
+                     message_id TEXT,
+                     created_at INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO library_item_versions (
+                     id, item_id, version_number, filename, ext, file_category, mime_type,
+                     byte_size, sha256, storage_kind, rel_path, snippet, change_note,
+                     restored_from_version, created_by, created_at
+                 )
+                 SELECT
+                     'v1-' || id,
+                     id,
+                     1,
+                     filename,
+                     ext,
+                     file_category,
+                     mime_type,
+                     byte_size,
+                     sha256,
+                     storage_kind,
+                     rel_path,
+                     snippet,
+                     'Initial version',
+                     NULL,
+                     CASE WHEN source_kind = 'bot_output' THEN COALESCE(minion_name_snapshot, 'bot') ELSE 'owner' END,
+                     created_at
+                 FROM library_items;
+                 CREATE INDEX IF NOT EXISTS idx_library_items_scope
+                     ON library_items(knowledge_scope, requires_isolation);
+                 CREATE INDEX IF NOT EXISTS idx_library_versions_item
+                     ON library_item_versions(item_id, version_number DESC);
+                 CREATE INDEX IF NOT EXISTS idx_library_grants_item
+                     ON library_item_grants(item_id);
+                 CREATE INDEX IF NOT EXISTS idx_library_grants_target
+                     ON library_item_grants(grant_kind, target_id);
+                 CREATE INDEX IF NOT EXISTS idx_library_access_events_item
+                     ON library_access_events(item_id, created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_library_access_events_minion
+                     ON library_access_events(minion_id, created_at DESC);
+                 PRAGMA user_version = 15;",
+            )
+            .map_err(|e| format!("failed to apply migration 15 schema: {e}"))?;
+            version = 15;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 15: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -9014,7 +9414,30 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v15_tables_and_columns(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS library_access_events;
+             DROP TABLE IF EXISTS library_item_grants;
+             DROP TABLE IF EXISTS library_item_versions;
+             DROP INDEX IF EXISTS idx_library_items_scope;",
+        );
+        for (table, cols) in [
+            (
+                "library_items",
+                &["current_version", "knowledge_scope", "requires_isolation"][..],
+            ),
+            ("messages", &["knowledge_citations_json"][..]),
+            ("channel_messages", &["knowledge_citations_json"][..]),
+            ("automation_runs", &["knowledge_citations_json"][..]),
+        ] {
+            for col in cols {
+                let _ = conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {col}"), []);
+            }
+        }
+    }
+
     fn drop_v14_tables(conn: &Connection) {
+        drop_v15_tables_and_columns(conn);
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS library_items;
              DROP TABLE IF EXISTS library_folders;",
@@ -11158,5 +11581,102 @@ mod tests {
         let restored = Database::open(&backup_path).unwrap();
         assert_eq!(restored.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(restored.list_library_items(&LibraryQuery::default()).unwrap().total_count, 0);
+    }
+
+    #[test]
+    fn migration_14_to_15_backfills_v1_creates_knowledge_tables_and_persists_citations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v14-upgrade.db");
+        let db = Database::open(&path).unwrap();
+        let bot = db
+            .hire_transaction(|tx| {
+                tx.insert_minion(
+                    "Bramble",
+                    "sales",
+                    "bramble",
+                    "sky",
+                    "bramble",
+                    1_700_000_000_000,
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+        let thread = db.list_threads(&bot.id).unwrap().remove(0);
+        let item = db
+            .upsert_library_item(&UpsertLibraryItemInput {
+                id: None,
+                title: "Northstar Price Sheet".into(),
+                filename: "northstar-prices.csv".into(),
+                ext: "csv".into(),
+                file_category: "spreadsheet".into(),
+                mime_type: "text/csv".into(),
+                byte_size: 128,
+                sha256: Some("abc123def456".into()),
+                source_kind: "upload".into(),
+                storage_kind: "managed_upload".into(),
+                rel_path: ".library/uploads/legacy1/northstar-prices.csv".into(),
+                folder_id: None,
+                minion_id: None,
+                minion_name_snapshot: None,
+                minion_role_snapshot: None,
+                minion_archived: false,
+                thread_id: None,
+                message_id: None,
+                channel_id: None,
+                automation_id: None,
+                automation_name_snapshot: None,
+                automation_run_id: None,
+                workflow_id: None,
+                workflow_name_snapshot: None,
+                snippet: "Enterprise,12000".into(),
+                modified_at: 1_700_000_000_000,
+            })
+            .unwrap();
+        drop(db);
+
+        // Downgrade to schema 14 (pre-B.10) while retaining the existing library_items row
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v15_tables_and_columns(&conn);
+            conn.execute_batch("PRAGMA user_version = 14;").unwrap();
+        }
+
+        // Reopen and verify Migration 14 -> 15 backfills v1 and creates all 6 new indexes
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let reloaded = upgraded.get_library_item(&item.id).unwrap();
+        assert_eq!(reloaded.current_version, 1);
+        assert_eq!(reloaded.knowledge_scope, "private");
+        assert!(!reloaded.requires_isolation);
+
+        let versions = upgraded.list_library_item_versions(&item.id).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version_number, 1);
+        assert_eq!(
+            versions[0].rel_path,
+            ".library/uploads/legacy1/northstar-prices.csv"
+        );
+
+        // Verify knowledge_citations persist on messages and channel_messages across reopen
+        let (_u, asst) = upgraded
+            .begin_turn(&thread.id, "What is the price?", "claude", Some("sonnet"))
+            .unwrap();
+        let cite = KnowledgeCitation {
+            item_id: item.id.clone(),
+            title: item.title.clone(),
+            filename: item.filename.clone(),
+            version_number: 1,
+            restored_from_version: None,
+            sha256_prefix: Some("abc123def456".into()),
+            knowledge_scope: "selected".into(),
+        };
+        upgraded
+            .set_message_knowledge_citations(&asst.id, std::slice::from_ref(&cite))
+            .unwrap();
+        let page = upgraded.list_messages(&thread.id, 20, None).unwrap();
+        let saved_msg = page.messages.iter().find(|m| m.id == asst.id).unwrap();
+        assert_eq!(saved_msg.knowledge_citations, vec![cite]);
     }
 }

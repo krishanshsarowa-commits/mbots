@@ -576,6 +576,7 @@ fn team_error(message: String) -> String {
         "All Auto-eligible",
         "No Auto-eligible",
         "Auto chooses",
+        "Protected knowledge",
     ]
     .iter()
     .any(|prefix| message.starts_with(prefix))
@@ -2834,6 +2835,102 @@ async fn get_library_item_preview(
 }
 
 #[tauri::command]
+async fn get_library_version_preview(
+    id: String,
+    version_number: i64,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<library::LibraryPreview, String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        library::read_library_version_preview_impl(&db, &workspace, &id, Some(version_number))
+    })
+    .await
+    .map_err(|_| "Version preview interrupted.".to_string())?
+}
+
+#[tauri::command]
+fn get_library_item_knowledge_detail(
+    id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<library::LibraryItemKnowledgeDetail, String> {
+    library::get_library_item_knowledge_detail_impl(&db, &id)
+}
+
+#[tauri::command]
+async fn replace_library_file(
+    input: library::ReplaceLibraryFileInput,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<library::LibraryItemKnowledgeDetail, String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        library::replace_library_file_impl(&db, &workspace, input)
+    })
+    .await
+    .map_err(|_| "File replacement interrupted.".to_string())?
+}
+
+#[tauri::command]
+async fn restore_library_version(
+    item_id: String,
+    version_number: i64,
+    change_note: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<library::LibraryItemKnowledgeDetail, String> {
+    let db = Arc::clone(db.inner());
+    let workspace = Arc::clone(workspace.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        library::restore_library_version_impl(
+            &db,
+            &workspace,
+            &item_id,
+            version_number,
+            change_note.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| "Version restore interrupted.".to_string())?
+}
+
+#[tauri::command]
+fn set_library_item_access(
+    input: library::SetLibraryAccessInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<library::LibraryItemKnowledgeDetail, String> {
+    let item = db.set_library_item_access(&input)?;
+    library::get_library_item_knowledge_detail_impl(&db, &item.id)
+}
+
+#[tauri::command]
+fn revoke_library_item_access(
+    item_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<library::LibraryItemKnowledgeDetail, String> {
+    let item = db.revoke_library_item_access(&item_id)?;
+    library::get_library_item_knowledge_detail_impl(&db, &item.id)
+}
+
+#[tauri::command]
+fn list_library_access_events(
+    item_id: Option<String>,
+    limit: Option<usize>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<library::LibraryAccessEvent>, String> {
+    db.list_library_access_events(item_id.as_deref(), limit.unwrap_or(50))
+}
+
+#[tauri::command]
+fn get_workspace_knowledge_isolation_status(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<bool, String> {
+    db.workspace_requires_knowledge_isolation()
+}
+
+#[tauri::command]
 fn create_library_folder(
     name: String,
     parent_id: Option<String>,
@@ -3146,6 +3243,14 @@ pub fn run(started_at: Instant) {
             upload_library_file,
             save_deliverable_to_library,
             get_library_item_preview,
+            get_library_version_preview,
+            get_library_item_knowledge_detail,
+            replace_library_file,
+            restore_library_version,
+            set_library_item_access,
+            revoke_library_item_access,
+            list_library_access_events,
+            get_workspace_knowledge_isolation_status,
             create_library_folder,
             rename_library_folder,
             delete_library_folder,

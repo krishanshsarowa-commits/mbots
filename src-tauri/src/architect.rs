@@ -996,6 +996,7 @@ pub fn propose_architect_team_impl(
         resume_session_id: None,
         mcp_gateway: None,
         exec_env,
+        knowledge_isolated: false,
     };
 
     let arch_started = crate::usage::now_ms();

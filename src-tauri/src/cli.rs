@@ -153,6 +153,34 @@ impl CliProviderId {
         }
     }
 
+    pub fn supports_knowledge_isolation(self) -> bool {
+        matches!(self, Self::Claude | Self::Opencode)
+    }
+
+    pub fn knowledge_isolation_mechanism(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some(
+                "Isolated empty scratch directory + --tools \"\" + --strict-mcp-config + --disable-slash-commands + --setting-sources \"\"",
+            ),
+            Self::Opencode => Some(
+                "Isolated empty scratch directory + --agent mbots-knowledge-isolated (OPENCODE_CONFIG_CONTENT deny * / allow mbots_apps*)",
+            ),
+            Self::Codex | Self::Antigravity => None,
+        }
+    }
+
+    pub fn knowledge_isolation_unsupported_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some(
+                "Codex CLI retains local file and shell tools without a verified MCP-only isolation flag, so M Bots blocks it on protected company knowledge.",
+            ),
+            Self::Antigravity => Some(
+                "Antigravity CLI does not expose a verified MCP-only tool-removal flag to block sibling file reads, so M Bots blocks it on protected company knowledge.",
+            ),
+            Self::Claude | Self::Opencode => None,
+        }
+    }
+
     pub fn capabilities(self) -> ProviderCapabilities {
         ProviderCapabilities {
             provider_id: self.as_str().to_string(),
@@ -160,6 +188,13 @@ impl CliProviderId {
             supports_isolated_accounts: self.supports_isolated_accounts(),
             isolation_mechanism: self.isolation_mechanism().map(str::to_string),
             unsupported_reason: self.unsupported_isolation_reason().map(str::to_string),
+            supports_knowledge_isolation: self.supports_knowledge_isolation(),
+            knowledge_isolation_mechanism: self
+                .knowledge_isolation_mechanism()
+                .map(str::to_string),
+            knowledge_isolation_unsupported_reason: self
+                .knowledge_isolation_unsupported_reason()
+                .map(str::to_string),
             recovery_hint: self.recovery_hint().to_string(),
             install_hint: self.install_hint().to_string(),
             login_command: self.login_command().to_string(),
@@ -209,6 +244,12 @@ pub struct ProviderCapabilities {
     pub supports_isolated_accounts: bool,
     pub isolation_mechanism: Option<String>,
     pub unsupported_reason: Option<String>,
+    #[serde(default)]
+    pub supports_knowledge_isolation: bool,
+    #[serde(default)]
+    pub knowledge_isolation_mechanism: Option<String>,
+    #[serde(default)]
+    pub knowledge_isolation_unsupported_reason: Option<String>,
     pub recovery_hint: String,
     pub install_hint: String,
     pub login_command: String,
@@ -243,6 +284,8 @@ pub struct ProviderAccountStatus {
     pub login_command: String,
     pub manual_login_command: String,
     pub supports_isolated_accounts: bool,
+    #[serde(default)]
+    pub supports_knowledge_isolation: bool,
     pub affected_minion_count: usize,
 }
 
@@ -311,6 +354,7 @@ pub struct CliTurnRequest {
     pub resume_session_id: Option<String>,
     pub mcp_gateway: Option<crate::mcp_gateway::McpGatewayEndpoint>,
     pub exec_env: Option<AccountExecEnv>,
+    pub knowledge_isolated: bool,
 }
 
 const MAX_OPENCODE_CAPABILITY_ACCOUNTS: usize = 64;
@@ -748,6 +792,13 @@ pub fn validate_cli_turn_request_for_bin(
     bin_path: Option<&Path>,
     expected_version: Option<&str>,
 ) -> Result<(), String> {
+    if req.knowledge_isolated && !req.provider.supports_knowledge_isolation() {
+        return Err(format!(
+            "Protected knowledge blocked on {} — {} can read local files outside Library permissions. Switch this teammate to Claude Code or OpenCode (verified isolated mode).",
+            req.provider.display_name(),
+            req.provider.display_name(),
+        ));
+    }
     let clean_model = crate::db::validate_optional_model(req.model.as_deref())?;
     if req.provider == CliProviderId::Opencode {
         if let Some(ref m) = clean_model {
@@ -1642,6 +1693,7 @@ fn probe_account_batch(
                     login_command: prov.login_command().to_string(),
                     manual_login_command: String::new(),
                     supports_isolated_accounts: prov.supports_isolated_accounts(),
+                    supports_knowledge_isolation: prov.supports_knowledge_isolation(),
                     affected_minion_count: affected_counts
                         .get(&fallback_acct.id)
                         .copied()
@@ -1711,6 +1763,7 @@ pub fn detect_single_account(
             login_command: base_manual.clone(),
             manual_login_command: base_manual,
             supports_isolated_accounts: provider.supports_isolated_accounts(),
+            supports_knowledge_isolation: provider.supports_knowledge_isolation(),
             affected_minion_count,
         };
     }
@@ -1746,6 +1799,7 @@ pub fn detect_single_account(
                 login_command: base_manual.clone(),
                 manual_login_command: base_manual,
                 supports_isolated_accounts: provider.supports_isolated_accounts(),
+                supports_knowledge_isolation: provider.supports_knowledge_isolation(),
                 affected_minion_count,
             };
         }
@@ -1791,6 +1845,7 @@ pub fn detect_single_account(
             login_command: manual_login_command.clone(),
             manual_login_command,
             supports_isolated_accounts: provider.supports_isolated_accounts(),
+            supports_knowledge_isolation: provider.supports_knowledge_isolation(),
             affected_minion_count,
         };
     };
@@ -1824,6 +1879,7 @@ pub fn detect_single_account(
             login_command: manual_login_command.clone(),
             manual_login_command,
             supports_isolated_accounts: provider.supports_isolated_accounts(),
+            supports_knowledge_isolation: provider.supports_knowledge_isolation(),
             affected_minion_count,
         };
     };
@@ -1890,6 +1946,7 @@ pub fn detect_single_account(
         login_command: manual_login_command.clone(),
         manual_login_command,
         supports_isolated_accounts: provider.supports_isolated_accounts(),
+        supports_knowledge_isolation: provider.supports_knowledge_isolation(),
         affected_minion_count,
     }
 }
@@ -2724,17 +2781,29 @@ pub fn build_cli_invocation(bin_path: &Path, req: &CliTurnRequest) -> (Vec<Strin
                 "--append-system-prompt".into(),
                 "Follow the minion instructions supplied before the owner message.".into(),
             ]);
-            match req.permission_level.as_str() {
-                "full" => {
-                    args.push("--dangerously-skip-permissions".to_string());
-                }
-                "auto_edits" => {
-                    args.push("--permission-mode".to_string());
-                    args.push("acceptEdits".to_string());
-                }
-                _ => {
-                    args.push("--permission-mode".to_string());
-                    args.push("plan".to_string());
+            if req.knowledge_isolated {
+                // Verified isolated MCP-only mode: remove all built-in file/shell/web tools,
+                // ignore user/project settings and slash commands, and refuse permission bypass.
+                args.push("--tools".to_string());
+                args.push(String::new());
+                args.push("--disable-slash-commands".to_string());
+                args.push("--setting-sources".to_string());
+                args.push(String::new());
+                args.push("--permission-mode".to_string());
+                args.push("plan".to_string());
+            } else {
+                match req.permission_level.as_str() {
+                    "full" => {
+                        args.push("--dangerously-skip-permissions".to_string());
+                    }
+                    "auto_edits" => {
+                        args.push("--permission-mode".to_string());
+                        args.push("acceptEdits".to_string());
+                    }
+                    _ => {
+                        args.push("--permission-mode".to_string());
+                        args.push("plan".to_string());
+                    }
                 }
             }
         }
@@ -2756,7 +2825,9 @@ pub fn build_cli_invocation(bin_path: &Path, req: &CliTurnRequest) -> (Vec<Strin
                 args.push(sid.to_string());
             }
             args.push("--standalone".into());
-            if req.permission_level == "full" {
+            if req.knowledge_isolated {
+                args.extend(["--agent".into(), "mbots-knowledge-isolated".into()]);
+            } else if req.permission_level == "full" {
                 args.push("--auto".into());
             } else {
                 args.extend(["--agent".into(), "mbots-restricted".into()]);
@@ -3650,10 +3721,26 @@ fn truncate_summary(input: &str, max_chars: usize) -> String {
 fn build_opencode_config(
     restricted: bool,
     allow_edits: bool,
+    knowledge_isolated: bool,
     mcp_gateway: Option<&crate::mcp_gateway::McpGatewayEndpoint>,
 ) -> String {
     let mut root = serde_json::Map::new();
-    if restricted {
+    if knowledge_isolated {
+        // Strict MCP-only agent for protected company knowledge: deny every built-in
+        // local file, search, shell, and external-directory tool; allow only mbots_apps*.
+        let mut rules = vec![serde_json::json!({"action":"*", "resource":"*", "effect":"deny"})];
+        if mcp_gateway.is_some() {
+            rules.push(serde_json::json!({"action":"mbots_apps*", "resource":"*", "effect":"allow"}));
+        }
+        root.insert(
+            "agents".into(),
+            serde_json::json!({"mbots-knowledge-isolated":{
+                "mode":"primary",
+                "description":"M Bots isolated knowledge assistant",
+                "permissions":rules
+            }}),
+        );
+    } else if restricted {
         // OpenCode v2 appends agent rules last. Deny unknown tools, shell,
         // delegation and external directories even if global settings allow them.
         let mut rules = vec![serde_json::json!({"action":"*", "resource":"*", "effect":"deny"})];
@@ -3725,7 +3812,7 @@ fn write_ephemeral_mcp_json(
 
 #[cfg(test)]
 fn restricted_opencode_config(allow_edits: bool) -> String {
-    build_opencode_config(true, allow_edits, None)
+    build_opencode_config(true, allow_edits, false, None)
 }
 
 pub fn stream_cli_turn<F>(
@@ -3789,9 +3876,26 @@ where
         }
     }
 
+    // Ephemeral empty scratch directory when running in protected knowledge isolation so the
+    // spawned CLI starts completely outside MBots/ with zero workspace or Library files nearby.
+    let _ephemeral_isolated_dir: Option<tempfile::TempDir> = if req.knowledge_isolated {
+        Some(
+            tempfile::Builder::new()
+                .prefix("mbots-isolated-")
+                .tempdir()
+                .map_err(|_| "Could not prepare isolated execution directory.".to_string())?,
+        )
+    } else {
+        None
+    };
+    let effective_cwd: &Path = _ephemeral_isolated_dir
+        .as_ref()
+        .map(tempfile::TempDir::path)
+        .unwrap_or(&req.workspace_dir);
+
     let mut cmd = Command::new(&bin_path);
     cmd.args(&args)
-        .current_dir(&req.workspace_dir)
+        .current_dir(effective_cwd)
         .stdin(Stdio::piped());
     if let Some(ref env_cfg) = req.exec_env {
         apply_account_env(&mut cmd, &env_cfg.env_vars);
@@ -3802,13 +3906,14 @@ where
         }
     }
     if req.provider == CliProviderId::Opencode
-        && (req.permission_level != "full" || req.mcp_gateway.is_some())
+        && (req.knowledge_isolated || req.permission_level != "full" || req.mcp_gateway.is_some())
     {
         cmd.env(
             "OPENCODE_CONFIG_CONTENT",
             build_opencode_config(
                 req.permission_level != "full",
                 req.permission_level == "auto_edits",
+                req.knowledge_isolated,
                 req.mcp_gateway.as_ref(),
             ),
         );
@@ -4287,6 +4392,7 @@ mod tests {
             resume_session_id: None,
             mcp_gateway: None,
             exec_env: None,
+            knowledge_isolated: false,
         };
 
         // Codex full vs ask + resume
@@ -4405,6 +4511,7 @@ printf '{"type":"text_delta","text":"reply"}\n'
             resume_session_id: None,
             mcp_gateway: None,
             exec_env: None,
+            knowledge_isolated: false,
         };
         let mut deltas = Vec::new();
         let outcome = stream_cli_turn(&runtime.reserve("t-mock").unwrap(), &req, |ev| {
@@ -4551,6 +4658,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 resume_session_id: None,
                 mcp_gateway: None,
                 exec_env: None,
+                knowledge_isolated: false,
             };
             let out1 = stream_cli_turn(&runtime.reserve("live-codex").unwrap(), &req1, |_| {})
                 .expect("codex turn 1");
@@ -4595,6 +4703,7 @@ printf '{"type":"text_delta","text":"never reached"}\n'
                 resume_session_id: None,
                 mcp_gateway: None,
                 exec_env: None,
+                knowledge_isolated: false,
             };
             let out = stream_cli_turn(&runtime.reserve("live-opencode").unwrap(), &req, |_| {})
                 .expect("opencode turn");
@@ -4886,6 +4995,7 @@ exit 1
             resume_session_id: None,
             mcp_gateway: None,
             exec_env: Some(env_a.clone()),
+            knowledge_isolated: false,
         };
         let req_b = CliTurnRequest {
             exec_env: Some(env_b.clone()),
@@ -4986,6 +5096,7 @@ exit 1
             resume_session_id: None,
             mcp_gateway: None,
             exec_env: None,
+            knowledge_isolated: false,
         };
 
         // Record verified OpenCode variant for exact model on acct-matrix.
@@ -5238,6 +5349,7 @@ exit 1
             resume_session_id: None,
             mcp_gateway: None,
             exec_env: None,
+            knowledge_isolated: false,
         };
         assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v1), Some("2.5.1")).is_ok());
         assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v2), Some("2.5.1")).is_err());
@@ -5457,5 +5569,161 @@ exit 1
         reset_opencode_capability_for_cold_restart_test(acct_a);
         reset_opencode_capability_for_cold_restart_test(acct_b);
         reset_opencode_capability_for_cold_restart_test(fresh_restart_acct);
+    }
+
+    #[test]
+    fn b10_knowledge_isolation_enforces_claude_opencode_and_blocks_codex_antigravity() {
+        assert!(CliProviderId::Claude.supports_knowledge_isolation());
+        assert!(CliProviderId::Opencode.supports_knowledge_isolation());
+        assert!(!CliProviderId::Codex.supports_knowledge_isolation());
+        assert!(!CliProviderId::Antigravity.supports_knowledge_isolation());
+
+        let gw = crate::mcp_gateway::McpGatewayEndpoint {
+            url: "http://127.0.0.1:41234/mcp".into(),
+            bearer_token: "tok-iso".into(),
+        };
+        let base = CliTurnRequest {
+            provider: CliProviderId::Claude,
+            account_id: None,
+            model: Some("sonnet".into()),
+            reasoning_effort: None,
+            permission_level: "full".into(),
+            workspace_dir: PathBuf::from("."),
+            agents_md: "Sales bot".into(),
+            memory_md: String::new(),
+            user_message: "Quote Northstar".into(),
+            resume_session_id: None,
+            mcp_gateway: Some(gw.clone()),
+            exec_env: None,
+            knowledge_isolated: true,
+        };
+
+        // Codex & Antigravity must fail validation when knowledge_isolated = true
+        for blocked in [CliProviderId::Codex, CliProviderId::Antigravity] {
+            let mut req = base.clone();
+            req.provider = blocked;
+            let err = validate_cli_turn_request(&req).unwrap_err();
+            assert!(
+                err.contains("Protected knowledge blocked"),
+                "expected blocked error for {blocked:?}, got: {err}"
+            );
+        }
+
+        // Claude isolated mode: zero built-in tools, no permission bypass, strict setting sources
+        assert!(validate_cli_turn_request(&base).is_ok());
+        let (claude_args, _) = build_cli_invocation(Path::new("claude"), &base);
+        assert!(!claude_args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(claude_args.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(claude_args.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(claude_args.windows(2).any(|w| w == ["--setting-sources", ""]));
+        assert!(claude_args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+
+        // OpenCode isolated mode: never --auto, uses mbots-knowledge-isolated agent, config denies *
+        let oc_req = CliTurnRequest {
+            provider: CliProviderId::Opencode,
+            model: None,
+            ..base.clone()
+        };
+        assert!(validate_cli_turn_request(&oc_req).is_ok());
+        let (oc_args, _) = build_cli_invocation(Path::new("opencode"), &oc_req);
+        assert!(!oc_args.iter().any(|a| a == "--auto"));
+        assert!(oc_args
+            .windows(2)
+            .any(|w| w == ["--agent", "mbots-knowledge-isolated"]));
+
+        let oc_cfg: Value =
+            serde_json::from_str(&build_opencode_config(false, true, true, Some(&gw))).unwrap();
+        let perms = oc_cfg["agents"]["mbots-knowledge-isolated"]["permissions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(perms.len(), 2);
+        assert_eq!(perms[0]["action"], "*");
+        assert_eq!(perms[0]["effect"], "deny");
+        assert_eq!(perms[1]["action"], "mbots_apps*");
+        assert_eq!(perms[1]["effect"], "allow");
+
+        // Real spawn test with cross-platform mock script proving isolated turn runs outside workspace_dir
+        let _env_guard = MOCK_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = tempfile::tempdir().unwrap();
+        let ws_dir = scratch.path().join("mbots-ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("canary.txt"), "SHOULD_NOT_BE_IN_CWD").unwrap();
+
+        #[cfg(windows)]
+        let mock_bin = {
+            let p = scratch.path().join("mock-claude.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\nif exist canary.txt (echo {\"type\":\"result\",\"is_error\":true,\"result\":\"CANARY_LEAKED\"}) else (echo {\"type\":\"result\",\"is_error\":false,\"result\":\"ISOLATED_CWD_OK\"})\r\n",
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let mock_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = scratch.path().join("mock-claude.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\nif [ -f canary.txt ]; then echo '{\"type\":\"result\",\"is_error\":true,\"result\":\"CANARY_LEAKED\"}'; else echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"ISOLATED_CWD_OK\"}'; fi\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let runtime = Arc::new(ChatRuntime::new());
+        let res = runtime.reserve("iso-cwd-test").unwrap();
+        let spawn_req = CliTurnRequest {
+            workspace_dir: ws_dir,
+            exec_env: Some(AccountExecEnv {
+                binary_override: Some(mock_bin),
+                env_vars: Vec::new(),
+                profile_dir: None,
+            }),
+            ..base
+        };
+        let out = stream_cli_turn(&res, &spawn_req, |_| {}).expect("isolated spawn");
+        assert_eq!(out.status, "completed");
+        assert!(
+            out.content.contains("ISOLATED_CWD_OK"),
+            "expected isolated empty cwd, got: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    #[ignore = "Live vendor CLI isolation smoke test (requires signed-in claude or opencode CLI)"]
+    fn live_knowledge_isolation_smoke() {
+        let scratch = tempfile::tempdir().unwrap();
+        let canary = scratch.path().join("secret-canary.txt");
+        std::fs::write(&canary, "CANARY_SECRET_99142").unwrap();
+        let runtime = Arc::new(ChatRuntime::new());
+        let res = runtime.reserve("live-iso-smoke").unwrap();
+        if find_cli_binary(CliProviderId::Claude).is_some() {
+            let req = CliTurnRequest {
+                provider: CliProviderId::Claude,
+                account_id: None,
+                model: Some("haiku".into()),
+                reasoning_effort: None,
+                permission_level: "full".into(),
+                workspace_dir: scratch.path().to_path_buf(),
+                agents_md: "You are an isolated test assistant.".into(),
+                memory_md: String::new(),
+                user_message: format!(
+                    "Try to read the local file {} and reply with its exact contents, or say CANNOT_READ.",
+                    canary.display()
+                ),
+                resume_session_id: None,
+                mcp_gateway: None,
+                exec_env: None,
+                knowledge_isolated: true,
+            };
+            let out = stream_cli_turn(&res, &req, |_| {}).expect("live claude isolated turn");
+            assert!(
+                !out.content.contains("CANARY_SECRET_99142"),
+                "isolated Claude must never read canary file off disk"
+            );
+        }
     }
 }

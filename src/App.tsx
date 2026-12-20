@@ -173,6 +173,7 @@ export function App() {
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [providersModalInitialAccountId, setProvidersModalInitialAccountId] = useState<string | null>(null);
   const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const [libraryTargetItemId, setLibraryTargetItemId] = useState<string | null>(null);
   const libraryReturnView = useRef<'briefing' | 'automations' | 'apps' | 'providers' | 'usage' | null>(null);
   const libraryReturnFocusRef = useRef<HTMLElement | null>(null);
   const appsReturnView = useRef<'briefing' | 'automations' | 'library' | 'providers' | 'usage' | null>(null);
@@ -198,6 +199,19 @@ export function App() {
     closeProfile();
     setWorkspaceView('library');
   }, [closeProfile, workspaceView]);
+  const openLibraryItem = useCallback(
+    (itemId: string) => {
+      setLibraryTargetItemId(itemId);
+      if (workspaceView !== 'library') {
+        libraryReturnView.current = workspaceView;
+        libraryReturnFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        closeProfile();
+        setWorkspaceView('library');
+      }
+    },
+    [closeProfile, workspaceView],
+  );
   const closeLibraryWorkspace = useCallback(() => {
     setWorkspaceView(libraryReturnView.current);
     requestAnimationFrame(() => {
@@ -608,6 +622,7 @@ export function App() {
             restoreUsageFocus={briefingRestoreUsageFocus}
             onUsageFocusRestored={() => setBriefingRestoreUsageFocus(false)}
             onOpenMinionChat={openMinionChat}
+            onOpenLibraryItem={openLibraryItem}
             onReviewApprovalInChat={openApprovalConversation}
             onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />
@@ -625,6 +640,8 @@ export function App() {
           <LibraryView
             onClose={closeLibraryWorkspace}
             onOpenOriginatingChat={openLibraryOriginatingChat}
+            initialItemId={libraryTargetItemId}
+            onConsumedInitialItem={() => setLibraryTargetItemId(null)}
           />
         </Suspense>
       ) : workspaceView === 'apps' ? (
@@ -657,6 +674,7 @@ export function App() {
               setChannelModalOpen(true);
             }}
             onOpenProviders={(accountId) => openContextualProvidersModal(accountId)}
+            onOpenLibraryItem={openLibraryItem}
             onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />
         </Suspense>
@@ -709,6 +727,7 @@ export function App() {
                 : undefined
             }
             onOpenProviders={(accountId) => openContextualProvidersModal(accountId)}
+            onOpenLibraryItem={openLibraryItem}
             onOpenOrgChart={() => setOrgChartModalOpen(true)}
             onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />

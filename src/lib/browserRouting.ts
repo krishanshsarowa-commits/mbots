@@ -321,16 +321,42 @@ interface ScoredCandidate {
   score: number;
 }
 
+const BROWSER_LIBRARY_KEY = 'mbots-v2-library-preview-v1';
+
+export function providerSupportsKnowledgeIsolation(providerId: CliProviderId): boolean {
+  return providerId === 'claude' || providerId === 'opencode';
+}
+
+function browserWorkspaceRequiresIsolationSync(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    const raw = window.localStorage.getItem(BROWSER_LIBRARY_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as {
+      items?: Array<{ knowledgeScope?: string; requiresIsolation?: boolean }>;
+    };
+    return Boolean(
+      parsed.items?.some(
+        (it) => it.knowledgeScope === 'selected' || Boolean(it.requiresIsolation),
+      ),
+    );
+  } catch {
+    return false;
+  }
+}
+
 function formatAutoReason(
   chosen: ScoredCandidate,
   taskTier: AutoTaskTier,
   costPref: AutoCostPreference,
   skippedExhausted: ReadonlyArray<{ accountName: string; windowLabel: string }>,
   avoidedWarningName: string | null,
+  knowledgeIsolated = false,
 ): string {
   const modelPart = chosen.modelId ? ` · ${chosen.modelId}` : '';
   const quotaNote = formatQuotaNote(chosen.quota);
-  let reason = `Auto chose ${chosen.account.name}${modelPart} — ${taskTierLabel(taskTier)}, ${costPreferenceLabel(costPref)} cost, ${quotaNote}`;
+  const isoNote = knowledgeIsolated ? ', isolated knowledge mode' : '';
+  let reason = `Auto chose ${chosen.account.name}${modelPart} — ${taskTierLabel(taskTier)}, ${costPreferenceLabel(costPref)} cost, ${quotaNote}${isoNote}`;
   if (skippedExhausted.length > 0) {
     const first = skippedExhausted[0]!;
     reason += ` (skipped ${first.accountName}: ${first.windowLabel} limit reached)`;
@@ -346,10 +372,12 @@ async function rankAutoCandidates(
   minionId: string | null,
   taskTier: AutoTaskTier,
   costPref: AutoCostPreference,
+  requireKnowledgeIsolation = false,
 ): Promise<{
   scored: ScoredCandidate[];
   skippedExhausted: Array<{ accountName: string; windowLabel: string }>;
   skippedExcludedCount: number;
+  skippedUnisolatedCount: number;
 }> {
   const accounts = await browserDetectProviderAccounts(runtime, LOCAL_COMPUTER_ID);
   const collapsed = await browserListCollapsedQuotaLimits(runtime, Date.now());
@@ -359,11 +387,16 @@ async function rankAutoCandidates(
   const scored: ScoredCandidate[] = [];
   const skippedExhausted: Array<{ accountName: string; windowLabel: string }> = [];
   let skippedExcludedCount = 0;
+  let skippedUnisolatedCount = 0;
 
   for (const acct of accounts) {
     if (!acct.enabled) continue;
     if (acct.autoEligible === false) {
       skippedExcludedCount += 1;
+      continue;
+    }
+    if (requireKnowledgeIsolation && !providerSupportsKnowledgeIsolation(acct.providerId)) {
+      skippedUnisolatedCount += 1;
       continue;
     }
     if (!acct.ready) continue;
@@ -465,7 +498,7 @@ async function rankAutoCandidates(
     return am < bm ? -1 : am > bm ? 1 : 0;
   });
 
-  return { scored, skippedExhausted, skippedExcludedCount };
+  return { scored, skippedExhausted, skippedExcludedCount, skippedUnisolatedCount };
 }
 
 export async function browserPreviewAutoModelSelection(
@@ -482,13 +515,16 @@ export async function browserPreviewAutoModelSelection(
   const turnKind: AutoTurnKind = opts?.turnKind ?? 'chat';
   const taskTier = classifyTaskTier(roleId, turnKind, '', false, false);
   const costPreference = normalizeAutoCostPreference(await getSetting('auto_cost_preference'));
+  const requireKnowledgeIsolation = browserWorkspaceRequiresIsolationSync();
 
-  const { scored, skippedExhausted, skippedExcludedCount } = await rankAutoCandidates(
-    runtime,
-    opts?.minionId ?? null,
-    taskTier,
-    costPreference,
-  );
+  const { scored, skippedExhausted, skippedExcludedCount, skippedUnisolatedCount } =
+    await rankAutoCandidates(
+      runtime,
+      opts?.minionId ?? null,
+      taskTier,
+      costPreference,
+      requireKnowledgeIsolation,
+    );
 
   const uniqueAccounts = new Set(scored.map((c) => c.account.id));
   const winner = scored[0];
@@ -511,15 +547,21 @@ export async function browserPreviewAutoModelSelection(
         costPreference,
         skippedExhausted,
         avoidedWarning,
+        requireKnowledgeIsolation,
       ),
       eligibleCount: uniqueAccounts.size,
       skippedExhaustedCount: skippedExhausted.length,
       skippedExcludedCount,
+      knowledgeIsolationRequired: requireKnowledgeIsolation,
+      skippedUnisolatedCount,
     };
   }
 
   let selectionReason: string;
-  if (skippedExhausted.length > 0) {
+  if (requireKnowledgeIsolation && skippedUnisolatedCount > 0) {
+    selectionReason =
+      'Protected Library knowledge is active. Only Claude Code and OpenCode support verified isolated mode — connect or enable one in AI Providers.';
+  } else if (skippedExhausted.length > 0) {
     selectionReason = `All Auto-eligible accounts reached their known usage limits (${skippedExhausted.map((s) => `${s.accountName}: ${s.windowLabel}`).join(', ')}).`;
   } else if (skippedExcludedCount > 0) {
     selectionReason =
@@ -540,6 +582,8 @@ export async function browserPreviewAutoModelSelection(
     eligibleCount: 0,
     skippedExhaustedCount: skippedExhausted.length,
     skippedExcludedCount,
+    knowledgeIsolationRequired: requireKnowledgeIsolation,
+    skippedUnisolatedCount,
   };
 }
 
@@ -552,6 +596,7 @@ export interface BrowserPlannedCandidate {
 
 export interface BrowserRoutingPlan {
   mode: ModelSelectionMode;
+  knowledgeIsolated: boolean;
   primary: BrowserPlannedCandidate;
   fallback: BrowserPlannedCandidate | null;
 }
@@ -610,6 +655,7 @@ export async function browserPlanMinionTurn(
   const allAccounts = await browserDetectProviderAccounts(runtime, LOCAL_COMPUTER_ID);
   const selectionMode: ModelSelectionMode =
     minion.modelSelectionMode === 'auto' ? 'auto' : 'fixed';
+  const requireKnowledgeIsolation = browserWorkspaceRequiresIsolationSync();
 
   if (selectionMode === 'fixed') {
     const primaryResolved = await browserResolveAccountForMinion(
@@ -617,9 +663,26 @@ export async function browserPlanMinionTurn(
       minion,
       opts.detectedDefault ?? null,
     );
-    const backup = await resolveExplicitBackup(runtime, minion, primaryResolved, allAccounts);
+    if (
+      requireKnowledgeIsolation &&
+      !providerSupportsKnowledgeIsolation(primaryResolved.providerId)
+    ) {
+      const provLabel = primaryResolved.status?.providerName ?? primaryResolved.providerId;
+      const errMsg = `Protected knowledge blocked on ${provLabel} — ${provLabel} CLI can read local files outside Library permissions. Switch ${minion.name} to Claude Code or OpenCode (verified isolated mode) in the model picker or AI Providers.`;
+      void import('./browserLibrary').then(({ browserRecordBlockedProviderEvent }) => {
+        browserRecordBlockedProviderEvent(runtime, minion.id, primaryResolved.providerId, errMsg);
+      });
+      throw new Error(errMsg);
+    }
+    const rawBackup = await resolveExplicitBackup(runtime, minion, primaryResolved, allAccounts);
+    const backup =
+      rawBackup &&
+      (!requireKnowledgeIsolation || providerSupportsKnowledgeIsolation(rawBackup.providerId))
+        ? rawBackup
+        : null;
     return {
       mode: 'fixed',
+      knowledgeIsolated: requireKnowledgeIsolation,
       primary: {
         resolved: primaryResolved,
         selectionMode: 'fixed',
@@ -645,14 +708,24 @@ export async function browserPlanMinionTurn(
     Boolean(opts.hasConnectedApps),
   );
   const costPref = normalizeAutoCostPreference(await getSetting('auto_cost_preference'));
-  const { scored, skippedExhausted, skippedExcludedCount } = await rankAutoCandidates(
-    runtime,
-    minion.id,
-    taskTier,
-    costPref,
-  );
+  const { scored, skippedExhausted, skippedExcludedCount, skippedUnisolatedCount } =
+    await rankAutoCandidates(
+      runtime,
+      minion.id,
+      taskTier,
+      costPref,
+      requireKnowledgeIsolation,
+    );
   const winner = scored[0];
   if (!winner) {
+    if (requireKnowledgeIsolation && skippedUnisolatedCount > 0) {
+      const errMsg =
+        'Protected knowledge requires a verified isolated provider (Claude Code or OpenCode). Codex and Antigravity are blocked while restricted Library files are active. Connect or enable Claude Code or OpenCode in AI Providers.';
+      void import('./browserLibrary').then(({ browserRecordBlockedProviderEvent }) => {
+        browserRecordBlockedProviderEvent(runtime, minion.id, null, errMsg);
+      });
+      throw new Error(errMsg);
+    }
     if (skippedExhausted.length > 0) {
       throw new Error(
         `All Auto-eligible AI accounts have reached their known usage limits (${skippedExhausted.map((s) => `${s.accountName} (${s.windowLabel})`).join(', ')}). Wait for reset or pick a fixed account.`,
@@ -676,6 +749,7 @@ export async function browserPlanMinionTurn(
     costPref,
     skippedExhausted,
     avoidedWarning,
+    requireKnowledgeIsolation,
   );
   const primaryResolved: BrowserResolvedAccount = {
     accountId: winner.account.id,
@@ -687,6 +761,13 @@ export async function browserPlanMinionTurn(
 
   const collapsed = await browserListCollapsedQuotaLimits(runtime, Date.now());
   let explicitBackup = await resolveExplicitBackup(runtime, minion, primaryResolved, allAccounts);
+  if (
+    explicitBackup &&
+    requireKnowledgeIsolation &&
+    !providerSupportsKnowledgeIsolation(explicitBackup.providerId)
+  ) {
+    explicitBackup = null;
+  }
   if (explicitBackup && evaluateAccountQuota(explicitBackup.accountId, collapsed).kind === 'exhausted') {
     explicitBackup = null;
   }
@@ -713,7 +794,14 @@ export async function browserPlanMinionTurn(
           status: nextCand.account,
         },
         selectionMode: 'auto',
-        selectionReason: formatAutoReason(nextCand, taskTier, costPref, skippedExhausted, null),
+        selectionReason: formatAutoReason(
+          nextCand,
+          taskTier,
+          costPref,
+          skippedExhausted,
+          null,
+          requireKnowledgeIsolation,
+        ),
         fallbackTag: 'used_auto_fallback',
       };
     }
@@ -721,6 +809,7 @@ export async function browserPlanMinionTurn(
 
   return {
     mode: 'auto',
+    knowledgeIsolated: requireKnowledgeIsolation,
     primary: {
       resolved: primaryResolved,
       selectionMode: 'auto',

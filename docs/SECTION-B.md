@@ -77,7 +77,7 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 | Bucket | Deliverable | Uses | Owner checkpoint |
 |---|---|---|---|
 | **B.09** | [Library for uploads and bot outputs](buckets/V2-B09-PLAN.md) | B.02 | [Approved](buckets/V2-B09-CHECKPOINT.md) after review of [eight views](buckets/v2-b09/index.html), native Windows 3-binary `13 → 14 → 13` & `8 → 14 → 8` upgrade/rollback, and 50-bot performance (empty & 120-item Library; independent Astra review deferred during ChatGPT pause). |
-| **B.10** | [Versions and shared company knowledge](buckets/V2-B10-PLAN.md) | B.09 | Publish a price sheet to Sales only. Verify a permitted answer identifies the file and version. Test a denied read, replace the sheet, restore a version and revoke access. |
+| **B.10** | [Versions and shared company knowledge](buckets/V2-B10-PLAN.md) | B.09 | [Ready for owner review](buckets/V2-B10-CHECKPOINT.md) — review [ten views](buckets/v2-b10/index.html), native Windows 3-binary `14 → 15 → 14` & `8 → 15 → 8` upgrade/rollback, execution isolation, and 50-bot performance (empty & 120-item versioned/shared Library; independent Astra review deferred during ChatGPT pause). |
 
 ### 4 · Follow a customer from lead to outcome
 
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Approve the [B.10 plan](buckets/V2-B10-PLAN.md) before starting Versions and shared company knowledge implementation. The B7 merge and private preview remain separate decisions.
+**Next decision** — Review and approve the [B.10 checkpoint](buckets/V2-B10-CHECKPOINT.md) before planning B.11 (Day, Week and Month calendar with upcoming runs). The B7 merge and private preview remain separate decisions.

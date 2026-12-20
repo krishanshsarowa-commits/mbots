@@ -105,6 +105,9 @@ const PROVIDER_META: Record<
     supportsIsolatedAccounts: boolean;
     isolationMechanism: string | null;
     unsupportedReason: string | null;
+    supportsKnowledgeIsolation: boolean;
+    knowledgeIsolationMechanism: string | null;
+    knowledgeIsolationUnsupportedReason: string | null;
     recoveryHint: string;
     installHint: string;
     loginCommand: string;
@@ -121,6 +124,10 @@ const PROVIDER_META: Record<
     supportsIsolatedAccounts: true,
     isolationMechanism: 'CODEX_HOME',
     unsupportedReason: null,
+    supportsKnowledgeIsolation: false,
+    knowledgeIsolationMechanism: null,
+    knowledgeIsolationUnsupportedReason:
+      'Codex CLI retains local file and shell tools without a verified MCP-only isolation flag, so M Bots blocks it on protected company knowledge.',
     recoveryHint:
       'Sign in with `codex login` (or `codex logout` then `codex login` to switch), then click Re-check.',
     installHint: 'Install OpenAI Codex (`npm i -g @openai/codex`), then run `codex login`.',
@@ -137,6 +144,10 @@ const PROVIDER_META: Record<
     supportsIsolatedAccounts: true,
     isolationMechanism: 'CLAUDE_CONFIG_DIR',
     unsupportedReason: null,
+    supportsKnowledgeIsolation: true,
+    knowledgeIsolationMechanism:
+      'Isolated empty scratch directory + --tools "" + --strict-mcp-config + --disable-slash-commands + --setting-sources ""',
+    knowledgeIsolationUnsupportedReason: null,
     recoveryHint:
       'Sign in with `claude auth login` (or `claude auth logout` then `claude auth login`), then click Re-check.',
     installHint: 'Install Claude Code from claude.ai/code, then run `claude auth login`.',
@@ -153,6 +164,10 @@ const PROVIDER_META: Record<
     supportsIsolatedAccounts: true,
     isolationMechanism: 'XDG_DATA_HOME / XDG_CONFIG_HOME / XDG_STATE_HOME + --standalone',
     unsupportedReason: null,
+    supportsKnowledgeIsolation: true,
+    knowledgeIsolationMechanism:
+      'Isolated empty scratch directory + --agent mbots-knowledge-isolated (OPENCODE_CONFIG_CONTENT deny * / allow mbots_apps*)',
+    knowledgeIsolationUnsupportedReason: null,
     recoveryHint:
       'Connect or switch credentials with `opencode auth logout` then `opencode auth login`, then click Re-check.',
     installHint:
@@ -171,6 +186,10 @@ const PROVIDER_META: Record<
     isolationMechanism: null,
     unsupportedReason:
       'Antigravity stores a single active login on this computer and does not provide an isolated profile folder setting.',
+    supportsKnowledgeIsolation: false,
+    knowledgeIsolationMechanism: null,
+    knowledgeIsolationUnsupportedReason:
+      'Antigravity CLI does not expose a verified MCP-only tool-removal flag to block sibling file reads, so M Bots blocks it on protected company knowledge.',
     recoveryHint:
       'Switch accounts on this computer with `agy logout` followed by `agy login`, then click Re-check.',
     installHint: 'Install Antigravity (`agy`), then run `agy login`.',
@@ -192,6 +211,9 @@ export function browserListProviderCapabilities(): ProviderCapabilities[] {
       supportsIsolatedAccounts: meta.supportsIsolatedAccounts,
       isolationMechanism: meta.isolationMechanism,
       unsupportedReason: meta.unsupportedReason,
+      supportsKnowledgeIsolation: meta.supportsKnowledgeIsolation,
+      knowledgeIsolationMechanism: meta.knowledgeIsolationMechanism,
+      knowledgeIsolationUnsupportedReason: meta.knowledgeIsolationUnsupportedReason,
       recoveryHint: meta.recoveryHint,
       installHint: meta.installHint,
       loginCommand: meta.loginCommand,
@@ -344,6 +366,7 @@ function toAccountStatus(
       loginCommand: meta.loginCommand,
       manualLoginCommand,
       supportsIsolatedAccounts: meta.supportsIsolatedAccounts,
+      supportsKnowledgeIsolation: meta.supportsKnowledgeIsolation,
       affectedMinionCount,
     };
   }
@@ -380,6 +403,7 @@ function toAccountStatus(
       loginCommand: meta.loginCommand,
       manualLoginCommand,
       supportsIsolatedAccounts: meta.supportsIsolatedAccounts,
+      supportsKnowledgeIsolation: meta.supportsKnowledgeIsolation,
       affectedMinionCount,
     };
   }
@@ -411,6 +435,7 @@ function toAccountStatus(
       loginCommand: meta.loginCommand,
       manualLoginCommand,
       supportsIsolatedAccounts: meta.supportsIsolatedAccounts,
+      supportsKnowledgeIsolation: meta.supportsKnowledgeIsolation,
       affectedMinionCount,
     };
   }
@@ -499,6 +524,7 @@ function toAccountStatus(
     loginCommand: meta.loginCommand,
     manualLoginCommand,
     supportsIsolatedAccounts: meta.supportsIsolatedAccounts,
+    supportsKnowledgeIsolation: meta.supportsKnowledgeIsolation,
     affectedMinionCount,
   };
 }

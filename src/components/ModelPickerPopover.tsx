@@ -769,6 +769,14 @@ export function ModelPickerPopover({
                     <p className={cn(autoPreview.available ? 'text-fg-secondary' : 'text-danger-ink')}>
                       {autoPreview.selectionReason}
                     </p>
+                    {autoPreview.knowledgeIsolationRequired ? (
+                      <p className="pt-0.5 font-mono text-[10px] text-fg-muted">
+                        Protected knowledge active · isolated providers only
+                        {autoPreview.skippedUnisolatedCount
+                          ? ` (${autoPreview.skippedUnisolatedCount} blocked)`
+                          : ''}
+                      </p>
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -889,17 +897,35 @@ export function ModelPickerPopover({
                 </div>
               ) : null}
 
-              <div className="flex items-center justify-between px-1 text-2xs font-mono text-fg-muted">
-                <span>{selectedAccount.name}</span>
-                {draftModelId ? (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectModel(null)}
-                    className="text-fg-secondary hover:text-fg-primary underline underline-offset-2"
+              <div className="flex items-center justify-between gap-2 px-1 text-2xs font-mono text-fg-muted">
+                <span className="truncate">{selectedAccount.name}</span>
+                <span className="flex items-center gap-2 shrink-0">
+                  <span
+                    title={
+                      (selectedAccount.supportsKnowledgeIsolation ??
+                      (selectedAccount.providerId === 'claude' ||
+                        selectedAccount.providerId === 'opencode'))
+                        ? 'Supports verified isolated mode when restricted Library files exist'
+                        : 'Local CLI can read files directly — blocked when restricted Library files exist'
+                    }
+                    className="rounded-full border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg-secondary"
                   >
-                    Reset model
-                  </button>
-                ) : null}
+                    {(selectedAccount.supportsKnowledgeIsolation ??
+                    (selectedAccount.providerId === 'claude' ||
+                      selectedAccount.providerId === 'opencode'))
+                      ? 'Isolated'
+                      : 'Direct access'}
+                  </span>
+                  {draftModelId ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectModel(null)}
+                      className="text-fg-secondary hover:text-fg-primary underline underline-offset-2"
+                    >
+                      Reset model
+                    </button>
+                  ) : null}
+                </span>
               </div>
 
               <div

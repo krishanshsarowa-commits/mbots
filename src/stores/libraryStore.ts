@@ -4,24 +4,33 @@ import {
   createLibraryFolder,
   deleteLibraryFolder,
   deleteLibraryItem,
+  getLibraryItemKnowledgeDetail,
   getLibraryItemPreview,
+  getLibraryVersionPreview,
   listLibraryItems,
   renameLibraryFolder,
+  replaceBrowserFile,
+  restoreLibraryVersion,
+  revokeLibraryItemAccess,
+  setLibraryItemAccess,
   syncLibrary,
   updateLibraryItem,
   uploadBrowserFile,
+  type LibraryAccessFilter,
   type LibraryBotFacet,
   type LibraryCategoryCounts,
   type LibraryDisplayMode,
   type LibraryFileCategory,
   type LibraryFolder,
   type LibraryItem,
+  type LibraryItemKnowledgeDetail,
   type LibraryPreview,
   type LibraryQuery,
   type LibraryRecentRange,
   type LibrarySort,
   type LibraryViewFilter,
   type LibraryWorkflowFacet,
+  type SetLibraryAccessInput,
 } from '../lib/libraryApi';
 import { getSetting, setSetting } from '../lib/tauri';
 
@@ -33,6 +42,9 @@ const EMPTY_COUNTS: LibraryCategoryCounts = {
   uploads: 0,
   botOutputs: 0,
   archived: 0,
+  sharedKnowledge: 0,
+  restricted: 0,
+  privateOnly: 0,
   document: 0,
   spreadsheet: 0,
   image: 0,
@@ -44,6 +56,7 @@ const EMPTY_COUNTS: LibraryCategoryCounts = {
 export interface LibraryFiltersState {
   search: string;
   view: LibraryViewFilter;
+  accessFilter: LibraryAccessFilter;
   folderId: string | null;
   fileCategory: LibraryFileCategory | 'all';
   botKey: string | null;
@@ -55,6 +68,7 @@ export interface LibraryFiltersState {
 const DEFAULT_FILTERS: LibraryFiltersState = {
   search: '',
   view: 'all',
+  accessFilter: 'all',
   folderId: null,
   fileCategory: 'all',
   botKey: null,
@@ -77,6 +91,9 @@ interface LibraryStoreState extends LibraryFiltersState {
   preview: LibraryPreview | null;
   previewLoading: boolean;
   previewError: string | null;
+  knowledgeDetail: LibraryItemKnowledgeDetail | null;
+  knowledgeLoading: boolean;
+  activeVersionNumber: number | null;
   loading: boolean;
   loadingMore: boolean;
   syncing: boolean;
@@ -94,6 +111,19 @@ interface LibraryStoreState extends LibraryFiltersState {
   setFilter: (patch: Partial<LibraryFiltersState>) => Promise<void>;
   clearFilters: () => Promise<void>;
   selectItem: (id: string | null) => Promise<void>;
+  previewVersion: (itemId: string, versionNumber: number | null) => Promise<void>;
+  replaceItemFile: (
+    itemId: string,
+    file: File,
+    opts?: { changeNote?: string | null },
+  ) => Promise<LibraryItemKnowledgeDetail>;
+  restoreVersion: (
+    itemId: string,
+    versionNumber: number,
+    changeNote?: string | null,
+  ) => Promise<LibraryItemKnowledgeDetail>;
+  updateItemAccess: (input: SetLibraryAccessInput) => Promise<LibraryItemKnowledgeDetail>;
+  revokeItemAccess: (itemId: string) => Promise<LibraryItemKnowledgeDetail>;
   uploadFiles: (files: FileList | File[], folderId?: string | null) => Promise<LibraryItem[]>;
   createFolder: (name: string) => Promise<LibraryFolder>;
   renameFolder: (id: string, name: string) => Promise<LibraryFolder>;
@@ -107,6 +137,7 @@ function buildQuery(state: LibraryFiltersState, offset = 0): LibraryQuery {
   return {
     search: state.search.trim() || undefined,
     view: state.view,
+    accessFilter: state.accessFilter !== 'all' ? state.accessFilter : undefined,
     folderId: state.folderId ?? undefined,
     fileCategory: state.fileCategory !== 'all' ? state.fileCategory : undefined,
     botKey: state.botKey ?? undefined,
@@ -133,6 +164,9 @@ export const useLibraryStore = create<LibraryStoreState>((set, get) => ({
   preview: null,
   previewLoading: false,
   previewError: null,
+  knowledgeDetail: null,
+  knowledgeLoading: false,
+  activeVersionNumber: null,
   loading: false,
   loadingMore: false,
   syncing: false,
@@ -264,6 +298,9 @@ export const useLibraryStore = create<LibraryStoreState>((set, get) => ({
         preview: null,
         previewLoading: false,
         previewError: null,
+        knowledgeDetail: null,
+        knowledgeLoading: false,
+        activeVersionNumber: null,
         previewSeq: seq,
       });
       return;
@@ -273,20 +310,118 @@ export const useLibraryStore = create<LibraryStoreState>((set, get) => ({
       preview: null,
       previewLoading: true,
       previewError: null,
+      knowledgeDetail: null,
+      knowledgeLoading: true,
+      activeVersionNumber: null,
       previewSeq: seq,
     });
     try {
-      const preview = await getLibraryItemPreview(id);
+      const [preview, detail] = await Promise.all([
+        getLibraryItemPreview(id),
+        getLibraryItemKnowledgeDetail(id).catch(() => null),
+      ]);
       if (get().previewSeq !== seq) return;
-      set({ preview, previewLoading: false, previewError: null });
+      set({
+        preview,
+        previewLoading: false,
+        previewError: null,
+        knowledgeDetail: detail,
+        knowledgeLoading: false,
+        activeVersionNumber: preview.versionNumber ?? detail?.item.currentVersion ?? null,
+      });
     } catch (err) {
       if (get().previewSeq !== seq) return;
       set({
         preview: null,
         previewLoading: false,
         previewError: formatApiError(err),
+        knowledgeLoading: false,
       });
     }
+  },
+
+  previewVersion: async (itemId, versionNumber) => {
+    const seq = get().previewSeq + 1;
+    set({
+      previewLoading: true,
+      previewError: null,
+      activeVersionNumber: versionNumber,
+      previewSeq: seq,
+    });
+    try {
+      const preview =
+        versionNumber === null
+          ? await getLibraryItemPreview(itemId)
+          : await getLibraryVersionPreview(itemId, versionNumber);
+      if (get().previewSeq !== seq) return;
+      set({
+        preview,
+        previewLoading: false,
+        previewError: null,
+        activeVersionNumber: preview.versionNumber ?? versionNumber,
+      });
+    } catch (err) {
+      if (get().previewSeq !== seq) return;
+      set({
+        previewLoading: false,
+        previewError: formatApiError(err),
+      });
+    }
+  },
+
+  replaceItemFile: async (itemId, file, opts) => {
+    set({ uploading: true, error: null });
+    try {
+      const detail = await replaceBrowserFile(itemId, file, {
+        changeNote: opts?.changeNote ?? null,
+      });
+      const preview = await getLibraryItemPreview(itemId);
+      set((prev) => ({
+        items: prev.items.map((it) => (it.id === itemId ? detail.item : it)),
+        knowledgeDetail: prev.selectedItemId === itemId ? detail : prev.knowledgeDetail,
+        preview: prev.selectedItemId === itemId ? preview : prev.preview,
+        activeVersionNumber:
+          prev.selectedItemId === itemId ? detail.item.currentVersion : prev.activeVersionNumber,
+      }));
+      await get().loadLibrary({ syncFirst: false });
+      return detail;
+    } finally {
+      set({ uploading: false });
+    }
+  },
+
+  restoreVersion: async (itemId, versionNumber, changeNote) => {
+    const detail = await restoreLibraryVersion(itemId, versionNumber, changeNote ?? null);
+    const preview = await getLibraryItemPreview(itemId);
+    set((prev) => ({
+      items: prev.items.map((it) => (it.id === itemId ? detail.item : it)),
+      knowledgeDetail: prev.selectedItemId === itemId ? detail : prev.knowledgeDetail,
+      preview: prev.selectedItemId === itemId ? preview : prev.preview,
+      activeVersionNumber:
+        prev.selectedItemId === itemId ? detail.item.currentVersion : prev.activeVersionNumber,
+    }));
+    await get().loadLibrary({ syncFirst: false });
+    return detail;
+  },
+
+  updateItemAccess: async (input) => {
+    const detail = await setLibraryItemAccess(input);
+    set((prev) => ({
+      items: prev.items.map((it) => (it.id === input.itemId ? detail.item : it)),
+      knowledgeDetail: prev.selectedItemId === input.itemId ? detail : prev.knowledgeDetail,
+    }));
+    await get().loadLibrary({ syncFirst: false });
+    return detail;
+  },
+
+  revokeItemAccess: async (itemId) => {
+    const detail = await revokeLibraryItemAccess(itemId);
+    set((prev) => ({
+      items: prev.items.map((it) => (it.id === itemId ? detail.item : it)),
+      knowledgeDetail: prev.selectedItemId === itemId ? detail : prev.knowledgeDetail,
+    }));
+    await get().loadLibrary({ syncFirst: false });
+    return detail;
   },
 
   uploadFiles: async (files, folderId) => {
@@ -344,7 +479,15 @@ export const useLibraryStore = create<LibraryStoreState>((set, get) => ({
   deleteItem: async (id) => {
     await deleteLibraryItem(id);
     if (get().selectedItemId === id) {
-      set({ selectedItemId: null, preview: null, previewLoading: false, previewError: null });
+      set({
+        selectedItemId: null,
+        preview: null,
+        previewLoading: false,
+        previewError: null,
+        knowledgeDetail: null,
+        knowledgeLoading: false,
+        activeVersionNumber: null,
+      });
     }
     await get().loadLibrary({ syncFirst: false });
   },
@@ -365,6 +508,9 @@ export const useLibraryStore = create<LibraryStoreState>((set, get) => ({
       preview: null,
       previewLoading: false,
       previewError: null,
+      knowledgeDetail: null,
+      knowledgeLoading: false,
+      activeVersionNumber: null,
       loading: false,
       loadingMore: false,
       syncing: false,

@@ -3,6 +3,7 @@ import {
   CalendarClock,
   CheckCheck,
   CheckCircle2,
+  FileText,
   FolderPlus,
   MessageSquare,
   Play,
@@ -40,6 +41,7 @@ export interface MorningBriefingViewProps {
   restoreUsageFocus?: boolean;
   onUsageFocusRestored?: () => void;
   onOpenMinionChat: (minionId: string, threadId?: string) => void | Promise<ReviewInChatResult>;
+  onOpenLibraryItem?: (itemId: string) => void;
   onReviewApprovalInChat?: (approval: ActionApproval, signal: AbortSignal) => Promise<ReviewInChatResult>;
   onManageApprovalPermissions?: (approval: ActionApproval) => void;
 }
@@ -78,6 +80,7 @@ export function MorningBriefingView({
   restoreUsageFocus = false,
   onUsageFocusRestored,
   onOpenMinionChat,
+  onOpenLibraryItem,
   onReviewApprovalInChat,
   onManageApprovalPermissions,
 }: MorningBriefingViewProps) {
@@ -568,6 +571,35 @@ export function MorningBriefingView({
                 >
                   <MarkdownContent content={latestDigest.summaryMarkdown} />
                 </Suspense>
+                {latestDigest.knowledgeCitations && latestDigest.knowledgeCitations.length > 0 ? (
+                  <div
+                    data-testid="knowledge-citations"
+                    className="mt-2 pt-2 border-t border-border-subtle/70 flex flex-wrap items-center gap-1.5"
+                  >
+                    <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-fg-muted">
+                      Sources used:
+                    </span>
+                    {latestDigest.knowledgeCitations.map((cite) => {
+                      const verLabel = cite.restoredFromVersion
+                        ? `v${cite.versionNumber} (from v${cite.restoredFromVersion})`
+                        : `v${cite.versionNumber}`;
+                      return (
+                        <button
+                          key={`${cite.itemId}:v${cite.versionNumber}`}
+                          type="button"
+                          onClick={() => onOpenLibraryItem?.(cite.itemId)}
+                          className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-primary hover:bg-hover transition-colors duration-fast"
+                        >
+                          <FileText className="h-3 w-3 shrink-0 text-fg-muted" aria-hidden="true" />
+                          <span className="truncate max-w-[180px]">{cite.title}</span>
+                          <span className="font-mono text-[10px] text-fg-secondary shrink-0">
+                            {verLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </div>
             </section>
           ) : null}
@@ -793,6 +825,35 @@ export function MorningBriefingView({
                         >
                           <MarkdownContent content={run.summaryMarkdown} />
                         </Suspense>
+                        {run.knowledgeCitations && run.knowledgeCitations.length > 0 ? (
+                          <div
+                            data-testid="knowledge-citations"
+                            className="mt-2 pt-2 border-t border-border-subtle/70 flex flex-wrap items-center gap-1.5"
+                          >
+                            <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-fg-muted">
+                              Sources used:
+                            </span>
+                            {run.knowledgeCitations.map((cite) => {
+                              const verLabel = cite.restoredFromVersion
+                                ? `v${cite.versionNumber} (from v${cite.restoredFromVersion})`
+                                : `v${cite.versionNumber}`;
+                              return (
+                                <button
+                                  key={`${cite.itemId}:v${cite.versionNumber}`}
+                                  type="button"
+                                  onClick={() => onOpenLibraryItem?.(cite.itemId)}
+                                  className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-primary hover:bg-hover transition-colors duration-fast"
+                                >
+                                  <FileText className="h-3 w-3 shrink-0 text-fg-muted" aria-hidden="true" />
+                                  <span className="truncate max-w-[180px]">{cite.title}</span>
+                                  <span className="font-mono text-[10px] text-fg-secondary shrink-0">
+                                    {verLabel}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
                     {run.errorText && run.fallbackState !== 'blocked_after_action' ? (

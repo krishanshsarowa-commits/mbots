@@ -1,0 +1,102 @@
+{
+  "host": "Microsoft Windows 11 Home Single Language (10.0.26300) · Intel(R) Core(TM) 7 240H (16 logical CPUs) · 15.7 GiB RAM",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes (MiB). Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "All packaged-binary measurements run natively on Windows 11 with strictly scrubbed PATH (C:\\Windows\\System32;C:\\Windows plus empty mock-bin), nonexistent MBOTS_CLI_* override sentinels excluding codex, claude, opencode, and agy binaries, isolated WEBVIEW2_USER_DATA_FOLDER, and disposable MBOTS_DATA_DIR/MBOTS_MINIONS_ROOT workspaces. For archived B.09, B.10 (empty Library), and B.10 (populated 120-item versioned/shared Library: 20 multi-version uploads + 100 deliverables, 140 version rows, 20 role grants, 60 access audit events, 10 folders), seed a 50-bot workspace, record five standalone cold-start launches (MBOTS_PERF_EXIT=1), record 8-second and 24-second full Windows process-tree WorkingSetSize totals (mbots.exe + 6 msedgewebview2.exe processes), run 10 alternating paired cold starts (B.09 vs B.10), measure 20 warm bot switches in offline Chromium (v2-b02/verify.mjs --timing-only), and run the tracked scripts/perf/run.mjs harness under the same scrubbed CLI isolation.",
+  "b09_same_session": {
+    "sha256": "d6944776d79487d7b9954a92f5dcdbc6af2f51861646777544a1e59b343dcf37",
+    "binary_bytes": 9101312,
+    "nsis_installer_bytes": 3540368,
+    "nsis_installer_mib": 3.38,
+    "nsis_installer_sha256": "c4f50e67d8173aec9600e23ee37dbb68f3104bf21375b3d2e589fa3a1c2caec0",
+    "startup": {
+      "runs": [426, 534, 511, 515, 502],
+      "median_ms": 511
+    },
+    "idle_8s": {
+      "working_set_mib": 408.14,
+      "process_count": 7,
+      "mbots_exe_mib": 29.43
+    },
+    "idle_24s": {
+      "working_set_mib": 406.02,
+      "process_count": 7,
+      "mbots_exe_mib": 29.41
+    }
+  },
+  "b10": {
+    "sha256": "b038664c5979c48939fdb5471948b449422aa4f36d8777fbbe97c1fd20dc3f4b",
+    "b7_schema8_sha256": "bb2331670d67f6136fef8569b1bf5f247ee21f133663d89e980b76822de28bde",
+    "binary_bytes": 9285120,
+    "nsis_installer_bytes": 3597176,
+    "nsis_installer_mib": 3.43,
+    "nsis_installer_sha256": "a4abcc231c858bcc986339c8dd2458a099625411a698ac529f276812eff2ea62",
+    "main_js_gzip_bytes": 114899,
+    "main_js_vite_gzip_kb": 115.13,
+    "main_css_gzip_kb": 9.63,
+    "lazy_chunks_gzip_bytes": {
+      "LibraryView": 10154,
+      "LibraryPreviewPane": 7560,
+      "browserLibrary": 10764,
+      "libraryApi": 2335,
+      "ModelPickerPopover": 6976,
+      "browserRouting": 5089,
+      "UsageView": 14124,
+      "browserUsage": 12662
+    },
+    "startup_empty_library": {
+      "runs": [536, 493, 494, 510, 519],
+      "median_ms": 510
+    },
+    "startup_populated_120_library": {
+      "items": 120,
+      "folders": 10,
+      "versions": 140,
+      "grants": 20,
+      "events": 60,
+      "runs": [524, 618, 526, 501, 531],
+      "median_ms": 526
+    },
+    "switch_ms": {
+      "median": 33.2,
+      "p95": 34.1
+    },
+    "idle_8s_empty_library": {
+      "working_set_mib": 401.01,
+      "process_count": 7,
+      "mbots_exe_mib": 29.54
+    },
+    "idle_24s_empty_library": {
+      "working_set_mib": 399.19,
+      "process_count": 7,
+      "mbots_exe_mib": 29.52
+    },
+    "idle_8s_populated_120_library": {
+      "working_set_mib": 403.0,
+      "process_count": 7,
+      "mbots_exe_mib": 29.38
+    },
+    "idle_24s_populated_120_library": {
+      "working_set_mib": 401.35,
+      "process_count": 7,
+      "mbots_exe_mib": 29.36
+    },
+    "official_harness_scrubbed": {
+      "timestamp": "2026-12-20T18:13:46.994Z",
+      "bundle_mb": 3.43,
+      "startup_runs": [509, 489, 537, 537, 612],
+      "startup_median_ms": 537,
+      "idle_ram_working_set_mb": 420.95,
+      "mbots_exe_mb": 29.66,
+      "process_count": 7,
+      "passed": true
+    }
+  },
+  "paired_cold_start": {
+    "pairs": 10,
+    "b09_runs": [476, 479, 526, 482, 523, 509, 539, 457, 515, 485],
+    "b09_median_ms": 497.0,
+    "b10_runs": [463, 499, 441, 517, 507, 654, 482, 517, 503, 506],
+    "b10_median_ms": 504.5
+  }
+}

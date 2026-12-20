@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
-import { browserRuntime } from './api';
+import { browserRuntime, type KnowledgeCitation } from './api';
 import { isTauriEnvironment } from './tauri';
+
+export type { KnowledgeCitation };
 
 export const LIBRARY_CHANGED_EVENT = 'mbots-library-changed';
 export const MAX_LIBRARY_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
@@ -15,7 +17,17 @@ export type LibraryFileCategory =
 
 export type LibrarySourceKind = 'upload' | 'bot_output';
 export type LibraryStorageKind = 'managed_upload' | 'minion_workspace' | 'archived_workspace';
-export type LibraryViewFilter = 'all' | 'uploads' | 'bot_outputs' | 'archived' | 'folder';
+export type LibraryKnowledgeScope = 'private' | 'selected' | 'team';
+export type LibraryAccessFilter = 'all' | 'shared' | 'restricted' | 'team' | 'private';
+export type LibraryViewFilter =
+  | 'all'
+  | 'uploads'
+  | 'bot_outputs'
+  | 'archived'
+  | 'shared'
+  | 'restricted'
+  | 'private'
+  | 'folder';
 export type LibraryRecentRange = 'all' | '24h' | '7d' | '30d';
 export type LibrarySort = 'updated_desc' | 'name_asc' | 'size_desc';
 export type LibraryDisplayMode = 'grid' | 'list';
@@ -71,9 +83,94 @@ export interface LibraryItem {
   workflowNameSnapshot: string | null;
   snippet: string;
   missingOnDisk: boolean;
+  currentVersion: number;
+  knowledgeScope: LibraryKnowledgeScope;
+  requiresIsolation: boolean;
+  grants: LibraryAccessGrant[];
   createdAt: number;
   updatedAt: number;
   modifiedAt: number;
+}
+
+export interface LibraryItemVersion {
+  id: string;
+  itemId: string;
+  versionNumber: number;
+  filename: string;
+  ext: string;
+  fileCategory: LibraryFileCategory;
+  mimeType: string;
+  byteSize: number;
+  sha256: string | null;
+  storageKind: LibraryStorageKind;
+  relPath: string;
+  snippet: string;
+  changeNote: string;
+  restoredFromVersion: number | null;
+  createdBy: string;
+  createdAt: number;
+}
+
+export interface LibraryAccessGrant {
+  id: string;
+  itemId: string;
+  grantKind: 'role' | 'minion';
+  targetId: string;
+  targetName: string;
+  targetRoleName: string | null;
+  createdAt: number;
+}
+
+export interface LibraryAccessEvent {
+  id: string;
+  itemId: string | null;
+  itemTitleSnapshot: string | null;
+  versionNumber: number | null;
+  minionId: string | null;
+  minionNameSnapshot: string | null;
+  roleNameSnapshot: string | null;
+  action:
+    | 'search'
+    | 'preview'
+    | 'read'
+    | 'answer'
+    | 'transfer'
+    | 'publish'
+    | 'revoke'
+    | 'replace'
+    | 'restore'
+    | 'blocked_provider';
+  outcome: 'allowed' | 'denied' | 'blocked' | 'recorded';
+  providerId: string | null;
+  reason: string;
+  threadId: string | null;
+  messageId: string | null;
+  createdAt: number;
+}
+
+export interface LibraryItemKnowledgeDetail {
+  item: LibraryItem;
+  versions: LibraryItemVersion[];
+  grants: LibraryAccessGrant[];
+  recentEvents: LibraryAccessEvent[];
+  workspaceIsolationActive: boolean;
+}
+
+export interface ReplaceLibraryFileInput {
+  itemId: string;
+  filename: string;
+  title?: string | null;
+  changeNote?: string | null;
+  sourcePath?: string | null;
+  contentBase64?: string | null;
+}
+
+export interface SetLibraryAccessInput {
+  itemId: string;
+  knowledgeScope: LibraryKnowledgeScope;
+  roleIds: string[];
+  minionIds: string[];
+  requiresIsolation?: boolean | null;
 }
 
 export interface LibraryBotFacet {
@@ -99,6 +196,9 @@ export interface LibraryCategoryCounts {
   uploads: number;
   botOutputs: number;
   archived: number;
+  sharedKnowledge: number;
+  restricted: number;
+  privateOnly: number;
   document: number;
   spreadsheet: number;
   image: number;
@@ -110,6 +210,7 @@ export interface LibraryCategoryCounts {
 export interface LibraryQuery {
   search?: string;
   view?: LibraryViewFilter;
+  accessFilter?: LibraryAccessFilter;
   folderId?: string | null;
   fileCategory?: LibraryFileCategory | 'all';
   botKey?: string | null;
@@ -146,6 +247,10 @@ export interface LibraryPreview {
   truncatedRows: boolean | null;
   truncatedCols: boolean | null;
   notice: string | null;
+  versionNumber?: number | null;
+  currentVersion?: number | null;
+  isHistorical?: boolean;
+  restoredFromVersion?: number | null;
 }
 
 export interface LibrarySyncSummary {
@@ -410,4 +515,142 @@ export async function openLibraryItemFolder(id: string): Promise<void> {
   if (preview.kind === 'missing') {
     throw new Error('This file could not be found on disk.');
   }
+}
+
+export async function getLibraryItemKnowledgeDetail(
+  id: string,
+): Promise<LibraryItemKnowledgeDetail> {
+  if (isTauriEnvironment()) {
+    return invoke<LibraryItemKnowledgeDetail>('get_library_item_knowledge_detail', { id });
+  }
+  const { browserGetLibraryItemKnowledgeDetail } = await import('./browserLibrary');
+  return browserGetLibraryItemKnowledgeDetail(browserRuntime, id);
+}
+
+export async function getLibraryVersionPreview(
+  id: string,
+  versionNumber: number,
+): Promise<LibraryPreview> {
+  if (isTauriEnvironment()) {
+    return invoke<LibraryPreview>('get_library_version_preview', { id, versionNumber });
+  }
+  const { browserGetLibraryVersionPreview } = await import('./browserLibrary');
+  return browserGetLibraryVersionPreview(id, versionNumber);
+}
+
+export async function replaceLibraryFile(
+  input: ReplaceLibraryFileInput,
+): Promise<LibraryItemKnowledgeDetail> {
+  let detail: LibraryItemKnowledgeDetail;
+  if (isTauriEnvironment()) {
+    detail = await invoke<LibraryItemKnowledgeDetail>('replace_library_file', { input });
+  } else {
+    const { browserReplaceLibraryFile } = await import('./browserLibrary');
+    detail = browserReplaceLibraryFile(browserRuntime, input);
+  }
+  emitLibraryChanged();
+  return detail;
+}
+
+export async function replaceBrowserFile(
+  itemId: string,
+  file: File,
+  options?: { title?: string | null; changeNote?: string | null },
+): Promise<LibraryItemKnowledgeDetail> {
+  if (file.size > MAX_LIBRARY_UPLOAD_BYTES) {
+    throw new Error('Keep uploaded files under 50 MB.');
+  }
+  const bytes = await readFileBytes(file);
+  if (bytes.byteLength > MAX_LIBRARY_UPLOAD_BYTES) {
+    throw new Error('Keep uploaded files under 50 MB.');
+  }
+  return replaceLibraryFile({
+    itemId,
+    filename: file.name,
+    title: options?.title ?? null,
+    changeNote: options?.changeNote ?? null,
+    contentBase64: bytesToBase64(bytes),
+  });
+}
+
+export async function restoreLibraryVersion(
+  itemId: string,
+  versionNumber: number,
+  changeNote?: string | null,
+): Promise<LibraryItemKnowledgeDetail> {
+  let detail: LibraryItemKnowledgeDetail;
+  if (isTauriEnvironment()) {
+    detail = await invoke<LibraryItemKnowledgeDetail>('restore_library_version', {
+      itemId,
+      versionNumber,
+      changeNote: changeNote ?? null,
+    });
+  } else {
+    const { browserRestoreLibraryVersion } = await import('./browserLibrary');
+    detail = browserRestoreLibraryVersion(browserRuntime, itemId, versionNumber, changeNote ?? null);
+  }
+  emitLibraryChanged();
+  return detail;
+}
+
+export async function setLibraryItemAccess(
+  input: SetLibraryAccessInput,
+): Promise<LibraryItemKnowledgeDetail> {
+  let detail: LibraryItemKnowledgeDetail;
+  if (isTauriEnvironment()) {
+    detail = await invoke<LibraryItemKnowledgeDetail>('set_library_item_access', { input });
+  } else {
+    const { browserSetLibraryItemAccess } = await import('./browserLibrary');
+    detail = browserSetLibraryItemAccess(browserRuntime, input);
+  }
+  emitLibraryChanged();
+  return detail;
+}
+
+export async function revokeLibraryItemAccess(
+  itemId: string,
+): Promise<LibraryItemKnowledgeDetail> {
+  let detail: LibraryItemKnowledgeDetail;
+  if (isTauriEnvironment()) {
+    detail = await invoke<LibraryItemKnowledgeDetail>('revoke_library_item_access', { itemId });
+  } else {
+    const { browserRevokeLibraryItemAccess } = await import('./browserLibrary');
+    detail = browserRevokeLibraryItemAccess(browserRuntime, itemId);
+  }
+  emitLibraryChanged();
+  return detail;
+}
+
+export async function listLibraryAccessEvents(
+  itemId?: string | null,
+  limit = 50,
+): Promise<LibraryAccessEvent[]> {
+  if (isTauriEnvironment()) {
+    return invoke<LibraryAccessEvent[]>('list_library_access_events', {
+      itemId: itemId ?? null,
+      limit,
+    });
+  }
+  const { browserListLibraryAccessEvents } = await import('./browserLibrary');
+  return browserListLibraryAccessEvents(itemId ?? null, limit);
+}
+
+export function formatAccessSummary(item: LibraryItem): string {
+  if (item.knowledgeScope === 'team') return 'All bots';
+  if (item.knowledgeScope === 'selected') {
+    const names = item.grants.map((g) => g.targetName);
+    if (names.length === 0) return 'Restricted';
+    if (names.length === 1) return `${names[0]} only`;
+    if (names.length === 2) return `${names[0]} + ${names[1]}`;
+    return `${names[0]} +${names.length - 1}`;
+  }
+  return item.requiresIsolation ? 'Protected · Owner only' : 'Owner only';
+}
+
+export async function getWorkspaceKnowledgeIsolationStatus(): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    return invoke<boolean>('get_workspace_knowledge_isolation_status');
+  }
+  const { browserWorkspaceRequiresKnowledgeIsolation } = await import('./browserLibrary');
+  return browserWorkspaceRequiresKnowledgeIsolation();
 }

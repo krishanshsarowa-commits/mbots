@@ -884,6 +884,10 @@ fn execute_delegating_minion(
         enriched_agents.push_str(gw.grounding_note());
     }
 
+    let knowledge_isolated = db
+        .workspace_requires_knowledge_isolation()
+        .unwrap_or(false);
+
     let req1 = CliTurnRequest {
         provider,
         account_id: usage_tag.account_id.clone(),
@@ -898,6 +902,7 @@ fn execute_delegating_minion(
         resume_session_id,
         mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
         exec_env: exec_env.clone(),
+        knowledge_isolated,
     };
 
     // A permit covers only a provider call. Holding it while joining
@@ -1020,6 +1025,19 @@ fn execute_delegating_minion(
     };
     drop(initial_permit);
 
+    let pass1_citations = mcp_session
+        .as_ref()
+        .map(|g| g.citations())
+        .unwrap_or_default();
+    if !pass1_citations.is_empty() {
+        if has_thread {
+            let _ = db.set_message_knowledge_citations(parent_message_id, &pass1_citations);
+        }
+        if let Some(ref run_id) = usage_tag.automation_run_id {
+            let _ = db.set_automation_run_knowledge_citations(run_id, &pass1_citations);
+        }
+    }
+
     if outcome1.status != "completed" || reservation.is_cancelled() || eligible_reports.is_empty() {
         return Ok(finish_reply(outcome1));
     }
@@ -1100,6 +1118,7 @@ fn execute_delegating_minion(
             let from_name = minion.name.clone();
             let thread_id_owned = thread_id.to_string();
             let parent_msg_owned = parent_message_id.to_string();
+            let pass1_citations_owned = pass1_citations.clone();
 
             handles.push(scope.spawn(move || {
                 let child_res = match reservation.reserve_child(&target.id, &record.id) {
@@ -1147,6 +1166,47 @@ fn execute_delegating_minion(
                     return stopped;
                 };
 
+                // Transfer permission guard: if the manager cited restricted Company Knowledge
+                // during this turn, verify the delegated teammate is permitted before transferring work.
+                for cited in pass1_citations_owned
+                    .iter()
+                    .filter(|c| c.knowledge_scope == "selected")
+                {
+                    let access = db_ref.check_library_access_for_minion(
+                        &target.id,
+                        &cited.item_id,
+                        "transfer",
+                        has_thread.then_some(thread_id),
+                        Some(parent_message_id),
+                        Some(provider.as_str()),
+                        true,
+                    );
+                    if access.as_ref().is_ok_and(|d| !d.permitted) {
+                        let err = format!(
+                            "Transfer blocked: {} does not have permission to access restricted Library document '{}'.",
+                            target.name, cited.title
+                        );
+                        let denied = db_ref
+                            .update_delegation(
+                                &record.id,
+                                "error",
+                                "",
+                                None,
+                                None,
+                                None,
+                                Some(&err),
+                            )
+                            .unwrap_or_else(|_| unsaved_delegation(record));
+                        on_delegation_event(TeamDelegationEvent {
+                            kind: "upsert".to_string(),
+                            thread_id: thread_id_owned,
+                            parent_message_id: parent_msg_owned,
+                            delegation: denied.clone(),
+                        });
+                        return denied;
+                    }
+                }
+
                 let child_plan = match crate::routing::plan_minion_turn(
                     &db_ref,
                     accounts_root,
@@ -1165,6 +1225,7 @@ fn execute_delegating_minion(
                     Err(reason) => {
                         let err = if reason.contains("disabled")
                             || reason.contains("Auto-eligible")
+                            || reason.contains("Protected knowledge")
                         {
                             reason
                         } else {
@@ -1515,6 +1576,7 @@ fn execute_delegating_minion(
         resume_session_id: outcome1.session_id.clone(),
         mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
         exec_env,
+        knowledge_isolated,
     };
 
     let _synthesis_slot = reservation.acquire_team_slot()?;
@@ -1594,6 +1656,18 @@ fn execute_delegating_minion(
     let mut outcome2 = finish_reply(raw_outcome2);
     if outcome2.session_id.is_none() {
         outcome2.session_id = outcome1.session_id;
+    }
+    let final_citations = mcp_session
+        .as_ref()
+        .map(|g| g.citations())
+        .unwrap_or_default();
+    if !final_citations.is_empty() {
+        if has_thread {
+            let _ = db.set_message_knowledge_citations(parent_message_id, &final_citations);
+        }
+        if let Some(ref run_id) = usage_tag.automation_run_id {
+            let _ = db.set_automation_run_knowledge_citations(run_id, &final_citations);
+        }
     }
     Ok(outcome2)
 }
@@ -1771,6 +1845,7 @@ pub fn run_channel_turn<FEvent>(
                 ..event.clone()
             });
             let channel_fence = crate::routing::FallbackFence::new();
+            let knowledge_isolated = plan_res.as_ref().is_ok_and(|p| p.knowledge_isolated);
             let run_candidate = |child: &Reservation,
                                  cand: &crate::routing::PlannedCandidate,
                                  attempt_kind: &'static str,
@@ -1831,6 +1906,7 @@ pub fn run_channel_turn<FEvent>(
                     resume_session_id: None,
                     mcp_gateway: mcp_session.as_ref().map(|g| g.endpoint()),
                     exec_env: cand.resolved.exec_env.clone(),
+                    knowledge_isolated,
                 };
                 let attempt_started = crate::usage::now_ms();
                 let res = stream_team_reply(child, &req, |ev| {
@@ -1919,6 +1995,13 @@ pub fn run_channel_turn<FEvent>(
                     },
                     &usage_out,
                 );
+                let cited = mcp_session
+                    .as_ref()
+                    .map(|g| g.citations())
+                    .unwrap_or_default();
+                if !cited.is_empty() {
+                    let _ = db.set_channel_message_knowledge_citations(&msg.id, &cited);
+                }
                 res
             };
 
@@ -1931,7 +2014,10 @@ pub fn run_channel_turn<FEvent>(
 
             let out = match &plan_res {
                 Err(err) => {
-                    let msg_err = if err.contains("disabled") || err.contains("Auto-eligible") {
+                    let msg_err = if err.contains("disabled")
+                        || err.contains("Auto-eligible")
+                        || err.contains("Protected knowledge")
+                    {
                         err.clone()
                     } else {
                         "Open AI Providers to connect an AI tool.".to_string()
@@ -2138,7 +2224,41 @@ pub fn run_channel_turn<FEvent>(
                 },
             );
             let mentions = (final_msg.status == "completed")
-                .then(|| extract_channel_mentions(&final_msg.content, members));
+                .then(|| extract_channel_mentions(&final_msg.content, members))
+                .map(|mut parsed| {
+                    let restricted_cites: Vec<&crate::library::KnowledgeCitation> = final_msg
+                        .knowledge_citations
+                        .iter()
+                        .filter(|c| c.knowledge_scope == "selected")
+                        .collect();
+                    if !restricted_cites.is_empty() {
+                        // Transfer guard for channel handoffs: never hand off a message citing
+                        // restricted Company Knowledge to teammates who lack permission.
+                        if parsed.mention_all {
+                            parsed.mention_all = false;
+                            parsed.target_ids = members
+                                .iter()
+                                .filter(|m| m.id != minion.id)
+                                .map(|m| m.id.clone())
+                                .collect();
+                        }
+                        parsed.target_ids.retain(|tid| {
+                            restricted_cites.iter().all(|c| {
+                                db.check_library_access_for_minion(
+                                    tid,
+                                    &c.item_id,
+                                    "transfer",
+                                    None,
+                                    Some(&final_msg.id),
+                                    used_provider_str.as_deref(),
+                                    true,
+                                )
+                                .is_ok_and(|d| d.permitted)
+                            })
+                        });
+                    }
+                    parsed
+                });
             if mentions
                 .as_ref()
                 .is_some_and(|m| m.mention_all || !m.target_ids.is_empty())

@@ -930,6 +930,10 @@ impl SchedulerRuntime {
             .list_minion_app_permissions(&minion.id)
             .unwrap_or_default()
             .is_empty();
+        let require_knowledge_isolation = ctx
+            .db
+            .workspace_requires_knowledge_isolation()
+            .unwrap_or(false);
         let plan_res = crate::routing::plan_minion_turn(
             &ctx.db,
             Some(&ctx.accounts_root),
@@ -951,9 +955,16 @@ impl SchedulerRuntime {
                     plan.fallback,
                 ),
                 Err(primary_err) => {
+                    if primary_err.contains("Protected knowledge") {
+                        return fail_run(&primary_err);
+                    }
                     if minion.model_selection_mode == crate::db::ModelSelectionMode::Fixed {
                         if let Some(backup_acct) =
                             configured_backup_account(&ctx.db, Some(&ctx.accounts_root), &minion)
+                                .filter(|b| {
+                                    !require_knowledge_isolation
+                                        || b.provider.supports_knowledge_isolation()
+                                })
                         {
                             (
                                 true,
@@ -1666,6 +1677,9 @@ pub fn run_with_failover_and_finish_checks_tagged(
             resume_session_id: None,
             mcp_gateway: None,
             exec_env: active_exec_env,
+            knowledge_isolated: db
+                .workspace_requires_knowledge_isolation()
+                .unwrap_or(false),
         };
         let _permit = reservation.acquire_team_slot()?;
         let retry_started = crate::usage::now_ms();
@@ -1744,6 +1758,7 @@ fn fallback_failed_run(run_id: &str, automation: &Automation, msg: &str) -> Auto
         selection_reason: None,
         fallback_state: None,
         fallback_reason: None,
+        knowledge_citations: Vec::new(),
     }
 }
 

@@ -24,6 +24,16 @@ export interface BotChoice {
   reasoningEffort: ReasoningEffort | null;
 }
 
+export interface KnowledgeCitation {
+  itemId: string;
+  title: string;
+  filename: string;
+  versionNumber: number;
+  restoredFromVersion: number | null;
+  sha256Prefix: string | null;
+  knowledgeScope: string;
+}
+
 export interface AutoSelectionPreview {
   available: boolean;
   costPreference: AutoCostPreference;
@@ -36,6 +46,8 @@ export interface AutoSelectionPreview {
   eligibleCount: number;
   skippedExhaustedCount: number;
   skippedExcludedCount: number;
+  knowledgeIsolationRequired?: boolean;
+  skippedUnisolatedCount?: number;
 }
 
 export interface Role {
@@ -109,6 +121,9 @@ export interface ProviderCapabilities {
   supportsIsolatedAccounts: boolean;
   isolationMechanism: string | null;
   unsupportedReason: string | null;
+  supportsKnowledgeIsolation?: boolean;
+  knowledgeIsolationMechanism?: string | null;
+  knowledgeIsolationUnsupportedReason?: string | null;
   recoveryHint: string;
   installHint: string;
   loginCommand: string;
@@ -141,6 +156,7 @@ export interface ProviderAccountStatus {
   loginCommand: string;
   manualLoginCommand: string;
   supportsIsolatedAccounts: boolean;
+  supportsKnowledgeIsolation?: boolean;
   affectedMinionCount: number;
 }
 
@@ -232,6 +248,7 @@ export interface ChatMessage {
   selectionReason?: string | null;
   fallbackState?: FallbackState | null;
   fallbackReason?: string | null;
+  knowledgeCitations?: KnowledgeCitation[];
   createdAt: number;
   completedAt: number | null;
 }
@@ -322,6 +339,7 @@ export interface ChannelMessage {
   selectionReason?: string | null;
   fallbackState?: FallbackState | null;
   fallbackReason?: string | null;
+  knowledgeCitations?: KnowledgeCitation[];
   createdAt: number;
   completedAt: number | null;
 }
@@ -752,6 +770,7 @@ export interface AutomationRun {
   selectionReason?: string | null;
   fallbackState?: FallbackState | null;
   fallbackReason?: string | null;
+  knowledgeCitations?: KnowledgeCitation[];
   acknowledgedAt: number | null;
   startedAt: number;
   completedAt: number | null;

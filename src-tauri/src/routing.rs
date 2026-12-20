@@ -416,6 +416,7 @@ pub struct PlannedCandidate {
 #[derive(Debug, Clone)]
 pub struct RoutingPlan {
     pub mode: ModelSelectionMode,
+    pub knowledge_isolated: bool,
     pub primary: PlannedCandidate,
     pub fallback: Option<PlannedCandidate>,
 }
@@ -434,6 +435,10 @@ pub struct AutoSelectionPreview {
     pub eligible_count: usize,
     pub skipped_exhausted_count: usize,
     pub skipped_excluded_count: usize,
+    #[serde(default)]
+    pub knowledge_isolation_required: bool,
+    #[serde(default)]
+    pub skipped_unisolated_count: usize,
 }
 
 pub fn classify_task_tier(
@@ -627,6 +632,7 @@ struct RankedAutoPool {
     scored: Vec<ScoredCandidate>,
     skipped_exhausted: Vec<(String, String)>,
     skipped_excluded_count: usize,
+    skipped_unisolated_count: usize,
 }
 
 struct ScoreInput<'a> {
@@ -785,6 +791,7 @@ fn format_auto_reason(
     cost_pref: AutoCostPreference,
     skipped_exhausted: &[(String, String)],
     avoided_warning: Option<&str>,
+    knowledge_isolated: bool,
 ) -> String {
     let model_part = chosen
         .model
@@ -792,13 +799,19 @@ fn format_auto_reason(
         .map(|m| format!(" · {m}"))
         .unwrap_or_default();
     let quota_note = format_quota_note(&chosen.quota);
+    let iso_note = if knowledge_isolated {
+        ", isolated knowledge mode"
+    } else {
+        ""
+    };
     let mut reason = format!(
-        "Auto chose {}{} — {}, {} cost, {}",
+        "Auto chose {}{} — {}, {} cost, {}{}",
         chosen.account.name,
         model_part,
         task_tier.label(),
         cost_pref.label(),
         quota_note,
+        iso_note,
     );
     if let Some((acct_name, win_label)) = skipped_exhausted.first() {
         reason.push_str(&format!(" (skipped {acct_name}: {win_label} limit reached)"));
@@ -815,6 +828,7 @@ fn rank_auto_candidates(
     minion_id: Option<&str>,
     task_tier: TaskTier,
     cost_pref: AutoCostPreference,
+    require_knowledge_isolation: bool,
     status_overrides: Option<&HashMap<String, ProviderAccountStatus>>,
 ) -> Result<RankedAutoPool, String> {
     let accounts = db.list_provider_accounts(Some(LOCAL_COMPUTER_ID))?;
@@ -839,6 +853,7 @@ fn rank_auto_candidates(
     let mut scored: Vec<ScoredCandidate> = Vec::new();
     let mut skipped_exhausted: Vec<(String, String)> = Vec::new();
     let mut skipped_excluded_count = 0usize;
+    let mut skipped_unisolated_count = 0usize;
 
     for acct in accounts {
         if !acct.enabled {
@@ -851,6 +866,10 @@ fn rank_auto_candidates(
         let Ok(provider) = CliProviderId::from_str_id(&acct.provider_id) else {
             continue;
         };
+        if require_knowledge_isolation && !provider.supports_knowledge_isolation() {
+            skipped_unisolated_count += 1;
+            continue;
+        }
 
         let cached_status = cached_map.get(&acct.id);
         if let Some(st) = cached_status {
@@ -929,6 +948,7 @@ fn rank_auto_candidates(
         scored,
         skipped_exhausted,
         skipped_excluded_count,
+        skipped_unisolated_count,
     })
 }
 
@@ -973,14 +993,46 @@ pub fn plan_minion_turn_with_overrides(
 ) -> Result<RoutingPlan, String> {
     let task_tier = classify_task_tier(role_id, turn_kind, prompt, has_workflow, has_connected_apps);
     let cost_preference = db.get_auto_cost_preference().unwrap_or_default();
+    let require_knowledge_isolation = db
+        .workspace_requires_knowledge_isolation()
+        .unwrap_or(false);
 
     // Fixed selection strictly stays fixed and falls back ONLY to an explicitly configured backup.
     if minion.model_selection_mode == ModelSelectionMode::Fixed {
         let primary_resolved =
             resolve_minion_account(db, accounts_root, minion, detected_default)?;
-        let backup_opt = resolve_backup_account(db, accounts_root, minion, &primary_resolved);
+        if require_knowledge_isolation && !primary_resolved.provider.supports_knowledge_isolation() {
+            let role_name = db
+                .get_role(&minion.role_id)
+                .map(|r| r.name)
+                .unwrap_or_else(|_| minion.role_id.clone());
+            let err_msg = format!(
+                "Protected knowledge blocked on {} — {} CLI can read local files outside Library permissions. Switch {} to Claude Code or OpenCode (verified isolated mode) in the model picker or AI Providers.",
+                primary_resolved.provider.display_name(),
+                primary_resolved.provider.display_name(),
+                minion.name,
+            );
+            let _ = db.record_library_access_event(
+                None,
+                None,
+                None,
+                Some(&minion.id),
+                Some(&minion.name),
+                Some(&role_name),
+                "blocked_provider",
+                "blocked",
+                Some(primary_resolved.provider.as_str()),
+                &err_msg,
+                None,
+                None,
+            );
+            return Err(err_msg);
+        }
+        let backup_opt = resolve_backup_account(db, accounts_root, minion, &primary_resolved)
+            .filter(|b| !require_knowledge_isolation || b.provider.supports_knowledge_isolation());
         return Ok(RoutingPlan {
             mode: ModelSelectionMode::Fixed,
+            knowledge_isolated: require_knowledge_isolation,
             primary: PlannedCandidate {
                 resolved: primary_resolved,
                 selection_mode: ModelSelectionMode::Fixed,
@@ -1001,16 +1053,40 @@ pub fn plan_minion_turn_with_overrides(
         scored,
         skipped_exhausted,
         skipped_excluded_count: skipped_excluded,
+        skipped_unisolated_count: skipped_unisolated,
     } = rank_auto_candidates(
         db,
         accounts_root,
         Some(&minion.id),
         task_tier,
         cost_preference,
+        require_knowledge_isolation,
         status_overrides,
     )?;
 
     let Some(winner) = scored.first().cloned() else {
+        if require_knowledge_isolation && skipped_unisolated > 0 {
+            let role_name = db
+                .get_role(&minion.role_id)
+                .map(|r| r.name)
+                .unwrap_or_else(|_| minion.role_id.clone());
+            let err_msg = "Protected knowledge requires a verified isolated provider (Claude Code or OpenCode). Codex and Antigravity are blocked while restricted Library files are active. Connect or enable Claude Code or OpenCode in AI Providers.".to_string();
+            let _ = db.record_library_access_event(
+                None,
+                None,
+                None,
+                Some(&minion.id),
+                Some(&minion.name),
+                Some(&role_name),
+                "blocked_provider",
+                "blocked",
+                None,
+                &err_msg,
+                None,
+                None,
+            );
+            return Err(err_msg);
+        }
         if !skipped_exhausted.is_empty() {
             let names: Vec<String> = skipped_exhausted
                 .iter()
@@ -1046,6 +1122,7 @@ pub fn plan_minion_turn_with_overrides(
         cost_preference,
         &skipped_exhausted,
         avoided_warning,
+        require_knowledge_isolation,
     );
     let primary_exec_env = match accounts_root {
         Some(root) => Some(resolve_account_exec_env(root, &winner.account)?),
@@ -1061,10 +1138,11 @@ pub fn plan_minion_turn_with_overrides(
         exec_env: primary_exec_env,
     };
 
-    // Safe fallback for Auto: explicit configured backup first (if distinct and not exhausted),
+    // Safe fallback for Auto: explicit configured backup first (if distinct, isolated when required, and not exhausted),
     // otherwise next highest-ranked eligible Auto candidate (preferring a distinct account).
     let collapsed_quotas = db.list_collapsed_quota_windows(now_ms()).unwrap_or_default();
     let explicit_backup = resolve_backup_account(db, accounts_root, minion, &primary_resolved)
+        .filter(|b| !require_knowledge_isolation || b.provider.supports_knowledge_isolation())
         .filter(|b| {
             b.account_id
                 .as_deref()
@@ -1101,6 +1179,7 @@ pub fn plan_minion_turn_with_overrides(
                 cost_preference,
                 &skipped_exhausted,
                 None,
+                require_knowledge_isolation,
             );
             Some(PlannedCandidate {
                 resolved: ResolvedAccount {
@@ -1120,6 +1199,7 @@ pub fn plan_minion_turn_with_overrides(
 
     Ok(RoutingPlan {
         mode: ModelSelectionMode::Auto,
+        knowledge_isolated: require_knowledge_isolation,
         primary: PlannedCandidate {
             resolved: primary_resolved,
             selection_mode: ModelSelectionMode::Auto,
@@ -1167,16 +1247,21 @@ pub fn preview_auto_model_selection_with_overrides(
         .unwrap_or_else(|| "general".to_string());
     let task_tier = classify_task_tier(&resolved_role, turn_kind, "", false, false);
     let cost_preference = db.get_auto_cost_preference().unwrap_or_default();
+    let require_knowledge_isolation = db
+        .workspace_requires_knowledge_isolation()
+        .unwrap_or(false);
     let RankedAutoPool {
         scored,
         skipped_exhausted,
         skipped_excluded_count,
+        skipped_unisolated_count,
     } = rank_auto_candidates(
         db,
         accounts_root,
         minion_id,
         task_tier,
         cost_preference,
+        require_knowledge_isolation,
         status_overrides,
     )?;
 
@@ -1197,6 +1282,7 @@ pub fn preview_auto_model_selection_with_overrides(
             cost_preference,
             &skipped_exhausted,
             avoided_warning,
+            require_knowledge_isolation,
         );
         Ok(AutoSelectionPreview {
             available: true,
@@ -1210,9 +1296,14 @@ pub fn preview_auto_model_selection_with_overrides(
             eligible_count: unique_accounts.len(),
             skipped_exhausted_count: skipped_exhausted.len(),
             skipped_excluded_count,
+            knowledge_isolation_required: require_knowledge_isolation,
+            skipped_unisolated_count,
         })
     } else {
-        let reason = if !skipped_exhausted.is_empty() {
+        let reason = if require_knowledge_isolation && skipped_unisolated_count > 0 {
+            "Protected Library knowledge is active. Only Claude Code and OpenCode support verified isolated mode — connect or enable one in AI Providers."
+                .to_string()
+        } else if !skipped_exhausted.is_empty() {
             format!(
                 "All Auto-eligible accounts reached their known usage limits ({}).",
                 skipped_exhausted
@@ -1240,6 +1331,8 @@ pub fn preview_auto_model_selection_with_overrides(
             eligible_count: 0,
             skipped_exhausted_count: skipped_exhausted.len(),
             skipped_excluded_count,
+            knowledge_isolation_required: require_knowledge_isolation,
+            skipped_unisolated_count,
         })
     }
 }
@@ -1315,6 +1408,7 @@ mod tests {
             login_command: String::new(),
             manual_login_command: String::new(),
             supports_isolated_accounts: true,
+            supports_knowledge_isolation: prov.supports_knowledge_isolation(),
             affected_minion_count: 0,
         }
     }
@@ -1792,5 +1886,190 @@ mod tests {
         .unwrap();
         assert_eq!(preview_recovered.account_id.as_deref(), Some(codex.id.as_str()));
         clear_routing_runtime_cache_for_tests();
+    }
+
+    #[test]
+    fn b10_protected_knowledge_blocks_unisolated_fixed_backup_and_filters_auto() {
+        clear_routing_runtime_cache_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("mbots.db")).unwrap();
+
+        let codex = db
+            .create_provider_account(LOCAL_COMPUTER_ID, "codex", "Codex · Work", Some("gpt-5"), None)
+            .unwrap();
+        let claude = db
+            .create_provider_account(LOCAL_COMPUTER_ID, "claude", "Claude · Work", Some("sonnet"), None)
+            .unwrap();
+        let sales = db
+            .hire_transaction(|tx| {
+                tx.insert_minion(
+                    "Bramble",
+                    "sales",
+                    "bramble",
+                    "sky",
+                    "bramble",
+                    now_ms(),
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+
+        // Create and publish a Sales-only restricted document -> activates knowledge isolation
+        let item = db
+            .upsert_library_item(&crate::library::UpsertLibraryItemInput {
+                id: None,
+                title: "Northstar Price Sheet".into(),
+                filename: "prices.csv".into(),
+                ext: "csv".into(),
+                file_category: "spreadsheet".into(),
+                mime_type: "text/csv".into(),
+                byte_size: 64,
+                sha256: None,
+                source_kind: "upload".into(),
+                storage_kind: "managed_upload".into(),
+                rel_path: ".library/versions/p1/v1/prices.csv".into(),
+                folder_id: None,
+                minion_id: None,
+                minion_name_snapshot: None,
+                minion_role_snapshot: None,
+                minion_archived: false,
+                thread_id: None,
+                message_id: None,
+                channel_id: None,
+                automation_id: None,
+                automation_name_snapshot: None,
+                automation_run_id: None,
+                workflow_id: None,
+                workflow_name_snapshot: None,
+                snippet: "Enterprise,18000".into(),
+                modified_at: now_ms(),
+            })
+            .unwrap();
+        db.set_library_item_access(&crate::library::SetLibraryAccessInput {
+            item_id: item.id.clone(),
+            knowledge_scope: "selected".into(),
+            role_ids: vec!["sales".into()],
+            minion_ids: vec![],
+            requires_isolation: None,
+        })
+        .unwrap();
+
+        let mut statuses = HashMap::new();
+        statuses.insert(codex.id.clone(), ready_status(&codex, &["gpt-5"]));
+        statuses.insert(claude.id.clone(), ready_status(&claude, &["sonnet"]));
+
+        // 1. Fixed bot pinned to Codex is blocked pre-execution and logged in audit trail
+        let bot_codex = db
+            .set_minion_provider_account(&sales.id, Some(&codex.id), Some("gpt-5"), None)
+            .unwrap();
+        let err = plan_minion_turn_with_overrides(
+            &db,
+            None,
+            &bot_codex,
+            "sales",
+            TurnKind::Chat,
+            "Quote Northstar",
+            false,
+            false,
+            None,
+            Some(&statuses),
+        )
+        .unwrap_err();
+        assert!(err.contains("Protected knowledge blocked on Codex"));
+        let events = db.list_library_access_events(None, 20).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.action == "blocked_provider" && e.outcome == "blocked"));
+
+        // 2. Fixed bot pinned to Claude with Codex backup succeeds on Claude and drops unisolated backup
+        let bot_claude = db
+            .set_minion_provider_account(&sales.id, Some(&claude.id), Some("sonnet"), None)
+            .unwrap();
+        let bot_claude_with_codex_backup = db
+            .set_minion_backup_provider_account(&bot_claude.id, Some(&codex.id), Some("gpt-5"))
+            .unwrap();
+        let fixed_plan = plan_minion_turn_with_overrides(
+            &db,
+            None,
+            &bot_claude_with_codex_backup,
+            "sales",
+            TurnKind::Chat,
+            "Quote Northstar",
+            false,
+            false,
+            None,
+            Some(&statuses),
+        )
+        .unwrap();
+        assert!(fixed_plan.knowledge_isolated);
+        assert_eq!(fixed_plan.primary.resolved.provider, CliProviderId::Claude);
+        assert!(
+            fixed_plan.fallback.is_none(),
+            "unisolated Codex backup must never be eligible for protected failover"
+        );
+
+        // 3. Auto bot skips Codex and picks verified isolated Claude with explicit disclosure
+        let bot_auto = db
+            .set_minion_primary_choice(&sales.id, ModelSelectionMode::Auto, None, None, None)
+            .unwrap();
+        let auto_plan = plan_minion_turn_with_overrides(
+            &db,
+            None,
+            &bot_auto,
+            "sales",
+            TurnKind::Chat,
+            "Quote Northstar",
+            false,
+            false,
+            None,
+            Some(&statuses),
+        )
+        .unwrap();
+        assert!(auto_plan.knowledge_isolated);
+        assert_eq!(auto_plan.primary.resolved.provider, CliProviderId::Claude);
+        assert!(auto_plan
+            .primary
+            .selection_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("isolated knowledge mode"));
+
+        // 4. Auto with ONLY unisolated Codex ready is blocked cleanly
+        let mut codex_only = HashMap::new();
+        codex_only.insert(codex.id.clone(), ready_status(&codex, &["gpt-5"]));
+        for acct in db.list_provider_accounts(Some(LOCAL_COMPUTER_ID)).unwrap() {
+            if acct.provider_id == "claude" || acct.provider_id == "opencode" {
+                db.set_provider_account_enabled(&acct.id, false).unwrap();
+            }
+        }
+        let blocked_auto = plan_minion_turn_with_overrides(
+            &db,
+            None,
+            &bot_auto,
+            "sales",
+            TurnKind::Chat,
+            "Quote Northstar",
+            false,
+            false,
+            None,
+            Some(&codex_only),
+        )
+        .unwrap_err();
+        assert!(blocked_auto.contains("Protected knowledge requires a verified isolated provider"));
+
+        let preview = preview_auto_model_selection_with_overrides(
+            &db,
+            None,
+            Some(&bot_auto.id),
+            Some("sales"),
+            TurnKind::Chat,
+            Some(&codex_only),
+        )
+        .unwrap();
+        assert!(!preview.available);
+        assert!(preview.knowledge_isolation_required);
+        assert!(preview.skipped_unisolated_count >= 1);
     }
 }

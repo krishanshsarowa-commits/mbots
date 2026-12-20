@@ -22,13 +22,16 @@ import {
   LayoutGrid,
   List,
   Loader2,
+  Lock,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
   RefreshCw,
   Search,
+  ShieldCheck,
   Trash2,
   Upload,
+  Users,
   Workflow,
   X,
 } from 'lucide-react';
@@ -67,6 +70,8 @@ const LibraryPreviewPane = lazy(() =>
 export interface LibraryViewProps {
   onClose?: () => void;
   onOpenOriginatingChat: (item: LibraryItem) => Promise<OriginatingChatResult>;
+  initialItemId?: string | null;
+  onConsumedInitialItem?: () => void;
 }
 
 const FILE_CATEGORIES: Array<LibraryFileCategory | 'all'> = [
@@ -103,6 +108,8 @@ function CategoryGlyph({
 export function LibraryView({
   onClose,
   onOpenOriginatingChat,
+  initialItemId,
+  onConsumedInitialItem,
 }: LibraryViewProps): ReactElement {
   const items = useLibraryStore((s) => s.items);
   const totalCount = useLibraryStore((s) => s.totalCount);
@@ -126,6 +133,8 @@ export function LibraryView({
   const preview = useLibraryStore((s) => s.preview);
   const previewLoading = useLibraryStore((s) => s.previewLoading);
   const previewError = useLibraryStore((s) => s.previewError);
+  const knowledgeDetail = useLibraryStore((s) => s.knowledgeDetail);
+  const knowledgeLoading = useLibraryStore((s) => s.knowledgeLoading);
   const loading = useLibraryStore((s) => s.loading);
   const loadingMore = useLibraryStore((s) => s.loadingMore);
   const syncing = useLibraryStore((s) => s.syncing);
@@ -140,6 +149,11 @@ export function LibraryView({
   const setFilter = useLibraryStore((s) => s.setFilter);
   const clearFilters = useLibraryStore((s) => s.clearFilters);
   const selectItem = useLibraryStore((s) => s.selectItem);
+  const previewVersion = useLibraryStore((s) => s.previewVersion);
+  const replaceItemFile = useLibraryStore((s) => s.replaceItemFile);
+  const restoreVersion = useLibraryStore((s) => s.restoreVersion);
+  const updateItemAccess = useLibraryStore((s) => s.updateItemAccess);
+  const revokeItemAccess = useLibraryStore((s) => s.revokeItemAccess);
   const uploadFiles = useLibraryStore((s) => s.uploadFiles);
   const createFolder = useLibraryStore((s) => s.createFolder);
   const renameFolder = useLibraryStore((s) => s.renameFolder);
@@ -177,6 +191,28 @@ export function LibraryView({
   }, [hydrateDisplayMode, loadLibrary]);
 
   useEffect(() => {
+    if (!initialItemId) return;
+    const state = useLibraryStore.getState();
+    const hasFilters = Boolean(
+      state.search.trim() ||
+        state.view !== 'all' ||
+        state.folderId !== null ||
+        state.fileCategory !== 'all' ||
+        state.botKey !== null ||
+        state.recentRange !== 'all' ||
+        state.workflowKey !== null,
+    );
+    const ensureSelected = async () => {
+      if (hasFilters) {
+        await clearFilters();
+      }
+      await selectItem(initialItemId);
+    };
+    void ensureSelected();
+    onConsumedInitialItem?.();
+  }, [clearFilters, initialItemId, onConsumedInitialItem, selectItem]);
+
+  useEffect(() => {
     setSearchInput(search);
   }, [search]);
 
@@ -202,10 +238,13 @@ export function LibraryView({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [confirmDeleteFolder, newFolderOpen, onClose, renamingFolder, selectedItemId]);
 
-  const selectedItem = useMemo(
-    () => (selectedItemId ? items.find((i) => i.id === selectedItemId) ?? null : null),
-    [items, selectedItemId],
-  );
+  const selectedItem = useMemo(() => {
+    if (!selectedItemId) return null;
+    const found = items.find((i) => i.id === selectedItemId);
+    if (found) return found;
+    if (knowledgeDetail?.item.id === selectedItemId) return knowledgeDetail.item;
+    return null;
+  }, [items, knowledgeDetail, selectedItemId]);
 
   const hasActiveFilters = Boolean(
     search.trim() ||
@@ -357,6 +396,18 @@ export function LibraryView({
       label: 'Archived bots',
       count: counts.archived,
       icon: <Archive className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+    },
+    {
+      id: 'shared',
+      label: 'Shared knowledge',
+      count: counts.sharedKnowledge,
+      icon: <Users className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+    },
+    {
+      id: 'restricted',
+      label: 'Restricted',
+      count: counts.restricted,
+      icon: <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
     },
   ];
 
@@ -825,11 +876,40 @@ export function LibraryView({
                       )}
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
-                          <CategoryGlyph category={item.fileCategory} className="h-3 w-3" />
-                          <span>{item.ext || item.fileCategory}</span>
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
+                            <CategoryGlyph category={item.fileCategory} className="h-3 w-3" />
+                            <span>{item.ext || item.fileCategory}</span>
+                          </span>
+                          {(item.currentVersion ?? 1) > 1 ? (
+                            <span className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-fg-primary">
+                              v{item.currentVersion}
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="flex flex-wrap items-center justify-end gap-1">
+                          {item.knowledgeScope === 'selected' ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-fg-primary px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-canvas max-w-[120px] truncate">
+                              <ShieldCheck className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              <span className="truncate">
+                                {item.grants.length === 1
+                                  ? `${item.grants[0]!.targetName} only`
+                                  : item.grants.length > 1
+                                    ? `${item.grants[0]!.targetName} +${item.grants.length - 1}`
+                                    : 'Restricted'}
+                              </span>
+                            </span>
+                          ) : item.knowledgeScope === 'team' ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-fg-primary">
+                              <Users className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              <span>All bots</span>
+                            </span>
+                          ) : item.requiresIsolation ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-fg-secondary">
+                              <Lock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              <span>Protected</span>
+                            </span>
+                          ) : null}
                           {item.minionArchived ? (
                             <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-2 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase tracking-wider text-fg-secondary">
                               <Archive className="h-2.5 w-2.5" aria-hidden="true" />
@@ -963,8 +1043,26 @@ export function LibraryView({
                                 <CategoryGlyph category={item.fileCategory} className="h-3.5 w-3.5" />
                               </span>
                               <div className="min-w-0">
-                                <div className="font-semibold text-fg-primary truncate max-w-[240px] min-[900px]:max-w-[300px]">
-                                  {item.title}
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-semibold text-fg-primary truncate max-w-[220px] min-[900px]:max-w-[280px]">
+                                    {item.title}
+                                  </span>
+                                  {(item.currentVersion ?? 1) > 1 ? (
+                                    <span className="shrink-0 rounded-full border border-border-strong bg-surface-2 px-1.5 py-px font-mono text-[9.5px] font-semibold text-fg-primary">
+                                      v{item.currentVersion}
+                                    </span>
+                                  ) : null}
+                                  {item.knowledgeScope === 'selected' ? (
+                                    <span className="shrink-0 rounded-full bg-fg-primary px-1.5 py-px font-mono text-[9.5px] font-semibold text-canvas">
+                                      {item.grants[0]?.targetName
+                                        ? `${item.grants[0].targetName} only`
+                                        : 'Restricted'}
+                                    </span>
+                                  ) : item.knowledgeScope === 'team' ? (
+                                    <span className="shrink-0 rounded-full border border-border-strong bg-surface-2 px-1.5 py-px font-mono text-[9.5px] text-fg-primary">
+                                      All bots
+                                    </span>
+                                  ) : null}
                                 </div>
                                 <div className="font-mono text-[10.5px] text-fg-muted truncate max-w-[240px]">
                                   {item.filename}
@@ -1042,12 +1140,27 @@ export function LibraryView({
                 loading={previewLoading}
                 error={previewError}
                 folders={folders}
+                knowledgeDetail={knowledgeDetail}
+                knowledgeLoading={knowledgeLoading}
                 onClose={() => void selectItem(null)}
                 onUpdateItem={async (id, patch) => {
                   await updateItem(id, patch);
                 }}
                 onDeleteItem={deleteItem}
                 onOpenOriginatingChat={onOpenOriginatingChat}
+                onPreviewVersion={previewVersion}
+                onReplaceFile={async (itemId, file, opts) => {
+                  await replaceItemFile(itemId, file, opts);
+                }}
+                onRestoreVersion={async (itemId, verNum) => {
+                  await restoreVersion(itemId, verNum);
+                }}
+                onUpdateAccess={async (input) => {
+                  await updateItemAccess(input);
+                }}
+                onRevokeAccess={async (itemId) => {
+                  await revokeItemAccess(itemId);
+                }}
               />
             </Suspense>
           </>
