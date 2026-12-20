@@ -94,6 +94,7 @@ export function UsageView({
   const facetLoadingFields = useUsageStore((s) => s.facetLoadingFields);
   const facetLoading = useUsageStore((s) => s.facetLoading);
   const query = useUsageStore((s) => s.query);
+  const dashboardGroupBy = useUsageStore((s) => s.dashboardGroupBy);
   const dashboardLoading = useUsageStore((s) => s.dashboardLoading);
   const dashboardError = useUsageStore((s) => s.dashboardError);
   const loadingMoreRecords = useUsageStore((s) => s.loadingMoreRecords);
@@ -349,6 +350,9 @@ export function UsageView({
   const handleDrillDownGroup = useCallback(
     (row: UsageBreakdownRow) => {
       const dim = query.groupBy ?? 'model';
+      if (dashboardGroupBy !== dim) {
+        return;
+      }
       if (dim === 'day') {
         void setActiveDay(row.filterValue).catch(() => toastCurrentDashboardError());
       } else if (dim === 'model') {
@@ -382,6 +386,7 @@ export function UsageView({
       expandAndFocusLedger();
     },
     [
+      dashboardGroupBy,
       query.filters,
       query.groupBy,
       setActiveDay,
@@ -507,6 +512,7 @@ export function UsageView({
                     error={dashboardError}
                     activeDay={query.day ?? null}
                     groupBy={query.groupBy ?? 'model'}
+                    dashboardGroupBy={dashboardGroupBy}
                     loadingMoreGroups={loadingMoreGroups}
                     alerts={alerts}
                     alertsError={alertsError}

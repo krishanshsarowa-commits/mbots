@@ -37,6 +37,7 @@ export interface UsageDashboardPanelProps {
   error: string | null;
   activeDay: string | null;
   groupBy: UsageGroupBy;
+  dashboardGroupBy?: UsageGroupBy | null;
   loadingMoreGroups: boolean;
   alerts: BudgetAlert[];
   alertsError?: string | null;
@@ -102,6 +103,7 @@ export function UsageDashboardPanel({
   error,
   activeDay,
   groupBy,
+  dashboardGroupBy,
   loadingMoreGroups,
   alerts,
   alertsError,
@@ -767,11 +769,19 @@ export function UsageDashboardPanel({
             </div>
           </div>
 
-          {!dashboard || dashboard.groups.length === 0 ? (
+          {!dashboard ||
+          (dashboardGroupBy !== undefined && dashboardGroupBy !== groupBy) ||
+          dashboard.groups.length === 0 ? (
             <p className="py-5 text-center text-xs text-fg-muted">
-              {totals && totals.attempts === 0
-                ? 'No matching activity for this filter and date range.'
-                : 'Loading breakdown…'}
+              {dashboardGroupBy !== undefined && dashboardGroupBy !== groupBy
+                ? error && !loading
+                  ? 'Could not load breakdown.'
+                  : 'Loading breakdown…'
+                : totals && totals.attempts === 0
+                  ? 'No matching activity for this filter and date range.'
+                  : error && !loading
+                    ? 'Could not load breakdown.'
+                    : 'Loading breakdown…'}
             </p>
           ) : (
             <div className="space-y-1.5">

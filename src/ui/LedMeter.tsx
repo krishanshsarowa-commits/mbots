@@ -23,7 +23,7 @@ export interface LedMeterProps {
 /**
  * Static CSS dot-matrix LED meter (zero per-dot DOM nodes, zero timers/animations).
  * - Exposes role="meter" ONLY when `percent` is a finite known number.
- * - Clamps only visual bar width (0..100%), preserving over-100% aria-valuenow and visible text.
+ * - Clamps visual bar width and aria-valuenow to 0..100 while preserving exact over-100% values in aria-valuetext and visible text.
  * - Renders honest status text with a dimmed empty dot track when `percent` is null (unknown/expired).
  */
 export function LedMeter({

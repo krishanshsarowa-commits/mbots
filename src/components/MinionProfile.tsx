@@ -103,9 +103,13 @@ export function MinionProfile({
   const setBackupProviderAccount = useMinionsStore((state) => state.setBackupProviderAccount);
   const letGoMinion = useMinionsStore((state) => state.letGoMinion);
   const clearMinionState = useChatStore((state) => state.clearMinionState);
-  const isBotStreaming = useChatStore((state) =>
-    (state.threadsByMinionId[minion.id] ?? []).some((t) => Boolean(state.streamingByThreadId[t.id])),
-  );
+  const isBotStreaming = useChatStore((state) => {
+    const list = state.threadsByMinionId[minion.id] ?? [];
+    if (list.some((t) => Boolean(state.streamingByThreadId[t.id]))) return true;
+    const active = state.activeThreadIdByMinionId[minion.id];
+    if (active && state.streamingByThreadId[active]) return true;
+    return Object.values(state.streamingByThreadId).some((s) => s.minionId === minion.id);
+  });
   const [changingPrimary, setChangingPrimary] = useState(false);
   const minionIdRef = useRef(minion.id);
   minionIdRef.current = minion.id;
@@ -376,11 +380,15 @@ export function MinionProfile({
 
   const handlePrimaryChoiceApply = async (choice: BotChoice) => {
     const chatState = useChatStore.getState();
-    const stillStreaming = (chatState.threadsByMinionId[minion.id] ?? []).some((t) =>
-      Boolean(chatState.streamingByThreadId[t.id]),
-    );
+    const liveActive = chatState.activeThreadIdByMinionId[minion.id];
+    const stillStreaming =
+      (chatState.threadsByMinionId[minion.id] ?? []).some((t) =>
+        Boolean(chatState.streamingByThreadId[t.id]),
+      ) ||
+      Boolean(liveActive && chatState.streamingByThreadId[liveActive]) ||
+      Object.values(chatState.streamingByThreadId).some((s) => s.minionId === minion.id);
     if (changingPrimary || stillStreaming) {
-      throw new Error('Wait for the current reply to finish before changing accounts.');
+      throw new Error('Wait for this bot’s active reply to finish before changing its AI account or model.');
     }
     const targetMinionId = minion.id;
     const targetMinionName = minion.name;

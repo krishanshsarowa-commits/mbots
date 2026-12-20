@@ -23,7 +23,7 @@ import {
   type ProviderCapabilities,
   type UpdateProviderAccountInput,
 } from '../lib/api';
-import { getSetting, setSetting } from '../lib/tauri';
+import { getSetting, setSettingStrict, setSettingsStrictAtomic } from '../lib/tauri';
 import { useMinionsStore } from './minionsStore';
 
 export const PROVIDER_IDS: readonly CliProviderId[] = [
@@ -693,7 +693,10 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
       await apiSetDefaultProviderAccount(acctId);
       set({ defaultProviderId: id, defaultAccountId: acctId });
     } else {
-      await setSetting('default_provider', id);
+      await setSettingsStrictAtomic([
+        ['default_provider', id],
+        ['default_provider_account_id', acctId],
+      ]);
       set({ defaultProviderId: id, defaultAccountId: acctId });
     }
   },
@@ -710,8 +713,10 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
     if (get().accounts.some((a) => a.id === acctId)) {
       await apiSetBackupProviderAccount(acctId, existingModel);
     } else {
-      await setSetting('backup_provider', id);
-      await setSetting('backup_provider_account_id', acctId);
+      await setSettingsStrictAtomic([
+        ['backup_provider', id],
+        ['backup_provider_account_id', acctId],
+      ]);
     }
     set({ backupProviderId: id, backupAccountId: acctId });
   },
@@ -719,7 +724,7 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
   setDefaultModel: async (providerId, model) => {
     refreshGeneration += 1;
     const clean = model?.trim() ?? '';
-    await setSetting(`default_model:${providerId}`, clean);
+    await setSettingStrict(`default_model:${providerId}`, clean);
     const sysAcct = get().accounts.find((a) => a.id === sysAccountId(providerId));
     if (sysAcct) {
       try {
@@ -747,9 +752,11 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
   setBackupModel: async (providerId, model) => {
     refreshGeneration += 1;
     const clean = model?.trim() ?? '';
-    await setSetting(`backup_model:${providerId}`, clean);
     const acctId = sysAccountId(providerId);
-    await setSetting(`backup_model_account:${acctId}`, clean);
+    await setSettingsStrictAtomic([
+      [`backup_model:${providerId}`, clean],
+      [`backup_model_account:${acctId}`, clean],
+    ]);
     set((state) => {
       const next = { ...state.backupModels };
       const nextByAcct = { ...state.backupModelsByAccountId };

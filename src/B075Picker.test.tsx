@@ -1,12 +1,15 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
+import { ModelPickerTrigger } from './components/ModelPickerTrigger';
+import { setModelPickerLoaderForTest } from './lib/modelPickerLoader';
 import {
   createProviderAccount,
   resetBrowserApiState,
   setBrowserMockProviders,
   setMinionProviderAccount,
 } from './lib/api';
+import { getSetting } from './lib/tauri';
 import { useChatStore } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
 import { useProvidersStore } from './stores/providersStore';
@@ -547,5 +550,226 @@ describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
       name: /^AI account and model for Bramble$/i,
     });
     expect(profilePrimaryBtn).toBeDisabled();
+  });
+
+  it('blocks Chat primary account switch when a secondary thread for the same bot is streaming (Review #2 High #2)', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: '/usr/local/bin/codex',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '0.118.0',
+        statusNote: 'Ready',
+        models: ['gpt-5'],
+        installHint: '',
+        loginCommand: 'codex login',
+      },
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        binaryPath: '/usr/local/bin/claude',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '2.1.0',
+        statusNote: 'Ready',
+        models: ['claude-sonnet-4'],
+        installHint: '',
+        loginCommand: 'claude login',
+      },
+    ]);
+
+    await useRolesStore.getState().loadRoles();
+    await useProvidersStore.getState().recheckAccounts();
+    const bot = await useMinionsStore.getState().hireMinion({
+      name: 'Bramble',
+      roleId: 'sales',
+      characterId: 'bramble',
+      paletteId: 'sky',
+      choice: { accountId: 'sys-codex', modelId: 'gpt-5', reasoningEffort: 'medium' },
+    });
+
+    await useChatStore.getState().loadThreads(bot.id);
+    const mainThread = useChatStore.getState().threadsByMinionId[bot.id]![0]!;
+    const sideThread = await useChatStore.getState().createThread(bot.id, 'Side research');
+    // Return to Main chat while Side research is actively streaming!
+    await useChatStore.getState().selectThread(bot.id, mainThread.id);
+    useChatStore.setState((s) => ({
+      streamingByThreadId: {
+        ...s.streamingByThreadId,
+        [sideThread.id]: {
+          messageId: 'msg-side-streaming',
+          minionId: bot.id,
+          text: 'Still working on side thread...',
+          thinking: '',
+          toolEvents: [],
+        },
+      },
+    }));
+
+    render(<App />);
+    await screen.findByRole('textbox', { name: /message bramble/i });
+    const chatPickerBtn = await screen.findByRole('button', { name: /^AI account for Bramble$/i });
+    expect(chatPickerBtn).toBeDisabled();
+
+    // Once the side thread stops streaming, Chat picker re-enables cleanly.
+    act(() => {
+      useChatStore.setState({ streamingByThreadId: {} });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^AI account for Bramble$/i })).not.toBeDisabled();
+    });
+
+    // Race check: open popover while idle, then start streaming on the side thread before clicking Apply!
+    fireEvent.click(screen.getByRole('button', { name: /^AI account for Bramble$/i }));
+    const popover = await screen.findByRole('dialog', {
+      name: /choose ai account, model, and effort/i,
+    });
+    fireEvent.click(within(popover).getByRole('button', { name: /^Claude Code \(System\)$/i }));
+    act(() => {
+      useChatStore.setState({
+        streamingByThreadId: {
+          [sideThread.id]: {
+            messageId: 'msg-side-streaming-2',
+            minionId: bot.id,
+            text: 'Streaming resumed...',
+            thinking: '',
+            toolEvents: [],
+          },
+        },
+      });
+    });
+    fireEvent.click(within(popover).getByRole('button', { name: /^Apply$/i }));
+    expect(await within(popover).findByRole('alert')).toHaveTextContent(/active reply to finish/i);
+    expect(
+      useMinionsStore.getState().minions.find((m) => m.id === bot.id)?.providerAccountId,
+    ).toBe('sys-codex');
+  });
+
+  it('recreates the lazy ModelPickerPopover loader on Retry after an initial dynamic import rejection (Review #2 Medium #4)', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: '/usr/local/bin/codex',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '0.118.0',
+        statusNote: 'Ready',
+        models: ['gpt-5'],
+        installHint: '',
+        loginCommand: 'codex login',
+      },
+    ]);
+    await useProvidersStore.getState().recheckAccounts();
+
+    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let attempts = 0;
+    setModelPickerLoaderForTest(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('Chunk load failed');
+      }
+      const mod = await import('./components/ModelPickerPopover');
+      return { default: mod.ModelPickerPopover };
+    });
+
+    try {
+      render(
+        <ModelPickerTrigger
+          value={{ accountId: 'sys-codex', modelId: 'gpt-5', reasoningEffort: null }}
+          mode="primary"
+          ariaLabel="AI account for RetryTest"
+          onApply={async () => {}}
+          onManage={() => {}}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'AI account for RetryTest' }));
+      const errAlert = await screen.findByRole('alert');
+      expect(errAlert).toHaveTextContent(/Could not load model picker/i);
+      expect(attempts).toBe(1);
+
+      // Clicking Retry must invoke a fresh loader (attempt #2) and open the real popover!
+      fireEvent.click(within(errAlert).getByRole('button', { name: /^Retry$/i }));
+      const popover = await screen.findByRole('dialog', {
+        name: /choose ai account, model, and effort/i,
+      });
+      expect(popover).toBeTruthy();
+      expect(attempts).toBe(2);
+    } finally {
+      setModelPickerLoaderForTest(null);
+      consoleErrSpy.mockRestore();
+    }
+  });
+
+  it('enforces strict persistence for global default and backup account settings in browser preview (Review #2 Medium #5)', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: '/usr/local/bin/codex',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '0.118.0',
+        statusNote: 'Ready',
+        models: ['gpt-5'],
+        installHint: '',
+        loginCommand: 'codex login',
+      },
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        binaryPath: '/usr/local/bin/claude',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '2.1.0',
+        statusNote: 'Ready',
+        models: ['claude-sonnet-4'],
+        installHint: '',
+        loginCommand: 'claude login',
+      },
+    ]);
+
+    await useProvidersStore.getState().recheckAccounts();
+    await useProvidersStore.getState().setDefaultAccount('sys-codex');
+    await useProvidersStore.getState().setBackupAccount('sys-claude', 'claude-sonnet-4');
+    expect(useProvidersStore.getState().defaultAccountId).toBe('sys-codex');
+    expect(useProvidersStore.getState().backupAccountId).toBe('sys-claude');
+    expect(await getSetting('default_provider_account_id')).toBe('sys-codex');
+    expect(await getSetting('backup_provider_account_id')).toBe('sys-claude');
+
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    try {
+      await expect(
+        useProvidersStore.getState().setDefaultAccount('sys-claude'),
+      ).rejects.toThrow(/Quota exceeded/i);
+      await expect(
+        useProvidersStore.getState().setBackupAccount('sys-codex', 'gpt-5'),
+      ).rejects.toThrow(/Quota exceeded/i);
+      await expect(
+        useProvidersStore.getState().setBackupAccount(null, null),
+      ).rejects.toThrow(/Quota exceeded/i);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // Both visible Zustand state AND durable localStorage MUST remain on the last committed selections!
+    expect(useProvidersStore.getState().defaultAccountId).toBe('sys-codex');
+    expect(useProvidersStore.getState().defaultProviderId).toBe('codex');
+    expect(useProvidersStore.getState().backupAccountId).toBe('sys-claude');
+    expect(useProvidersStore.getState().backupProviderId).toBe('claude');
+    expect(await getSetting('default_provider_account_id')).toBe('sys-codex');
+    expect(await getSetting('default_provider')).toBe('codex');
+    expect(await getSetting('backup_provider_account_id')).toBe('sys-claude');
+    expect(await getSetting('backup_provider')).toBe('claude');
   });
 });

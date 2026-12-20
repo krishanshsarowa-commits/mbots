@@ -563,6 +563,14 @@ export function ChatWorkspace({
   const isThreadStreaming = useChatStore((state) =>
     activeThreadId ? Boolean(state.streamingByThreadId[activeThreadId]) : false,
   );
+  const isBotStreaming = useChatStore((state) => {
+    const list = state.threadsByMinionId[minion.id] ?? [];
+    if (list.some((t) => Boolean(state.streamingByThreadId[t.id]))) return true;
+    const active = state.activeThreadIdByMinionId[minion.id];
+    if (active && state.streamingByThreadId[active]) return true;
+    if (activeThreadId && state.streamingByThreadId[activeThreadId]) return true;
+    return Object.values(state.streamingByThreadId).some((s) => s.minionId === minion.id);
+  });
   const loadThreads = useChatStore((state) => state.loadThreads);
   const loadOlderMessages = useChatStore((state) => state.loadOlderMessages);
   const selectThread = useChatStore((state) => state.selectThread);
@@ -591,8 +599,18 @@ export function ChatWorkspace({
   minionIdRef.current = minion.id;
   const assignedAccount = minion.providerAccountId ?? (minion.providerId ? `sys-${minion.providerId}` : '');
   const applyModelChoice = async (choice: BotChoice) => {
-    if (changingAccount || sending || isThreadStreaming) {
-      throw new Error('Wait for the current reply to finish before changing accounts.');
+    const liveChat = useChatStore.getState();
+    const liveThreads = liveChat.threadsByMinionId[minion.id] ?? [];
+    const liveActive = liveChat.activeThreadIdByMinionId[minion.id];
+    const liveBotStreaming =
+      liveThreads.some((t) => Boolean(liveChat.streamingByThreadId[t.id])) ||
+      Boolean(liveActive && liveChat.streamingByThreadId[liveActive]) ||
+      Boolean(activeThreadId && liveChat.streamingByThreadId[activeThreadId]) ||
+      Object.values(liveChat.streamingByThreadId).some((s) => s.minionId === minion.id);
+    if (changingAccount || sending || isBotStreaming || liveBotStreaming) {
+      throw new Error(
+        'Wait for this bot’s active reply to finish before changing its AI account or model.',
+      );
     }
     const targetMinionId = minion.id;
     const targetMinionName = minion.name;
@@ -982,7 +1000,7 @@ export function ChatWorkspace({
                 }}
                 mode="primary"
                 compact
-                disabled={!providersLoaded || changingAccount || sending || isThreadStreaming}
+                disabled={!providersLoaded || changingAccount || sending || isBotStreaming}
                 ariaLabel={`AI account for ${minion.name}`}
                 onApply={applyModelChoice}
                 onManage={(accountId) => onOpenProviders(accountId ?? effectiveProvider.accountId)}

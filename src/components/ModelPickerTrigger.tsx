@@ -1,6 +1,5 @@
 import {
   Component,
-  lazy,
   Suspense,
   useId,
   useMemo,
@@ -11,12 +10,12 @@ import {
 import { ChevronDown, ChevronUp, Cpu } from 'lucide-react';
 import type { BotChoice } from '../lib/api';
 import { formatEffortLabel, formatModelDisplayName } from '../lib/modelChoices';
+import {
+  getLazyModelPickerPopover,
+  resetLazyModelPickerPopover,
+} from '../lib/modelPickerLoader';
 import { useProvidersStore } from '../stores/providersStore';
 import { Button, cn } from '../ui';
-
-const ModelPickerPopover = lazy(() =>
-  import('./ModelPickerPopover').then((m) => ({ default: m.ModelPickerPopover })),
-);
 
 class PopoverErrorBoundary extends Component<
   { onRetry: () => void; children: ReactNode },
@@ -25,6 +24,9 @@ class PopoverErrorBoundary extends Component<
   state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
+  }
+  componentDidCatch() {
+    resetLazyModelPickerPopover();
   }
   render() {
     if (this.state.failed) {
@@ -38,6 +40,7 @@ class PopoverErrorBoundary extends Component<
             variant="secondary"
             size="sm"
             onClick={() => {
+              resetLazyModelPickerPopover();
               this.setState({ failed: false });
               this.props.onRetry();
             }}
@@ -78,6 +81,11 @@ export function ModelPickerTrigger({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+  // Recreate the React.lazy wrapper on retry or reopen after an error so a rejected chunk import is never reused.
+  const LazyModelPickerPopover = useMemo(
+    () => (open ? getLazyModelPickerPopover(retryKey) : null),
+    [open, retryKey],
+  );
 
   const accounts = useProvidersStore((s) => s.accounts);
   const defaultAccountId = useProvidersStore((s) => s.defaultAccountId);
@@ -179,8 +187,13 @@ export function ModelPickerTrigger({
         )}
       </button>
 
-      {open ? (
-        <PopoverErrorBoundary onRetry={() => setRetryKey((k) => k + 1)}>
+      {open && LazyModelPickerPopover ? (
+        <PopoverErrorBoundary
+          onRetry={() => {
+            resetLazyModelPickerPopover();
+            setRetryKey((k) => k + 1);
+          }}
+        >
           <Suspense
             fallback={
               <div
@@ -191,7 +204,7 @@ export function ModelPickerTrigger({
               </div>
             }
           >
-            <ModelPickerPopover
+            <LazyModelPickerPopover
               key={retryKey}
               id={popoverId}
               triggerRef={triggerRef}

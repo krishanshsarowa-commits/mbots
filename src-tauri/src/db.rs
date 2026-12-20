@@ -9965,6 +9965,75 @@ mod tests {
         }
         assert!(Database::open(&future_path).is_err());
 
+        // Snapshot complete usage_budgets and usage_budget_alerts rows before saving effort + reopening.
+        type BudgetSnapshotRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        );
+        type AlertSnapshotRow = (String, String, String, i64, Option<i64>, Option<i64>);
+        let snapshot_budgets_and_alerts = |d: &Database| -> (Vec<BudgetSnapshotRow>, Vec<AlertSnapshotRow>) {
+            let conn = d.lock_conn().unwrap();
+            let mut b_stmt = conn
+                .prepare(
+                    "SELECT id, scope_kind, scope_id, source_mode, metric, period,
+                            limit_units, warning_percent, enabled, created_at, updated_at
+                     FROM usage_budgets ORDER BY id",
+                )
+                .unwrap();
+            let budgets = b_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                    ))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let mut a_stmt = conn
+                .prepare(
+                    "SELECT id, budget_id, period_key, triggered_at, acknowledged_at, verified_at
+                     FROM usage_budget_alerts ORDER BY id",
+                )
+                .unwrap();
+            let alerts = a_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            (budgets, alerts)
+        };
+        let (budgets_before, alerts_before) = snapshot_budgets_and_alerts(&db);
+        assert_eq!(budgets_before.len(), 1);
+        assert_eq!(alerts_before.len(), 1);
+
         // Assign two same-provider accounts with effort, preserve across unrelated edits, and keep backup independent.
         let with_effort = db
             .set_minion_provider_account(
@@ -9994,7 +10063,7 @@ mod tests {
         assert_eq!(renamed.reasoning_effort, Some(ReasoningEffort::High));
 
         // Close and reopen the file-backed DB to prove application-validated reasoning_effort
-        // persists across restart while leaving B.07 budgets & budget alerts untouched.
+        // persists across restart while leaving ALL columns of B.07 budgets & budget alerts untouched.
         drop(db);
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), 12);
@@ -10007,24 +10076,9 @@ mod tests {
             Some(personal.id.as_str())
         );
         assert_eq!(reopened.backup_model_id.as_deref(), Some("gpt-5.4-mini"));
-        let persisted_alerts: Vec<(String, String, Option<i64>)> = {
-            let conn = db.lock_conn().unwrap();
-            let mut stmt = conn
-                .prepare("SELECT id, budget_id, acknowledged_at FROM usage_budget_alerts ORDER BY id")
-                .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
-        };
-        assert_eq!(
-            persisted_alerts,
-            vec![(
-                "alert-v11-1".to_string(),
-                seeded_budget.id.clone(),
-                None
-            )]
-        );
+        let (budgets_after, alerts_after) = snapshot_budgets_and_alerts(&db);
+        assert_eq!(budgets_after, budgets_before);
+        assert_eq!(alerts_after, alerts_before);
 
         // App default with non-default effort is rejected.
         assert!(db

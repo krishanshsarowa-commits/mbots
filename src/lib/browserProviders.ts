@@ -12,7 +12,7 @@ import type {
   ReasoningEffort,
   UpdateProviderAccountInput,
 } from './api';
-import { getSetting, setSetting } from './tauri';
+import { getSetting, setSettingsStrictAtomic } from './tauri';
 
 export const LOCAL_COMPUTER_ID = 'local';
 
@@ -598,11 +598,20 @@ export async function browserUpdateProviderAccount(
     ...db,
     providerAccounts: accounts.map((a) => (a.id === nextRecord.id ? nextRecord : a)),
   });
+  if (nextRecord.profileKind === 'system') {
+    try {
+      await setSettingsStrictAtomic([[`default_model:${nextRecord.providerId}`, cleanModel ?? '']]);
+    } catch (err) {
+      try {
+        runtime.writeBrowserDbStrict(db);
+      } catch {
+        // Best-effort rollback.
+      }
+      throw err;
+    }
+  }
   if (existing.providerId === 'opencode' && existing.binaryOverride !== cleanBinary) {
     browserOpencodeCapsByAccountId.delete(existing.id);
-  }
-  if (nextRecord.profileKind === 'system') {
-    await setSetting(`default_model:${nextRecord.providerId}`, cleanModel ?? '');
   }
   const baseProviders = await runtime.detectCliProviders();
   return toAccountStatus(nextRecord, baseProviders, db.minions);
@@ -626,15 +635,26 @@ export async function browserSetProviderAccountEnabled(
     ...db,
     providerAccounts: accounts.map((a) => (a.id === id ? updated : a)),
   });
-  if (existing.providerId === 'opencode' && existing.enabled !== enabled) {
-    browserOpencodeCapsByAccountId.delete(id);
-  }
   if (!enabled) {
     const currentBackup = await getSetting('backup_provider_account_id');
     if (currentBackup === id) {
-      await setSetting('backup_provider_account_id', '');
-      await setSetting('backup_provider', '');
+      try {
+        await setSettingsStrictAtomic([
+          ['backup_provider_account_id', ''],
+          ['backup_provider', ''],
+        ]);
+      } catch (err) {
+        try {
+          runtime.writeBrowserDbStrict(db);
+        } catch {
+          // Best-effort rollback.
+        }
+        throw err;
+      }
     }
+  }
+  if (existing.providerId === 'opencode' && existing.enabled !== enabled) {
+    browserOpencodeCapsByAccountId.delete(id);
   }
   const baseProviders = await runtime.detectCliProviders();
   return toAccountStatus(updated, baseProviders, db.minions);
@@ -678,33 +698,43 @@ export async function browserDeleteProviderAccount(
     );
   }
   const remaining = accounts.filter((a) => a.id !== id);
-  runtime.writeBrowserDbStrict({
-    ...db,
-    minions: nextMinions,
-    threadsByMinionId: nextThreadsByMinion,
-    providerAccounts: remaining,
-  });
-  browserOpencodeCapsByAccountId.delete(id);
-
+  const settingUpdates: Array<[string, string]> = [[`backup_model_account:${id}`, '']];
   const currentDefault = await getSetting('default_provider_account_id');
   if (currentDefault === id) {
     const fallback =
       remaining.find((a) => a.id === systemAccountId(existing.providerId as CliProviderId) && a.enabled) ??
       remaining.find((a) => a.enabled);
     if (fallback) {
-      await setSetting('default_provider_account_id', fallback.id);
-      await setSetting('default_provider', fallback.providerId);
+      settingUpdates.push(['default_provider_account_id', fallback.id]);
+      settingUpdates.push(['default_provider', fallback.providerId]);
     } else {
-      await setSetting('default_provider_account_id', '');
-      await setSetting('default_provider', '');
+      settingUpdates.push(['default_provider_account_id', '']);
+      settingUpdates.push(['default_provider', '']);
     }
   }
   const currentBackup = await getSetting('backup_provider_account_id');
   if (currentBackup === id) {
-    await setSetting('backup_provider_account_id', '');
-    await setSetting('backup_provider', '');
+    settingUpdates.push(['backup_provider_account_id', '']);
+    settingUpdates.push(['backup_provider', '']);
   }
-  await setSetting(`backup_model_account:${id}`, '');
+
+  runtime.writeBrowserDbStrict({
+    ...db,
+    minions: nextMinions,
+    threadsByMinionId: nextThreadsByMinion,
+    providerAccounts: remaining,
+  });
+  try {
+    await setSettingsStrictAtomic(settingUpdates);
+  } catch (err) {
+    try {
+      runtime.writeBrowserDbStrict(db);
+    } catch {
+      // Best-effort rollback.
+    }
+    throw err;
+  }
+  browserOpencodeCapsByAccountId.delete(id);
 }
 
 export async function browserSetDefaultProviderAccount(
@@ -719,8 +749,10 @@ export async function browserSetDefaultProviderAccount(
       `'${acct.name}' is disabled. Re-enable it before making it the default account.`,
     );
   }
-  await setSetting('default_provider_account_id', acct.id);
-  await setSetting('default_provider', acct.providerId);
+  await setSettingsStrictAtomic([
+    ['default_provider_account_id', acct.id],
+    ['default_provider', acct.providerId],
+  ]);
   return acct;
 }
 
@@ -731,8 +763,10 @@ export async function browserSetBackupProviderAccount(
 ): Promise<ProviderAccount | null> {
   const cleanModel = validateOptionalModel(backupModel);
   if (!accountId?.trim()) {
-    await setSetting('backup_provider_account_id', '');
-    await setSetting('backup_provider', '');
+    await setSettingsStrictAtomic([
+      ['backup_provider_account_id', ''],
+      ['backup_provider', ''],
+    ]);
     return null;
   }
   const accounts = ensureAccounts(runtime);
@@ -743,12 +777,15 @@ export async function browserSetBackupProviderAccount(
       `'${acct.name}' is disabled. Re-enable it before using it as a backup account.`,
     );
   }
-  await setSetting('backup_provider_account_id', acct.id);
-  await setSetting('backup_provider', acct.providerId);
-  await setSetting(`backup_model_account:${acct.id}`, cleanModel ?? '');
+  const entries: Array<[string, string]> = [
+    ['backup_provider_account_id', acct.id],
+    ['backup_provider', acct.providerId],
+    [`backup_model_account:${acct.id}`, cleanModel ?? ''],
+  ];
   if (acct.profileKind === 'system') {
-    await setSetting(`backup_model:${acct.providerId}`, cleanModel ?? '');
+    entries.push([`backup_model:${acct.providerId}`, cleanModel ?? '']);
   }
+  await setSettingsStrictAtomic(entries);
   return acct;
 }
 

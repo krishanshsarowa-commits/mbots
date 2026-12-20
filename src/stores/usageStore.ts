@@ -70,6 +70,7 @@ interface UsageState {
   query: DashboardQuery;
   metric: UsageChartMetric;
   dashboard: UsageDashboard | null;
+  dashboardGroupBy: UsageGroupBy | null;
   trendDays: UsageDayPoint[];
   trendProviderSeries: UsageProviderSeries[];
   activeFacetSearch: { field: FacetField; search: string } | null;
@@ -232,6 +233,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
   query: defaultDashboardQuery(),
   metric: 'tokens',
   dashboard: null,
+  dashboardGroupBy: null,
   trendDays: [],
   trendProviderSeries: [],
   activeFacetSearch: null,
@@ -336,11 +338,14 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     const dayScopeChanged =
       dashboardSnapshotQuery !== null &&
       (nextQuery.day ?? null) !== (dashboardSnapshotQuery.day ?? null);
+    const groupByChanged =
+      dashboardSnapshotQuery !== null &&
+      (nextQuery.groupBy ?? 'model') !== (dashboardSnapshotQuery.groupBy ?? 'model');
     if (trendScopeChanged) {
       trendSnapshotKey = '';
       trendSnapshotAsOfMs = null;
       dashboardSnapshotQuery = null;
-    } else if (dayScopeChanged) {
+    } else if (dayScopeChanged || groupByChanged) {
       dashboardSnapshotQuery = null;
     }
 
@@ -349,10 +354,17 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       sourceFilter: nextSource,
       accountFilter: nextAccount,
       ...(trendScopeChanged
-        ? { dashboard: null, trendDays: [], trendProviderSeries: [] }
+        ? { dashboard: null, dashboardGroupBy: null, trendDays: [], trendProviderSeries: [] }
         : dayScopeChanged
-          ? { dashboard: null }
-          : {}),
+          ? { dashboard: null, dashboardGroupBy: null }
+          : groupByChanged
+            ? {
+                dashboard: prev.dashboard
+                  ? { ...prev.dashboard, groups: [], groupCount: 0 }
+                  : null,
+                dashboardGroupBy: null,
+              }
+            : {}),
       dashboardLoading: true,
       dashboardError: null,
       loadingMoreRecords: false,
@@ -382,6 +394,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
           trendSnapshotAsOfMs = dash.window.asOfMs;
           set({
             dashboard: dash,
+            dashboardGroupBy: nextQuery.groupBy ?? 'model',
             trendDays: dash.days,
             trendProviderSeries: dash.providerSeries,
             activeFacetSearch: appliedFromQuery,
@@ -405,6 +418,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
           dashboardSnapshotQuery = { ...nextQuery, asOfMs: dash.window.asOfMs };
           set((s) => ({
             dashboard: dash,
+            dashboardGroupBy: nextQuery.groupBy ?? 'model',
             trendDays: s.trendDays,
             trendProviderSeries: s.trendProviderSeries,
             activeFacetSearch: appliedFromQuery,
@@ -447,6 +461,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         set({
           query: { ...nextQuery, day: null },
           dashboard: trendDash,
+          dashboardGroupBy: nextQuery.groupBy ?? 'model',
           trendDays: trendDash.days,
           trendProviderSeries: trendDash.providerSeries,
           activeFacetSearch: appliedFromQuery,
@@ -474,6 +489,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
         trendSnapshotAsOfMs = trendDash.window.asOfMs;
         set({
           dashboard: dayDash,
+          dashboardGroupBy: nextQuery.groupBy ?? 'model',
           trendDays: trendDash.days,
           trendProviderSeries: trendDash.providerSeries,
           activeFacetSearch: appliedFromQuery,
@@ -1101,6 +1117,7 @@ export const useUsageStore = create<UsageState>((set, get) => ({
       query: defaultDashboardQuery(),
       metric: 'tokens',
       dashboard: null,
+      dashboardGroupBy: null,
       trendDays: [],
       trendProviderSeries: [],
       activeFacetSearch: null,

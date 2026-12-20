@@ -316,7 +316,7 @@ const MAX_OPENCODE_CAPABILITY_ACCOUNTS: usize = 64;
 const MAX_OPENCODE_CAPABILITY_MODELS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BinaryFingerprint {
+pub(crate) struct BinaryFingerprint {
     probe_path: String,
     canonical_path: String,
     len: u64,
@@ -412,11 +412,12 @@ pub fn begin_opencode_capability_probe(account_id: &str) -> u64 {
     gen
 }
 
-pub fn record_opencode_capability_snapshot_with_context(
+pub(crate) fn record_opencode_capability_snapshot_with_context(
     account_id: &str,
     probe_gen: u64,
     binary_override: Option<&str>,
     binary_path: Option<&Path>,
+    pre_probe_fingerprint: Option<&BinaryFingerprint>,
     version: Option<&str>,
     variants_by_base: &BTreeMap<String, Vec<ReasoningEffort>>,
 ) -> bool {
@@ -433,6 +434,27 @@ pub fn record_opencode_capability_snapshot_with_context(
     } else {
         probe_gen
     };
+
+    let verified_fingerprint = if let Some(bp) = binary_path {
+        let post_fp = BinaryFingerprint::from_path(bp);
+        match (pre_probe_fingerprint, post_fp) {
+            (Some(pre), Some(post)) if pre == &post => Some(post),
+            _ => {
+                // Binary was missing, replaced, or retargeted during discovery — invalidate fail-closed.
+                state
+                    .latest_gen_by_account
+                    .insert(account_id.to_string(), effective_gen);
+                state.snapshots.remove(account_id);
+                state
+                    .invalidated_accounts
+                    .insert(account_id.to_string(), effective_gen);
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+
     state
         .latest_gen_by_account
         .insert(account_id.to_string(), effective_gen);
@@ -465,7 +487,7 @@ pub fn record_opencode_capability_snapshot_with_context(
             generation: effective_gen,
             binary_override: normalize_opt_str(binary_override),
             binary_path: binary_path.map(normalize_bin_path),
-            binary_fingerprint: binary_path.and_then(BinaryFingerprint::from_path),
+            binary_fingerprint: verified_fingerprint,
             version: normalize_opt_str(version),
             variants_by_base: bounded,
             last_access: access,
@@ -484,6 +506,7 @@ pub fn record_opencode_capability_snapshot(
     let _ = record_opencode_capability_snapshot_with_context(
         account_id,
         gen,
+        None,
         None,
         None,
         version,
@@ -1800,6 +1823,11 @@ pub fn detect_single_account(
     };
 
     let run = &reservation.run;
+    let pre_probe_fp = if provider == CliProviderId::Opencode {
+        BinaryFingerprint::from_path(&bin_path)
+    } else {
+        None
+    };
     let version = run_probe_with_env(
         run,
         &bin_path,
@@ -1813,15 +1841,17 @@ pub fn detect_single_account(
     let (login, models, model_variants) = if provider == CliProviderId::Opencode {
         let (l, m, v) = probe_opencode_with_env_detailed(run, &bin_path, &exec_env.env_vars);
         let gen = opencode_probe_gen.unwrap_or_else(|| begin_opencode_capability_probe(&account.id));
-        let _ = record_opencode_capability_snapshot_with_context(
+        let published = record_opencode_capability_snapshot_with_context(
             &account.id,
             gen,
             account.binary_override.as_deref(),
             Some(&bin_path),
+            pre_probe_fp.as_ref(),
             version.as_deref(),
             &v,
         );
-        (l, m, v)
+        let safe_variants = if published { v } else { BTreeMap::new() };
+        (l, m, safe_variants)
     } else {
         let (l, m) = probe_login(provider, run, &bin_path, &exec_env.env_vars);
         (l, m, BTreeMap::new())
@@ -5099,6 +5129,8 @@ exit 1
 
     #[test]
     fn opencode_variant_round_trip() {
+        // Serialize against effort_invocation_matrix (which shares the process-wide OpenCode cache).
+        let _guard = MOCK_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let parsed_out = "opencode/big-pickle\nvendor/m\nvendor/m#low\nvendor/m#high\nvendor/m#invalid-custom\nvendor/m#a#b\nvendor/m#\nvendor/m#-bad\n";
         let (models, variants) = parse_opencode_models_output(parsed_out);
         assert_eq!(models, vec!["opencode/big-pickle", "vendor/m"]);
@@ -5124,11 +5156,13 @@ exit 1
         std::fs::write(&bin_v2, "#!/bin/sh\necho v2-longer\n").unwrap();
 
         let g1 = begin_opencode_capability_probe(acct_a);
+        let fp_v1 = BinaryFingerprint::from_path(&bin_v1);
         assert!(record_opencode_capability_snapshot_with_context(
             acct_a,
             g1,
             Some("/custom/opencode-v1"),
             Some(&bin_v1),
+            fp_v1.as_ref(),
             Some("2.5.1"),
             &variants,
         ));
@@ -5219,11 +5253,13 @@ exit 1
             let bin_link = tmp.path().join("opencode-current");
             std::os::unix::fs::symlink(&bin_v1, &bin_link).unwrap();
             let g_link = begin_opencode_capability_probe(acct_a);
+            let fp_link = BinaryFingerprint::from_path(&bin_link);
             assert!(record_opencode_capability_snapshot_with_context(
                 acct_a,
                 g_link,
                 None,
                 Some(&bin_link),
+                fp_link.as_ref(),
                 Some("2.5.1"),
                 &variants,
             ));
@@ -5249,9 +5285,93 @@ exit 1
             assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_link), Some("2.5.1")).is_err());
         }
 
+        // Missing or changed pre-probe fingerprint (executable replaced mid-discovery) must reject and invalidate!
+        let g_missing_fp = begin_opencode_capability_probe(acct_a);
+        assert!(!record_opencode_capability_snapshot_with_context(
+            acct_a,
+            g_missing_fp,
+            None,
+            Some(&bin_v2),
+            None,
+            Some("2.6.0"),
+            &variants,
+        ));
+        assert!(validate_opencode_effort_for_save(acct_a, None, None, "vendor/m", ReasoningEffort::High).is_err());
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v2), None).is_err());
+
+        let g_mid_swap = begin_opencode_capability_probe(acct_a);
+        let pre_swap_fp = BinaryFingerprint::from_path(&bin_v1);
+        assert!(!record_opencode_capability_snapshot_with_context(
+            acct_a,
+            g_mid_swap,
+            None,
+            Some(&bin_v2),
+            pre_swap_fp.as_ref(),
+            Some("2.6.0"),
+            &variants,
+        ));
+        assert!(validate_opencode_effort_for_save(acct_a, None, None, "vendor/m", ReasoningEffort::High).is_err());
+        assert!(validate_cli_turn_request_for_bin(&req_saved, Some(&bin_v2), None).is_err());
+
+        // End-to-end detect_single_account race: executable replaces itself mid-discovery during `models --standalone`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let acct_race = "acct-oc-mid-probe-swap";
+            reset_opencode_capability_for_cold_restart_test(acct_race);
+            let race_bin = tmp.path().join("opencode-self-swap");
+            let replacement_body = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.6.0\"; exit 0; fi\nif [ \"$1\" = \"models\" ]; then echo \"vendor/m\"; exit 0; fi\necho \"authenticated\"\n";
+            let initial_body = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.5.1\"; exit 0; fi\nif [ \"$1\" = \"models\" ]; then\n  echo \"vendor/m\"\n  echo \"vendor/m#high\"\n  cat <<'EOF' > \"{}\"\n{}EOF\n  chmod +x \"{}\"\n  exit 0\nfi\necho \"authenticated\"\n",
+                race_bin.display(),
+                replacement_body,
+                race_bin.display(),
+            );
+            std::fs::write(&race_bin, initial_body).unwrap();
+            std::fs::set_permissions(&race_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let accounts_root = ProviderAccountsRoot::new(tmp.path().to_path_buf());
+            let runtime = Arc::new(ChatRuntime::new());
+            let race_account = ProviderAccount {
+                id: acct_race.to_string(),
+                computer_id: crate::db::LOCAL_COMPUTER_ID.to_string(),
+                provider_id: "opencode".to_string(),
+                name: "OpenCode Swap Test".to_string(),
+                profile_kind: "system".to_string(),
+                profile_slug: None,
+                default_model: None,
+                binary_override: Some(race_bin.to_string_lossy().into_owned()),
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+            };
+            let status = detect_single_account(&race_account, 0, &accounts_root, &runtime);
+            assert!(
+                status.model_variants.is_empty(),
+                "mid-probe executable replacement must not expose stale variants: {:?}",
+                status.model_variants
+            );
+            assert!(validate_opencode_effort_for_save(
+                acct_race,
+                race_account.binary_override.as_deref(),
+                None,
+                "vendor/m",
+                ReasoningEffort::High,
+            )
+            .is_err());
+            let req_race = CliTurnRequest {
+                account_id: Some(acct_race.to_string()),
+                ..req_saved.clone()
+            };
+            assert!(validate_cli_turn_request_for_bin(&req_race, Some(&race_bin), None).is_err());
+            reset_opencode_capability_for_cold_restart_test(acct_race);
+        }
+
         // Concurrent probes: older probe (old_gen) returning AFTER newer probe (new_gen) cannot overwrite newer evidence!
         let old_gen = begin_opencode_capability_probe(acct_a);
         let new_gen = begin_opencode_capability_probe(acct_a);
+        let fp_v2 = BinaryFingerprint::from_path(&bin_v2);
+        let fp_v1_after = BinaryFingerprint::from_path(&bin_v1);
         let mut downgraded = BTreeMap::new();
         downgraded.insert("vendor/m".to_string(), vec![ReasoningEffort::Low]);
         assert!(record_opencode_capability_snapshot_with_context(
@@ -5259,6 +5379,7 @@ exit 1
             new_gen,
             None,
             Some(&bin_v2),
+            fp_v2.as_ref(),
             Some("2.6.0"),
             &downgraded,
         ));
@@ -5267,6 +5388,7 @@ exit 1
             old_gen,
             None,
             Some(&bin_v1),
+            fp_v1_after.as_ref(),
             Some("2.5.1"),
             &variants,
         ));

@@ -472,8 +472,11 @@ def verify_schema11_to_12(b07_path: Path, cand_path: Path) -> dict:
                 "SELECT COUNT(*) FROM minions WHERE reasoning_effort IS NOT NULL"
             ).fetchone()[0]
             assert non_null_efforts == 0, f"Expected all legacy reasoning_effort NULL, got {non_null_efforts}"
+            budgets_before_edit = sorted(
+                new.execute("SELECT * FROM usage_budgets ORDER BY id").fetchall()
+            )
             alerts_before_edit = sorted(
-                new.execute("SELECT id, budget_id, period_key, triggered_at, acknowledged_at FROM usage_budget_alerts").fetchall()
+                new.execute("SELECT * FROM usage_budget_alerts ORDER BY id").fetchall()
             )
             # Save one validated effort on the Codex-pinned minion, then reopen candidate.
             new.execute("UPDATE minions SET reasoning_effort = 'high' WHERE id = ?", (bot,))
@@ -486,10 +489,14 @@ def verify_schema11_to_12(b07_path: Path, cand_path: Path) -> dict:
             assert reopened.execute(
                 "SELECT reasoning_effort FROM minions WHERE id = ?", (bot,)
             ).fetchone() == ("high",)
-            alerts_after = sorted(
-                reopened.execute("SELECT id, budget_id, period_key, triggered_at, acknowledged_at FROM usage_budget_alerts").fetchall()
+            budgets_after = sorted(
+                reopened.execute("SELECT * FROM usage_budgets ORDER BY id").fetchall()
             )
-            assert alerts_after == alerts_before_edit, "Reopening candidate must leave warnings unchanged"
+            alerts_after = sorted(
+                reopened.execute("SELECT * FROM usage_budget_alerts ORDER BY id").fetchall()
+            )
+            assert budgets_after == budgets_before_edit, "Reopening candidate must leave budgets completely unchanged"
+            assert alerts_after == alerts_before_edit, "Reopening candidate must leave warnings completely unchanged"
         assert workspace_file_hashes(root / "bots") == before_files
 
         # Restore untouched backup into a clean DB location (no stale WAL/SHM) and reopen with archived B.07.

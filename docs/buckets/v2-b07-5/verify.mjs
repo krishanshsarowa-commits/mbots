@@ -1153,36 +1153,72 @@ async function journey(theme, width, height) {
     await check('apps');
 
     // -------------------------------------------------------------------------
-    // 7. 125% Zoom check on 1100x720 (overflow, clipped actions, and zero errors on Chat & Usage)
+    // 7. 125% Effective Viewport Check (880x576 = 1100x720 at 125% zoom) on Chat & Usage (Tokens + Limits)
     // -------------------------------------------------------------------------
     if (width === 1100) {
-      await enter(teamBtn(p));
-      await composer(p, 'Bramble').waitFor();
-      await p.evaluate(() => {
-        document.documentElement.style.zoom = '1.25';
-      });
-      await paint(p);
-      const zoomProblems = await p.evaluate(() => {
-        const probs = [];
-        if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 2) {
-          probs.push(
-            `125% zoom horizontal overflow (${document.documentElement.scrollWidth} > ${document.documentElement.clientWidth})`,
-          );
-        }
-        for (const btn of document.querySelectorAll('button')) {
-          if (!btn.checkVisibility({ visibilityProperty: true }) || !btn.clientWidth) continue;
-          if (btn.scrollWidth > btn.clientWidth + 2 && getComputedStyle(btn).overflowX !== 'auto') {
-            probs.push('125% zoom clipped button: ' + (btn.getAttribute('aria-label') || btn.innerText).slice(0, 40));
+      const checkEffectiveZoomLayout = async (surfaceLabel) => {
+        await paint(p);
+        const zoomProblems = await p.evaluate((label) => {
+          const probs = [];
+          if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+            probs.push(
+              `${label}: horizontal overflow (${document.documentElement.scrollWidth} > ${window.innerWidth})`,
+            );
           }
-        }
-        return probs;
-      });
-      assert.deepEqual(zoomProblems, [], '125% zoom layout check failed');
-      assert.deepEqual(errors, [], '125% zoom must produce zero page errors');
-      await p.evaluate(() => {
-        document.documentElement.style.zoom = '';
-      });
-      await paint(p);
+          for (const btn of document.querySelectorAll('button')) {
+            if (!btn.checkVisibility({ visibilityProperty: true }) || !btn.clientWidth) continue;
+            const rect = btn.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) continue;
+            const desc = (btn.getAttribute('aria-label') || btn.innerText || '').trim().slice(0, 48);
+            if (rect.left < -2 || rect.right > window.innerWidth + 2) {
+              probs.push(`${label}: button outside 880px viewport (${Math.round(rect.left)}..${Math.round(rect.right)}): ${desc}`);
+            }
+            const style = getComputedStyle(btn);
+            if (btn.scrollWidth > btn.clientWidth + 2 && !['auto', 'scroll'].includes(style.overflowX)) {
+              probs.push(`${label}: clipped button content (${btn.scrollWidth} > ${btn.clientWidth}): ${desc}`);
+            }
+            // Check horizontal clipping by ancestors that use overflow-x: hidden/clip.
+            let anc = btn.parentElement;
+            while (anc && anc !== document.documentElement) {
+              const ancStyle = getComputedStyle(anc);
+              if (ancStyle.overflowX === 'hidden' || ancStyle.overflowX === 'clip') {
+                const ancRect = anc.getBoundingClientRect();
+                if (ancRect.width > 0 && (rect.left < ancRect.left - 2 || rect.right > ancRect.right + 2)) {
+                  probs.push(
+                    `${label}: button clipped by ancestor (${Math.round(rect.left)}..${Math.round(rect.right)} vs ${Math.round(ancRect.left)}..${Math.round(ancRect.right)}): ${desc}`,
+                  );
+                  break;
+                }
+              }
+              anc = anc.parentElement;
+            }
+          }
+          return probs;
+        }, surfaceLabel);
+        assert.deepEqual(zoomProblems, [], `125% effective viewport (880x576) check failed on ${surfaceLabel}`);
+        assert.deepEqual(errors, [], `125% effective viewport (880x576) produced page errors on ${surfaceLabel}`);
+      };
+
+      await p.setViewportSize({ width: 880, height: 576 });
+      try {
+        await enter(teamBtn(p));
+        await composer(p, 'Bramble').waitFor();
+        await checkEffectiveZoomLayout('Chat (Bramble)');
+
+        await enter(usageBtn(p));
+        await usageMain(p).waitFor();
+        const tablist = usageMain(p).getByRole('tablist', { name: /Usage sections/i });
+        await tablist.getByRole('tab', { name: 'Tokens', exact: true }).click();
+        await usageMain(p).getByRole('figure', { name: /Daily usage trend/i }).waitFor();
+        await checkEffectiveZoomLayout('Usage · Tokens');
+
+        await tablist.getByRole('tab', { name: 'Limits', exact: true }).click();
+        await usageMain(p).getByRole('heading', { name: 'Subscription limits' }).waitFor();
+        await checkEffectiveZoomLayout('Usage · Limits');
+      } finally {
+        await p.setViewportSize({ width, height });
+        await paint(p);
+      }
     }
   } finally {
     await p.close();

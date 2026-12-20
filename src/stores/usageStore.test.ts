@@ -769,4 +769,51 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
     expect(useUsageStore.getState().dashboard?.records.every((r) => r.providerId === 'codex')).toBe(true);
     expect(useUsageStore.getState().trendProviderSeries.map((s) => s.providerId)).toEqual(['codex']);
   });
+
+  it('clears stale breakdown rows during delayed and rejected dimension switches (Review #2 Medium #3)', async () => {
+    recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'codex',
+      accountId: 'sys-codex',
+      accountName: 'Codex (System)',
+      modelId: 'gpt-5',
+      attemptKind: 'chat',
+      status: 'completed',
+      minionId: 'm-1',
+      minionName: 'Bramble',
+      uncachedInputTokens: 600,
+      cacheReadTokens: 0,
+      outputTokens: 150,
+      startedAt: Date.now() - 1_800_000,
+    });
+
+    await useUsageStore.getState().loadDashboard({ range: '7d', groupBy: 'model' });
+    expect(useUsageStore.getState().dashboardGroupBy).toBe('model');
+    expect(useUsageStore.getState().dashboard?.groups.map((g) => g.filterValue)).toEqual(['gpt-5']);
+
+    // 1. Delayed Account switch: immediately clears Model rows so they cannot be clicked as Account IDs!
+    let rejectAccount!: (err: Error) => void;
+    const pendingPromise = new Promise<usageApi.UsageDashboard>((_, reject) => {
+      rejectAccount = reject;
+    });
+    const spy = vi.spyOn(usageApi, 'getUsageDashboard').mockReturnValueOnce(pendingPromise);
+    const switchPromise = useUsageStore.getState().setGroupBy('account');
+
+    expect(useUsageStore.getState().query.groupBy).toBe('account');
+    expect(useUsageStore.getState().dashboardGroupBy).toBeNull();
+    expect(useUsageStore.getState().dashboard?.groups).toEqual([]);
+    expect(useUsageStore.getState().dashboardLoading).toBe(true);
+
+    // 2. Rejected Account switch: stays cleared with error (never leaves Model rows under Account tab).
+    rejectAccount(new Error('Breakdown query failed for account'));
+    await expect(switchPromise).rejects.toThrow(/Breakdown query failed for account/i);
+    expect(useUsageStore.getState().dashboardGroupBy).toBeNull();
+    expect(useUsageStore.getState().dashboard?.groups).toEqual([]);
+    expect(useUsageStore.getState().dashboardError).toMatch(/Breakdown query failed for account/i);
+
+    // 3. Recovery loads real Account rows cleanly.
+    spy.mockRestore();
+    await useUsageStore.getState().loadDashboard();
+    expect(useUsageStore.getState().dashboardGroupBy).toBe('account');
+    expect(useUsageStore.getState().dashboard?.groups.map((g) => g.filterValue)).toEqual(['sys-codex']);
+  });
 });

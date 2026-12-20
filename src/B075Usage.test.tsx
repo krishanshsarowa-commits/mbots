@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { LedMeter } from './ui';
 import { browserRuntime, resetBrowserApiState } from './lib/api';
+import * as usageApi from './lib/usageApi';
 import { resetAppReadyForTests } from './lib/appReady';
 import {
   browserCreateUsageBudget,
@@ -315,5 +316,47 @@ describe('B.07.5 3-tab Usage, Limits, LED meters & Briefing handoff (Task 7)', (
     rerender(<LedMeter label="Quota" percent={null} valueText="Expired — refresh quota" />);
     expect(screen.queryByRole('meter')).toBeNull();
     expect(screen.getByText(/expired — refresh quota/i)).toBeTruthy();
+  });
+
+  it('hides stale Model rows when switching Breakdown to Account is delayed or fails (Review #2 Medium #3)', async () => {
+    recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'codex',
+      accountId: 'sys-codex',
+      accountName: 'Codex (System)',
+      modelId: 'gpt-5',
+      attemptKind: 'chat',
+      status: 'completed',
+      minionId: 'm-1',
+      minionName: 'Bramble',
+      uncachedInputTokens: 500,
+      cacheReadTokens: 100,
+      outputTokens: 150,
+      startedAt: Date.now() - 1_800_000,
+    });
+    await useRolesStore.getState().loadRoles();
+    await useProvidersStore.getState().recheckAccounts();
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /usage — open usage and history/i }));
+    const usageMain = await screen.findByRole('main', { name: 'Usage' });
+    const breakdownTablist = await within(usageMain).findByRole('tablist', {
+      name: /breakdown dimension/i,
+    });
+
+    // Wait for Model breakdown row 'gpt-5' to appear
+    await within(usageMain).findByRole('button', { name: /gpt-5/i });
+
+    // Inject failure on Account breakdown switch -> 'gpt-5' MUST disappear and NOT stay clickable under Account!
+    const failAccount = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockRejectedValueOnce(new Error('Account breakdown temporarily unavailable'));
+    fireEvent.click(within(breakdownTablist).getByRole('tab', { name: /^Account$/i }));
+
+    await waitFor(() => {
+      expect(within(usageMain).queryByRole('button', { name: /gpt-5/i })).toBeNull();
+    });
+    expect(await within(usageMain).findByText(/Could not load breakdown/i)).toBeTruthy();
+    expect(useUsageStore.getState().query.filters.accountIds).toEqual([]);
+    failAccount.mockRestore();
   });
 });
