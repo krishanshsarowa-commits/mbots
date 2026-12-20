@@ -1,7 +1,7 @@
 # Bucket B.09 Owner Checkpoint — Library for Uploads & Bot Outputs
 
-- **Branch:** `b-v2-09-library` (branched from `959fb5d` on `b-v2-08-auto-model-fallback`)
-- **Status:** **Ready for Owner Checkpoint Review · 20 December 2026**
+- **Branch:** `b-v2-09-library` (commit `a8be682`, branched from `959fb5d` on `b-v2-08-auto-model-fallback`)
+- **Status:** **Approved by product owner · 20 December 2026**
 - **Builder:** Gemini 4 Neon (operating independently per explicit owner authorization while the owner's ChatGPT subscription is paused)
 - **Independent GPT-6.3 Astra Review:** **Deferred** — `codex` provider unavailable while owner's ChatGPT subscription is paused; no substitute model was used. Full adversarial self-audit completed below.
 - **Archived Windows Reference Binary:** `mbots-b09.exe` (schema 14, `9,101,312` bytes, SHA-256 `d6944776d79487d7b9954a92f5dcdbc6af2f51861646777544a1e59b343dcf37`) archived alongside `mbots-b08.exe` and `mbots-b7.exe`.
@@ -86,4 +86,4 @@
 ---
 
 ## 4. Next Step
-**STOP AT BUCKET B.09 OWNER CHECKPOINT.** Awaiting explicit product owner approval of Bucket B.09 before starting **Bucket B.10 (Versions and shared company knowledge)**. Do not merge to `main`, bump version, or publish a release without explicit approval.
+**B.09 approved on 20 December 2026.** Planning **Bucket B.10 (Versions and shared company knowledge)** in [V2-B10-PLAN.md](V2-B10-PLAN.md); awaiting explicit owner approval of the B.10 plan before branching or starting implementation. Do not merge to `main`, bump version, or publish a release without explicit approval.
