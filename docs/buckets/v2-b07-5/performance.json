@@ -1,0 +1,176 @@
+{
+  "host": "Linux 7.0.0-44-generic x86_64 · Intel Core i5-7300U @ 2.60GHz (4 logical CPUs) · 7.6 GiB RAM",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes (MiB). Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "For each build, seed an isolated 50-bot workspace with strictly scrubbed HOME/XDG/CLI directories before taking five cold launch readings (sample.mjs). Read the app process tree at eight seconds, then use a fresh seeded workspace for a separate 24-second settled reading after provider probes exit (settled.mjs). Ten alternating paired cold-start launches compare B.07 and B.07.5 back-to-back on identically seeded temporary workspaces (compare-startup.mjs). Warm switching uses 20 samples after six warmups in offline Chromium and ends one frame after the composer is ready (v2-b02/verify.mjs --timing-only). The unmodified tracked scripts/perf/run.mjs harness also runs inside a disposable copied PERF_ROOT under a strictly scrubbed allowlisted environment excluding real CLI paths.",
+  "b07_archived_reference": {
+    "commit": "37368993eb68ff5e9c14e6c7d376493bd33c0426",
+    "approved_checkpoint_commit": "5437b37",
+    "sha256": "70fafa5fa9c61d5954f43c8bf6ac58406a3d5f2c43e25b654685d9b5a9201fb1",
+    "standalone_cold_median_ms": 1755,
+    "settled_24s_pss_mb": 256.69,
+    "switch_ms": {
+      "median": 33.4,
+      "p95": 40.1
+    },
+    "main_js_gzip_bytes": 108133,
+    "installers_mb": {
+      "appimage": 82.09,
+      "deb": 4.82
+    }
+  },
+  "b07_same_session": {
+    "commit": "37368993eb68ff5e9c14e6c7d376493bd33c0426",
+    "sha256": "70fafa5fa9c61d5954f43c8bf6ac58406a3d5f2c43e25b654685d9b5a9201fb1",
+    "binary_bytes": 10553752,
+    "timestamp": "2026-12-20T05:37:03.296Z",
+    "startup": {
+      "runs": [1327, 1313, 1371, 1317, 1326],
+      "median_ms": 1326
+    },
+    "idle_8s": {
+      "pss_mb": 933.71,
+      "app_only_pss_mb": 241.46,
+      "rss_mb": 1280.55,
+      "private_dirty_mb": 609.14,
+      "note": "Includes active background opencode/agy CLI provider probes at 8s; settled 24s reflects the app process tree alone.",
+      "processes": [
+        { "name": "mbots-b07", "rss_mb": 142.64, "pss_mb": 71.21, "private_dirty_mb": 25.96 },
+        { "name": "WebKitNetworkPr", "rss_mb": 47.78, "pss_mb": 17.66, "private_dirty_mb": 7.39 },
+        { "name": "WebKitWebProces", "rss_mb": 217.68, "pss_mb": 152.59, "private_dirty_mb": 78.24 },
+        { "name": "agy", "rss_mb": 238.06, "pss_mb": 169.24, "private_dirty_mb": 105.41 },
+        { "name": "opencode", "rss_mb": 79.42, "pss_mb": 55.71, "private_dirty_mb": 34.1 },
+        { "name": "agy", "rss_mb": 192.37, "pss_mb": 128.16, "private_dirty_mb": 79.35 },
+        { "name": "opencode", "rss_mb": 362.61, "pss_mb": 339.14, "private_dirty_mb": 278.68 }
+      ]
+    },
+    "idle_24s": {
+      "timestamp": "2026-12-20T05:37:03.296Z",
+      "pss_mb": 237.42,
+      "rss_mb": 404.95,
+      "private_dirty_mb": 107.31,
+      "processes": [
+        { "name": "mbots-b07", "rss_mb": 142.69, "pss_mb": 70.83, "private_dirty_mb": 25.2 },
+        { "name": "WebKitNetworkPr", "rss_mb": 47.91, "pss_mb": 17.6, "private_dirty_mb": 7.39 },
+        { "name": "WebKitWebProces", "rss_mb": 214.35, "pss_mb": 148.99, "private_dirty_mb": 74.71 }
+      ]
+    }
+  },
+  "b07_5": {
+    "commit": "a47a5d9fd5d1048d7816c73565a9262c71378054",
+    "sha256": "08102067fa1eddaeafb622f260976605edc7f4ae11333ec4d90b568266f0bc5f",
+    "b7_schema8_sha256": "6c83c6ce251ec275611325a03541a7a3f06c8123f2a7a3e77e47b6ab35db9937",
+    "main_js_gzip_bytes": 111298,
+    "main_js_vite_gzip_kb": 111.5,
+    "main_css_gzip_kb": 9.08,
+    "lazy_chunks_gzip_bytes": {
+      "ModelPickerPopover": 5938,
+      "UsageView": 13778,
+      "UsageDashboardPanel": 5238,
+      "UsageLimitsPanel": 3154,
+      "UsageTrendChart": 4035,
+      "UsageBudgetsPanel": 4334,
+      "browserUsage": 12409
+    },
+    "installers_mb": {
+      "appimage": 82.12,
+      "deb": 4.86
+    },
+    "installers_bytes": {
+      "appimage": 86108664,
+      "deb": 5095282
+    },
+    "binary_bytes": 10626904,
+    "timestamp": "2026-12-20T05:37:30.618Z",
+    "startup": {
+      "runs": [1449, 1397, 1418, 1407, 1472],
+      "median_ms": 1418
+    },
+    "switch_ms": {
+      "median": 33.4,
+      "p95": 34.8
+    },
+    "idle_8s": {
+      "pss_mb": 813.92,
+      "app_only_pss_mb": 243.84,
+      "rss_mb": 1162.16,
+      "private_dirty_mb": 491.86,
+      "note": "Includes active background opencode/agy CLI provider probes at 8s; settled 24s and scrubbed regular_harness reflect the app process tree alone.",
+      "processes": [
+        { "name": "mbots", "rss_mb": 142.69, "pss_mb": 70.92, "private_dirty_mb": 25.81 },
+        { "name": "WebKitNetworkPr", "rss_mb": 47.83, "pss_mb": 17.65, "private_dirty_mb": 7.43 },
+        { "name": "WebKitWebProces", "rss_mb": 220.7, "pss_mb": 155.27, "private_dirty_mb": 80.89 },
+        { "name": "agy", "rss_mb": 234.91, "pss_mb": 166.37, "private_dirty_mb": 102.5 },
+        { "name": "opencode", "rss_mb": 79.5, "pss_mb": 55.84, "private_dirty_mb": 34.11 },
+        { "name": "agy", "rss_mb": 190.75, "pss_mb": 126.94, "private_dirty_mb": 78.68 },
+        { "name": "opencode", "rss_mb": 245.77, "pss_mb": 220.93, "private_dirty_mb": 162.44 }
+      ]
+    },
+    "idle_24s": {
+      "timestamp": "2026-12-20T05:37:30.618Z",
+      "pss_mb": 239.03,
+      "rss_mb": 406.68,
+      "private_dirty_mb": 109.22,
+      "processes": [
+        { "name": "mbots", "rss_mb": 142.5, "pss_mb": 70.67, "private_dirty_mb": 25.41 },
+        { "name": "WebKitNetworkPr", "rss_mb": 47.9, "pss_mb": 17.6, "private_dirty_mb": 7.39 },
+        { "name": "WebKitWebProces", "rss_mb": 216.27, "pss_mb": 150.76, "private_dirty_mb": 76.41 }
+      ]
+    },
+    "regular_harness_scrubbed": {
+      "size_only_status": "PASS",
+      "full_run_status": "PASS",
+      "startup_runs_ms": [1740, 1480, 1538, 1535, 1432],
+      "startup_median_ms": 1535,
+      "idle_8s_pss_mb": 246.79,
+      "idle_8s_rss_mb": 414.12,
+      "idle_8s_private_dirty_mb": 117.31,
+      "processes": [
+        { "name": "mbots", "rss_mb": 142.54, "pss_mb": 70.73, "private_dirty_mb": 25.79 },
+        { "name": "WebKitNetworkPr", "rss_mb": 47.86, "pss_mb": 17.64, "private_dirty_mb": 7.41 },
+        { "name": "WebKitWebProces", "rss_mb": 223.72, "pss_mb": 158.42, "private_dirty_mb": 84.12 }
+      ]
+    }
+  },
+  "paired": {
+    "method": "Ten pairs on separate, identically seeded temporary 50-bot workspaces, alternating which executable launches first. Times use the native readiness signal.",
+    "pairs_ms": [
+      { "first": "baseline", "baseline": 1475, "candidate": 1445 },
+      { "first": "candidate", "candidate": 1562, "baseline": 1714 },
+      { "first": "baseline", "baseline": 1452, "candidate": 1653 },
+      { "first": "candidate", "candidate": 2212, "baseline": 1516 },
+      { "first": "baseline", "baseline": 1521, "candidate": 1534 },
+      { "first": "candidate", "candidate": 1417, "baseline": 1370 },
+      { "first": "baseline", "baseline": 1696, "candidate": 1448 },
+      { "first": "candidate", "candidate": 1504, "baseline": 1568 },
+      { "first": "baseline", "baseline": 1525, "candidate": 1426 },
+      { "first": "candidate", "candidate": 1464, "baseline": 1486 }
+    ],
+    "baseline_median_ms": 1518.5,
+    "candidate_median_ms": 1484.0
+  },
+  "thresholds_and_regressions": {
+    "absolute_targets": {
+      "cold_start_median_le_2000_ms": { "measured": 1418, "regular_harness": 1535, "pass": true },
+      "settled_24s_pss_le_400_mb": { "measured": 239.03, "pass": true },
+      "warm_switch_median_le_150_ms": { "measured": 33.4, "pass": true },
+      "warm_switch_p95_le_150_ms": { "measured": 34.8, "pass": true },
+      "appimage_lt_100_mb": { "measured": 82.12, "pass": true },
+      "deb_lt_100_mb": { "measured": 4.86, "pass": true }
+    },
+    "deltas_vs_b07_archived": {
+      "standalone_cold_median_ms": -337,
+      "settled_24s_pss_mb": -17.66,
+      "warm_switch_median_ms": 0.0,
+      "warm_switch_p95_ms": -5.3,
+      "main_js_gzip_bytes": 3165,
+      "appimage_mb": 0.03,
+      "deb_mb": 0.04
+    },
+    "deltas_vs_b07_same_session": {
+      "standalone_cold_median_ms": 92,
+      "paired_cold_median_ms": -34.5,
+      "settled_24s_pss_mb": 1.61
+    }
+  }
+}

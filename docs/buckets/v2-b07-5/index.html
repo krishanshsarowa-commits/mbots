@@ -35,6 +35,13 @@ p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55
 #zoom{min-width:90px}
 details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
 summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:44px 1fr 68px;align-items:center;gap:6px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
 @media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
 @media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
 </style></head>
@@ -128,7 +135,7 @@ summary{font-weight:550}
 <img hidden id="setup-light-760" width="760" height="520" alt="First run setup with no providers, light theme at 760 pixels" src="captures/setup-light-760.png">
 </div>
 <div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
-<details><summary>About this walkthrough</summary><p>Offline captures of the B.07.5 desktop app with reduced motion across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520. Custom model/effort selection, multi-provider usage trends, shared subscription fingerprints, LED dot-matrix meters, spend warnings, Morning Briefing handoff, six mini-flow schedule starters, and first-run setup are verified without touching real CLI files.</p></details>
+<details open><summary>Linux · 50 bots (B.07 vs B.07.5)</summary><div class="metrics"><div><h3>Paired cold start · 10 pairs</h3><div class="line"><span>B.07</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>1,519 ms</b></div><div class="line"><span>B.07.5</span><div class="track" aria-hidden="true"><span style="width:97.73%"></span></div><b>1,484 ms</b></div></div><div><h3>Settled memory · 24 s</h3><div class="line"><span>B.07</span><div class="track" aria-hidden="true"><span style="width:99.33%"></span></div><b>237.4 MB</b></div><div class="line"><span>B.07.5</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>239.0 MB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.07</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.4 ms</b></div><div class="line"><span>B.07.5</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.4 ms</b></div></div><div><h3>Main JS · gzip</h3><div class="line"><span>B.07</span><div class="track" aria-hidden="true"><span style="width:97.16%"></span></div><b>108.1 kB</b></div><div class="line"><span>B.07.5</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>111.3 kB</b></div></div></div><p>Lower is faster or uses less memory. Each chart has its own scale. Memory counts the app’s share of shared pages (PSS) on the same ThinkPad T470 (i5-7300U, 7.6 GiB RAM) after provider probes exit. ModelPickerPopover (5.9 kB) and Usage modules (44.0 kB total) remain lazy and unrequested at Team startup.</p></details><details><summary>About this walkthrough</summary><p>Offline captures of the B.07.5 desktop app on commit a47a5d9 with reduced motion across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520. Custom model/effort selection, multi-provider usage trends, shared subscription fingerprints, LED dot-matrix meters, spend warnings, Morning Briefing handoff, six mini-flow schedule starters, and first-run setup are verified without touching real CLI files.</p></details>
 </main><script>
 const el=id=>document.getElementById(id);
 const scene=el('scene'),stage=el('stage');
