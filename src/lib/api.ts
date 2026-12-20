@@ -1344,6 +1344,11 @@ function writeBrowserDbStrict(state: BrowserDbState): void {
   memoryFallback = state;
 }
 
+/** Test-only helper: invalidates the in-memory browser DB cache while keeping localStorage intact. */
+export function clearBrowserDbMemoryCacheForTests(): void {
+  memoryFallback = null;
+}
+
 export function resetBrowserApiState(): void {
   for (const timers of browserActiveTimers.values()) {
     for (const t of timers) clearTimeout(t);

@@ -501,8 +501,8 @@ export async function browserDetectProviderAccounts(
   runtime: BrowserRuntime,
   computerId = LOCAL_COMPUTER_ID,
 ): Promise<ProviderAccountStatus[]> {
-  const accounts = ensureAccounts(runtime).filter((a) => a.computerId === computerId);
   const baseProviders = await runtime.detectCliProviders();
+  const accounts = ensureAccounts(runtime).filter((a) => a.computerId === computerId);
   const db = runtime.readBrowserDb();
   return accounts
     .sort((a, b) => {
@@ -797,10 +797,10 @@ export async function browserTestProviderAccount(
   runtime: BrowserRuntime,
   id: string,
 ): Promise<AccountTestResult> {
+  const baseProviders = await runtime.detectCliProviders();
   const accounts = ensureAccounts(runtime);
   const acct = accounts.find((a) => a.id === id);
   if (!acct) throw new Error(`AI provider account '${id}' was not found.`);
-  const baseProviders = await runtime.detectCliProviders();
   const db = runtime.readBrowserDb();
   const status = toAccountStatus(acct, baseProviders, db.minions);
 
@@ -881,10 +881,10 @@ export async function browserStartAccountSignIn(
   runtime: BrowserRuntime,
   id: string,
 ): Promise<AccountSignInResult> {
+  const baseProviders = await runtime.detectCliProviders();
   const accounts = ensureAccounts(runtime);
   const acct = accounts.find((a) => a.id === id);
   if (!acct) throw new Error(`AI provider account '${id}' was not found.`);
-  const baseProviders = await runtime.detectCliProviders();
   const db = runtime.readBrowserDb();
   const before = toAccountStatus(acct, baseProviders, db.minions);
 
@@ -918,14 +918,14 @@ export async function browserStartAccountSignIn(
     };
   }
 
-  // Mark ONLY this account signed in & repaired (never mutating sibling accounts).
+  // Mark ONLY this account signed in & repaired against the latest account list (zero awaits before commit).
   const updated: BrowserProviderAccountRecord = {
     ...acct,
     simulatedSignedIn: true,
     simulatedIssue: null,
     updatedAt: Date.now(),
   };
-  runtime.writeBrowserDb({
+  runtime.writeBrowserDbStrict({
     ...db,
     providerAccounts: accounts.map((a) => (a.id === id ? updated : a)),
   });
@@ -965,7 +965,7 @@ export async function browserSignOutAccount(
         : t,
     );
   }
-  runtime.writeBrowserDb({
+  runtime.writeBrowserDbStrict({
     ...db,
     threadsByMinionId: nextThreadsByMinion,
     providerAccounts: accounts.map((a) => (a.id === id ? updated : a)),

@@ -4,11 +4,18 @@ import App from './App';
 import { ModelPickerTrigger } from './components/ModelPickerTrigger';
 import { setModelPickerLoaderForTest } from './lib/modelPickerLoader';
 import {
+  browserRuntime,
+  clearBrowserDbMemoryCacheForTests,
   createProviderAccount,
   resetBrowserApiState,
   setBrowserMockProviders,
   setMinionProviderAccount,
+  type CliProviderStatus,
 } from './lib/api';
+import {
+  browserDeleteProviderAccount,
+  browserStartAccountSignIn,
+} from './lib/browserProviders';
 import { getSetting } from './lib/tauri';
 import { useChatStore } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
@@ -866,15 +873,24 @@ describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
     expect(await getSetting('backup_model_account:sys-codex')).toBeNull();
     expect(await getSetting('backup_model:codex')).toBeNull();
 
-    // Verify full reload consistency after resetting store state.
+    // Verify full durable reload consistency after invalidating in-memory browser DB cache!
+    clearBrowserDbMemoryCacheForTests();
     useProvidersStore.getState().reset();
     await useProvidersStore.getState().hydrateProviders();
     expect(useProvidersStore.getState().backupAccountId).toBe('sys-claude');
     expect(useProvidersStore.getState().backupProviderId).toBe('claude');
     expect(useProvidersStore.getState().backupModelsByAccountId['sys-claude']).toBe('claude-sonnet-4');
 
-    // Also verify setDefaultModel propagates persistence failure without leaving default_model:codex out of sync!
-    const tightLimit = currentStorageSize();
+    // Also verify setDefaultModel: ALLOW the first growing DB write (mbots:browser-db:v2) to succeed,
+    // fail the second legacy-setting write (mbots:setting:default_model:codex), and prove DB rollback
+    // holds in BOTH raw serialized localStorage AND cache-cleared durable reload!
+    const longerModel = 'gpt-5-much-longer-model';
+    const modelGrowth = longerModel.length - 'gpt-5'.length;
+    // Allow DB write (+modelGrowth, plus minor timestamp digits headroom) to succeed,
+    // while failing the subsequent legacy setting write (+modelGrowth again)!
+    const dbThenSettingLimit = currentStorageSize() + modelGrowth + 4;
+    let dbWriteSucceeded = 0;
+    let settingWriteFailed = 0;
     const defaultModelSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
       this: Storage,
       key: string,
@@ -883,25 +899,41 @@ describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
       const prev = this.getItem(key);
       const delta =
         prev === null ? key.length + value.length : value.length - prev.length;
-      if (currentStorageSize() + delta > tightLimit) {
+      if (currentStorageSize() + delta > dbThenSettingLimit) {
+        if (key === 'mbots:setting:default_model:codex') {
+          settingWriteFailed += 1;
+        }
         throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      if (key === 'mbots:browser-db:v2' && value.includes(longerModel)) {
+        dbWriteSucceeded += 1;
       }
       origSetItem.call(this, key, value);
     });
     try {
       await expect(
-        useProvidersStore.getState().setDefaultModel('codex', 'gpt-5-much-longer-model'),
-      ).rejects.toThrow(/could not save|quota exceeded|storage/i);
+        useProvidersStore.getState().setDefaultModel('codex', longerModel),
+      ).rejects.toThrow(/quota exceeded/i);
+      expect(dbWriteSucceeded).toBe(1);
+      expect(settingWriteFailed).toBe(1);
     } finally {
       defaultModelSpy.mockRestore();
     }
 
+    // Verify rolled-back durable JSON in localStorage directly (no memoryFallback mask!).
+    const rawAfterRollback = JSON.parse(
+      window.localStorage.getItem('mbots:browser-db:v2')!,
+    ) as { providerAccounts?: Array<{ id: string; defaultModel: string | null }> };
+    expect(
+      rawAfterRollback.providerAccounts?.find((a) => a.id === 'sys-codex')?.defaultModel,
+    ).toBe('gpt-5');
     expect(useProvidersStore.getState().defaultModels.codex).toBe('gpt-5');
     expect(
       useProvidersStore.getState().accounts.find((a) => a.id === 'sys-codex')?.defaultModel,
     ).toBe('gpt-5');
     expect(await getSetting('default_model:codex')).toBe('gpt-5');
 
+    clearBrowserDbMemoryCacheForTests();
     useProvidersStore.getState().reset();
     await useProvidersStore.getState().hydrateProviders();
     expect(useProvidersStore.getState().defaultModels.codex).toBe('gpt-5');
@@ -910,7 +942,7 @@ describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
     ).toBe('gpt-5');
   });
 
-  it('commits concurrent deletions of distinct accounts without overwriting or resurrecting either account (Review #3 Medium #3)', async () => {
+  it('commits concurrent deletions and mixed sign-in + deletion without overwriting or resurrecting accounts (Review #3 Medium #3 & Review #4 Medium #1)', async () => {
     setBrowserMockProviders([
       {
         id: 'codex',
@@ -939,21 +971,107 @@ describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
     expect(useProvidersStore.getState().accounts.some((a) => a.id === acctA.id)).toBe(true);
     expect(useProvidersStore.getState().accounts.some((a) => a.id === acctB.id)).toBe(true);
 
-    // Fire overlapping deletions of two different accounts simultaneously.
+    // 1. Overlapping deletions of two distinct accounts.
     await Promise.all([
       useProvidersStore.getState().deleteAccount(acctA.id, false),
       useProvidersStore.getState().deleteAccount(acctB.id, false),
     ]);
 
-    // Both accounts MUST be removed in memory...
     expect(useProvidersStore.getState().accounts.some((a) => a.id === acctA.id)).toBe(false);
     expect(useProvidersStore.getState().accounts.some((a) => a.id === acctB.id)).toBe(false);
+    const rawAfterDeletes = JSON.parse(
+      window.localStorage.getItem('mbots:browser-db:v2')!,
+    ) as { providerAccounts?: Array<{ id: string }> };
+    expect(rawAfterDeletes.providerAccounts?.some((a) => a.id === acctA.id)).toBe(false);
+    expect(rawAfterDeletes.providerAccounts?.some((a) => a.id === acctB.id)).toBe(false);
 
-    // ...and MUST stay permanently deleted in durable storage after full reload!
+    clearBrowserDbMemoryCacheForTests();
     useProvidersStore.getState().reset();
-    const reloaded = await useProvidersStore.getState().recheckAccounts();
-    expect(reloaded.some((a) => a.id === acctA.id)).toBe(false);
-    expect(reloaded.some((a) => a.id === acctB.id)).toBe(false);
-    expect(reloaded.some((a) => a.id === 'sys-codex')).toBe(true);
+    const reloadedAfterDeletes = await useProvidersStore.getState().recheckAccounts();
+    expect(reloadedAfterDeletes.some((a) => a.id === acctA.id)).toBe(false);
+    expect(reloadedAfterDeletes.some((a) => a.id === acctB.id)).toBe(false);
+    expect(reloadedAfterDeletes.some((a) => a.id === 'sys-codex')).toBe(true);
+
+    // 2. Mixed sign-in on A overlapping with deletion of sibling B during detectCliProviders await!
+    const signInAcct = await useProvidersStore.getState().createAccount({
+      providerId: 'codex',
+      name: 'Codex · SignIn A',
+    });
+    const deleteSibling = await useProvidersStore.getState().createAccount({
+      providerId: 'codex',
+      name: 'Codex · Delete Sibling B',
+    });
+
+    let resolveDetect!: (providers: CliProviderStatus[]) => void;
+    let markDetectStarted!: () => void;
+    const detectStarted = new Promise<void>((resolve) => {
+      markDetectStarted = resolve;
+    });
+    const realProviders = await browserRuntime.detectCliProviders();
+    const detectSpy = vi.spyOn(browserRuntime, 'detectCliProviders').mockImplementationOnce(
+      () => {
+        markDetectStarted();
+        return new Promise<CliProviderStatus[]>((resolve) => {
+          resolveDetect = resolve;
+        });
+      },
+    );
+
+    const signInPromise = useProvidersStore.getState().signInAccount(signInAcct.id);
+    // Deterministically wait until sign-in is paused inside detectCliProviders, then delete sibling B!
+    await detectStarted;
+    await useProvidersStore.getState().deleteAccount(deleteSibling.id, false);
+    resolveDetect(realProviders);
+    const signInResult = await signInPromise;
+    detectSpy.mockRestore();
+
+    expect(signInResult.completed).toBe(true);
+    expect(signInResult.status.signedIn).toBe(true);
+    expect(useProvidersStore.getState().accounts.find((a) => a.id === signInAcct.id)?.signedIn).toBe(true);
+    expect(useProvidersStore.getState().accounts.some((a) => a.id === deleteSibling.id)).toBe(false);
+
+    // Assert directly against serialized durable localStorage AND cache-cleared reload:
+    // A MUST stay signed in and B MUST stay deleted (never resurrected)!
+    const rawAfterMixed = JSON.parse(
+      window.localStorage.getItem('mbots:browser-db:v2')!,
+    ) as { providerAccounts?: Array<{ id: string; simulatedSignedIn?: boolean }> };
+    expect(rawAfterMixed.providerAccounts?.find((a) => a.id === signInAcct.id)?.simulatedSignedIn).toBe(true);
+    expect(rawAfterMixed.providerAccounts?.some((a) => a.id === deleteSibling.id)).toBe(false);
+
+    clearBrowserDbMemoryCacheForTests();
+    useProvidersStore.getState().reset();
+    const reloadedMixed = await useProvidersStore.getState().recheckAccounts();
+    expect(reloadedMixed.find((a) => a.id === signInAcct.id)?.signedIn).toBe(true);
+    expect(reloadedMixed.some((a) => a.id === deleteSibling.id)).toBe(false);
+
+    // 3. Same-account deletion while browserStartAccountSignIn is paused in detectCliProviders MUST NOT resurrect it.
+    const doomedAcct = await useProvidersStore.getState().createAccount({
+      providerId: 'codex',
+      name: 'Codex · Doomed SignIn',
+    });
+    let resolveDoomedDetect!: (providers: CliProviderStatus[]) => void;
+    let markDoomedDetectStarted!: () => void;
+    const doomedDetectStarted = new Promise<void>((resolve) => {
+      markDoomedDetectStarted = resolve;
+    });
+    const doomedSpy = vi.spyOn(browserRuntime, 'detectCliProviders').mockImplementationOnce(
+      () => {
+        markDoomedDetectStarted();
+        return new Promise<CliProviderStatus[]>((resolve) => {
+          resolveDoomedDetect = resolve;
+        });
+      },
+    );
+    const doomedSignIn = browserStartAccountSignIn(browserRuntime, doomedAcct.id);
+    await doomedDetectStarted;
+    await browserDeleteProviderAccount(browserRuntime, doomedAcct.id);
+    resolveDoomedDetect(realProviders);
+    await expect(doomedSignIn).rejects.toThrow(/was not found/i);
+    doomedSpy.mockRestore();
+
+    const rawAfterDoomed = JSON.parse(
+      window.localStorage.getItem('mbots:browser-db:v2')!,
+    ) as { providerAccounts?: Array<{ id: string }> };
+    expect(rawAfterDoomed.providerAccounts?.some((a) => a.id === doomedAcct.id)).toBe(false);
   });
 });
