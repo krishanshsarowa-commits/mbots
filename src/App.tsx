@@ -70,6 +70,9 @@ const MorningBriefingView = lazy(() =>
 const AutomationsView = lazy(() =>
   import('./components/AutomationsView').then((m) => ({ default: m.AutomationsView })),
 );
+const CalendarView = lazy(() =>
+  import('./components/CalendarView').then((m) => ({ default: m.CalendarView })),
+);
 const LibraryView = lazy(() =>
   import('./components/LibraryView').then((m) => ({ default: m.LibraryView })),
 );
@@ -172,15 +175,17 @@ export function App() {
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [providersModalInitialAccountId, setProvidersModalInitialAccountId] = useState<string | null>(null);
-  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
   const [libraryTargetItemId, setLibraryTargetItemId] = useState<string | null>(null);
-  const libraryReturnView = useRef<'briefing' | 'automations' | 'apps' | 'providers' | 'usage' | null>(null);
+  const calendarReturnView = useRef<'briefing' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const calendarReturnFocusRef = useRef<HTMLElement | null>(null);
+  const libraryReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'apps' | 'providers' | 'usage' | null>(null);
   const libraryReturnFocusRef = useRef<HTMLElement | null>(null);
-  const appsReturnView = useRef<'briefing' | 'automations' | 'library' | 'providers' | 'usage' | null>(null);
+  const appsReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'providers' | 'usage' | null>(null);
   const appsReturnFocusRef = useRef<HTMLElement | null>(null);
-  const providersReturnView = useRef<'briefing' | 'automations' | 'library' | 'apps' | 'usage' | null>(null);
+  const providersReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'usage' | null>(null);
   const providersReturnFocusRef = useRef<HTMLElement | null>(null);
-  const usageReturnView = useRef<'briefing' | 'automations' | 'library' | 'apps' | 'providers' | null>(null);
+  const usageReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | null>(null);
   const usageReturnFocusRef = useRef<HTMLElement | null>(null);
   const usageReturnFromBriefingLinkRef = useRef(false);
   const [usageFocusSection, setUsageFocusSection] = useState<'budgets' | null>(null);
@@ -190,6 +195,23 @@ export function App() {
   const closeProfile = useCallback(() => {
     setProfileId(null);
     setProfileTab('instructions');
+  }, []);
+  const openCalendarWorkspace = useCallback(() => {
+    if (workspaceView === 'calendar') return;
+    calendarReturnView.current = workspaceView;
+    calendarReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeProfile();
+    setWorkspaceView('calendar');
+  }, [closeProfile, workspaceView]);
+  const closeCalendarWorkspace = useCallback(() => {
+    setWorkspaceView(calendarReturnView.current);
+    requestAnimationFrame(() => {
+      const target = calendarReturnFocusRef.current;
+      if (target && document.contains(target)) {
+        target.focus();
+      }
+    });
   }, []);
   const openLibraryWorkspace = useCallback(() => {
     if (workspaceView === 'library') return;
@@ -593,6 +615,7 @@ export function App() {
           closeProfile();
           setWorkspaceView('briefing');
         }}
+        onOpenCalendar={openCalendarWorkspace}
         onOpenAutomations={() => {
           closeProfile();
           setWorkspaceView('automations');
@@ -618,6 +641,7 @@ export function App() {
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
           <MorningBriefingView
             onOpenAutomations={() => setWorkspaceView('automations')}
+            onOpenCalendar={openCalendarWorkspace}
             onOpenUsage={openUsageFromBriefing}
             restoreUsageFocus={briefingRestoreUsageFocus}
             onUsageFocusRestored={() => setBriefingRestoreUsageFocus(false)}
@@ -627,10 +651,28 @@ export function App() {
             onManageApprovalPermissions={(approval) => openContextualAppsModal(approval.appId)}
           />
         </Suspense>
+      ) : workspaceView === 'calendar' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <CalendarView
+            onClose={closeCalendarWorkspace}
+            onOpenAutomations={() => {
+              closeProfile();
+              setWorkspaceView('automations');
+            }}
+            onOpenBriefing={() => {
+              closeProfile();
+              setWorkspaceView('briefing');
+            }}
+            onOpenMinionChat={(id, threadId) => void openMinionChat(id, threadId)}
+            onOpenLibraryItem={openLibraryItem}
+            onOpenHire={() => setHireModalOpen(true)}
+          />
+        </Suspense>
       ) : workspaceView === 'automations' ? (
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
           <AutomationsView
             onOpenBriefing={() => setWorkspaceView('briefing')}
+            onOpenCalendar={openCalendarWorkspace}
             onOpenMinionChat={(id) => void openMinionChat(id)}
             onOpenHire={() => setHireModalOpen(true)}
           />

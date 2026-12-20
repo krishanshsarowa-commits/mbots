@@ -52,10 +52,11 @@ use db::{
 };
 use mcp_gateway::{ActionApprovalEvent, ApprovalBroker, ACTIONS_EVENT_NAME};
 use scheduler::{
-    build_morning_briefing, compute_next_run_at, get_autostart_status as read_autostart_status,
+    build_calendar_range, build_morning_briefing, compute_next_run_at,
+    get_autostart_status as read_autostart_status, reconcile_schedule_clock_changes,
     set_autostart_enabled as write_autostart_enabled, AutomationUiEvent, AutostartStatus,
-    MorningBriefingSnapshot, SchedulerContext, SchedulerRuntime, StarterAutomationTemplate,
-    AUTOMATIONS_EVENT_NAME, STARTER_AUTOMATION_TEMPLATES,
+    CalendarRangeSnapshot, MorningBriefingSnapshot, SchedulerContext, SchedulerRuntime,
+    StarterAutomationTemplate, AUTOMATIONS_EVENT_NAME, STARTER_AUTOMATION_TEMPLATES,
 };
 use secrets::SecretStore;
 use std::collections::BTreeMap;
@@ -2569,6 +2570,20 @@ fn get_morning_briefing(
 }
 
 #[tauri::command]
+fn get_calendar_range(
+    range_start_ms: i64,
+    range_end_ms: i64,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<CalendarRangeSnapshot, String> {
+    build_calendar_range(&db, range_start_ms, range_end_ms, db::now_unix_ms())
+}
+
+#[tauri::command]
+fn reconcile_calendar_clock(db: tauri::State<'_, Arc<Database>>) -> Result<usize, String> {
+    reconcile_schedule_clock_changes(&db, db::now_unix_ms())
+}
+
+#[tauri::command]
 fn acknowledge_briefing_runs(
     run_ids: Option<Vec<String>>,
     db: tauri::State<'_, Arc<Database>>,
@@ -3222,6 +3237,8 @@ pub fn run(started_at: Instant) {
             stop_automation_run,
             list_automation_runs,
             get_morning_briefing,
+            get_calendar_range,
+            reconcile_calendar_clock,
             acknowledge_briefing_runs,
             generate_morning_briefing,
             get_autostart_status,

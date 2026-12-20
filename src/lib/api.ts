@@ -753,8 +753,8 @@ export interface AutomationRun {
   minionCharacterId: MinionCharacterId;
   minionPaletteId: MinionPaletteId;
   automationName: string;
-  triggerKind: 'scheduled' | 'manual' | 'catch_up' | 'briefing';
-  status: 'running' | 'completed' | 'needs_approval' | 'failed' | 'stopped';
+  triggerKind: 'scheduled' | 'manual' | 'catch_up' | 'briefing' | 'missed';
+  status: 'running' | 'completed' | 'needs_approval' | 'failed' | 'stopped' | 'missed';
   providerId: CliProviderId | null;
   modelId: string | null;
   usedBackupModel: boolean;
@@ -771,9 +771,64 @@ export interface AutomationRun {
   fallbackState?: FallbackState | null;
   fallbackReason?: string | null;
   knowledgeCitations?: KnowledgeCitation[];
+  occurrenceKey?: string | null;
+  scheduledForAt?: number | null;
   acknowledgedAt: number | null;
   startedAt: number;
   completedAt: number | null;
+}
+
+export type CalendarViewMode = 'day' | 'week' | 'month';
+
+export interface CalendarOccurrence {
+  occurrenceKey: string;
+  kind: 'scheduled' | 'run';
+  automationId: string | null;
+  runId: string | null;
+  minionId: string | null;
+  minionName: string;
+  minionRoleName: string;
+  minionCharacterId: MinionCharacterId;
+  minionPaletteId: MinionPaletteId;
+  title: string;
+  scheduleKind: ScheduleKind | null;
+  scheduleTime: string | null;
+  scheduleSummary: string | null;
+  scheduledForAt: number;
+  startedAt: number | null;
+  completedAt: number | null;
+  status:
+    | 'scheduled'
+    | 'running'
+    | 'needs_approval'
+    | 'completed'
+    | 'failed'
+    | 'stopped'
+    | 'missed';
+  triggerKind: 'scheduled' | 'manual' | 'catch_up' | 'briefing' | 'missed';
+  isNextRun: boolean;
+  clockAdjusted: boolean;
+  clockNote: string | null;
+  catchUpMissed: boolean;
+  summaryMarkdown: string | null;
+  errorText: string | null;
+  threadId: string | null;
+  workflowId: string | null;
+  selectionMode?: ModelSelectionMode | null;
+  selectionReason?: string | null;
+  fallbackState?: FallbackState | null;
+  knowledgeCitations?: KnowledgeCitation[];
+}
+
+export interface CalendarRangeSnapshot {
+  rangeStartMs: number;
+  rangeEndMs: number;
+  nowMs: number;
+  timezoneLabel: string;
+  utcOffsetMinutes: number;
+  clockReconciledCount: number;
+  occurrences: CalendarOccurrence[];
+  upcoming: CalendarOccurrence[];
 }
 
 export interface AutomationUiEvent {

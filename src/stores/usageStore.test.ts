@@ -641,7 +641,7 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
       uncachedInputTokens: 200,
       cacheReadTokens: 0,
       outputTokens: 50,
-      startedAt: Date.now() - 3_600_000,
+      startedAt: Math.max(new Date().setHours(0, 0, 1, 0), Date.now() - 3_600_000),
     });
 
     await useUsageStore.getState().loadDashboard({ range: '7d' });
@@ -721,7 +721,7 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
       uncachedInputTokens: 400,
       cacheReadTokens: 0,
       outputTokens: 100,
-      startedAt: Date.now() - 3_600_000,
+      startedAt: Math.max(new Date().setHours(0, 0, 1, 0), Date.now() - 3_600_000),
     });
     recordBrowserUsageAttempt(browserRuntime, {
       providerId: 'codex',

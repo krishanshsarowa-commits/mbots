@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 15;
+pub const LATEST_SCHEMA_VERSION: u32 = 16;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -802,6 +802,14 @@ pub struct AutomationRun {
     pub fallback_reason: Option<String>,
     #[serde(default)]
     pub knowledge_citations: Vec<KnowledgeCitation>,
+    #[serde(default)]
+    pub occurrence_key: Option<String>,
+    #[serde(default)]
+    pub scheduled_for_at: Option<i64>,
+}
+
+pub fn format_occurrence_key(automation_id: &str, scheduled_for_at: i64) -> String {
+    format!("auto:{automation_id}:{scheduled_for_at}")
 }
 
 
@@ -4916,6 +4924,7 @@ impl Database {
         let mut claimed = Vec::new();
         for mut item in due {
             let scheduled_for = item.next_run_at.unwrap_or(now_ms);
+            let occ_key = format_occurrence_key(&item.id, scheduled_for);
             let next_after = compute_next(&item, now_ms);
             tx.execute(
                 "UPDATE automations SET next_run_at = ?1 WHERE id = ?2",
@@ -4927,12 +4936,30 @@ impl Database {
             let lag_ms = now_ms.saturating_sub(scheduled_for);
             if lag_ms > 5 * 60 * 1000 {
                 if !item.catch_up_missed || lag_ms > catch_up_window_ms {
+                    let reason = if !item.catch_up_missed {
+                        "Missed while M Bots was closed (catch-up is turned off)."
+                    } else {
+                        "Missed by more than 12 hours while M Bots was closed."
+                    };
+                    let _ = Self::insert_missed_run(&tx, &item, scheduled_for, now_ms, &occ_key, reason);
                     continue;
                 }
-                let run = Self::insert_run(&tx, &item, "catch_up")?;
+                let run = Self::insert_run_with_occurrence(
+                    &tx,
+                    &item,
+                    "catch_up",
+                    Some(&occ_key),
+                    Some(scheduled_for),
+                )?;
                 claimed.push((item, run));
             } else {
-                let run = Self::insert_run(&tx, &item, "scheduled")?;
+                let run = Self::insert_run_with_occurrence(
+                    &tx,
+                    &item,
+                    "scheduled",
+                    Some(&occ_key),
+                    Some(scheduled_for),
+                )?;
                 claimed.push((item, run));
             }
         }
@@ -4941,10 +4968,25 @@ impl Database {
         Ok(claimed)
     }
 
+    pub fn update_automation_next_run_at(
+        &self,
+        id: &str,
+        next_run_at: Option<i64>,
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE automations SET next_run_at = ?1 WHERE id = ?2",
+            params![next_run_at, id],
+        )
+        .map_err(|e| format!("Failed to reconcile automation schedule: {e}"))?;
+        Ok(())
+    }
+
     pub fn begin_automation_run(&self, item: &Automation, trigger: &str) -> Result<AutomationRun, String> {
         let mut guard = self.lock_conn()?;
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "Could not start this run.")?;
+        let mut consumed_due: Option<i64> = None;
         if !item.id.is_empty() {
             let current = get_automation_with_conn(&tx, &item.id)?;
             if &current != item {
@@ -4953,17 +4995,83 @@ impl Database {
             // A manual run at the scheduled time consumes that occurrence too.
             let now = now_unix_ms();
             if current.enabled && current.next_run_at.is_some_and(|due| due <= now) {
+                consumed_due = current.next_run_at;
                 let next = crate::scheduler::compute_next_for_automation(item, now);
                 tx.execute("UPDATE automations SET next_run_at = ?1 WHERE id = ?2", params![next, item.id])
                     .map_err(|_| "Could not advance this schedule.")?;
             }
         }
-        let run = Self::insert_run(&tx, item, trigger)?;
+        let occ_key = consumed_due.map(|due| format_occurrence_key(&item.id, due));
+        let run = Self::insert_run_with_occurrence(
+            &tx,
+            item,
+            trigger,
+            occ_key.as_deref(),
+            consumed_due,
+        )?;
         tx.commit().map_err(|_| "Could not save this run.")?;
         Ok(run)
     }
 
-    fn insert_run(conn: &Connection, item: &Automation, trigger: &str) -> Result<AutomationRun, String> {
+    fn insert_missed_run(
+        conn: &Connection,
+        item: &Automation,
+        scheduled_for: i64,
+        recorded_at: i64,
+        occurrence_key: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE occurrence_key = ?1)",
+                params![occurrence_key],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Could not check missed run history.")?;
+        if exists {
+            return Ok(());
+        }
+        let minion = get_minion_with_conn(conn, &item.minion_id)?;
+        let role = get_role_with_conn(conn, &minion.role_id)?;
+        let id = generate_id();
+        conn.execute(
+            "INSERT INTO automation_runs
+             (id, automation_id, minion_id, minion_name, minion_role_name,
+              minion_character_id, minion_palette_id, automation_name, trigger_kind,
+              status, provider_id, model_id, used_backup_model, backup_reason,
+              finish_check_passed, finish_check_summary, retry_count, summary_markdown,
+              thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
+              occurrence_key, scheduled_for_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'missed', 'missed', ?9, ?10, 0, NULL,
+                     NULL, NULL, 0, '', NULL, NULL, ?11, ?12, ?13, ?12, ?14, ?13)",
+            params![
+                id,
+                item.id,
+                minion.id,
+                minion.name,
+                role.name,
+                minion.character_id,
+                minion.palette_id,
+                item.name,
+                minion.provider_id,
+                minion.model_id,
+                reason,
+                recorded_at,
+                scheduled_for,
+                occurrence_key,
+            ],
+        )
+        .map_err(|e| format!("Failed to record missed automation run: {e}"))?;
+        Ok(())
+    }
+
+    fn insert_run_with_occurrence(
+        conn: &Connection,
+        item: &Automation,
+        trigger: &str,
+        occurrence_key: Option<&str>,
+        scheduled_for_at: Option<i64>,
+    ) -> Result<AutomationRun, String> {
         let auto_id = (!item.id.is_empty()).then_some(&item.id);
         let active: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id IS ?1
@@ -4982,9 +5090,10 @@ impl Database {
               minion_character_id, minion_palette_id, automation_name, trigger_kind,
               status, provider_id, model_id, used_backup_model, backup_reason,
               finish_check_passed, finish_check_summary, retry_count, summary_markdown,
-              thread_id, message_id, error_text, acknowledged_at, started_at, completed_at)
+              thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
+              occurrence_key, scheduled_for_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', ?10, ?11, 0, NULL,
-                     NULL, NULL, 0, '', NULL, NULL, NULL, NULL, ?12, NULL)",
+                     NULL, NULL, 0, '', NULL, NULL, NULL, NULL, ?12, NULL, ?13, ?14)",
             params![
                 id,
                 auto_id,
@@ -4997,7 +5106,9 @@ impl Database {
                 trigger,
                 minion.provider_id,
                 minion.model_id,
-                now
+                now,
+                occurrence_key,
+                scheduled_for_at,
             ],
         )
         .map_err(|e| format!("Failed to start automation run: {e}"))?;
@@ -5190,10 +5301,10 @@ impl Database {
                             finish_check_passed, finish_check_summary, retry_count, summary_markdown,
                             thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
                             selection_mode, selection_reason, fallback_state, fallback_reason,
-                            knowledge_citations_json
+                            knowledge_citations_json, occurrence_key, scheduled_for_at
                      FROM automation_runs
                      WHERE automation_id = ?1
-                     ORDER BY started_at DESC, rowid DESC
+                     ORDER BY COALESCE(scheduled_for_at, started_at) DESC, rowid DESC
                      LIMIT ?2",
                 )
                 .map_err(|e| format!("Failed to query automation runs: {e}"))?;
@@ -5211,9 +5322,9 @@ impl Database {
                             finish_check_passed, finish_check_summary, retry_count, summary_markdown,
                             thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
                             selection_mode, selection_reason, fallback_state, fallback_reason,
-                            knowledge_citations_json
+                            knowledge_citations_json, occurrence_key, scheduled_for_at
                      FROM automation_runs
-                     ORDER BY started_at DESC, rowid DESC
+                     ORDER BY COALESCE(scheduled_for_at, started_at) DESC, rowid DESC
                      LIMIT ?1",
                 )
                 .map_err(|e| format!("Failed to query recent automation runs: {e}"))?;
@@ -5223,6 +5334,37 @@ impl Database {
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("Failed to load recent automation runs: {e}"))
         }
+    }
+
+    pub fn list_automation_runs_in_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<AutomationRun>, String> {
+        let conn = self.lock_conn()?;
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, automation_id, minion_id, minion_name, minion_role_name,
+                        minion_character_id, minion_palette_id, automation_name, trigger_kind,
+                        status, provider_id, model_id, used_backup_model, backup_reason,
+                        finish_check_passed, finish_check_summary, retry_count, summary_markdown,
+                        thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
+                        selection_mode, selection_reason, fallback_state, fallback_reason,
+                        knowledge_citations_json, occurrence_key, scheduled_for_at
+                 FROM automation_runs
+                 WHERE (COALESCE(scheduled_for_at, started_at) >= ?1 AND COALESCE(scheduled_for_at, started_at) <= ?2)
+                    OR status IN ('running', 'needs_approval')
+                 ORDER BY COALESCE(scheduled_for_at, started_at) ASC, rowid ASC
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("Failed to query calendar automation runs: {e}"))?;
+        let rows = stmt
+            .query_map(params![start_ms, end_ms, cap], map_automation_run_row)
+            .map_err(|e| format!("Failed to read calendar automation runs: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to load calendar automation runs: {e}"))
     }
 
     pub fn list_recent_briefing_runs(
@@ -5240,9 +5382,9 @@ impl Database {
                         finish_check_passed, finish_check_summary, retry_count, summary_markdown,
                         thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
                         selection_mode, selection_reason, fallback_state, fallback_reason,
-                        knowledge_citations_json
+                        knowledge_citations_json, occurrence_key, scheduled_for_at
                  FROM automation_runs
-                 WHERE started_at >= ?1 OR acknowledged_at IS NULL
+                 WHERE status != 'missed' AND (started_at >= ?1 OR acknowledged_at IS NULL)
                  ORDER BY started_at DESC, rowid DESC
                  LIMIT ?2",
             )
@@ -7411,7 +7553,7 @@ fn validate_automation_input(input: &SaveAutomationInput) -> Result<ValidatedAut
             schedule_days.push(1); // Monday default
         }
     } else if schedule_kind == "monthly" {
-        let day = schedule_days.first().copied().unwrap_or(1).clamp(1, 28);
+        let day = schedule_days.first().copied().unwrap_or(1).clamp(1, 31);
         schedule_days = vec![day];
     } else {
         schedule_days.clear();
@@ -7552,6 +7694,8 @@ fn map_automation_run_row(row: &rusqlite::Row<'_>) -> Result<AutomationRun, rusq
         fallback_state: row.get(26)?,
         fallback_reason: row.get(27)?,
         knowledge_citations: parse_knowledge_citations(raw_citations),
+        occurrence_key: row.get(29)?,
+        scheduled_for_at: row.get(30)?,
     })
 }
 
@@ -7563,7 +7707,7 @@ fn get_automation_run_with_conn(conn: &Connection, id: &str) -> Result<Automatio
                 finish_check_passed, finish_check_summary, retry_count, summary_markdown,
                 thread_id, message_id, error_text, acknowledged_at, started_at, completed_at,
                 selection_mode, selection_reason, fallback_state, fallback_reason,
-                knowledge_citations_json
+                knowledge_citations_json, occurrence_key, scheduled_for_at
          FROM automation_runs
          WHERE id = ?1",
         params![id],
@@ -9398,6 +9542,29 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 15: {e}"))?;
     }
 
+    if version < 16 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 16: {e}"))?;
+        version =
+            read_user_version(&tx).map_err(|e| format!("failed to check migration 16: {e}"))?;
+        if version < 16 {
+            tx.execute_batch(
+                "ALTER TABLE automation_runs ADD COLUMN occurrence_key TEXT;
+                 ALTER TABLE automation_runs ADD COLUMN scheduled_for_at INTEGER;
+                 CREATE INDEX IF NOT EXISTS idx_automation_runs_occurrence
+                     ON automation_runs(occurrence_key);
+                 CREATE INDEX IF NOT EXISTS idx_automation_runs_scheduled_for
+                     ON automation_runs(scheduled_for_at DESC);
+                 PRAGMA user_version = 16;",
+            )
+            .map_err(|e| format!("failed to apply migration 16 schema: {e}"))?;
+            version = 16;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 16: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -9414,7 +9581,18 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v16_columns(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_automation_runs_occurrence;
+             DROP INDEX IF EXISTS idx_automation_runs_scheduled_for;",
+        );
+        for col in ["occurrence_key", "scheduled_for_at"] {
+            let _ = conn.execute(&format!("ALTER TABLE automation_runs DROP COLUMN {col}"), []);
+        }
+    }
+
     fn drop_v15_tables_and_columns(conn: &Connection) {
+        drop_v16_columns(conn);
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS library_access_events;
              DROP TABLE IF EXISTS library_item_grants;
@@ -11678,5 +11856,76 @@ mod tests {
         let page = upgraded.list_messages(&thread.id, 20, None).unwrap();
         let saved_msg = page.messages.iter().find(|m| m.id == asst.id).unwrap();
         assert_eq!(saved_msg.knowledge_citations, vec![cite]);
+    }
+
+    #[test]
+    fn migration_15_to_16_adds_occurrence_identity_and_records_missed_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Bramble", "sales", "bramble", "sky", "bramble", 1, None, None, None)
+            })
+            .unwrap();
+        let due_at = 1_800_000_000_000i64;
+        let auto = db
+            .save_automation(
+                &SaveAutomationInput {
+                    id: None,
+                    minion_id: minion.id.clone(),
+                    name: "Month-end recap".into(),
+                    prompt: "Summarize monthly pipeline.".into(),
+                    workflow_id: None,
+                    schedule_kind: "monthly".into(),
+                    schedule_time: Some("09:00".into()),
+                    schedule_days: Some(vec![31]),
+                    interval_hours: None,
+                    enabled: Some(true),
+                    catch_up_missed: Some(false),
+                    delivery_mode: Some("briefing_and_chat".into()),
+                    finish_check: None,
+                },
+                Some(due_at),
+            )
+            .unwrap();
+        assert_eq!(auto.schedule_days, vec![31]);
+        drop(db);
+
+        // Downgrade to schema 15 (pre-B.11)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v16_columns(&conn);
+            conn.execute_batch("PRAGMA user_version = 15;").unwrap();
+        }
+
+        // Reopen -> Migration 15 -> 16 applies cleanly
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+
+        // Claim overdue run with catch_up_missed=false -> returns empty claimed vec AND records durable missed row
+        let now_after = due_at + 20 * 60 * 1000;
+        let claimed = upgraded
+            .claim_due_automations(now_after, 12 * 3_600 * 1000, |_, t| Some(t + 86_400_000))
+            .unwrap();
+        assert!(claimed.is_empty());
+
+        let range_runs = upgraded
+            .list_automation_runs_in_range(due_at - 60_000, now_after + 60_000, 50)
+            .unwrap();
+        assert_eq!(range_runs.len(), 1);
+        assert_eq!(range_runs[0].status, "missed");
+        assert_eq!(range_runs[0].trigger_kind, "missed");
+        assert_eq!(
+            range_runs[0].occurrence_key.as_deref(),
+            Some(format_occurrence_key(&auto.id, due_at).as_str())
+        );
+        assert_eq!(range_runs[0].scheduled_for_at, Some(due_at));
+
+        // Missed rows do not pollute B7 briefing unread metrics
+        let briefing_runs = upgraded
+            .list_recent_briefing_runs(due_at - 60_000, 50)
+            .unwrap();
+        assert!(briefing_runs.is_empty());
     }
 }

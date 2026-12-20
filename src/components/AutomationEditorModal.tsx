@@ -383,12 +383,17 @@ export function AutomationEditorModal({
                   onChange={(e) => setMonthDay(Number(e.target.value))}
                   className="h-8 rounded-md border border-border-subtle bg-canvas px-2 text-xs text-fg-primary focus:border-accent focus:outline-none"
                 >
-                  {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
+                  {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
                     <option key={d} value={d}>
                       Day {d}
                     </option>
                   ))}
                 </select>
+                {monthDay >= 29 ? (
+                  <span className="text-2xs text-fg-muted">
+                    Runs on the last day of shorter months
+                  </span>
+                ) : null}
               </div>
             ) : null}
           </div>

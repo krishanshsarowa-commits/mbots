@@ -3,6 +3,7 @@ import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from
 import {
   BarChart3,
   CalendarClock,
+  CalendarDays,
   FolderOpen,
   GitFork,
   Hash,
@@ -44,11 +45,12 @@ import {
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
-  activeWorkspace?: 'briefing' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null;
+  activeWorkspace?: 'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null;
   listCollapsed?: boolean;
   onToggleListCollapsed?: () => void;
   onOpenTeam?: () => void;
   onOpenBriefing?: () => void;
+  onOpenCalendar?: () => void;
   onOpenAutomations?: () => void;
   onOpenLibrary?: () => void;
   onOpenUsage?: () => void;
@@ -251,6 +253,7 @@ export function Sidebar({
   onToggleListCollapsed,
   onOpenTeam,
   onOpenBriefing,
+  onOpenCalendar,
   onOpenAutomations,
   onOpenLibrary,
   onOpenUsage,
@@ -475,7 +478,7 @@ export function Sidebar({
   };
 
   const railBtnBase =
-    'relative w-full flex flex-col items-center justify-center gap-1 rounded-md py-2 transition-colors duration-fast ease-out select-none';
+    'relative w-full flex flex-col items-center justify-center gap-0.5 min-[900px]:gap-1 rounded-md py-1.5 min-[900px]:py-2 transition-colors duration-fast ease-out select-none';
 
   return (
     <aside
@@ -486,10 +489,11 @@ export function Sidebar({
       {/* Primary Section Rail — 72px desktop / 60px compact */}
       <nav
         aria-label="Primary navigation"
-        className="w-rail shrink-0 h-full flex flex-col items-center px-0.5 min-[900px]:px-1 py-2.5 min-[900px]:py-3 gap-1.5 bg-rail border-r border-border-subtle"
+        className="w-rail shrink-0 h-full flex flex-col items-center px-0.5 min-[900px]:px-1 py-2 min-[900px]:py-3 gap-1 min-[900px]:gap-1.5 bg-rail border-r border-border-subtle"
       >
         {/* Expand button when team list is collapsed */}
         {isCollapsed &&
+        activeWorkspace !== 'calendar' &&
         activeWorkspace !== 'library' &&
         activeWorkspace !== 'apps' &&
         activeWorkspace !== 'providers' &&
@@ -566,6 +570,27 @@ export function Sidebar({
                 {briefingUnreadCount > 9 ? '9+' : briefingUnreadCount}
               </span>
             ) : null}
+          </button>
+        ) : null}
+
+        {onOpenCalendar ? (
+          <button
+            type="button"
+            aria-label="Calendar — Open Calendar"
+            aria-current={activeWorkspace === 'calendar' ? 'page' : undefined}
+            title="Calendar"
+            onClick={onOpenCalendar}
+            className={cn(
+              railBtnBase,
+              activeWorkspace === 'calendar'
+                ? 'bg-accent text-accent-fg'
+                : 'text-fg-secondary hover:bg-hover hover:text-fg-primary',
+            )}
+          >
+            <CalendarDays className="h-[19px] w-[19px] shrink-0" aria-hidden="true" />
+            <span className="text-[10px] min-[900px]:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+              Calendar
+            </span>
           </button>
         ) : null}
 
@@ -691,6 +716,7 @@ export function Sidebar({
 
       {/* Collapsible Contextual Team List — 240px desktop / 186px compact */}
       {!isCollapsed &&
+      activeWorkspace !== 'calendar' &&
       activeWorkspace !== 'library' &&
       activeWorkspace !== 'apps' &&
       activeWorkspace !== 'providers' &&

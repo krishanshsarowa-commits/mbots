@@ -105,6 +105,10 @@ const PREVIEW_TEMPLATES: readonly StarterAutomationTemplate[] = [
   },
 ];
 
+function daysInMonthLocal(year: number, month1To12: number): number {
+  return new Date(year, month1To12, 0).getDate();
+}
+
 function computePreviewNextRun(
   kind: ScheduleKind,
   time: string,
@@ -119,16 +123,30 @@ function computePreviewNextRun(
   const hh = Math.max(0, Math.min(23, Number(hhRaw)));
   const mm = Math.max(0, Math.min(59, Number(mmRaw) || 0));
   const d = new Date(fromMs);
-  for (let offset = 0; offset <= 32; offset += 1) {
+  if (kind === 'monthly') {
+    const targetDay = Math.max(1, Math.min(31, days[0] ?? 1));
+    let year = d.getFullYear();
+    let month = d.getMonth() + 1;
+    for (let i = 0; i < 4; i += 1) {
+      const clampedDay = Math.min(targetDay, daysInMonthLocal(year, month));
+      const candidate = new Date(year, month - 1, clampedDay, hh, mm, 0, 0);
+      if (candidate.getTime() > fromMs) return candidate.getTime();
+      if (month === 12) {
+        month = 1;
+        year += 1;
+      } else {
+        month += 1;
+      }
+    }
+    return fromMs + 86_400_000;
+  }
+  for (let offset = 0; offset <= 15; offset += 1) {
     const candidate = new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset, hh, mm, 0, 0);
     if (candidate.getTime() <= fromMs) continue;
     const wd = candidate.getDay();
     if (kind === 'daily') return candidate.getTime();
     if (kind === 'weekdays' && wd >= 1 && wd <= 5) return candidate.getTime();
     if (kind === 'weekly' && (days.length === 0 ? [1] : days).includes(wd)) return candidate.getTime();
-    if (kind === 'monthly' && candidate.getDate() === Math.max(1, Math.min(28, days[0] ?? 1))) {
-      return candidate.getTime();
-    }
   }
   return fromMs + 86_400_000;
 }
@@ -165,7 +183,7 @@ export async function saveAutomation(
   const days = input.scheduleDays ?? [];
   const scheduleDays = input.scheduleKind === 'weekly'
     ? [...new Set(days.filter((d) => d >= 0 && d <= 6))].sort((a, b) => a - b)
-    : input.scheduleKind === 'monthly' ? [Math.min(28, Math.max(1, days[0] ?? 1))] : [];
+    : input.scheduleKind === 'monthly' ? [Math.min(31, Math.max(1, days[0] ?? 1))] : [];
   if (input.scheduleKind === 'weekly' && !scheduleDays.length) scheduleDays.push(1);
   const intervalHours = Math.max(1, Math.min(24, input.intervalHours ?? 4));
   const nextRunAt = enabled

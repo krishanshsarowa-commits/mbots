@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
+  CalendarDays,
   CheckCheck,
   CheckCircle2,
   FileText,
@@ -37,6 +38,7 @@ export type ReviewInChatResult = { ok: true } | { ok: false; message: string };
 
 export interface MorningBriefingViewProps {
   onOpenAutomations: () => void;
+  onOpenCalendar?: () => void;
   onOpenUsage?: () => void;
   restoreUsageFocus?: boolean;
   onUsageFocusRestored?: () => void;
@@ -76,6 +78,7 @@ function padCount(n: number): string {
 
 export function MorningBriefingView({
   onOpenAutomations,
+  onOpenCalendar,
   onOpenUsage,
   restoreUsageFocus = false,
   onUsageFocusRestored,
@@ -357,6 +360,17 @@ export function MorningBriefingView({
               />
               <span className="hidden lg:inline">Refresh</span>
             </Button>
+            {onOpenCalendar ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                aria-label="Calendar"
+                onClick={onOpenCalendar}
+              >
+                <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden lg:inline">Calendar</span>
+              </Button>
+            ) : null}
             <Button
               variant="secondary"
               size="sm"

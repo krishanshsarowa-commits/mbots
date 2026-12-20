@@ -3,9 +3,10 @@ use crate::cli::{
     resolve_account_exec_env, ChatRuntime, CliProviderId, CliTurnOutcome, ProviderAccountsRoot,
 };
 use crate::db::{
-    now_unix_ms, system_account_id, ActionApproval, Automation, AutomationRun, Database,
-    FinishCheckConfig, Minion,
+    format_occurrence_key, now_unix_ms, system_account_id, ActionApproval, Automation,
+    AutomationRun, Database, FinishCheckConfig, Minion,
 };
+use crate::library::KnowledgeCitation;
 use crate::mcp_gateway::{ActionApprovalEvent, ApprovalBroker};
 use crate::secrets::SecretStore;
 use crate::service;
@@ -14,8 +15,8 @@ use crate::team::{
 };
 use crate::workspace::{RunLogEntry, WorkspaceRoot};
 use chrono::{
-    Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
-    Timelike,
+    Datelike, Duration as ChronoDuration, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime,
+    Offset, TimeZone, Timelike,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -153,31 +154,53 @@ pub fn parse_hh_mm(raw: &str) -> (u32, u32) {
     (8, 0)
 }
 
-fn local_datetime_to_unix_ms(dt: NaiveDateTime) -> Option<i64> {
-    Local
-        .from_local_datetime(&dt)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&dt).latest())
-        .or_else(|| {
-            // Spring-forward DST gap: shift forward 1 hour cleanly.
-            Local
-                .from_local_datetime(&(dt + ChronoDuration::hours(1)))
-                .earliest()
-        })
-        .map(|z| z.timestamp_millis())
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
 }
 
-/// Computes the next local-timezone execution timestamp (Unix ms) strictly after `from_ms`.
-pub fn compute_next_run_at(
+fn resolve_local_datetime(dt: NaiveDateTime) -> Option<(i64, bool)> {
+    match Local.from_local_datetime(&dt) {
+        LocalResult::Single(z) => Some((z.timestamp_millis(), false)),
+        // Fall-back DST: deterministically pick the earliest wall-clock pass once (never fire twice).
+        LocalResult::Ambiguous(earliest, _latest) => Some((earliest.timestamp_millis(), false)),
+        // Spring-forward DST gap: shift forward 1 hour (with 30m/2h fallback for non-standard zones).
+        LocalResult::None => {
+            for mins in [60i64, 30, 120] {
+                if let Some(z) = Local
+                    .from_local_datetime(&(dt + ChronoDuration::minutes(mins)))
+                    .earliest()
+                {
+                    return Some((z.timestamp_millis(), true));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Computes `(next_unix_ms, clock_adjusted)` strictly after `from_ms` using local wall-clock rules.
+/// Both the live B7 scheduler and Calendar Day/Week/Month/Upcoming views share this exact function.
+pub fn compute_next_run_with_adjustment(
     schedule_kind: &str,
     schedule_time: &str,
     schedule_days: &[u8],
     interval_hours: u32,
     from_ms: i64,
-) -> Option<i64> {
+) -> Option<(i64, bool)> {
     let clamped_hours = interval_hours.clamp(1, 24) as i64;
     if schedule_kind == "interval_hours" {
-        return Some(from_ms.saturating_add(clamped_hours * 3_600 * 1000));
+        return Some((from_ms.saturating_add(clamped_hours * 3_600 * 1000), false));
     }
 
     let (hour, minute) = parse_hh_mm(schedule_time);
@@ -192,9 +215,9 @@ pub fn compute_next_run_at(
         "daily" => {
             for offset in 0..=2 {
                 let d = start_date + ChronoDuration::days(offset);
-                if let Some(ts) = local_datetime_to_unix_ms(d.and_time(target_time)) {
+                if let Some((ts, adjusted)) = resolve_local_datetime(d.and_time(target_time)) {
                     if ts > from_ms {
-                        return Some(ts);
+                        return Some((ts, adjusted));
                     }
                 }
             }
@@ -207,9 +230,9 @@ pub fn compute_next_run_at(
                 if wd == 0 || wd == 6 {
                     continue;
                 }
-                if let Some(ts) = local_datetime_to_unix_ms(d.and_time(target_time)) {
+                if let Some((ts, adjusted)) = resolve_local_datetime(d.and_time(target_time)) {
                     if ts > from_ms {
-                        return Some(ts);
+                        return Some((ts, adjusted));
                     }
                 }
             }
@@ -227,23 +250,24 @@ pub fn compute_next_run_at(
                 if !days.contains(&wd) {
                     continue;
                 }
-                if let Some(ts) = local_datetime_to_unix_ms(d.and_time(target_time)) {
+                if let Some((ts, adjusted)) = resolve_local_datetime(d.and_time(target_time)) {
                     if ts > from_ms {
-                        return Some(ts);
+                        return Some((ts, adjusted));
                     }
                 }
             }
             None
         }
         "monthly" => {
-            let target_day = schedule_days.first().copied().unwrap_or(1).clamp(1, 28) as u32;
+            let target_day = schedule_days.first().copied().unwrap_or(1).clamp(1, 31) as u32;
             let mut year = start_date.year();
             let mut month = start_date.month();
-            for _ in 0..3 {
-                if let Some(d) = NaiveDate::from_ymd_opt(year, month, target_day) {
-                    if let Some(ts) = local_datetime_to_unix_ms(d.and_time(target_time)) {
+            for _ in 0..4 {
+                let effective_day = target_day.min(days_in_month(year, month));
+                if let Some(d) = NaiveDate::from_ymd_opt(year, month, effective_day) {
+                    if let Some((ts, adjusted)) = resolve_local_datetime(d.and_time(target_time)) {
                         if ts > from_ms {
-                            return Some(ts);
+                            return Some((ts, adjusted));
                         }
                     }
                 }
@@ -260,6 +284,24 @@ pub fn compute_next_run_at(
     }
 }
 
+/// Computes the next local-timezone execution timestamp (Unix ms) strictly after `from_ms`.
+pub fn compute_next_run_at(
+    schedule_kind: &str,
+    schedule_time: &str,
+    schedule_days: &[u8],
+    interval_hours: u32,
+    from_ms: i64,
+) -> Option<i64> {
+    compute_next_run_with_adjustment(
+        schedule_kind,
+        schedule_time,
+        schedule_days,
+        interval_hours,
+        from_ms,
+    )
+    .map(|(ts, _)| ts)
+}
+
 pub fn compute_next_for_automation(auto: &Automation, from_ms: i64) -> Option<i64> {
     if !auto.enabled {
         return None;
@@ -271,6 +313,487 @@ pub fn compute_next_for_automation(auto: &Automation, from_ms: i64) -> Option<i6
         auto.interval_hours,
         from_ms,
     )
+}
+
+/// Checks whether a stored `next_run_at` timestamp still lands on a valid local wall-clock slot
+/// for this automation's recurrence rule (detects timezone shifts and DST transitions while closed).
+pub fn is_valid_wall_clock_slot(auto: &Automation, ts_ms: i64) -> bool {
+    if auto.schedule_kind == "interval_hours" {
+        return true;
+    }
+    let Some(local_dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return false;
+    };
+    let date = local_dt.date_naive();
+    let (hour, minute) = parse_hh_mm(&auto.schedule_time);
+    let Some(target_time) = NaiveTime::from_hms_opt(hour, minute, 0) else {
+        return false;
+    };
+    let day_matches = match auto.schedule_kind.as_str() {
+        "daily" => true,
+        "weekdays" => !matches!(date.weekday().num_days_from_sunday(), 0 | 6),
+        "weekly" => {
+            let days: Vec<u8> = if !auto.schedule_days.iter().any(|&d| d <= 6) {
+                vec![1]
+            } else {
+                auto.schedule_days.clone()
+            };
+            days.contains(&(date.weekday().num_days_from_sunday() as u8))
+        }
+        "monthly" => {
+            let target_day = auto.schedule_days.first().copied().unwrap_or(1).clamp(1, 31) as u32;
+            date.day() == target_day.min(days_in_month(date.year(), date.month()))
+        }
+        _ => false,
+    };
+    if !day_matches {
+        return false;
+    }
+    resolve_local_datetime(date.and_time(target_time))
+        .map(|(resolved, _)| resolved == ts_ms)
+        .unwrap_or(false)
+}
+
+/// Reconciles future `next_run_at` timestamps after system timezone changes, DST transitions,
+/// or backward clock jumps without clobbering overdue runs eligible for missed/catch-up handling.
+pub fn reconcile_schedule_clock_changes(db: &Database, now_ms: i64) -> Result<usize, String> {
+    let automations = db.list_automations()?;
+    let mut reconciled = 0usize;
+    for auto in automations {
+        if !auto.enabled {
+            continue;
+        }
+        let Some(expected_next) = compute_next_for_automation(&auto, now_ms) else {
+            continue;
+        };
+        match auto.next_run_at {
+            None => {
+                db.update_automation_next_run_at(&auto.id, Some(expected_next))?;
+                reconciled += 1;
+            }
+            Some(stored_next) if stored_next > now_ms => {
+                let wall_ok = is_valid_wall_clock_slot(&auto, stored_next);
+                let jumped_back = auto.schedule_kind != "interval_hours"
+                    && stored_next > expected_next
+                    && auto
+                        .last_run_at
+                        .is_none_or(|last| last < expected_next.saturating_sub(60_000));
+                if !wall_ok || jumped_back {
+                    db.update_automation_next_run_at(&auto.id, Some(expected_next))?;
+                    reconciled += 1;
+                }
+            }
+            _ => {
+                // Overdue runs (stored_next <= now_ms) are handled by claim_due_automations
+                // so catch-up and missed-run tracking stay faithful.
+            }
+        }
+    }
+    Ok(reconciled)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarOccurrence {
+    pub occurrence_key: String,
+    pub kind: String, // "scheduled" | "run"
+    pub automation_id: Option<String>,
+    pub run_id: Option<String>,
+    pub minion_id: Option<String>,
+    pub minion_name: String,
+    pub minion_role_name: String,
+    pub minion_character_id: String,
+    pub minion_palette_id: String,
+    pub title: String,
+    pub schedule_kind: Option<String>,
+    pub schedule_time: Option<String>,
+    pub schedule_summary: Option<String>,
+    pub scheduled_for_at: i64,
+    pub started_at: Option<i64>,
+    pub completed_at: Option<i64>,
+    pub status: String, // "scheduled" | "running" | "needs_approval" | "completed" | "failed" | "stopped" | "missed"
+    pub trigger_kind: String, // "scheduled" | "catch_up" | "manual" | "missed" | "briefing"
+    pub is_next_run: bool,
+    pub clock_adjusted: bool,
+    pub clock_note: Option<String>,
+    pub catch_up_missed: bool,
+    pub summary_markdown: Option<String>,
+    pub error_text: Option<String>,
+    pub thread_id: Option<String>,
+    pub workflow_id: Option<String>,
+    pub selection_mode: Option<String>,
+    pub selection_reason: Option<String>,
+    pub fallback_state: Option<String>,
+    #[serde(default)]
+    pub knowledge_citations: Vec<KnowledgeCitation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarRangeSnapshot {
+    pub range_start_ms: i64,
+    pub range_end_ms: i64,
+    pub now_ms: i64,
+    pub timezone_label: String,
+    pub utc_offset_minutes: i32,
+    pub clock_reconciled_count: usize,
+    pub occurrences: Vec<CalendarOccurrence>,
+    pub upcoming: Vec<CalendarOccurrence>,
+}
+
+pub fn format_schedule_summary_plain(
+    schedule_kind: &str,
+    schedule_time: &str,
+    schedule_days: &[u8],
+    interval_hours: u32,
+) -> String {
+    let (h, m) = parse_hh_mm(schedule_time);
+    let suffix = if h >= 12 { "PM" } else { "AM" };
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    let clock = format!("{h12}:{m:02} {suffix}");
+    match schedule_kind {
+        "daily" => format!("Every day at {clock}"),
+        "weekdays" => format!("Weekdays at {clock}"),
+        "weekly" => {
+            const ORDER: &[(u8, &str)] = &[
+                (1, "Mon"),
+                (2, "Tue"),
+                (3, "Wed"),
+                (4, "Thu"),
+                (5, "Fri"),
+                (6, "Sat"),
+                (0, "Sun"),
+            ];
+            let names: Vec<&str> = ORDER
+                .iter()
+                .filter(|(d, _)| schedule_days.contains(d))
+                .map(|(_, label)| *label)
+                .collect();
+            let joined = if names.is_empty() {
+                "Mon".to_string()
+            } else {
+                names.join(", ")
+            };
+            format!("Every {joined} at {clock}")
+        }
+        "interval_hours" => {
+            let hrs = interval_hours.clamp(1, 24);
+            if hrs == 1 {
+                "Every hour".to_string()
+            } else {
+                format!("Every {hrs} hours")
+            }
+        }
+        "monthly" => {
+            let day = schedule_days.first().copied().unwrap_or(1).clamp(1, 31);
+            format!("Monthly on day {day} at {clock}")
+        }
+        _ => format!("Scheduled at {clock}"),
+    }
+}
+
+pub fn current_local_timezone_info(now_ms: i64) -> (String, i32) {
+    let dt = Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .unwrap_or_else(Local::now);
+    let offset_secs = dt.offset().fix().local_minus_utc();
+    let offset_mins = offset_secs / 60;
+    let sign = if offset_mins >= 0 { '+' } else { '-' };
+    let abs_mins = offset_mins.abs();
+    let hh = abs_mins / 60;
+    let mm = abs_mins % 60;
+    let utc_str = if mm == 0 {
+        format!("UTC{sign}{hh}")
+    } else {
+        format!("UTC{sign}{hh}:{mm:02}")
+    };
+    let tz_env = std::env::var("TZ")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 48 && !s.chars().any(char::is_control));
+    let label = match tz_env {
+        Some(tz) => format!("{tz} · {utc_str}"),
+        None => format!("Local · {utc_str}"),
+    };
+    (label, offset_mins)
+}
+
+/// Projects upcoming occurrences for an enabled automation within `[range_start_ms, range_end_ms]`.
+/// Guaranteed: the first occurrence >= `auto.next_run_at` matches `auto.next_run_at` identically.
+pub fn project_automation_slots(
+    auto: &Automation,
+    range_start_ms: i64,
+    range_end_ms: i64,
+    now_ms: i64,
+    max_items: usize,
+) -> Vec<(i64, bool, bool)> {
+    if !auto.enabled || range_end_ms < range_start_ms || max_items == 0 {
+        return Vec::new();
+    }
+    let Some(first_real) = auto
+        .next_run_at
+        .or_else(|| compute_next_for_automation(auto, now_ms))
+    else {
+        return Vec::new();
+    };
+    if first_real > range_end_ms {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let first_adjusted = if auto.schedule_kind == "interval_hours" {
+        false
+    } else {
+        Local
+            .timestamp_millis_opt(first_real)
+            .single()
+            .and_then(|dt| {
+                let (h, m) = parse_hh_mm(&auto.schedule_time);
+                let t = NaiveTime::from_hms_opt(h, m, 0)?;
+                resolve_local_datetime(dt.date_naive().and_time(t)).map(|(_, adj)| adj)
+            })
+            .unwrap_or(false)
+    };
+
+    let mut cur_ts = first_real;
+    let mut cur_adjusted = first_adjusted;
+    let mut is_first = true;
+    let mut guard = 0usize;
+
+    while cur_ts <= range_end_ms && out.len() < max_items && guard < 1000 {
+        guard += 1;
+        if cur_ts >= range_start_ms {
+            out.push((cur_ts, is_first, cur_adjusted));
+        }
+        is_first = false;
+        let next = if auto.schedule_kind == "interval_hours" {
+            let step = (auto.interval_hours.clamp(1, 24) as i64) * 3_600 * 1000;
+            Some((cur_ts.saturating_add(step), false))
+        } else {
+            compute_next_run_with_adjustment(
+                &auto.schedule_kind,
+                &auto.schedule_time,
+                &auto.schedule_days,
+                auto.interval_hours,
+                cur_ts,
+            )
+        };
+        let Some((next_ts, next_adj)) = next else {
+            break;
+        };
+        if next_ts <= cur_ts {
+            break;
+        }
+        cur_ts = next_ts;
+        cur_adjusted = next_adj;
+    }
+
+    out
+}
+
+pub fn build_calendar_range(
+    db: &Database,
+    range_start_ms: i64,
+    range_end_ms: i64,
+    now_ms: i64,
+) -> Result<CalendarRangeSnapshot, String> {
+    let max_span_ms: i64 = 95 * 86_400 * 1000;
+    let safe_start = range_start_ms.min(range_end_ms);
+    let safe_end = range_end_ms.max(safe_start).min(safe_start.saturating_add(max_span_ms));
+
+    let clock_reconciled_count = reconcile_schedule_clock_changes(db, now_ms)?;
+    let automations = db.list_automations()?;
+    let minions = db.list_minions()?;
+    let roles = db.list_roles()?;
+
+    let minion_map: HashMap<String, Minion> =
+        minions.into_iter().map(|m| (m.id.clone(), m)).collect();
+    let role_map: HashMap<String, String> =
+        roles.into_iter().map(|r| (r.id, r.name)).collect();
+    let auto_map: HashMap<String, Automation> = automations
+        .iter()
+        .map(|a| (a.id.clone(), a.clone()))
+        .collect();
+
+    let runs = db.list_automation_runs_in_range(safe_start, safe_end, 500)?;
+    let mut claimed_keys: HashSet<String> = HashSet::new();
+    let mut occurrences: Vec<CalendarOccurrence> = Vec::new();
+
+    for run in runs {
+        if run.trigger_kind == "briefing" {
+            continue;
+        }
+        let scheduled_at = run.scheduled_for_at.unwrap_or(run.started_at);
+        let occ_key = run
+            .occurrence_key
+            .clone()
+            .unwrap_or_else(|| format!("run:{}", run.id));
+        claimed_keys.insert(occ_key.clone());
+
+        let linked_auto = run
+            .automation_id
+            .as_ref()
+            .and_then(|aid| auto_map.get(aid));
+        let summary = linked_auto.map(|a| {
+            format_schedule_summary_plain(
+                &a.schedule_kind,
+                &a.schedule_time,
+                &a.schedule_days,
+                a.interval_hours,
+            )
+        });
+        occurrences.push(CalendarOccurrence {
+            occurrence_key: occ_key,
+            kind: "run".to_string(),
+            automation_id: run.automation_id,
+            run_id: Some(run.id),
+            minion_id: run.minion_id,
+            minion_name: run.minion_name,
+            minion_role_name: run.minion_role_name,
+            minion_character_id: run.minion_character_id,
+            minion_palette_id: run.minion_palette_id,
+            title: run.automation_name,
+            schedule_kind: linked_auto.map(|a| a.schedule_kind.clone()),
+            schedule_time: linked_auto.map(|a| a.schedule_time.clone()),
+            schedule_summary: summary,
+            scheduled_for_at: scheduled_at,
+            started_at: Some(run.started_at),
+            completed_at: run.completed_at,
+            status: run.status,
+            trigger_kind: run.trigger_kind,
+            is_next_run: false,
+            clock_adjusted: false,
+            clock_note: None,
+            catch_up_missed: linked_auto.map(|a| a.catch_up_missed).unwrap_or(false),
+            summary_markdown: (!run.summary_markdown.trim().is_empty())
+                .then_some(run.summary_markdown),
+            error_text: run.error_text,
+            thread_id: run.thread_id,
+            workflow_id: linked_auto.and_then(|a| a.workflow_id.clone()),
+            selection_mode: run.selection_mode,
+            selection_reason: run.selection_reason,
+            fallback_state: run.fallback_state,
+            knowledge_citations: run.knowledge_citations,
+        });
+    }
+
+    let make_projected = |auto: &Automation, slot_ts: i64, is_next: bool, clock_adj: bool| {
+        let minion = minion_map.get(&auto.minion_id);
+        let role_name = minion
+            .and_then(|m| role_map.get(&m.role_id))
+            .cloned()
+            .unwrap_or_else(|| "Teammate".to_string());
+        let summary = format_schedule_summary_plain(
+            &auto.schedule_kind,
+            &auto.schedule_time,
+            &auto.schedule_days,
+            auto.interval_hours,
+        );
+        CalendarOccurrence {
+            occurrence_key: format_occurrence_key(&auto.id, slot_ts),
+            kind: "scheduled".to_string(),
+            automation_id: Some(auto.id.clone()),
+            run_id: None,
+            minion_id: Some(auto.minion_id.clone()),
+            minion_name: minion
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "Teammate".to_string()),
+            minion_role_name: role_name,
+            minion_character_id: minion
+                .map(|m| m.character_id.clone())
+                .unwrap_or_else(|| "cobalt".to_string()),
+            minion_palette_id: minion
+                .map(|m| m.palette_id.clone())
+                .unwrap_or_else(|| "indigo".to_string()),
+            title: auto.name.clone(),
+            schedule_kind: Some(auto.schedule_kind.clone()),
+            schedule_time: Some(auto.schedule_time.clone()),
+            schedule_summary: Some(summary),
+            scheduled_for_at: slot_ts,
+            started_at: None,
+            completed_at: None,
+            status: "scheduled".to_string(),
+            trigger_kind: "scheduled".to_string(),
+            is_next_run: is_next,
+            clock_adjusted: clock_adj,
+            clock_note: clock_adj.then(|| {
+                "Adjusted for daylight saving time so this schedule still runs.".to_string()
+            }),
+            catch_up_missed: auto.catch_up_missed,
+            summary_markdown: None,
+            error_text: None,
+            thread_id: None,
+            workflow_id: auto.workflow_id.clone(),
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
+            knowledge_citations: Vec::new(),
+        }
+    };
+
+    for auto in &automations {
+        if !auto.enabled {
+            continue;
+        }
+        let slots = project_automation_slots(auto, safe_start, safe_end, now_ms, 240);
+        for (slot_ts, is_next, clock_adj) in slots {
+            let key = format_occurrence_key(&auto.id, slot_ts);
+            if claimed_keys.contains(&key) {
+                continue;
+            }
+            occurrences.push(make_projected(auto, slot_ts, is_next, clock_adj));
+        }
+    }
+
+    occurrences.sort_by(|a, b| {
+        a.scheduled_for_at
+            .cmp(&b.scheduled_for_at)
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            .then_with(|| a.occurrence_key.cmp(&b.occurrence_key))
+    });
+
+    // Build chronological Upcoming Runs (next 31 days from now_ms, capped at 40 entries).
+    let upcoming_end = now_ms.saturating_add(31 * 86_400 * 1000);
+    let mut upcoming: Vec<CalendarOccurrence> = Vec::new();
+    for auto in &automations {
+        if !auto.enabled {
+            continue;
+        }
+        let slots = project_automation_slots(
+            auto,
+            auto.next_run_at.map(|t| t.min(now_ms)).unwrap_or(now_ms),
+            upcoming_end,
+            now_ms,
+            12,
+        );
+        for (slot_ts, is_next, clock_adj) in slots {
+            let key = format_occurrence_key(&auto.id, slot_ts);
+            if claimed_keys.contains(&key) {
+                continue;
+            }
+            upcoming.push(make_projected(auto, slot_ts, is_next, clock_adj));
+        }
+    }
+    upcoming.sort_by(|a, b| {
+        a.scheduled_for_at
+            .cmp(&b.scheduled_for_at)
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+    upcoming.truncate(40);
+
+    let (timezone_label, utc_offset_minutes) = current_local_timezone_info(now_ms);
+
+    Ok(CalendarRangeSnapshot {
+        range_start_ms: safe_start,
+        range_end_ms: safe_end,
+        now_ms,
+        timezone_label,
+        utc_offset_minutes,
+        clock_reconciled_count,
+        occurrences,
+        upcoming,
+    })
 }
 
 /// Resolves an optional backup `(CliProviderId, Option<String>)` distinct from the primary pair.
@@ -598,8 +1121,10 @@ impl SchedulerRuntime {
         if *stopped {
             return;
         }
+        let now = now_unix_ms();
+        let _ = reconcile_schedule_clock_changes(&ctx.db, now);
         let Ok(claimed) = ctx.db.claim_due_automations(
-            now_unix_ms(),
+            now,
             CATCH_UP_WINDOW_MS,
             compute_next_for_automation,
         ) else {
@@ -1759,6 +2284,8 @@ fn fallback_failed_run(run_id: &str, automation: &Automation, msg: &str) -> Auto
         fallback_state: None,
         fallback_reason: None,
         knowledge_citations: Vec::new(),
+        occurrence_key: None,
+        scheduled_for_at: None,
     }
 }
 
@@ -2116,7 +2643,8 @@ mod tests {
             Some(next_wd)
         );
         let month_end = compute_next_run_at("monthly", "00:00", &[31], 4, base).unwrap();
-        assert_eq!(Local.timestamp_millis_opt(month_end).unwrap().day(), 28);
+        // December has 31 days; B.11 clamps monthly day 31 to each month's real last day (31 in Dec, 28/29 in Feb).
+        assert_eq!(Local.timestamp_millis_opt(month_end).unwrap().day(), 31);
         assert_eq!(Local.timestamp_millis_opt(month_end).unwrap().hour(), 0);
         assert_eq!((d_wk.hour(), d_wk.minute()), (14, 30));
 
@@ -3093,5 +3621,195 @@ exit 1
             .collect();
         assert_eq!(saved_usage.len(), 1);
         assert_eq!(saved_usage[0].fallback_state.as_deref(), Some("blocked_after_action"));
+    }
+
+    #[test]
+    fn b11_calendar_month_boundaries_leap_year_dst_clock_reconcile_and_missed_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("mbots.db")).unwrap();
+        let minion = db
+            .hire_transaction(|tx| {
+                tx.insert_minion("Bramble", "sales", "bramble", "sky", "bramble", 1, None, None, None)
+            })
+            .unwrap();
+
+        // 1. Monthly day 31 clamps cleanly across non-leap Feb (2026) and leap Feb (2028) + year rollover
+        let jan30_2026 = Local
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 1, 30)
+                    .unwrap()
+                    .and_hms_opt(8, 0, 0)
+                    .unwrap(),
+            )
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let m1 = compute_next_run_at("monthly", "09:00", &[31], 24, jan30_2026).unwrap();
+        let d1 = Local.timestamp_millis_opt(m1).single().unwrap().date_naive();
+        assert_eq!((d1.year(), d1.month(), d1.day()), (2026, 1, 31));
+
+        let m2 = compute_next_run_at("monthly", "09:00", &[31], 24, m1).unwrap();
+        let d2 = Local.timestamp_millis_opt(m2).single().unwrap().date_naive();
+        assert_eq!((d2.year(), d2.month(), d2.day()), (2026, 2, 28));
+
+        let m3 = compute_next_run_at("monthly", "09:00", &[31], 24, m2).unwrap();
+        let d3 = Local.timestamp_millis_opt(m3).single().unwrap().date_naive();
+        assert_eq!((d3.year(), d3.month(), d3.day()), (2026, 3, 31));
+
+        let m4 = compute_next_run_at("monthly", "09:00", &[31], 24, m3).unwrap();
+        let d4 = Local.timestamp_millis_opt(m4).single().unwrap().date_naive();
+        assert_eq!((d4.year(), d4.month(), d4.day()), (2026, 4, 30));
+
+        // Leap year 2028 -> Feb 29!
+        let jan31_2028 = Local
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2028, 1, 31)
+                    .unwrap()
+                    .and_hms_opt(9, 0, 0)
+                    .unwrap(),
+            )
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let leap_feb = compute_next_run_at("monthly", "09:00", &[31], 24, jan31_2028).unwrap();
+        let d_leap = Local.timestamp_millis_opt(leap_feb).single().unwrap().date_naive();
+        assert_eq!((d_leap.year(), d_leap.month(), d_leap.day()), (2028, 2, 29));
+
+        // Dec 31 -> Jan 1 year boundary for daily schedule
+        let dec31 = Local
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 12, 31)
+                    .unwrap()
+                    .and_hms_opt(10, 0, 0)
+                    .unwrap(),
+            )
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let jan1 = compute_next_run_at("daily", "09:00", &[], 24, dec31).unwrap();
+        let d_jan1 = Local.timestamp_millis_opt(jan1).single().unwrap();
+        assert_eq!((d_jan1.year(), d_jan1.month(), d_jan1.day(), d_jan1.hour(), d_jan1.minute()), (2027, 1, 1, 9, 0));
+
+        // 2. Wall-clock preservation across spring-forward (2026-03-08) and fall-back (2026-11-01) dates
+        for (y, mo, day) in [(2026, 3, 7), (2026, 10, 31)] {
+            let eve = Local
+                .from_local_datetime(
+                    &NaiveDate::from_ymd_opt(y, mo, day)
+                        .unwrap()
+                        .and_hms_opt(12, 0, 0)
+                        .unwrap(),
+                )
+                .earliest()
+                .unwrap()
+                .timestamp_millis();
+            let next_morning = compute_next_run_at("daily", "08:00", &[], 24, eve).unwrap();
+            let local_m = Local.timestamp_millis_opt(next_morning).single().unwrap();
+            assert_eq!(
+                (local_m.hour(), local_m.minute()),
+                (8, 0),
+                "Daily 08:00 must stay 08:00 local across DST boundaries"
+            );
+            let following_morning = compute_next_run_at("daily", "08:00", &[], 24, next_morning).unwrap();
+            let local_f = Local.timestamp_millis_opt(following_morning).single().unwrap();
+            assert_eq!((local_f.hour(), local_f.minute()), (8, 0));
+            assert!(following_morning > next_morning);
+        }
+
+        // Fall-back 01:30 must NEVER fire twice on the same date (2026-11-01)
+        let nov1_midnight = Local
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 11, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 15, 0)
+                    .unwrap(),
+            )
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let first_0130 = compute_next_run_at("daily", "01:30", &[], 24, nov1_midnight).unwrap();
+        let next_after_0130 = compute_next_run_at("daily", "01:30", &[], 24, first_0130).unwrap();
+        assert_ne!(
+            Local.timestamp_millis_opt(first_0130).single().unwrap().date_naive(),
+            Local.timestamp_millis_opt(next_after_0130).single().unwrap().date_naive(),
+            "Daily 01:30 must step to Nov 2 instead of firing twice on a fall-back DST night"
+        );
+
+        // 3. Clock-change reconciliation + Calendar Day/Week/Month/Upcoming parity + missed run reconciliation
+        let base_now = dec31;
+        let drifted_next = jan1 + 3 * 3_600 * 1000; // Simulates stale next_run_at shifted +3h by a timezone change
+        let auto = db
+            .save_automation(
+                &crate::db::SaveAutomationInput {
+                    id: None,
+                    minion_id: minion.id.clone(),
+                    name: "Morning pipeline brief".into(),
+                    prompt: "Summarize pipeline.".into(),
+                    workflow_id: None,
+                    schedule_kind: "daily".into(),
+                    schedule_time: Some("09:00".into()),
+                    schedule_days: None,
+                    interval_hours: None,
+                    enabled: Some(true),
+                    catch_up_missed: Some(false),
+                    delivery_mode: Some("briefing_and_chat".into()),
+                    finish_check: None,
+                },
+                Some(drifted_next),
+            )
+            .unwrap();
+
+        let month_snap = build_calendar_range(
+            &db,
+            base_now - 2 * 86_400 * 1000,
+            base_now + 10 * 86_400 * 1000,
+            base_now,
+        )
+        .unwrap();
+        assert_eq!(month_snap.clock_reconciled_count, 1);
+        let refreshed = db.get_automation(&auto.id).unwrap();
+        assert_eq!(refreshed.next_run_at, Some(jan1), "Clock reconciliation must restore 09:00 local");
+        assert_eq!(
+            month_snap.upcoming[0].scheduled_for_at, jan1,
+            "Upcoming first run must match automations.next_run_at identically"
+        );
+        assert!(month_snap.upcoming[0].is_next_run);
+
+        // Week range starting Dec 28 -> Jan 4 agrees identically with Month and Upcoming
+        let week_snap = build_calendar_range(
+            &db,
+            base_now - 3 * 86_400 * 1000,
+            base_now + 4 * 86_400 * 1000,
+            base_now,
+        )
+        .unwrap();
+        let week_next = week_snap.occurrences.iter().find(|o| o.is_next_run).unwrap();
+        assert_eq!(week_next.scheduled_for_at, jan1);
+        assert_eq!(week_next.occurrence_key, format_occurrence_key(&auto.id, jan1));
+
+        // Simulate missing the Jan 1 run by 15 minutes with catch_up_missed = false -> single missed slot, zero duplicates
+        let jan1_plus_15m = jan1 + 15 * 60 * 1000;
+        let claimed = db
+            .claim_due_automations(jan1_plus_15m, CATCH_UP_WINDOW_MS, compute_next_for_automation)
+            .unwrap();
+        assert!(claimed.is_empty());
+
+        let after_miss = build_calendar_range(
+            &db,
+            jan1 - 3_600 * 1000,
+            jan1 + 3 * 86_400 * 1000,
+            jan1_plus_15m,
+        )
+        .unwrap();
+        let jan1_slots: Vec<_> = after_miss
+            .occurrences
+            .iter()
+            .filter(|o| o.occurrence_key == format_occurrence_key(&auto.id, jan1))
+            .collect();
+        assert_eq!(jan1_slots.len(), 1, "Missed occurrence must merge cleanly without duplicate slots");
+        assert_eq!(jan1_slots[0].status, "missed");
+        assert_eq!(
+            after_miss.upcoming[0].scheduled_for_at,
+            db.get_automation(&auto.id).unwrap().next_run_at.unwrap()
+        );
     }
 }

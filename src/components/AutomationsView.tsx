@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   CalendarClock,
+  CalendarDays,
   CheckCircle2,
   Clock,
   Globe,
@@ -38,6 +39,7 @@ const AutomationEditorModal = lazy(() =>
 
 export interface AutomationsViewProps {
   onOpenBriefing: () => void;
+  onOpenCalendar?: () => void;
   onOpenMinionChat: (minionId: string) => void;
   onOpenHire: () => void;
 }
@@ -100,6 +102,7 @@ function ScheduleBotStatus({
 
 export function AutomationsView({
   onOpenBriefing,
+  onOpenCalendar,
   onOpenMinionChat,
   onOpenHire,
 }: AutomationsViewProps) {
@@ -224,6 +227,12 @@ export function AutomationsView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {onOpenCalendar ? (
+                <Button variant="secondary" size="sm" onClick={onOpenCalendar}>
+                  <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Calendar</span>
+                </Button>
+              ) : null}
               <Button variant="secondary" size="sm" onClick={onOpenBriefing}>
                 <Sun className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Morning Briefing</span>

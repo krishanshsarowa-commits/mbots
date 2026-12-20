@@ -206,9 +206,9 @@ describe('automationsStore', () => {
     const store = useAutomationsStore.getState();
     const saved = await store.saveAutomationItem({
       minionId: teammate.id, name: 'Cash', prompt: 'Check cash',
-      deliveryMode: 'dedicated_thread', scheduleKind: 'monthly', scheduleDays: [31],
+      deliveryMode: 'dedicated_thread', scheduleKind: 'monthly', scheduleDays: [35],
     });
-    expect(saved.scheduleDays).toEqual([28]);
+    expect(saved.scheduleDays).toEqual([31]);
     const run = await store.triggerRunNow(saved.id, 'codex');
     const threads = await listThreads(teammate.id);
     expect(threads.find((t) => t.id === run.threadId)?.title).toBe('Schedule: Cash');
