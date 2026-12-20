@@ -278,14 +278,15 @@ function readWindowsProcessTree(rootPid) {
     $procs = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, WorkingSetSize
     $byParent = @{}
     foreach ($p in $procs) {
-      if (-not $byParent.ContainsKey($p.ParentProcessId)) { $byParent[$p.ParentProcessId] = @() }
-      $byParent[$p.ParentProcessId] += $p
+      $ppid = [int]$p.ParentProcessId
+      if (-not $byParent.ContainsKey($ppid)) { $byParent[$ppid] = @() }
+      $byParent[$ppid] += $p
     }
     $byId = @{}
-    foreach ($p in $procs) { $byId[$p.ProcessId] = $p }
+    foreach ($p in $procs) { $byId[[int]$p.ProcessId] = $p }
     $visited = New-Object 'System.Collections.Generic.HashSet[int]'
     $queue = New-Object 'System.Collections.Generic.Queue[int]'
-    $queue.Enqueue(${rootPid})
+    $queue.Enqueue([int]${rootPid})
     $tree = @()
     while ($queue.Count -gt 0) {
       $id = $queue.Dequeue()
@@ -293,16 +294,16 @@ function readWindowsProcessTree(rootPid) {
       if ($byId.ContainsKey($id)) {
         $p = $byId[$id]
         $tree += [PSCustomObject]@{
-          pid = $p.ProcessId
+          pid = [int]$p.ProcessId
           name = $p.Name
           rss_mb = [math]::Round(($p.WorkingSetSize / 1MB), 2)
         }
       }
       if ($byParent.ContainsKey($id)) {
-        foreach ($child in $byParent[$id]) { $queue.Enqueue($child.ProcessId) }
+        foreach ($child in $byParent[$id]) { $queue.Enqueue([int]$child.ProcessId) }
       }
     }
-    $totalBytes = ($tree | ForEach-Object { $byId[$_.pid].WorkingSetSize } | Measure-Object -Sum).Sum
+    $totalBytes = ($tree | ForEach-Object { $byId[[int]$_.pid].WorkingSetSize } | Measure-Object -Sum).Sum
     [PSCustomObject]@{
       total_mb = [math]::Round(($totalBytes / 1MB), 2)
       processes = $tree

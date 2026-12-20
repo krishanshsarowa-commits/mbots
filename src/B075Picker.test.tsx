@@ -1073,5 +1073,10 @@ describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
       window.localStorage.getItem('mbots:browser-db:v2')!,
     ) as { providerAccounts?: Array<{ id: string }> };
     expect(rawAfterDoomed.providerAccounts?.some((a) => a.id === doomedAcct.id)).toBe(false);
+
+    clearBrowserDbMemoryCacheForTests();
+    useProvidersStore.getState().reset();
+    const reloadedDoomed = await useProvidersStore.getState().recheckAccounts();
+    expect(reloadedDoomed.some((a) => a.id === doomedAcct.id)).toBe(false);
   });
 });

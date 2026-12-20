@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const MAX_CONCURRENT_TEAM_RUNS: usize = 4;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) static MOCK_ENV: Mutex<()> = Mutex::new(());
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);

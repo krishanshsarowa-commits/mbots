@@ -406,7 +406,9 @@ async function openUsageTab(p, tabName) {
 
 async function ledgerRowCount(p) {
   await ensureSectionOpen(p, /Activity ledger/i);
-  return usageMain(p).getByRole('region', { name: 'Activity ledger' }).locator('article').count();
+  const region = usageMain(p).getByRole('region', { name: 'Activity ledger' });
+  await region.getByText('Loading usage records…').waitFor({ state: 'hidden' });
+  return region.locator('article').count();
 }
 
 async function journey(theme, width, height) {
