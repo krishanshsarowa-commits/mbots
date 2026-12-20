@@ -1,9 +1,10 @@
 # Bucket B.08 Owner Checkpoint — Automatic Model Selection & Safe Fallback
 
-- **Branch:** `b-v2-08-auto-model-fallback` (branched from `6273e32` on `b-v2-07-5-nothing-ui-picker`)
-- **Status:** **STOPPED AT OWNER CHECKPOINT — awaiting explicit owner review and acceptance before B.09**
+- **Branch:** `b-v2-08-auto-model-fallback` (commit `2d65095`, branched from `6273e32` on `b-v2-07-5-nothing-ui-picker`)
+- **Status:** **Approved by product owner · 20 December 2026**
 - **Builder:** Gemini 4 Neon (operating independently per explicit owner authorization while the owner's ChatGPT subscription is paused)
 - **Independent GPT-6.3 Astra Review:** **Deferred** — `codex` provider unavailable while owner's ChatGPT subscription is paused; no substitute model was used. Full adversarial self-audit completed below.
+- **Archived Windows Reference Binary:** `mbots-b08.exe` (schema 13, `8,807,936` bytes, SHA-256 `6d9af598fd810f5c9b679a09f7f68c687fea0eaf6f80991cbbe4222eadc6da3f`) archived before B.09 planning.
 - **Protected Baseline & Dependencies:** Zero new npm or Rust dependencies; `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `.github/workflows/*`, and prior bucket artifacts (`v2-b02`–`v2-b07.5`) remain untouched.
 
 ---
@@ -85,4 +86,4 @@
 ---
 
 ## 4. Next Step
-**STOP HERE.** Awaiting explicit owner review of `docs/buckets/v2-b08/index.html` and this checkpoint before approving B.08 or planning B.09 (Library for uploads and bot outputs). Do not merge to `main`, bump version, or publish a release without explicit approval.
+**B.08 approved on 20 December 2026.** Planning **Bucket B.09 (Library for uploads and bot outputs)** in [V2-B09-PLAN.md](V2-B09-PLAN.md); awaiting explicit owner approval of the B.09 plan before starting implementation. Do not merge to `main`, bump version, or publish a release without explicit approval.

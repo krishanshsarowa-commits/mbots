@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md), [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md) and [B.07.5 Nothing OS & picker](buckets/V2-B07.5-CHECKPOINT.md) approved · 20 December 2026** · [B.08 checkpoint pending owner review](buckets/V2-B08-CHECKPOINT.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md), [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md), [B.07.5 Nothing OS & picker](buckets/V2-B07.5-CHECKPOINT.md) and [B.08 Auto & fallback](buckets/V2-B08-CHECKPOINT.md) approved · 20 December 2026** · [Proposed B.09 plan](buckets/V2-B09-PLAN.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -70,13 +70,13 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 | **B.05** | [Providers by computer and account](buckets/V2-B05-PLAN.md) | B.02 | [Approved](buckets/V2-B05-CHECKPOINT.md) after review of [ten views](buckets/v2-b05/index.html), isolated accounts, binary 8 → 9 upgrade and 50-bot performance. |
 | **B.06** | [Local usage records and optional provider history](buckets/V2-B06-PLAN.md) | B.05 | [Approved](buckets/V2-B06-CHECKPOINT.md) after review of [six views](buckets/v2-b06/index.html), double-import reconciliation, non-destructive removal, binary 9 → 10 upgrade, 3-platform CI and 50-bot performance. |
 | **B.07** | [Usage dashboard, budgets and alerts](buckets/V2-B07-PLAN.md) | B.06 | [Approved](buckets/V2-B07-CHECKPOINT.md) after review of [eight views](buckets/v2-b07/index.html), 19 independent review rounds, binary 10 → 11 & 8 → 11 upgrade/rollback and 50-bot performance. |
-| **B.08** | [Automatic model selection and safe fallback](buckets/V2-B08-PLAN.md) | B.05–07.5, B7 | [Checkpoint ready for owner review](buckets/V2-B08-CHECKPOINT.md) after review of [eleven views](buckets/v2-b08/index.html), native Windows 3-binary `12 → 13 → 12` & `8 → 13 → 8` upgrade/rollback, and 50-bot performance (independent Astra review deferred during ChatGPT pause). |
+| **B.08** | [Automatic model selection and safe fallback](buckets/V2-B08-PLAN.md) | B.05–07.5, B7 | [Approved](buckets/V2-B08-CHECKPOINT.md) after review of [eleven views](buckets/v2-b08/index.html), native Windows 3-binary `12 → 13 → 12` & `8 → 13 → 8` upgrade/rollback, and 50-bot performance (independent Astra review deferred during ChatGPT pause). |
 
 ### 3 · Find and reuse the team's work
 
 | Bucket | Deliverable | Uses | Owner checkpoint |
 |---|---|---|---|
-| **B.09** | Library for uploads and bot outputs | B.02 | Find a generated proposal and an uploaded sheet by search, folder, file type, bot, recent activity or workflow. Switch grid/list, preview, open the originating chat and find work from an archived bot. |
+| **B.09** | [Library for uploads and bot outputs](buckets/V2-B09-PLAN.md) | B.02 | Find a generated proposal and an uploaded sheet by search, folder, file type, bot, recent activity or workflow. Switch grid/list, preview, open the originating chat and find work from an archived bot. |
 | **B.10** | Versions and shared company knowledge | B.09 | Publish a price sheet to Sales only. Verify a permitted answer identifies the file and version. Test a denied read, replace the sheet, restore a version and revoke access. |
 
 ### 4 · Follow a customer from lead to outcome
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Approve the **B.08** checkpoint ([approved plan](buckets/V2-B08-PLAN.md)) after implementation and verification before starting B.09. The B7 merge and private preview remain separate decisions.
+**Next decision** — Approve the [B.09 plan](buckets/V2-B09-PLAN.md) before starting Library implementation. The B7 merge and private preview remain separate decisions.
