@@ -1,6 +1,6 @@
 # Section B · M Bots 2.0
 
-**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md), [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md), [B.07.5 Nothing OS & picker](buckets/V2-B07.5-CHECKPOINT.md), [B.08 Auto & fallback](buckets/V2-B08-CHECKPOINT.md) and [B.09 Library](buckets/V2-B09-CHECKPOINT.md) approved · 20 December 2026** · [Proposed B.10 plan](buckets/V2-B10-PLAN.md)
+**Roadmap, [B.01 design](buckets/V2-B01-CHECKPOINT.md), [B.02 desktop](buckets/V2-B02-CHECKPOINT.md), [B.03 avatars](buckets/V2-B03-CHECKPOINT.md), [B.04 Connected Apps](buckets/V2-B04-CHECKPOINT.md), [B.05 Providers](buckets/V2-B05-CHECKPOINT.md), [B.06 Usage records](buckets/V2-B06-CHECKPOINT.md), [B.07 Usage dashboard](buckets/V2-B07-CHECKPOINT.md), [B.07.5 Nothing OS & picker](buckets/V2-B07.5-CHECKPOINT.md), [B.08 Auto & fallback](buckets/V2-B08-CHECKPOINT.md), [B.09 Library](buckets/V2-B09-CHECKPOINT.md) and [B.10 Versions & Knowledge](buckets/V2-B10-CHECKPOINT.md) approved · 20 December 2026** · [Proposed B.11 plan](buckets/V2-B11-PLAN.md)
 
 **Orchestrator and reviewer** — GPT 6.3 Astra · **Builder** — Gemini 4 Neon · **Approver** — the product owner
 
@@ -77,13 +77,13 @@ Each row is a separate, reviewable bucket. The sequence is proposed. The depende
 | Bucket | Deliverable | Uses | Owner checkpoint |
 |---|---|---|---|
 | **B.09** | [Library for uploads and bot outputs](buckets/V2-B09-PLAN.md) | B.02 | [Approved](buckets/V2-B09-CHECKPOINT.md) after review of [eight views](buckets/v2-b09/index.html), native Windows 3-binary `13 → 14 → 13` & `8 → 14 → 8` upgrade/rollback, and 50-bot performance (empty & 120-item Library; independent Astra review deferred during ChatGPT pause). |
-| **B.10** | [Versions and shared company knowledge](buckets/V2-B10-PLAN.md) | B.09 | [Ready for owner review](buckets/V2-B10-CHECKPOINT.md) — review [ten views](buckets/v2-b10/index.html), native Windows 3-binary `14 → 15 → 14` & `8 → 15 → 8` upgrade/rollback, execution isolation, and 50-bot performance (empty & 120-item versioned/shared Library; independent Astra review deferred during ChatGPT pause). |
+| **B.10** | [Versions and shared company knowledge](buckets/V2-B10-PLAN.md) | B.09 | [Approved](buckets/V2-B10-CHECKPOINT.md) after review of [ten views](buckets/v2-b10/index.html), native Windows 3-binary `14 → 15 → 14` & `8 → 15 → 8` upgrade/rollback, execution isolation, and 50-bot performance (empty & 120-item versioned/shared Library; independent Astra review deferred during ChatGPT pause). |
 
 ### 4 · Follow a customer from lead to outcome
 
 | Bucket | Deliverable | Uses | Owner checkpoint |
 |---|---|---|---|
-| **B.11** | Day, Week and Month calendar with upcoming runs | B.02, B7 | Edit a recurring schedule from Week. Verify all views agree with the next real run, including month boundaries, missed runs and clock changes. |
+| **B.11** | [Day, Week and Month calendar with upcoming runs](buckets/V2-B11-PLAN.md) | B.02, B7 | Edit a recurring schedule from Week. Verify all views agree with the next real run, including month boundaries, missed runs and clock changes. |
 | **B.12** | Contacts, companies and communication history | B.04, B.09 | Create a company with two contacts. Link notes, permitted messages, files and conversations to the correct person. Check duplicate handling and history after restart. |
 | **B.13** | Leads, deals, stages and bot ownership | B.12 | Assign Sales, move a deal across a Kanban board or via keyboard, change its value and close date, and recover the same state in list view. |
 | **B.14** | Automated customer follow-ups | B.10–13, B7 | Schedule a draft, change the date once, reject it, revise and approve it. Check one calendar occurrence, one approved test delivery and one recorded outcome. Stop future work when a lead opts out or a deal closes. |
@@ -128,4 +128,4 @@ For buckets that change the app, run frontend lint, type checks and tests, Rust 
 
 **Performance commitments.** Target a median under two seconds to an interactive window over five cold starts with 50 bots. Keep each installer below 100 MB. Track settled memory and switching latency on an 8 GB machine, investigate regressions and record them at each checkpoint. Preserve the [existing performance budgets](../scripts/perf/budgets.json). The [recorded B7 Linux run](../perf-results/linux.json) measured a 1,573 ms median and 215.57 MB idle PSS. These are reference values. Measure 2.0 independently, including a populated Library and CRM, pending work and an unavailable computer.
 
-**Next decision** — Review and approve the [B.10 checkpoint](buckets/V2-B10-CHECKPOINT.md) before planning B.11 (Day, Week and Month calendar with upcoming runs). The B7 merge and private preview remain separate decisions.
+**Next decision** — Approve the [B.11 plan](buckets/V2-B11-PLAN.md) before starting Day, Week and Month calendar implementation. The B7 merge and private preview remain separate decisions.

@@ -1,7 +1,7 @@
 # Bucket B.10 Owner Checkpoint — Versions & Shared Company Knowledge
 
-- **Branch:** `b-v2-10-versions-knowledge` (branched from `cabe72c` on `b-v2-09-library`)
-- **Status:** **Ready for owner review · 20 December 2026**
+- **Branch:** `b-v2-10-versions-knowledge` (commit `d9733b0`, branched from `cabe72c` on `b-v2-09-library`)
+- **Status:** **Approved by product owner · 20 December 2026**
 - **Builder:** Gemini 4 Neon (operating independently per explicit owner authorization while the owner's ChatGPT subscription is paused)
 - **Independent GPT-6.3 Astra Review:** **Deferred** — `codex` provider unavailable while owner's ChatGPT subscription is paused; no substitute model was used. Full adversarial self-audit completed below.
 - **Archived Windows Reference Binary:** `mbots-b10.exe` (schema 15, `9,285,120` bytes, SHA-256 `b038664c5979c48939fdb5471948b449422aa4f36d8777fbbe97c1fd20dc3f4b`) archived alongside `mbots-b09.exe`, `mbots-b08.exe`, and `mbots-b7.exe`.
@@ -94,4 +94,4 @@
 ---
 
 ## 4. Next Step
-**Stopped at the Bucket B.10 Owner Checkpoint.** Please review [the B.10 interactive gallery](v2-b10/index.html) and reply to **approve B.10** (or request changes) before planning **Bucket B.11 (Day, Week and Month calendar with upcoming runs)**. Do not merge to `main`, bump version, or publish a release without explicit approval.
+**B.10 approved on 20 December 2026.** Planning **Bucket B.11 (Day, Week and Month calendar with upcoming runs)** in [V2-B11-PLAN.md](V2-B11-PLAN.md); awaiting explicit owner approval of the B.11 plan before branching or starting implementation. Do not merge to `main`, bump version, or publish a release without explicit approval.
