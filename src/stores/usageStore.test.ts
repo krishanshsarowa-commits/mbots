@@ -816,4 +816,81 @@ describe('usageStore (B.06 local records & optional provider history)', () => {
     expect(useUsageStore.getState().dashboardGroupBy).toBe('account');
     expect(useUsageStore.getState().dashboard?.groups.map((g) => g.filterValue)).toEqual(['sys-codex']);
   });
+
+  it('clears retained 7-day records when selecting a day after a failed dimension switch (Review #3 Medium #1)', async () => {
+    const now = Date.now();
+    recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'codex',
+      accountId: 'sys-codex',
+      accountName: 'Codex (System)',
+      modelId: 'gpt-5',
+      attemptKind: 'chat',
+      status: 'completed',
+      minionId: 'm-1',
+      minionName: 'Bramble',
+      uncachedInputTokens: 500,
+      cacheReadTokens: 0,
+      outputTokens: 100,
+      startedAt: now - 2 * 86_400_000,
+    });
+    recordBrowserUsageAttempt(browserRuntime, {
+      providerId: 'codex',
+      accountId: 'sys-codex',
+      accountName: 'Codex (System)',
+      modelId: 'gpt-5',
+      attemptKind: 'chat',
+      status: 'completed',
+      minionId: 'm-1',
+      minionName: 'Bramble',
+      uncachedInputTokens: 700,
+      cacheReadTokens: 0,
+      outputTokens: 150,
+      startedAt: now - 3_600_000,
+    });
+
+    // 1. Load 7 days of Model data.
+    await useUsageStore.getState().loadDashboard({ range: '7d', groupBy: 'model' });
+    const initialDash = useUsageStore.getState().dashboard!;
+    expect(initialDash.records.length).toBe(2);
+    expect(useUsageStore.getState().dashboardDay).toBeNull();
+    const targetDay = initialDash.days[initialDash.days.length - 1]!.dayKey;
+
+    // 2. Switch to Account and reject -> dashboardSnapshotQuery cleared, totals/records retained with dashboardDay=null.
+    const failAccount = vi
+      .spyOn(usageApi, 'getUsageDashboard')
+      .mockRejectedValueOnce(new Error('Account breakdown failed'));
+    await expect(useUsageStore.getState().setGroupBy('account')).rejects.toThrow(
+      /Account breakdown failed/i,
+    );
+    expect(useUsageStore.getState().dashboard).not.toBeNull();
+    expect(useUsageStore.getState().dashboardDay).toBeNull();
+    failAccount.mockRestore();
+
+    // 3. Select a specific day on the retained chart -> pending request MUST clear previous 7-day dashboard/records immediately!
+    let rejectDay!: (err: Error) => void;
+    const pendingDay = new Promise<usageApi.UsageDashboard>((_, reject) => {
+      rejectDay = reject;
+    });
+    const spyDay = vi.spyOn(usageApi, 'getUsageDashboard').mockReturnValueOnce(pendingDay);
+    const dayPromise = useUsageStore.getState().setActiveDay(targetDay);
+
+    expect(useUsageStore.getState().query.day).toBe(targetDay);
+    expect(useUsageStore.getState().dashboard).toBeNull();
+    expect(useUsageStore.getState().dashboardDay).toBeNull();
+    expect(useUsageStore.getState().dashboardGroupBy).toBeNull();
+    expect(useUsageStore.getState().dashboardLoading).toBe(true);
+
+    // 4. Reject day request -> 7-day records MUST stay cleared indefinitely.
+    rejectDay(new Error('Day drill-down failed'));
+    await expect(dayPromise).rejects.toThrow(/Day drill-down failed/i);
+    expect(useUsageStore.getState().dashboard).toBeNull();
+    expect(useUsageStore.getState().dashboardDay).toBeNull();
+    expect(useUsageStore.getState().dashboardError).toMatch(/Day drill-down failed/i);
+
+    // 5. Recovery loads only the selected day's record.
+    spyDay.mockRestore();
+    await useUsageStore.getState().loadDashboard();
+    expect(useUsageStore.getState().dashboardDay).toBe(targetDay);
+    expect(useUsageStore.getState().dashboard?.records.length).toBe(1);
+  });
 });

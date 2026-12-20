@@ -724,23 +724,28 @@ export const useProvidersStore = create<ProvidersState>((set, get) => ({
   setDefaultModel: async (providerId, model) => {
     refreshGeneration += 1;
     const clean = model?.trim() ?? '';
-    await setSettingStrict(`default_model:${providerId}`, clean);
     const sysAcct = get().accounts.find((a) => a.id === sysAccountId(providerId));
     if (sysAcct) {
-      try {
-        const updated = await apiUpdateProviderAccount({
-          id: sysAcct.id,
-          name: sysAcct.name,
-          defaultModel: clean || null,
-          binaryOverride: sysAcct.binaryOverride,
-        });
-        set((state) => ({
+      // updateProviderAccount atomically persists both provider_accounts.default_model and
+      // the legacy default_model:<provider> setting (rolling back on error); propagate failures.
+      const updated = await apiUpdateProviderAccount({
+        id: sysAcct.id,
+        name: sysAcct.name,
+        defaultModel: clean || null,
+        binaryOverride: sysAcct.binaryOverride,
+      });
+      set((state) => {
+        const next = { ...state.defaultModels };
+        if (clean) next[providerId] = clean;
+        else delete next[providerId];
+        return {
           accounts: state.accounts.map((a) => (a.id === updated.id ? updated : a)),
-        }));
-      } catch {
-        // Keep legacy setting update even if account list wasn't hydrated yet.
-      }
+          defaultModels: next,
+        };
+      });
+      return;
     }
+    await setSettingStrict(`default_model:${providerId}`, clean);
     set((state) => {
       const next = { ...state.defaultModels };
       if (clean) next[providerId] = clean;

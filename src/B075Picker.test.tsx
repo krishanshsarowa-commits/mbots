@@ -772,4 +772,188 @@ describe('B.07.5 custom account, model, and effort picker (Task 5)', () => {
     expect(await getSetting('backup_provider_account_id')).toBe('sys-claude');
     expect(await getSetting('backup_provider')).toBe('claude');
   });
+
+  it('rolls back partial writes cleanly under genuine quota exhaustion and propagates setDefaultModel failures (Review #3 Medium #2)', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: '/usr/local/bin/codex',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '0.118.0',
+        statusNote: 'Ready',
+        models: ['gpt-5'],
+        installHint: '',
+        loginCommand: 'codex login',
+      },
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        binaryPath: '/usr/local/bin/claude',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '2.1.0',
+        statusNote: 'Ready',
+        models: ['claude-sonnet-4'],
+        installHint: '',
+        loginCommand: 'claude login',
+      },
+    ]);
+
+    await useProvidersStore.getState().recheckAccounts();
+    await useProvidersStore.getState().setDefaultAccount('sys-codex');
+    await useProvidersStore.getState().setDefaultModel('codex', 'gpt-5');
+    await useProvidersStore.getState().setBackupAccount('sys-claude', 'claude-sonnet-4');
+
+    // Measure current localStorage size (keys + values) and build a capacity-limited proxy
+    // that lets shorter writes ('sys-codex'/'codex') + the new account-model key succeed,
+    // then throws QuotaExceededError on the final legacy backup_model:codex key!
+    const currentStorageSize = () => {
+      let total = 0;
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const k = window.localStorage.key(i)!;
+        total += k.length + (window.localStorage.getItem(k)?.length ?? 0);
+      }
+      return total;
+    };
+    const origSetItem = Storage.prototype.setItem;
+    const newModel = 'gpt-5-preview-extended';
+    // Switching sys-claude->sys-codex (-1) & claude->codex (-1) frees 2 chars;
+    // creating mbots:setting:backup_model_account:sys-codex + newModel consumes (45 + 22 = 67) chars.
+    // Set ceiling to initial + 67 so writes 0, 1, 2 succeed and write 3 (backup_model:codex) hits QuotaExceededError!
+    const initialSize = currentStorageSize();
+    const acctModelKey = 'mbots:setting:backup_model_account:sys-codex';
+    const quotaLimit = initialSize - 2 + acctModelKey.length + newModel.length;
+    let intermediateWritesSucceeded = 0;
+
+    const capacitySpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      const prev = this.getItem(key);
+      const delta =
+        prev === null ? key.length + value.length : value.length - prev.length;
+      if (currentStorageSize() + delta > quotaLimit) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      intermediateWritesSucceeded += 1;
+      origSetItem.call(this, key, value);
+    });
+
+    try {
+      await expect(
+        useProvidersStore.getState().setBackupAccount('sys-codex', newModel),
+      ).rejects.toThrow(/Quota exceeded/i);
+      // Confirm intermediate writes genuinely succeeded before hitting the ceiling (not a mock-all rejection!).
+      expect(intermediateWritesSucceeded).toBeGreaterThanOrEqual(3);
+    } finally {
+      capacitySpy.mockRestore();
+    }
+
+    // Every affected setting key AND visible Zustand state MUST be fully restored to sys-claude!
+    expect(useProvidersStore.getState().backupAccountId).toBe('sys-claude');
+    expect(useProvidersStore.getState().backupProviderId).toBe('claude');
+    expect(useProvidersStore.getState().backupModelsByAccountId['sys-claude']).toBe('claude-sonnet-4');
+    expect(useProvidersStore.getState().backupModelsByAccountId['sys-codex']).toBeUndefined();
+    expect(await getSetting('backup_provider_account_id')).toBe('sys-claude');
+    expect(await getSetting('backup_provider')).toBe('claude');
+    expect(await getSetting('backup_model_account:sys-claude')).toBe('claude-sonnet-4');
+    expect(await getSetting('backup_model:claude')).toBe('claude-sonnet-4');
+    expect(await getSetting('backup_model_account:sys-codex')).toBeNull();
+    expect(await getSetting('backup_model:codex')).toBeNull();
+
+    // Verify full reload consistency after resetting store state.
+    useProvidersStore.getState().reset();
+    await useProvidersStore.getState().hydrateProviders();
+    expect(useProvidersStore.getState().backupAccountId).toBe('sys-claude');
+    expect(useProvidersStore.getState().backupProviderId).toBe('claude');
+    expect(useProvidersStore.getState().backupModelsByAccountId['sys-claude']).toBe('claude-sonnet-4');
+
+    // Also verify setDefaultModel propagates persistence failure without leaving default_model:codex out of sync!
+    const tightLimit = currentStorageSize();
+    const defaultModelSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      const prev = this.getItem(key);
+      const delta =
+        prev === null ? key.length + value.length : value.length - prev.length;
+      if (currentStorageSize() + delta > tightLimit) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      origSetItem.call(this, key, value);
+    });
+    try {
+      await expect(
+        useProvidersStore.getState().setDefaultModel('codex', 'gpt-5-much-longer-model'),
+      ).rejects.toThrow(/could not save|quota exceeded|storage/i);
+    } finally {
+      defaultModelSpy.mockRestore();
+    }
+
+    expect(useProvidersStore.getState().defaultModels.codex).toBe('gpt-5');
+    expect(
+      useProvidersStore.getState().accounts.find((a) => a.id === 'sys-codex')?.defaultModel,
+    ).toBe('gpt-5');
+    expect(await getSetting('default_model:codex')).toBe('gpt-5');
+
+    useProvidersStore.getState().reset();
+    await useProvidersStore.getState().hydrateProviders();
+    expect(useProvidersStore.getState().defaultModels.codex).toBe('gpt-5');
+    expect(
+      useProvidersStore.getState().accounts.find((a) => a.id === 'sys-codex')?.defaultModel,
+    ).toBe('gpt-5');
+  });
+
+  it('commits concurrent deletions of distinct accounts without overwriting or resurrecting either account (Review #3 Medium #3)', async () => {
+    setBrowserMockProviders([
+      {
+        id: 'codex',
+        name: 'Codex',
+        binaryPath: '/usr/local/bin/codex',
+        installed: true,
+        signedIn: true,
+        ready: true,
+        version: '0.118.0',
+        statusNote: 'Ready',
+        models: ['gpt-5'],
+        installHint: '',
+        loginCommand: 'codex login',
+      },
+    ]);
+
+    await useProvidersStore.getState().recheckAccounts();
+    const acctA = await useProvidersStore.getState().createAccount({
+      providerId: 'codex',
+      name: 'Codex · Concurrent A',
+    });
+    const acctB = await useProvidersStore.getState().createAccount({
+      providerId: 'codex',
+      name: 'Codex · Concurrent B',
+    });
+    expect(useProvidersStore.getState().accounts.some((a) => a.id === acctA.id)).toBe(true);
+    expect(useProvidersStore.getState().accounts.some((a) => a.id === acctB.id)).toBe(true);
+
+    // Fire overlapping deletions of two different accounts simultaneously.
+    await Promise.all([
+      useProvidersStore.getState().deleteAccount(acctA.id, false),
+      useProvidersStore.getState().deleteAccount(acctB.id, false),
+    ]);
+
+    // Both accounts MUST be removed in memory...
+    expect(useProvidersStore.getState().accounts.some((a) => a.id === acctA.id)).toBe(false);
+    expect(useProvidersStore.getState().accounts.some((a) => a.id === acctB.id)).toBe(false);
+
+    // ...and MUST stay permanently deleted in durable storage after full reload!
+    useProvidersStore.getState().reset();
+    const reloaded = await useProvidersStore.getState().recheckAccounts();
+    expect(reloaded.some((a) => a.id === acctA.id)).toBe(false);
+    expect(reloaded.some((a) => a.id === acctB.id)).toBe(false);
+    expect(reloaded.some((a) => a.id === 'sys-codex')).toBe(true);
+  });
 });

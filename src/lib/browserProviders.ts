@@ -12,7 +12,11 @@ import type {
   ReasoningEffort,
   UpdateProviderAccountInput,
 } from './api';
-import { getSetting, setSettingsStrictAtomic } from './tauri';
+import {
+  getBrowserSettingSync,
+  getSetting,
+  setBrowserSettingsStrictAtomicSync,
+} from './tauri';
 
 export const LOCAL_COMPUTER_ID = 'local';
 
@@ -600,7 +604,7 @@ export async function browserUpdateProviderAccount(
   });
   if (nextRecord.profileKind === 'system') {
     try {
-      await setSettingsStrictAtomic([[`default_model:${nextRecord.providerId}`, cleanModel ?? '']]);
+      setBrowserSettingsStrictAtomicSync([[`default_model:${nextRecord.providerId}`, cleanModel ?? '']]);
     } catch (err) {
       try {
         runtime.writeBrowserDbStrict(db);
@@ -636,10 +640,10 @@ export async function browserSetProviderAccountEnabled(
     providerAccounts: accounts.map((a) => (a.id === id ? updated : a)),
   });
   if (!enabled) {
-    const currentBackup = await getSetting('backup_provider_account_id');
+    const currentBackup = getBrowserSettingSync('backup_provider_account_id');
     if (currentBackup === id) {
       try {
-        await setSettingsStrictAtomic([
+        setBrowserSettingsStrictAtomicSync([
           ['backup_provider_account_id', ''],
           ['backup_provider', ''],
         ]);
@@ -699,7 +703,7 @@ export async function browserDeleteProviderAccount(
   }
   const remaining = accounts.filter((a) => a.id !== id);
   const settingUpdates: Array<[string, string]> = [[`backup_model_account:${id}`, '']];
-  const currentDefault = await getSetting('default_provider_account_id');
+  const currentDefault = getBrowserSettingSync('default_provider_account_id');
   if (currentDefault === id) {
     const fallback =
       remaining.find((a) => a.id === systemAccountId(existing.providerId as CliProviderId) && a.enabled) ??
@@ -712,7 +716,7 @@ export async function browserDeleteProviderAccount(
       settingUpdates.push(['default_provider', '']);
     }
   }
-  const currentBackup = await getSetting('backup_provider_account_id');
+  const currentBackup = getBrowserSettingSync('backup_provider_account_id');
   if (currentBackup === id) {
     settingUpdates.push(['backup_provider_account_id', '']);
     settingUpdates.push(['backup_provider', '']);
@@ -725,7 +729,7 @@ export async function browserDeleteProviderAccount(
     providerAccounts: remaining,
   });
   try {
-    await setSettingsStrictAtomic(settingUpdates);
+    setBrowserSettingsStrictAtomicSync(settingUpdates);
   } catch (err) {
     try {
       runtime.writeBrowserDbStrict(db);
@@ -749,7 +753,7 @@ export async function browserSetDefaultProviderAccount(
       `'${acct.name}' is disabled. Re-enable it before making it the default account.`,
     );
   }
-  await setSettingsStrictAtomic([
+  setBrowserSettingsStrictAtomicSync([
     ['default_provider_account_id', acct.id],
     ['default_provider', acct.providerId],
   ]);
@@ -763,7 +767,7 @@ export async function browserSetBackupProviderAccount(
 ): Promise<ProviderAccount | null> {
   const cleanModel = validateOptionalModel(backupModel);
   if (!accountId?.trim()) {
-    await setSettingsStrictAtomic([
+    setBrowserSettingsStrictAtomicSync([
       ['backup_provider_account_id', ''],
       ['backup_provider', ''],
     ]);
@@ -785,7 +789,7 @@ export async function browserSetBackupProviderAccount(
   if (acct.profileKind === 'system') {
     entries.push([`backup_model:${acct.providerId}`, cleanModel ?? '']);
   }
-  await setSettingsStrictAtomic(entries);
+  setBrowserSettingsStrictAtomicSync(entries);
   return acct;
 }
 
