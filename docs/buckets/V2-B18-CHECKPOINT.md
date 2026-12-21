@@ -1,6 +1,6 @@
 # Bucket B.18 Owner Checkpoint — Optional Tailscale and Cloudflare Connections
 
-- **Status:** Ready for owner review (awaiting explicit acceptance before planning B.19)
+- **Status:** Approved by product owner (archived Windows schema-23 reference binary `mbots-b18.exe`, SHA-256 `fd39112c814ee96d6e40c55fb3ce2cbc4e9b19088e54be11dbe5a9eb1d2ff3ec`)
 - **Branch:** `b-v2-18-tailscale-cloudflare`
 - **Approved Plan:** [V2-B18-PLAN.md](V2-B18-PLAN.md)
 - **Interactive Gallery:** [v2-b18/index.html](v2-b18/index.html) (`6` scenes × dark/light × `1100×720` and `760×520`)
