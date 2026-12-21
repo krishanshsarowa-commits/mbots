@@ -505,6 +505,125 @@ export function buildBrowserCalendarRange(
     }
   }
 
+  // Merge one-time CRM follow-ups from localStorage preview store without importing browserCrm
+  // so Calendar stays cleanly chunk-isolated from CRM.
+  interface StoredPreviewFollowup {
+    id: string;
+    occurrenceKey: string;
+    dealId?: string | null;
+    companyId?: string | null;
+    contactId?: string | null;
+    minionId?: string | null;
+    minionNameSnapshot?: string | null;
+    minionRoleSnapshot?: string | null;
+    dueAt: number;
+    status: string;
+    recipientName?: string;
+    recipientEmail?: string;
+    subject?: string;
+    body?: string;
+    draftRevision?: number;
+    stoppedReason?: string;
+    stoppedAt?: number | null;
+    deliveredAt?: number | null;
+    lastError?: string | null;
+  }
+  interface StoredPreviewCrmSlice {
+    companies?: Array<{ id: string; name: string }>;
+    contacts?: Array<{ id: string; fullName: string; consentStatus?: string }>;
+    deals?: Array<{ id: string; title: string; stageId?: string; archived?: boolean }>;
+    stages?: Array<{ id: string; outcome?: string }>;
+    followups?: StoredPreviewFollowup[];
+  }
+  let crmSlice: StoredPreviewCrmSlice | null = null;
+  try {
+    const rawCrm = window.localStorage.getItem('mbots-v2-crm-preview-v1');
+    if (rawCrm) crmSlice = JSON.parse(rawCrm) as StoredPreviewCrmSlice;
+  } catch {
+    crmSlice = null;
+  }
+  const crmCompanies = new Map((crmSlice?.companies ?? []).map((c) => [c.id, c]));
+  const crmContacts = new Map((crmSlice?.contacts ?? []).map((c) => [c.id, c]));
+  const crmDeals = new Map((crmSlice?.deals ?? []).map((d) => [d.id, d]));
+  const crmStages = new Map((crmSlice?.stages ?? []).map((s) => [s.id, s]));
+
+  const makeFollowupOcc = (f: StoredPreviewFollowup): CalendarOccurrence => {
+    const ct = f.contactId ? crmContacts.get(f.contactId) : undefined;
+    const dl = f.dealId ? crmDeals.get(f.dealId) : undefined;
+    const co = f.companyId ? crmCompanies.get(f.companyId) : undefined;
+    const dlStage = dl?.stageId ? crmStages.get(dl.stageId) : undefined;
+    let effectiveStatus = f.status;
+    if (effectiveStatus === 'scheduled' && f.dueAt <= nowMs) {
+      if (ct?.consentStatus === 'opted_out' || dl?.archived || dlStage?.outcome === 'won' || dlStage?.outcome === 'lost') {
+        effectiveStatus = 'stopped';
+      } else {
+        effectiveStatus = 'pending_approval';
+      }
+    }
+    const calStatus: CalendarOccurrence['status'] =
+      effectiveStatus === 'pending_approval' || effectiveStatus === 'approved'
+        ? 'needs_approval'
+        : effectiveStatus === 'delivered'
+          ? 'completed'
+          : effectiveStatus === 'stopped'
+            ? 'stopped'
+            : effectiveStatus === 'rejected' || effectiveStatus === 'failed'
+              ? 'failed'
+              : 'scheduled';
+    const minion = f.minionId ? minionMap.get(f.minionId) : undefined;
+    const roleName = minion
+      ? roleMap.get(minion.roleId) ?? 'CRM Follow-up'
+      : f.minionRoleSnapshot || 'CRM Follow-up';
+    const targetLabel = dl?.title ?? co?.name ?? ct?.fullName ?? 'CRM follow-up';
+    const title = (f.subject ?? '').trim() || `Follow-up: ${f.recipientName || f.recipientEmail || 'Contact'}`;
+    return {
+      occurrenceKey: f.occurrenceKey || `followup:${f.id}`,
+      kind: 'followup',
+      automationId: null,
+      runId: null,
+      minionId: minion?.id ?? null,
+      minionName: minion?.name ?? f.minionNameSnapshot ?? 'Owner',
+      minionRoleName: roleName,
+      minionCharacterId: minion?.characterId ?? 'bramble',
+      minionPaletteId: minion?.paletteId ?? 'sky',
+      title,
+      scheduleKind: 'one_time',
+      scheduleTime: null,
+      scheduleSummary: `One-time follow-up · ${targetLabel} · draft v${f.draftRevision ?? 1}`,
+      scheduledForAt: f.dueAt,
+      startedAt: f.deliveredAt ?? null,
+      completedAt: f.deliveredAt ?? f.stoppedAt ?? null,
+      status: calStatus,
+      triggerKind: 'followup',
+      isNextRun: false,
+      clockAdjusted: false,
+      clockNote: null,
+      catchUpMissed: false,
+      summaryMarkdown: f.body ?? null,
+      errorText: f.stoppedReason?.trim() ? f.stoppedReason : f.lastError ?? null,
+      threadId: null,
+      workflowId: null,
+      selectionMode: null,
+      selectionReason: null,
+      fallbackState: null,
+      knowledgeCitations: [],
+      followupId: f.id,
+      dealId: f.dealId ?? null,
+      contactId: f.contactId ?? null,
+      companyId: f.companyId ?? null,
+      recipientEmail: f.recipientEmail ?? null,
+      draftRevision: f.draftRevision ?? 1,
+    };
+  };
+
+  for (const f of crmSlice?.followups ?? []) {
+    if (f.dueAt < safeStart || f.dueAt > safeEnd) continue;
+    const key = f.occurrenceKey || `followup:${f.id}`;
+    if (claimedKeys.has(key)) continue;
+    claimedKeys.add(key);
+    occurrences.push(makeFollowupOcc(f));
+  }
+
   occurrences.sort(
     (a, b) =>
       a.scheduledForAt - b.scheduledForAt ||
@@ -523,6 +642,15 @@ export function buildBrowserCalendarRange(
       if (claimedKeys.has(key)) continue;
       upcoming.push(makeProjected(auto, slot.ms, slot.isNextRun, slot.clockAdjusted));
     }
+  }
+  const upcomingSeen = new Set(upcoming.map((u) => u.occurrenceKey));
+  for (const f of crmSlice?.followups ?? []) {
+    if (!['scheduled', 'pending_approval', 'approved', 'rejected'].includes(f.status)) continue;
+    if (f.dueAt < nowMs - 7 * 86_400_000 || f.dueAt > upcomingEnd) continue;
+    const key = f.occurrenceKey || `followup:${f.id}`;
+    if (upcomingSeen.has(key)) continue;
+    upcomingSeen.add(key);
+    upcoming.push(makeFollowupOcc(f));
   }
   upcoming.sort(
     (a, b) =>

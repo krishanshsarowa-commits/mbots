@@ -426,6 +426,18 @@ pub struct CalendarOccurrence {
     pub fallback_state: Option<String>,
     #[serde(default)]
     pub knowledge_citations: Vec<KnowledgeCitation>,
+    #[serde(default)]
+    pub followup_id: Option<String>,
+    #[serde(default)]
+    pub deal_id: Option<String>,
+    #[serde(default)]
+    pub contact_id: Option<String>,
+    #[serde(default)]
+    pub company_id: Option<String>,
+    #[serde(default)]
+    pub recipient_email: Option<String>,
+    #[serde(default)]
+    pub draft_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -675,6 +687,12 @@ pub fn build_calendar_range(
             selection_reason: run.selection_reason,
             fallback_state: run.fallback_state,
             knowledge_citations: run.knowledge_citations,
+            followup_id: None,
+            deal_id: None,
+            contact_id: None,
+            company_id: None,
+            recipient_email: None,
+            draft_revision: None,
         });
     }
 
@@ -729,6 +747,12 @@ pub fn build_calendar_range(
             selection_reason: None,
             fallback_state: None,
             knowledge_citations: Vec::new(),
+            followup_id: None,
+            deal_id: None,
+            contact_id: None,
+            company_id: None,
+            recipient_email: None,
+            draft_revision: None,
         }
     };
 
@@ -746,6 +770,89 @@ pub fn build_calendar_range(
         }
     }
 
+    // Merge one-time CRM follow-up reminders with their canonical occurrence_key (`followup:<id>`)
+    let _ = db.process_due_crm_followups(now_ms);
+    let make_followup_occ = |f: crate::crm_followups::CrmFollowup| -> CalendarOccurrence {
+        let cal_status = match f.status.as_str() {
+            "pending_approval" | "approved" => "needs_approval",
+            "delivered" => "completed",
+            "stopped" => "stopped",
+            "rejected" | "failed" => "failed",
+            _ => "scheduled",
+        };
+        let label_title = if f.subject.trim().is_empty() {
+            format!(
+                "Follow-up: {}",
+                if f.recipient_name.trim().is_empty() {
+                    f.recipient_email.as_str()
+                } else {
+                    f.recipient_name.as_str()
+                }
+            )
+        } else {
+            f.subject.clone()
+        };
+        let target_label = f
+            .deal_title
+            .as_deref()
+            .or(f.company_name.as_deref())
+            .or(f.contact_name.as_deref())
+            .unwrap_or("CRM follow-up");
+        CalendarOccurrence {
+            occurrence_key: f.occurrence_key,
+            kind: "followup".to_string(),
+            automation_id: None,
+            run_id: None,
+            minion_id: f.minion_id,
+            minion_name: f.minion_name.unwrap_or_else(|| "Owner".to_string()),
+            minion_role_name: f.minion_role_name.unwrap_or_else(|| "CRM Follow-up".to_string()),
+            minion_character_id: f.minion_character_id.unwrap_or_else(|| "bramble".to_string()),
+            minion_palette_id: f.minion_palette_id.unwrap_or_else(|| "sky".to_string()),
+            title: label_title,
+            schedule_kind: Some("one_time".to_string()),
+            schedule_time: None,
+            schedule_summary: Some(format!(
+                "One-time follow-up · {target_label} · draft v{}",
+                f.draft_revision
+            )),
+            scheduled_for_at: f.due_at,
+            started_at: f.delivered_at,
+            completed_at: f.delivered_at.or(f.stopped_at),
+            status: cal_status.to_string(),
+            trigger_kind: "followup".to_string(),
+            is_next_run: false,
+            clock_adjusted: false,
+            clock_note: None,
+            catch_up_missed: false,
+            summary_markdown: Some(f.body),
+            error_text: if !f.stopped_reason.trim().is_empty() {
+                Some(f.stopped_reason)
+            } else {
+                f.last_error
+            },
+            thread_id: None,
+            workflow_id: None,
+            selection_mode: None,
+            selection_reason: None,
+            fallback_state: None,
+            knowledge_citations: Vec::new(),
+            followup_id: Some(f.id),
+            deal_id: f.deal_id,
+            contact_id: f.contact_id,
+            company_id: f.company_id,
+            recipient_email: Some(f.recipient_email),
+            draft_revision: Some(f.draft_revision),
+        }
+    };
+
+    if let Ok(followups_in_range) = db.list_crm_followups_in_range(safe_start, safe_end, 200) {
+        for f in followups_in_range {
+            if claimed_keys.insert(f.occurrence_key.clone()) {
+                occurrences.push(make_followup_occ(f));
+            }
+        }
+    }
+
     occurrences.sort_by(|a, b| {
         a.scheduled_for_at
             .cmp(&b.scheduled_for_at)
@@ -756,6 +863,7 @@ pub fn build_calendar_range(
     // Build chronological Upcoming Runs (next 31 days from now_ms, capped at 40 entries).
     let upcoming_end = now_ms.saturating_add(31 * 86_400 * 1000);
     let mut upcoming: Vec<CalendarOccurrence> = Vec::new();
+    let mut upcoming_keys: HashSet<String> = HashSet::new();
     for auto in &automations {
         if !auto.enabled {
             continue;
@@ -769,10 +877,24 @@ pub fn build_calendar_range(
         );
         for (slot_ts, is_next, clock_adj) in slots {
             let key = format_occurrence_key(&auto.id, slot_ts);
-            if claimed_keys.contains(&key) {
+            if claimed_keys.contains(&key) || !upcoming_keys.insert(key) {
                 continue;
             }
             upcoming.push(make_projected(auto, slot_ts, is_next, clock_adj));
+        }
+    }
+    if let Ok(upcoming_followups) = db.list_crm_followups_in_range(
+        now_ms.saturating_sub(7 * 86_400 * 1000),
+        upcoming_end,
+        50,
+    ) {
+        for f in upcoming_followups {
+            if matches!(f.status.as_str(), "delivered" | "stopped") {
+                continue;
+            }
+            if upcoming_keys.insert(f.occurrence_key.clone()) {
+                upcoming.push(make_followup_occ(f));
+            }
         }
     }
     upcoming.sort_by(|a, b| {
@@ -1123,6 +1245,7 @@ impl SchedulerRuntime {
         }
         let now = now_unix_ms();
         let _ = reconcile_schedule_clock_changes(&ctx.db, now);
+        let _ = ctx.db.process_due_crm_followups(now);
         let Ok(claimed) = ctx.db.claim_due_automations(
             now,
             CATCH_UP_WINDOW_MS,

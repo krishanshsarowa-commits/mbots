@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.14 Automated Customer Follow-Ups review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:280px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:64px 1fr 70px;align-items:center;gap:8px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="followups-queue" data-note="Follow-ups queue and inspector after scheduling a draft for Sarah Chen (Northstar 50-Seat Expansion, Sales bot Bramble, pinned Northstar Price Sheet v1, safe Local Test Inbox default) and moving its reminder date once in place without creating duplicates.">01 · Queue &amp; rescheduled draft v1</option>
+<option value="followups-calendar" data-note="Calendar Month view confirming exactly ONE occurrence for the rescheduled follow-up on the new date (zero left on the old date), with the Occurrence Inspector linked straight back to CRM review and the underlying deal.">02 · Single Calendar occurrence</option>
+<option value="followups-review" data-note="Follow-up Review Inspector after rejecting v1 with a note, revising to v2, approving &amp; delivering once to Local Test Inbox, and reloading the app — displaying separate Decisions (2) and Confirmed deliveries (1) ledgers above the locked draft.">03 · Separate decisions &amp; 1 delivery (after reload)</option>
+<option value="followups-test-inbox" data-note="Built-in Local Test Inbox showing the single approved delivery (never leaves your computer) with recipient, revision v2, plain-English Opted in consent snapshot, message body, and pinned Library file version badge.">04 · Local Test Inbox · 1 recorded delivery</option>
+<option value="followups-empty" data-note="With zero AI providers configured, the Follow-ups workspace opens cleanly inside the lazy CRM chunk with plain-English guidance and safe Local Test Inbox defaults.">05 · Empty Follow-ups state (no providers)</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="followups-queue-dark-1100" width="1100" height="720" alt="CRM Follow-ups queue and rescheduled draft v1 in dark theme at 1100 pixels" src="captures/followups-queue-dark-1100.png">
+<img hidden id="followups-queue-dark-760" width="760" height="520" alt="CRM Follow-ups queue and rescheduled draft v1 in dark theme at 760 pixels" src="captures/followups-queue-dark-760.png">
+<img hidden id="followups-queue-light-1100" width="1100" height="720" alt="CRM Follow-ups queue and rescheduled draft v1 in light theme at 1100 pixels" src="captures/followups-queue-light-1100.png">
+<img hidden id="followups-queue-light-760" width="760" height="520" alt="CRM Follow-ups queue and rescheduled draft v1 in light theme at 760 pixels" src="captures/followups-queue-light-760.png">
+<img hidden id="followups-calendar-dark-1100" width="1100" height="720" alt="Calendar Month view with single rescheduled follow-up occurrence in dark theme at 1100 pixels" src="captures/followups-calendar-dark-1100.png">
+<img hidden id="followups-calendar-dark-760" width="760" height="520" alt="Calendar Month view with single rescheduled follow-up occurrence in dark theme at 760 pixels" src="captures/followups-calendar-dark-760.png">
+<img hidden id="followups-calendar-light-1100" width="1100" height="720" alt="Calendar Month view with single rescheduled follow-up occurrence in light theme at 1100 pixels" src="captures/followups-calendar-light-1100.png">
+<img hidden id="followups-calendar-light-760" width="760" height="520" alt="Calendar Month view with single rescheduled follow-up occurrence in light theme at 760 pixels" src="captures/followups-calendar-light-760.png">
+<img hidden id="followups-review-dark-1100" width="1100" height="720" alt="Follow-up inspector showing separate Decisions (2) and Confirmed deliveries (1) after reload in dark theme at 1100 pixels" src="captures/followups-review-dark-1100.png">
+<img hidden id="followups-review-dark-760" width="760" height="520" alt="Follow-up inspector showing delivered state in dark theme at 760 pixels" src="captures/followups-review-dark-760.png">
+<img hidden id="followups-review-light-1100" width="1100" height="720" alt="Follow-up inspector showing separate Decisions (2) and Confirmed deliveries (1) after reload in light theme at 1100 pixels" src="captures/followups-review-light-1100.png">
+<img hidden id="followups-review-light-760" width="760" height="520" alt="Follow-up inspector showing delivered state in light theme at 760 pixels" src="captures/followups-review-light-760.png">
+<img hidden id="followups-test-inbox-dark-1100" width="1100" height="720" alt="Local Test Inbox modal with 1 recorded delivery in dark theme at 1100 pixels" src="captures/followups-test-inbox-dark-1100.png">
+<img hidden id="followups-test-inbox-dark-760" width="760" height="520" alt="Local Test Inbox modal in dark theme at 760 pixels" src="captures/followups-test-inbox-dark-760.png">
+<img hidden id="followups-test-inbox-light-1100" width="1100" height="720" alt="Local Test Inbox modal with 1 recorded delivery in light theme at 1100 pixels" src="captures/followups-test-inbox-light-1100.png">
+<img hidden id="followups-test-inbox-light-760" width="760" height="520" alt="Local Test Inbox modal in light theme at 760 pixels" src="captures/followups-test-inbox-light-760.png">
+<img hidden id="followups-empty-dark-1100" width="1100" height="720" alt="Empty Follow-ups workspace state with zero providers in dark theme at 1100 pixels" src="captures/followups-empty-dark-1100.png">
+<img hidden id="followups-empty-dark-760" width="760" height="520" alt="Empty Follow-ups workspace state in dark theme at 760 pixels" src="captures/followups-empty-dark-760.png">
+<img hidden id="followups-empty-light-1100" width="1100" height="720" alt="Empty Follow-ups workspace state with zero providers in light theme at 1100 pixels" src="captures/followups-empty-light-1100.png">
+<img hidden id="followups-empty-light-760" width="760" height="520" alt="Empty Follow-ups workspace state in light theme at 760 pixels" src="captures/followups-empty-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.13 vs B.14 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · 10-pair median</h3><div class="line"><span>B.13</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>487 ms</b></div><div class="line"><span>B.14</span><div class="track" aria-hidden="true"><span style="width:98.15%"></span></div><b>478 ms</b></div><div class="line"><span>120 f-ups</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>488 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.13</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>394.7 MiB</b></div><div class="line"><span>B.14</span><div class="track" aria-hidden="true"><span style="width:98.29%"></span></div><b>388.0 MiB</b></div><div class="line"><span>120 f-ups</span><div class="track" aria-hidden="true"><span style="width:98.43%"></span></div><b>388.5 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.13</span><div class="track" aria-hidden="true"><span style="width:99.70%"></span></div><b>33.2 ms</b></div><div class="line"><span>B.14</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.3 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.13</span><div class="track" aria-hidden="true"><span style="width:98.36%"></span></div><b>3.59 MiB</b></div><div class="line"><span>B.14</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.65 MiB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Official scrubbed harness cold start: 466 ms median (budget &lt;= 2,000 ms). Same-session 10-pair alternating cold start: B.13 487 ms vs B.14 478 ms. Populated CRM + 120 follow-ups (100 companies, 250 contacts, 150 deals, 120 follow-ups, 600 activities) cold start: 488 ms median, 24 s settled working set 388.48 MiB (mbots.exe 29.66 MiB). Main JS gzip 115.70 kB (0 bytes added to startup) with CrmView (34.33 kB), CalendarView (12.94 kB), LibraryView (10.07 kB), and UsageView (14.16 kB) strictly lazy and unrequested at Team startup.</p></details>
+<details><summary>About this walkthrough</summary><p>Offline Chromium captures of Bucket B.14 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom and reduced-motion checks). Scheduling a draft linked to a deal and Library file, rescheduling once in place, verifying exactly one Calendar occurrence on the new date, rejecting v1, revising to v2, approving and delivering once to the built-in Local Test Inbox, confirming separate Decisions &amp; Confirmed deliveries after reload, verifying auto-stop on deal closure/opt-out, and confirming zero startup CRM/Calendar JS are verified offline without touching host data or vendor CLI files.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

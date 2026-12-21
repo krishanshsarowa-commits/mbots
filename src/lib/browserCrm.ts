@@ -16,21 +16,33 @@ import type {
   CrmDealDetail,
   CrmDealQuery,
   CrmDuplicateCandidate,
+  CrmFollowup,
+  CrmFollowupAttachment,
+  CrmFollowupChannelKind,
+  CrmFollowupDecision,
+  CrmFollowupDelivery,
+  CrmFollowupDetail,
+  CrmFollowupQuery,
+  CrmFollowupStatus,
   CrmLinkableConversations,
   CrmListPage,
   CrmListQuery,
   CrmPreferredChannel,
   CrmStage,
   CrmStageOutcome,
+  DecideCrmFollowupInput,
   LinkCrmConversationInput,
   LinkCrmFileInput,
   LinkCrmMessageInput,
   LinkablePermittedMessage,
   MoveCrmDealStageInput,
+  RescheduleCrmFollowupInput,
   SaveCrmCompanyInput,
   SaveCrmContactInput,
   SaveCrmDealInput,
+  SaveCrmFollowupInput,
   SaveCrmStageInput,
+  StoredFollowupAttachment,
 } from './crmApi';
 
 export const BROWSER_CRM_STORAGE_KEY = 'mbots-v2-crm-preview-v1';
@@ -108,12 +120,47 @@ interface StoredDeal {
   updatedAt: number;
 }
 
+interface StoredFollowup {
+  id: string;
+  occurrenceKey: string;
+  dealId: string | null;
+  companyId: string | null;
+  contactId: string | null;
+  minionId: string | null;
+  minionNameSnapshot: string | null;
+  minionRoleSnapshot: string | null;
+  dueAt: number;
+  status: CrmFollowupStatus;
+  channelKind: CrmFollowupChannelKind;
+  appId: string | null;
+  appNameSnapshot: string;
+  recipientName: string;
+  recipientEmail: string;
+  subject: string;
+  body: string;
+  attachments: StoredFollowupAttachment[];
+  draftRevision: number;
+  draftHash: string;
+  approvedRevision: number | null;
+  approvedHash: string | null;
+  approvedAt: number | null;
+  stoppedReason: string;
+  stoppedAt: number | null;
+  deliveredAt: number | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 interface StoredCrmState {
   companies: StoredCompany[];
   contacts: StoredContact[];
   stages: StoredStage[];
   deals: StoredDeal[];
   activities: CrmActivity[];
+  followups: StoredFollowup[];
+  followupDecisions: CrmFollowupDecision[];
+  followupDeliveries: CrmFollowupDelivery[];
 }
 
 function defaultStagesSeed(now: number): StoredStage[] {
@@ -145,6 +192,9 @@ function readState(): StoredCrmState {
         stages: defaultStagesSeed(now),
         deals: [],
         activities: [],
+        followups: [],
+        followupDecisions: [],
+        followupDeliveries: [],
       };
     }
     const parsed = JSON.parse(raw) as Partial<StoredCrmState>;
@@ -158,6 +208,9 @@ function readState(): StoredCrmState {
       stages,
       deals: Array.isArray(parsed.deals) ? parsed.deals : [],
       activities: Array.isArray(parsed.activities) ? parsed.activities : [],
+      followups: Array.isArray(parsed.followups) ? parsed.followups : [],
+      followupDecisions: Array.isArray(parsed.followupDecisions) ? parsed.followupDecisions : [],
+      followupDeliveries: Array.isArray(parsed.followupDeliveries) ? parsed.followupDeliveries : [],
     };
   } catch {
     return {
@@ -166,6 +219,9 @@ function readState(): StoredCrmState {
       stages: defaultStagesSeed(now),
       deals: [],
       activities: [],
+      followups: [],
+      followupDecisions: [],
+      followupDeliveries: [],
     };
   }
 }
@@ -765,6 +821,14 @@ export function browserSaveCrmContact(input: SaveCrmContactInput): CrmContact {
         }
       }
     }
+    if (existing.consentStatus === 'opted_out') {
+      stopActiveFollowupsForContactInState(
+        state,
+        existing.id,
+        'Stopped automatically: contact opted out of outreach.',
+        now,
+      );
+    }
     writeState(state);
     return hydrateContact(state, existing);
   }
@@ -866,6 +930,21 @@ export function browserMergeCrmContacts(sourceId: string, targetId: string): Crm
       dl.updatedAt = now;
     }
   }
+  for (const f of state.followups) {
+    if (f.contactId === sourceId) {
+      f.contactId = targetId;
+      f.companyId = target.companyId ?? f.companyId;
+      f.updatedAt = now;
+    }
+  }
+  if (target.consentStatus === 'opted_out') {
+    stopActiveFollowupsForContactInState(
+      state,
+      targetId,
+      'Stopped automatically: merged contact opted out of outreach.',
+      now,
+    );
+  }
   state.contacts = state.contacts.filter((c) => c.id !== sourceId);
   writeState(state);
   return hydrateContact(state, target);
@@ -909,6 +988,12 @@ export function browserMergeCrmCompanies(sourceId: string, targetId: string): Cr
     if (dl.companyId === sourceId) {
       dl.companyId = targetId;
       dl.updatedAt = now;
+    }
+  }
+  for (const f of state.followups) {
+    if (f.companyId === sourceId) {
+      f.companyId = targetId;
+      f.updatedAt = now;
     }
   }
   state.companies = state.companies.filter((c) => c.id !== sourceId);
@@ -1691,6 +1776,14 @@ export function browserSaveCrmDeal(runtime: BrowserRuntime, input: SaveCrmDealIn
         now,
       );
     }
+    if (stage.outcome !== 'open') {
+      stopActiveFollowupsForDealInState(
+        state,
+        existing.id,
+        `Stopped automatically: deal closed as ${stage.name}.`,
+        now,
+      );
+    }
     touchTargets(state, companyId, primaryContactId, existing.id, now);
     writeState(state);
     return hydrateDeal(runtime, state, existing);
@@ -1773,6 +1866,14 @@ export function browserMoveCrmDealStage(
   if (stageChanged && prevStage) {
     appendStageChangeActivity(state, deal, prevStage.name, dest.name, deal.closeReason, now);
   }
+  if (dest.outcome !== 'open') {
+    stopActiveFollowupsForDealInState(
+      state,
+      deal.id,
+      `Stopped automatically: deal closed as ${dest.name}.`,
+      now,
+    );
+  }
   touchTargets(state, deal.companyId, deal.primaryContactId, deal.id, now);
   writeState(state);
   return hydrateDeal(runtime, state, deal);
@@ -1782,9 +1883,963 @@ export function browserArchiveCrmDeal(dealId: string, archived: boolean): void {
   const state = readState();
   const d = state.deals.find((x) => x.id === dealId);
   if (!d) throw new Error('Deal not found.');
+  const now = Date.now();
   d.archived = archived;
-  d.updatedAt = Date.now();
+  d.updatedAt = now;
+  if (archived) {
+    stopActiveFollowupsForDealInState(
+      state,
+      d.id,
+      'Stopped automatically: deal was archived.',
+      now,
+    );
+  }
   writeState(state);
+}
+
+// ---- Automated Customer Follow-Ups & Local Test Inbox (B.14) ----
+
+interface PreviewLibraryGrant {
+  itemId: string;
+  grantKind: 'role' | 'minion';
+  targetId: string;
+}
+
+interface PreviewLibraryVersion {
+  itemId: string;
+  versionNumber: number;
+  sha256?: string | null;
+}
+
+interface PreviewLibraryItem {
+  id: string;
+  title: string;
+  filename: string;
+  currentVersion?: number;
+  sha256?: string | null;
+  knowledgeScope?: 'private' | 'selected' | 'team';
+  minionId?: string | null;
+}
+
+interface PreviewLibraryStore {
+  items?: PreviewLibraryItem[];
+  versions?: PreviewLibraryVersion[];
+  grants?: PreviewLibraryGrant[];
+}
+
+function readPreviewLibrary(): PreviewLibraryStore {
+  try {
+    const raw = window.localStorage.getItem(LIBRARY_PREVIEW_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as PreviewLibraryStore;
+  } catch {
+    return {};
+  }
+}
+
+function canMinionAccessPreviewLibraryItem(
+  lib: PreviewLibraryStore,
+  item: PreviewLibraryItem,
+  minionId: string,
+  roleId: string | null,
+): boolean {
+  const scope = item.knowledgeScope ?? 'private';
+  if (scope === 'team') return true;
+  if (item.minionId && item.minionId === minionId) return true;
+  if (scope === 'selected') {
+    const grants = (lib.grants ?? []).filter((g) => g.itemId === item.id);
+    return grants.some(
+      (g) =>
+        (g.grantKind === 'minion' && g.targetId === minionId) ||
+        (g.grantKind === 'role' && roleId !== null && g.targetId === roleId),
+    );
+  }
+  return false;
+}
+
+function deterministicHashHex(text: string): string {
+  let h1 = 0xdeadbeef ^ text.length;
+  let h2 = 0x41c6ce57 ^ text.length;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export function computeBrowserFollowupDraftHash(
+  channelKind: CrmFollowupChannelKind,
+  appId: string | null,
+  recipientName: string,
+  recipientEmail: string,
+  subject: string,
+  body: string,
+  attachments: StoredFollowupAttachment[],
+): string {
+  const sortedAtt = [...attachments]
+    .map((a) => ({ id: a.libraryItemId, v: a.versionNumber, sha: a.sha256 }))
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  return deterministicHashHex(
+    JSON.stringify({
+      channel: channelKind,
+      appId: appId ?? '',
+      recipientName: recipientName.trim(),
+      recipientEmail: recipientEmail.trim().toLowerCase(),
+      subject: subject.trim(),
+      body: body.trim(),
+      attachments: sortedAtt,
+    }),
+  );
+}
+
+function appendFollowupActivity(
+  state: StoredCrmState,
+  companyId: string | null,
+  contactId: string | null,
+  dealId: string | null,
+  kind: 'followup_decision' | 'followup_delivery' | 'followup_stopped',
+  title: string,
+  body: string,
+  direction: 'internal' | 'outbound',
+  recipientEmail: string | null,
+  appId: string | null,
+  appName: string | null,
+  deliveryRef: string | null,
+  now: number,
+): void {
+  if (!companyId && !contactId && !dealId) return;
+  state.activities.push({
+    id: createId('act'),
+    companyId,
+    companyNameSnapshot: null,
+    contactId,
+    contactNameSnapshot: null,
+    dealId,
+    dealTitleSnapshot: null,
+    kind,
+    direction,
+    title: title.slice(0, 200),
+    body: body.slice(0, 4000),
+    authorKind: 'owner',
+    authorName: 'Owner',
+    minionId: null,
+    appId,
+    appSlug: null,
+    appNameSnapshot: appName,
+    externalMessageId: deliveryRef,
+    externalThreadRef: null,
+    senderRef: direction === 'outbound' ? 'Owner (approved)' : null,
+    recipientRef: recipientEmail,
+    libraryItemId: null,
+    libraryVersionNumber: null,
+    libraryTitleSnapshot: null,
+    threadId: null,
+    channelId: null,
+    messageId: null,
+    conversationTitleSnapshot: null,
+    permissionCheckedAt: now,
+    occurredAt: now,
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
+function stopSingleFollowupInState(
+  state: StoredCrmState,
+  followupId: string,
+  reason: string,
+  now: number,
+): boolean {
+  const f = state.followups.find((x) => x.id === followupId);
+  if (!f || f.status === 'delivered' || f.status === 'stopped') return false;
+  f.status = 'stopped';
+  f.stoppedReason = reason.trim().slice(0, 400);
+  f.stoppedAt = now;
+  f.approvedRevision = null;
+  f.approvedHash = null;
+  f.approvedAt = null;
+  f.updatedAt = now;
+
+  state.followupDecisions.push({
+    id: createId('fdec'),
+    followupId: f.id,
+    draftRevision: f.draftRevision,
+    draftHash: f.draftHash,
+    decision: 'stopped',
+    note: f.stoppedReason,
+    decidedBy: 'system',
+    decidedAt: now,
+  });
+  appendFollowupActivity(
+    state,
+    f.companyId,
+    f.contactId,
+    f.dealId,
+    'followup_stopped',
+    `Follow-up stopped: ${f.subject || 'Untitled follow-up'}`,
+    f.stoppedReason,
+    'internal',
+    f.recipientEmail,
+    null,
+    null,
+    null,
+    now,
+  );
+  return true;
+}
+
+function stopActiveFollowupsForContactInState(
+  state: StoredCrmState,
+  contactId: string,
+  reason: string,
+  now: number,
+): number {
+  let count = 0;
+  for (const f of state.followups) {
+    if (f.contactId === contactId && f.status !== 'delivered' && f.status !== 'stopped') {
+      if (stopSingleFollowupInState(state, f.id, reason, now)) count += 1;
+    }
+  }
+  return count;
+}
+
+function stopActiveFollowupsForDealInState(
+  state: StoredCrmState,
+  dealId: string,
+  reason: string,
+  now: number,
+): number {
+  let count = 0;
+  for (const f of state.followups) {
+    if (f.dealId === dealId && f.status !== 'delivered' && f.status !== 'stopped') {
+      if (stopSingleFollowupInState(state, f.id, reason, now)) count += 1;
+    }
+  }
+  return count;
+}
+
+function processDueFollowupsInState(state: StoredCrmState, nowMs: number): boolean {
+  let changed = false;
+  for (const f of state.followups) {
+    if (f.status !== 'scheduled' || f.dueAt > nowMs) continue;
+    const ct = f.contactId ? state.contacts.find((c) => c.id === f.contactId) ?? null : null;
+    const dl = f.dealId ? state.deals.find((d) => d.id === f.dealId) ?? null : null;
+    const st = dl ? state.stages.find((s) => s.id === dl.stageId) ?? null : null;
+    if (ct?.consentStatus === 'opted_out') {
+      if (
+        stopSingleFollowupInState(
+          state,
+          f.id,
+          'Stopped automatically: contact opted out of outreach.',
+          nowMs,
+        )
+      ) {
+        changed = true;
+      }
+      continue;
+    }
+    if (dl && (dl.archived || (st && st.outcome !== 'open'))) {
+      const reason = dl.archived
+        ? 'Stopped automatically: deal was archived.'
+        : `Stopped automatically: deal closed as ${st?.name ?? 'closed'}.`;
+      if (stopSingleFollowupInState(state, f.id, reason, nowMs)) {
+        changed = true;
+      }
+      continue;
+    }
+    f.status = 'pending_approval';
+    f.updatedAt = nowMs;
+    changed = true;
+  }
+  return changed;
+}
+
+function hydrateFollowup(
+  runtime: BrowserRuntime,
+  state: StoredCrmState,
+  f: StoredFollowup,
+): CrmFollowup {
+  const dl = f.dealId ? state.deals.find((d) => d.id === f.dealId) ?? null : null;
+  const st = dl ? state.stages.find((s) => s.id === dl.stageId) ?? null : null;
+  const co = f.companyId ? state.companies.find((c) => c.id === f.companyId) ?? null : null;
+  const ct = f.contactId ? state.contacts.find((c) => c.id === f.contactId) ?? null : null;
+  const db = runtime.readBrowserDb();
+  const liveMinion = f.minionId ? db.minions.find((m) => m.id === f.minionId) ?? null : null;
+  const liveRole = liveMinion
+    ? db.roles.find((r) => r.id === liveMinion.roleId)?.name ?? liveMinion.roleId
+    : null;
+  const minionArchived = !liveMinion && Boolean((f.minionNameSnapshot ?? '').trim());
+  const lib = readPreviewLibrary();
+  const libById = new Map((lib.items ?? []).map((i) => [i.id, i]));
+
+  const attachments: CrmFollowupAttachment[] = f.attachments.map((att) => {
+    const live = libById.get(att.libraryItemId) ?? null;
+    const currentVersion = live ? (live.currentVersion ?? 1) : null;
+    const missingOnDisk = !live;
+    const isStale = missingOnDisk || currentVersion !== att.versionNumber;
+    return {
+      ...att,
+      currentVersion,
+      isStale,
+      missingOnDisk,
+    };
+  });
+  const hasStaleAttachments = attachments.some((a) => a.isStale || a.missingOnDisk);
+  const liveEmail = normalizeEmail(ct?.email);
+  const draftEmail = normalizeEmail(f.recipientEmail);
+  const recipientEmailDrifted = Boolean(liveEmail && draftEmail && liveEmail !== draftEmail);
+  const app = f.appId ? db.connectedApps.find((a) => a.id === f.appId) ?? null : null;
+  const appName =
+    f.channelKind === 'test_inbox'
+      ? 'Local Test Inbox'
+      : app?.name ?? (f.appNameSnapshot || 'Connected app');
+  const decisionCount = state.followupDecisions.filter((d) => d.followupId === f.id).length;
+  const deliveryCount = state.followupDeliveries.filter(
+    (d) => d.followupId === f.id && d.status === 'delivered',
+  ).length;
+
+  return {
+    id: f.id,
+    occurrenceKey: f.occurrenceKey,
+    dealId: f.dealId,
+    dealTitle: dl?.title ?? null,
+    dealStageOutcome: st?.outcome ?? null,
+    dealArchived: dl?.archived ?? false,
+    companyId: f.companyId,
+    companyName: co?.name ?? null,
+    contactId: f.contactId,
+    contactName: ct?.fullName ?? null,
+    contactEmail: ct?.email ?? null,
+    contactConsentStatus: ct?.consentStatus ?? null,
+    minionId: liveMinion?.id ?? null,
+    minionName: liveMinion?.name ?? f.minionNameSnapshot ?? null,
+    minionRoleName: liveRole ?? f.minionRoleSnapshot ?? null,
+    minionCharacterId: liveMinion?.characterId ?? null,
+    minionPaletteId: liveMinion?.paletteId ?? null,
+    minionArchived,
+    dueAt: f.dueAt,
+    status: f.status,
+    channelKind: f.channelKind,
+    appId: f.appId,
+    appName,
+    recipientName: f.recipientName,
+    recipientEmail: f.recipientEmail,
+    recipientEmailDrifted,
+    subject: f.subject,
+    body: f.body,
+    attachments,
+    hasStaleAttachments,
+    draftRevision: f.draftRevision,
+    draftHash: f.draftHash,
+    approvedRevision: f.approvedRevision,
+    approvedHash: f.approvedHash,
+    approvedAt: f.approvedAt,
+    stoppedReason: f.stoppedReason,
+    stoppedAt: f.stoppedAt,
+    deliveredAt: f.deliveredAt,
+    lastError: f.lastError,
+    decisionCount,
+    deliveryCount,
+    createdAt: f.createdAt,
+    updatedAt: f.updatedAt,
+  };
+}
+
+function buildFollowupDetail(
+  runtime: BrowserRuntime,
+  state: StoredCrmState,
+  followupId: string,
+): CrmFollowupDetail {
+  const f = state.followups.find((x) => x.id === followupId);
+  if (!f) throw new Error('Follow-up not found.');
+  const decisions = state.followupDecisions
+    .filter((d) => d.followupId === followupId)
+    .sort((a, b) => b.decidedAt - a.decidedAt);
+  const deliveries = state.followupDeliveries
+    .filter((d) => d.followupId === followupId)
+    .sort((a, b) => b.deliveredAt - a.deliveredAt);
+  return {
+    followup: hydrateFollowup(runtime, state, f),
+    decisions,
+    deliveries,
+  };
+}
+
+export function browserListCrmFollowups(
+  runtime: BrowserRuntime,
+  query: CrmFollowupQuery = {},
+): CrmListPage<CrmFollowup> {
+  const state = readState();
+  if (processDueFollowupsInState(state, Date.now())) {
+    writeState(state);
+  }
+  const limit = Math.max(1, Math.min(200, query.limit ?? 80));
+  const offset = Math.max(0, query.offset ?? 0);
+  const includeTerminal = query.includeTerminal ?? true;
+
+  let list = [...state.followups];
+  if (query.dealId) list = list.filter((f) => f.dealId === query.dealId);
+  if (query.contactId) list = list.filter((f) => f.contactId === query.contactId);
+  if (query.companyId) list = list.filter((f) => f.companyId === query.companyId);
+  if (query.status) list = list.filter((f) => f.status === query.status);
+  else if (!includeTerminal) {
+    list = list.filter((f) => f.status !== 'delivered' && f.status !== 'stopped');
+  }
+
+  const priority = (s: CrmFollowupStatus) => {
+    if (s === 'pending_approval') return 0;
+    if (s === 'approved') return 1;
+    if (s === 'scheduled') return 2;
+    if (s === 'rejected') return 3;
+    if (s === 'failed') return 4;
+    if (s === 'delivered') return 5;
+    return 6;
+  };
+  list.sort((a, b) => priority(a.status) - priority(b.status) || a.dueAt - b.dueAt);
+
+  const total = list.length;
+  const items = list.slice(offset, offset + limit).map((f) => hydrateFollowup(runtime, state, f));
+  return { items, total, hasMore: offset + items.length < total };
+}
+
+export function browserGetCrmFollowupDetail(
+  runtime: BrowserRuntime,
+  followupId: string,
+): CrmFollowupDetail {
+  const state = readState();
+  if (processDueFollowupsInState(state, Date.now())) {
+    writeState(state);
+  }
+  return buildFollowupDetail(runtime, state, followupId);
+}
+
+export function browserSaveCrmFollowup(
+  runtime: BrowserRuntime,
+  input: SaveCrmFollowupInput,
+): CrmFollowupDetail {
+  const subject = input.subject.trim().slice(0, 200);
+  if (!subject) throw new Error('Follow-up subject is required.');
+  const body = input.body.trim().slice(0, 8000);
+  if (!body) throw new Error('Follow-up message body is required.');
+  const recipientEmail = input.recipientEmail.trim().slice(0, 160);
+  if (!recipientEmail || !recipientEmail.includes('@') || /\s/.test(recipientEmail)) {
+    throw new Error('Enter a valid recipient email address.');
+  }
+  if (!Number.isFinite(input.dueAt) || input.dueAt <= 0) {
+    throw new Error('Choose a valid reminder date and time.');
+  }
+
+  const channelKind: CrmFollowupChannelKind =
+    input.channelKind === 'connected_app' ? 'connected_app' : 'test_inbox';
+  const state = readState();
+  const db = runtime.readBrowserDb();
+  const now = Date.now();
+
+  const dealId = optTrimmed(input.dealId, 80);
+  let companyId = optTrimmed(input.companyId, 80);
+  let contactId = optTrimmed(input.contactId, 80);
+  if (dealId) {
+    const dl = state.deals.find((d) => d.id === dealId);
+    if (!dl) throw new Error('Selected deal no longer exists.');
+    const st = state.stages.find((s) => s.id === dl.stageId);
+    if (dl.archived || (st && st.outcome !== 'open')) {
+      throw new Error(`Cannot schedule a follow-up on a closed deal (${st?.name ?? 'Archived'}).`);
+    }
+    if (!companyId) companyId = dl.companyId;
+    if (!contactId) contactId = dl.primaryContactId;
+  }
+  if (contactId) {
+    const ct = state.contacts.find((c) => c.id === contactId);
+    if (!ct) throw new Error('Selected contact no longer exists.');
+    if (ct.consentStatus === 'opted_out') {
+      throw new Error(
+        `Cannot schedule a follow-up for ${ct.fullName} because they have opted out of outreach.`,
+      );
+    }
+    if (!companyId) companyId = ct.companyId;
+  }
+  if (companyId && !state.companies.some((c) => c.id === companyId)) {
+    throw new Error('Selected company no longer exists.');
+  }
+
+  let appId: string | null = null;
+  let appNameSnapshot = 'Local Test Inbox';
+  if (channelKind === 'connected_app') {
+    const requestedAppId = optTrimmed(input.appId, 80);
+    if (!requestedAppId) throw new Error('Choose a connected app or use Local Test Inbox.');
+    const app = db.connectedApps.find((a) => a.id === requestedAppId);
+    if (!app) throw new Error('Connected app not found.');
+    if (app.status !== 'connected') {
+      throw new Error(`Cannot use ${app.name} because it is currently ${app.status}.`);
+    }
+    appId = app.id;
+    appNameSnapshot = app.name;
+  }
+
+  const minionId = optTrimmed(input.minionId, 80);
+  let minionNameSnapshot: string | null = null;
+  let minionRoleSnapshot: string | null = null;
+  let minionRoleId: string | null = null;
+  if (minionId) {
+    const m = db.minions.find((x) => x.id === minionId);
+    if (!m) throw new Error('Selected bot is no longer on the team.');
+    minionNameSnapshot = m.name;
+    minionRoleId = m.roleId;
+    minionRoleSnapshot = db.roles.find((r) => r.id === m.roleId)?.name ?? m.roleId;
+  }
+
+  // Resolve Library attachments at current version + check live B.10 ACL for assigned bot
+  const lib = readPreviewLibrary();
+  const libById = new Map((lib.items ?? []).map((i) => [i.id, i]));
+  const attachments: StoredFollowupAttachment[] = [];
+  const seenAtt = new Set<string>();
+  for (const rawId of input.attachmentItemIds ?? []) {
+    const id = rawId.trim();
+    if (!id || seenAtt.has(id)) continue;
+    seenAtt.add(id);
+    const item = libById.get(id);
+    if (!item) throw new Error('Attached Library file is no longer available.');
+    if (minionId && !canMinionAccessPreviewLibraryItem(lib, item, minionId, minionRoleId)) {
+      throw new Error(
+        `Assigned bot cannot access "${item.title}". Update its Library sharing permissions first.`,
+      );
+    }
+    const ver = item.currentVersion ?? 1;
+    const verSha =
+      (lib.versions ?? []).find((v) => v.itemId === item.id && v.versionNumber === ver)?.sha256 ??
+      item.sha256 ??
+      `${item.id}:v${ver}`;
+    attachments.push({
+      libraryItemId: item.id,
+      titleSnapshot: item.title,
+      filenameSnapshot: item.filename,
+      versionNumber: ver,
+      sha256: verSha,
+    });
+  }
+
+  const recipientName = (input.recipientName ?? '').trim().slice(0, 120);
+  const newHash = computeBrowserFollowupDraftHash(
+    channelKind,
+    appId,
+    recipientName,
+    recipientEmail,
+    subject,
+    body,
+    attachments,
+  );
+
+  if (input.id) {
+    const existing = state.followups.find((x) => x.id === input.id);
+    if (!existing) throw new Error('Follow-up not found.');
+    if (existing.status === 'delivered') {
+      throw new Error('This follow-up was already delivered and cannot be edited.');
+    }
+    if (existing.status === 'stopped') {
+      throw new Error('Stopped follow-ups cannot be edited. Schedule a new follow-up instead.');
+    }
+    const contentChanged = existing.draftHash !== newHash;
+    const wasApproved = existing.approvedHash !== null || existing.status === 'approved';
+    if (contentChanged) {
+      existing.draftRevision += 1;
+      existing.draftHash = newHash;
+      if (wasApproved) {
+        existing.approvedRevision = null;
+        existing.approvedHash = null;
+        existing.approvedAt = null;
+        state.followupDecisions.push({
+          id: createId('fdec'),
+          followupId: existing.id,
+          draftRevision: existing.draftRevision,
+          draftHash: existing.draftHash,
+          decision: 'invalidated',
+          note: `Prior approval cleared because draft changed to revision v${existing.draftRevision}.`,
+          decidedBy: 'owner',
+          decidedAt: now,
+        });
+        appendFollowupActivity(
+          state,
+          companyId,
+          contactId,
+          dealId,
+          'followup_decision',
+          `Approval invalidated after draft edit: ${subject}`,
+          `Draft revised to v${existing.draftRevision}; re-approval is required before sending.`,
+          'internal',
+          recipientEmail,
+          null,
+          null,
+          null,
+          now,
+        );
+      }
+      if (existing.status === 'approved' || existing.status === 'rejected' || existing.status === 'failed') {
+        existing.status =
+          input.markReadyForReview || input.dueAt <= now ? 'pending_approval' : 'scheduled';
+      }
+    } else if (input.markReadyForReview && existing.status === 'scheduled') {
+      existing.status = 'pending_approval';
+    }
+
+    existing.dealId = dealId;
+    existing.companyId = companyId;
+    existing.contactId = contactId;
+    existing.minionId = minionId;
+    existing.minionNameSnapshot = minionNameSnapshot;
+    existing.minionRoleSnapshot = minionRoleSnapshot;
+    existing.dueAt = input.dueAt;
+    existing.channelKind = channelKind;
+    existing.appId = appId;
+    existing.appNameSnapshot = appNameSnapshot;
+    existing.recipientName = recipientName;
+    existing.recipientEmail = recipientEmail;
+    existing.subject = subject;
+    existing.body = body;
+    existing.attachments = attachments;
+    existing.lastError = null;
+    existing.updatedAt = now;
+
+    touchTargets(state, companyId, contactId, dealId, now);
+    writeState(state);
+    return buildFollowupDetail(runtime, state, existing.id);
+  }
+
+  const id = createId('fup');
+  const created: StoredFollowup = {
+    id,
+    occurrenceKey: `followup:${id}`,
+    dealId,
+    companyId,
+    contactId,
+    minionId,
+    minionNameSnapshot,
+    minionRoleSnapshot,
+    dueAt: input.dueAt,
+    status: input.markReadyForReview || input.dueAt <= now ? 'pending_approval' : 'scheduled',
+    channelKind,
+    appId,
+    appNameSnapshot,
+    recipientName,
+    recipientEmail,
+    subject,
+    body,
+    attachments,
+    draftRevision: 1,
+    draftHash: newHash,
+    approvedRevision: null,
+    approvedHash: null,
+    approvedAt: null,
+    stoppedReason: '',
+    stoppedAt: null,
+    deliveredAt: null,
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.followups.push(created);
+  touchTargets(state, companyId, contactId, dealId, now);
+  writeState(state);
+  return buildFollowupDetail(runtime, state, created.id);
+}
+
+export function browserRescheduleCrmFollowup(
+  runtime: BrowserRuntime,
+  input: RescheduleCrmFollowupInput,
+): CrmFollowupDetail {
+  if (!Number.isFinite(input.dueAt) || input.dueAt <= 0) {
+    throw new Error('Choose a valid new reminder date and time.');
+  }
+  const state = readState();
+  const f = state.followups.find((x) => x.id === input.followupId.trim());
+  if (!f) throw new Error('Follow-up not found.');
+  if (f.status === 'delivered') throw new Error('Delivered follow-ups cannot be rescheduled.');
+  if (f.status === 'stopped') throw new Error('Stopped follow-ups cannot be rescheduled.');
+
+  const now = Date.now();
+  const ct = f.contactId ? state.contacts.find((c) => c.id === f.contactId) ?? null : null;
+  if (ct?.consentStatus === 'opted_out') {
+    stopSingleFollowupInState(
+      state,
+      f.id,
+      'Stopped automatically: contact opted out of outreach.',
+      now,
+    );
+    writeState(state);
+    throw new Error('This contact opted out of outreach. The follow-up has been stopped.');
+  }
+  const dl = f.dealId ? state.deals.find((d) => d.id === f.dealId) ?? null : null;
+  const st = dl ? state.stages.find((s) => s.id === dl.stageId) ?? null : null;
+  if (dl && (dl.archived || (st && st.outcome !== 'open'))) {
+    stopSingleFollowupInState(
+      state,
+      f.id,
+      dl.archived
+        ? 'Stopped automatically: deal was archived.'
+        : `Stopped automatically: deal closed as ${st?.name ?? 'closed'}.`,
+      now,
+    );
+    writeState(state);
+    throw new Error('This deal is closed. The follow-up has been stopped.');
+  }
+
+  f.dueAt = input.dueAt;
+  if (f.status === 'scheduled' && input.dueAt <= now) {
+    f.status = 'pending_approval';
+  }
+  f.updatedAt = now;
+  writeState(state);
+  return buildFollowupDetail(runtime, state, f.id);
+}
+
+export function browserDecideCrmFollowup(
+  runtime: BrowserRuntime,
+  input: DecideCrmFollowupInput,
+): CrmFollowupDetail {
+  const state = readState();
+  const f = state.followups.find((x) => x.id === input.followupId.trim());
+  if (!f) throw new Error('Follow-up not found.');
+  if (f.status === 'delivered') {
+    throw new Error('This follow-up was already delivered once and cannot be sent again.');
+  }
+  if (f.status === 'stopped') {
+    throw new Error('This follow-up is stopped and can no longer be approved or sent.');
+  }
+  if (input.expectedDraftHash && input.expectedDraftHash !== f.draftHash) {
+    throw new Error(
+      'The draft changed while you were reviewing it. Refresh and review the latest version before deciding.',
+    );
+  }
+
+  const now = Date.now();
+  const note = (input.note ?? '').trim().slice(0, 1000);
+
+  if (input.action === 'reject') {
+    f.status = 'rejected';
+    f.approvedRevision = null;
+    f.approvedHash = null;
+    f.approvedAt = null;
+    f.updatedAt = now;
+    state.followupDecisions.push({
+      id: createId('fdec'),
+      followupId: f.id,
+      draftRevision: f.draftRevision,
+      draftHash: f.draftHash,
+      decision: 'rejected',
+      note,
+      decidedBy: 'owner',
+      decidedAt: now,
+    });
+    appendFollowupActivity(
+      state,
+      f.companyId,
+      f.contactId,
+      f.dealId,
+      'followup_decision',
+      `Follow-up draft v${f.draftRevision} rejected: ${f.subject}`,
+      note || 'Rejected during review; revise and approve before sending.',
+      'internal',
+      f.recipientEmail,
+      null,
+      null,
+      null,
+      now,
+    );
+    touchTargets(state, f.companyId, f.contactId, f.dealId, now);
+    writeState(state);
+    return buildFollowupDetail(runtime, state, f.id);
+  }
+
+  // Live pre-approval / pre-send recheck (consent, deal stage, recipient email, attachments, app)
+  const ct = f.contactId ? state.contacts.find((c) => c.id === f.contactId) ?? null : null;
+  if (ct?.consentStatus === 'opted_out') {
+    stopSingleFollowupInState(
+      state,
+      f.id,
+      'Stopped automatically: contact opted out of outreach.',
+      now,
+    );
+    writeState(state);
+    throw new Error(
+      `Blocked send: ${ct.fullName} opted out of outreach. The follow-up has been stopped.`,
+    );
+  }
+  const dl = f.dealId ? state.deals.find((d) => d.id === f.dealId) ?? null : null;
+  const st = dl ? state.stages.find((s) => s.id === dl.stageId) ?? null : null;
+  if (dl && (dl.archived || (st && st.outcome !== 'open'))) {
+    stopSingleFollowupInState(
+      state,
+      f.id,
+      dl.archived
+        ? 'Stopped automatically: deal was archived.'
+        : `Stopped automatically: deal closed as ${st?.name ?? 'closed'}.`,
+      now,
+    );
+    writeState(state);
+    throw new Error(
+      `Blocked send: deal "${dl.title}" is closed (${st?.name ?? 'Archived'}). The follow-up has been stopped.`,
+    );
+  }
+  const liveEmail = normalizeEmail(ct?.email);
+  const draftEmail = normalizeEmail(f.recipientEmail);
+  if (liveEmail && draftEmail && liveEmail !== draftEmail) {
+    throw new Error(
+      `Recipient email changed to ${ct?.email}. Update the draft recipient and review again before sending.`,
+    );
+  }
+
+  const db = runtime.readBrowserDb();
+  const lib = readPreviewLibrary();
+  const libById = new Map((lib.items ?? []).map((i) => [i.id, i]));
+  const liveMinion = f.minionId ? db.minions.find((m) => m.id === f.minionId) ?? null : null;
+  for (const att of f.attachments) {
+    const liveItem = libById.get(att.libraryItemId);
+    if (!liveItem) {
+      throw new Error(
+        `Attachment "${att.titleSnapshot}" is no longer available in Library. Update the draft before sending.`,
+      );
+    }
+    const curVer = liveItem.currentVersion ?? 1;
+    if (curVer !== att.versionNumber) {
+      throw new Error(
+        `Attachment "${att.titleSnapshot}" was updated to v${curVer} (draft pins v${att.versionNumber}). Refresh the draft and review again before sending.`,
+      );
+    }
+    if (
+      liveMinion &&
+      !canMinionAccessPreviewLibraryItem(lib, liveItem, liveMinion.id, liveMinion.roleId)
+    ) {
+      throw new Error(
+        `Blocked send: ${liveMinion.name} no longer has Library access to "${liveItem.title}".`,
+      );
+    }
+  }
+
+  let appName = 'Local Test Inbox';
+  let appSlug = 'test_inbox';
+  if (f.channelKind === 'connected_app') {
+    const app = f.appId ? db.connectedApps.find((a) => a.id === f.appId) ?? null : null;
+    if (!app || app.status !== 'connected') {
+      throw new Error('Connected app is not connected. Reconnect it in Apps or switch to Local Test Inbox.');
+    }
+    appName = app.name;
+    appSlug = app.slug;
+  }
+
+  // Record approval decision separately from delivery
+  f.approvedRevision = f.draftRevision;
+  f.approvedHash = f.draftHash;
+  f.approvedAt = now;
+  f.status = 'approved';
+  f.updatedAt = now;
+  state.followupDecisions.push({
+    id: createId('fdec'),
+    followupId: f.id,
+    draftRevision: f.draftRevision,
+    draftHash: f.draftHash,
+    decision: 'approved',
+    note,
+    decidedBy: 'owner',
+    decidedAt: now,
+  });
+  appendFollowupActivity(
+    state,
+    f.companyId,
+    f.contactId,
+    f.dealId,
+    'followup_decision',
+    `Follow-up draft v${f.draftRevision} approved: ${f.subject}`,
+    note || `Approved revision v${f.draftRevision} for ${f.recipientEmail}.`,
+    'internal',
+    f.recipientEmail,
+    f.appId,
+    appName,
+    null,
+    now,
+  );
+
+  if (input.action === 'approve_and_send') {
+    if (state.followupDeliveries.some((d) => d.followupId === f.id && d.status === 'delivered')) {
+      throw new Error('This follow-up was already delivered once and cannot be sent again.');
+    }
+    const delId = createId('fdel');
+    const deliveryRef =
+      f.channelKind === 'test_inbox' ? `test-inbox:${delId}` : `app:${appSlug}:${delId}`;
+    const delivery: CrmFollowupDelivery = {
+      id: delId,
+      followupId: f.id,
+      draftRevision: f.draftRevision,
+      draftHash: f.draftHash,
+      channelKind: f.channelKind,
+      appId: f.appId,
+      appNameSnapshot: appName,
+      recipientName: f.recipientName,
+      recipientEmail: f.recipientEmail,
+      subject: f.subject,
+      body: f.body,
+      attachments: f.attachments,
+      consentSnapshot: ct?.consentStatus ?? 'unknown',
+      status: 'delivered',
+      deliveryRef,
+      errorMessage: null,
+      deliveredAt: now,
+    };
+    state.followupDeliveries.push(delivery);
+    f.status = 'delivered';
+    f.deliveredAt = now;
+    f.updatedAt = now;
+
+    const attSummary =
+      f.attachments.length > 0
+        ? `\n\nAttachments: ${f.attachments.map((a) => `${a.titleSnapshot} (v${a.versionNumber})`).join(', ')}`
+        : '';
+    appendFollowupActivity(
+      state,
+      f.companyId,
+      f.contactId,
+      f.dealId,
+      'followup_delivery',
+      `Delivered (${appName}): ${f.subject}`,
+      `To ${f.recipientEmail} · draft v${f.draftRevision}\n\n${f.body}${attSummary}`,
+      'outbound',
+      f.recipientEmail,
+      f.appId,
+      appName,
+      deliveryRef,
+      now,
+    );
+  }
+
+  touchTargets(state, f.companyId, f.contactId, f.dealId, now);
+  writeState(state);
+  return buildFollowupDetail(runtime, state, f.id);
+}
+
+export function browserStopCrmFollowup(
+  runtime: BrowserRuntime,
+  followupId: string,
+  reason: string | null,
+): CrmFollowupDetail {
+  const state = readState();
+  const f = state.followups.find((x) => x.id === followupId.trim());
+  if (!f) throw new Error('Follow-up not found.');
+  if (f.status === 'delivered') throw new Error('Delivered follow-ups cannot be stopped.');
+  const now = Date.now();
+  const cleanReason = (reason ?? '').trim() || 'Stopped by owner.';
+  stopSingleFollowupInState(state, f.id, cleanReason, now);
+  touchTargets(state, f.companyId, f.contactId, f.dealId, now);
+  writeState(state);
+  return buildFollowupDetail(runtime, state, f.id);
+}
+
+export function browserListCrmTestInbox(limit = 50): CrmFollowupDelivery[] {
+  const state = readState();
+  return state.followupDeliveries
+    .filter((d) => d.channelKind === 'test_inbox')
+    .sort((a, b) => b.deliveredAt - a.deliveredAt)
+    .slice(0, Math.max(1, Math.min(200, limit)));
 }
 
 function touchTargets(

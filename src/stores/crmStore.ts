@@ -3,11 +3,14 @@ import {
   getCrmCompanyDetail,
   getCrmContactDetail,
   getCrmDealDetail,
+  getCrmFollowupDetail,
   getSavedCrmDealsViewMode,
   listCrmCompanies,
   listCrmContacts,
   listCrmDeals,
+  listCrmFollowups,
   listCrmStages,
+  listCrmTestInbox,
   moveCrmDealStage,
   saveCrmDealsViewMode,
   type CrmActivityKind,
@@ -19,15 +22,20 @@ import {
   type CrmDealDetail,
   type CrmDealSortBy,
   type CrmDealsViewMode,
+  type CrmFollowup,
+  type CrmFollowupDelivery,
+  type CrmFollowupDetail,
+  type CrmFollowupStatus,
   type CrmStage,
   type CrmStageOutcome,
 } from '../lib/crmApi';
 
-export type CrmTab = 'contacts' | 'companies' | 'deals';
+export type CrmTab = 'contacts' | 'companies' | 'deals' | 'followups';
 export type CrmSelectedEntity =
   | { kind: 'contact'; id: string }
   | { kind: 'company'; id: string }
   | { kind: 'deal'; id: string }
+  | { kind: 'followup'; id: string }
   | null;
 
 interface CrmStoreState {
@@ -62,6 +70,13 @@ interface CrmStoreState {
   dealsTotal: number;
   dealsHasMore: boolean;
 
+  followupStatusFilter: CrmFollowupStatus | '';
+  followups: CrmFollowup[];
+  followupsTotal: number;
+  followupsHasMore: boolean;
+  followupDetail: CrmFollowupDetail | null;
+  testInbox: CrmFollowupDelivery[];
+
   selected: CrmSelectedEntity;
   companyDetail: CrmCompanyDetail | null;
   contactDetail: CrmContactDetail | null;
@@ -85,12 +100,16 @@ interface CrmStoreState {
   setDealOwnerFilter: (owner: string) => Promise<void>;
   setDealCurrencyFilter: (currency: string) => Promise<void>;
   setDealSort: (sortBy: CrmDealSortBy, sortDir?: 'asc' | 'desc') => Promise<void>;
+  setFollowupStatusFilter: (status: CrmFollowupStatus | '') => Promise<void>;
 
   loadDirectory: (append?: boolean) => Promise<void>;
   loadPipeline: (append?: boolean) => Promise<void>;
+  loadFollowups: (append?: boolean) => Promise<void>;
+  loadTestInbox: () => Promise<void>;
   selectCompany: (companyId: string) => Promise<void>;
   selectContact: (contactId: string) => Promise<void>;
   selectDeal: (dealId: string) => Promise<void>;
+  selectFollowup: (followupId: string) => Promise<void>;
   moveDealToStage: (
     dealId: string,
     stageId: string,
@@ -104,8 +123,10 @@ interface CrmStoreState {
 
 const PAGE_SIZE = 40;
 const DEALS_PAGE_SIZE = 120;
+const FOLLOWUPS_PAGE_SIZE = 80;
 let listRequestSeq = 0;
 let pipelineRequestSeq = 0;
+let followupsRequestSeq = 0;
 let detailRequestSeq = 0;
 
 export const useCrmStore = create<CrmStoreState>((set, get) => ({
@@ -139,6 +160,13 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
   dealsTotal: 0,
   dealsHasMore: false,
 
+  followupStatusFilter: '',
+  followups: [],
+  followupsTotal: 0,
+  followupsHasMore: false,
+  followupDetail: null,
+  testInbox: [],
+
   selected: null,
   companyDetail: null,
   contactDetail: null,
@@ -159,6 +187,13 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
     if (tab === 'deals') {
       await get().hydrateDealsViewMode();
       await Promise.all([get().loadPipeline(false), get().loadDirectory(false)]);
+    } else if (tab === 'followups') {
+      await Promise.all([
+        get().loadFollowups(false),
+        get().loadTestInbox(),
+        get().loadDirectory(false),
+        get().loadPipeline(false),
+      ]);
     } else {
       await get().loadDirectory(false);
     }
@@ -223,12 +258,17 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
     await get().loadPipeline(false);
   },
 
+  setFollowupStatusFilter: async (followupStatusFilter) => {
+    set({ followupStatusFilter });
+    await get().loadFollowups(false);
+  },
+
   loadDirectory: async (append = false) => {
     const seq = ++listRequestSeq;
     const { search, companyFilterId, consentFilter, companies, contacts } = get();
     set({ loadingList: true, error: null });
     try {
-      const [coPage, ctPage, stageList, dealsMeta] = await Promise.all([
+      const [coPage, ctPage, stageList, dealsMeta, followupsMeta, inboxList] = await Promise.all([
         listCrmCompanies({
           search: search.trim() || undefined,
           limit: PAGE_SIZE,
@@ -243,6 +283,8 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         }),
         listCrmStages(),
         listCrmDeals({ limit: 1, offset: 0 }),
+        listCrmFollowups({ limit: 1, offset: 0 }),
+        listCrmTestInbox(50),
       ]);
       if (seq !== listRequestSeq) return;
       set((state) => ({
@@ -254,6 +296,8 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         contactsHasMore: ctPage.hasMore,
         stages: stageList,
         dealsTotal: state.tab === 'deals' ? state.dealsTotal : dealsMeta.total,
+        followupsTotal: state.tab === 'followups' ? state.followupsTotal : followupsMeta.total,
+        testInbox: inboxList,
         loadingList: false,
       }));
     } catch (err) {
@@ -316,10 +360,46 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
     }
   },
 
+  loadFollowups: async (append = false) => {
+    const seq = ++followupsRequestSeq;
+    const { followupStatusFilter, followups } = get();
+    set({ loadingList: true, error: null });
+    try {
+      const page = await listCrmFollowups({
+        status: followupStatusFilter || undefined,
+        includeTerminal: true,
+        limit: FOLLOWUPS_PAGE_SIZE,
+        offset: append ? followups.length : 0,
+      });
+      if (seq !== followupsRequestSeq) return;
+      set({
+        followups: append ? [...followups, ...page.items] : page.items,
+        followupsTotal: page.total,
+        followupsHasMore: page.hasMore,
+        loadingList: false,
+      });
+    } catch (err) {
+      if (seq !== followupsRequestSeq) return;
+      set({
+        loadingList: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  loadTestInbox: async () => {
+    try {
+      const items = await listCrmTestInbox(50);
+      set({ testInbox: items });
+    } catch {
+      // ignore transient inbox load failure
+    }
+  },
+
   selectCompany: async (companyId) => {
     const seq = ++detailRequestSeq;
     set((state) => ({
-      tab: state.tab === 'deals' ? 'companies' : state.tab,
+      tab: state.tab === 'deals' || state.tab === 'followups' ? 'companies' : state.tab,
       selected: { kind: 'company', id: companyId },
       companyTimelineContactFilter: 'all',
       activityKindFilter: 'all',
@@ -333,6 +413,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         companyDetail: detail,
         contactDetail: null,
         dealDetail: null,
+        followupDetail: null,
         loadingDetail: false,
       });
     } catch (err) {
@@ -347,7 +428,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
   selectContact: async (contactId) => {
     const seq = ++detailRequestSeq;
     set((state) => ({
-      tab: state.tab === 'deals' ? 'contacts' : state.tab,
+      tab: state.tab === 'deals' || state.tab === 'followups' ? 'contacts' : state.tab,
       selected: { kind: 'contact', id: contactId },
       activityKindFilter: 'all',
       loadingDetail: true,
@@ -360,6 +441,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         contactDetail: detail,
         companyDetail: null,
         dealDetail: null,
+        followupDetail: null,
         loadingDetail: false,
       });
     } catch (err) {
@@ -387,6 +469,34 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         dealDetail: detail,
         companyDetail: null,
         contactDetail: null,
+        followupDetail: null,
+        loadingDetail: false,
+      });
+    } catch (err) {
+      if (seq !== detailRequestSeq) return;
+      set({
+        loadingDetail: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  selectFollowup: async (followupId) => {
+    const seq = ++detailRequestSeq;
+    set({
+      tab: 'followups',
+      selected: { kind: 'followup', id: followupId },
+      loadingDetail: true,
+      error: null,
+    });
+    try {
+      const detail = await getCrmFollowupDetail(followupId);
+      if (seq !== detailRequestSeq) return;
+      set({
+        followupDetail: detail,
+        companyDetail: null,
+        contactDetail: null,
+        dealDetail: null,
         loadingDetail: false,
       });
     } catch (err) {
@@ -405,7 +515,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       targetPosition,
       closeReason,
     });
-    await get().loadPipeline(false);
+    await Promise.all([get().loadPipeline(false), get().loadFollowups(false)]);
     const sel = get().selected;
     if (sel?.kind === 'deal' && sel.id === dealId) {
       await get().selectDeal(dealId);
@@ -419,10 +529,16 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       companyDetail: null,
       contactDetail: null,
       dealDetail: null,
+      followupDetail: null,
     }),
 
   refreshAll: async () => {
-    await Promise.all([get().loadDirectory(false), get().loadPipeline(false)]);
+    await Promise.all([
+      get().loadDirectory(false),
+      get().loadPipeline(false),
+      get().loadFollowups(false),
+      get().loadTestInbox(),
+    ]);
     const sel = get().selected;
     if (sel?.kind === 'company') {
       await get().selectCompany(sel.id);
@@ -430,6 +546,8 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       await get().selectContact(sel.id);
     } else if (sel?.kind === 'deal') {
       await get().selectDeal(sel.id);
+    } else if (sel?.kind === 'followup') {
+      await get().selectFollowup(sel.id);
     }
   },
 
@@ -459,6 +577,12 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       deals: [],
       dealsTotal: 0,
       dealsHasMore: false,
+      followupStatusFilter: '',
+      followups: [],
+      followupsTotal: 0,
+      followupsHasMore: false,
+      followupDetail: null,
+      testInbox: [],
       selected: null,
       companyDetail: null,
       contactDetail: null,

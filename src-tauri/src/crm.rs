@@ -16,6 +16,9 @@ pub const VALID_ACTIVITY_KINDS: &[&str] = &[
     "file",
     "conversation",
     "stage_change",
+    "followup_decision",
+    "followup_delivery",
+    "followup_stopped",
 ];
 pub const VALID_STAGE_OUTCOMES: &[&str] = &["open", "won", "lost"];
 
@@ -1634,6 +1637,14 @@ impl Database {
                     params![co_id, existing_id],
                 );
             }
+            if consent_status == "opted_out" {
+                let _ = crate::crm_followups::stop_active_followups_for_contact_in_tx(
+                    &conn,
+                    existing_id,
+                    "Stopped automatically: contact opted out of outreach.",
+                    now,
+                )?;
+            }
             return get_contact_with_conn(&conn, existing_id);
         }
 
@@ -1785,6 +1796,16 @@ impl Database {
         )
         .map_err(|e| format!("Failed to move contact deals during merge: {e}"))?;
 
+        tx.execute(
+            "UPDATE crm_followups
+             SET contact_id = ?1,
+                 company_id = COALESCE(?2, company_id),
+                 updated_at = ?3
+             WHERE contact_id = ?4",
+            params![target_id, merged_company, now, source_id],
+        )
+        .map_err(|e| format!("Failed to move contact follow-ups during merge: {e}"))?;
+
         tx.execute("DELETE FROM crm_contacts WHERE id = ?1", params![source_id])
             .map_err(|e| format!("Failed to remove merged duplicate contact: {e}"))?;
 
@@ -1809,6 +1830,15 @@ impl Database {
             ],
         )
         .map_err(|e| format!("Failed to update surviving contact during merge: {e}"))?;
+
+        if merged_consent == "opted_out" {
+            let _ = crate::crm_followups::stop_active_followups_for_contact_in_tx(
+                &tx,
+                target_id,
+                "Stopped automatically: merged contact is opted out of outreach.",
+                now,
+            )?;
+        }
 
         let merged = get_contact_with_conn(&tx, target_id)?;
         tx.commit()
@@ -1872,6 +1902,12 @@ impl Database {
             params![target_id, now, source_id],
         )
         .map_err(|e| format!("Failed to move company deals during merge: {e}"))?;
+
+        tx.execute(
+            "UPDATE crm_followups SET company_id = ?1, updated_at = ?2 WHERE company_id = ?3",
+            params![target_id, now, source_id],
+        )
+        .map_err(|e| format!("Failed to move company follow-ups during merge: {e}"))?;
 
         tx.execute("DELETE FROM crm_companies WHERE id = ?1", params![source_id])
             .map_err(|e| format!("Failed to remove merged duplicate company: {e}"))?;
@@ -2961,6 +2997,14 @@ impl Database {
                     now,
                 )?;
             }
+            if target_stage.outcome != "open" {
+                let _ = crate::crm_followups::stop_active_followups_for_deal_in_tx(
+                    &tx,
+                    existing_id,
+                    &format!("Stopped automatically: deal closed ({}).", target_stage.name),
+                    now,
+                )?;
+            }
             existing_id.to_string()
         } else {
             let id = generate_id();
@@ -3111,6 +3155,14 @@ impl Database {
                 now,
             )?;
         }
+        if dest.outcome != "open" {
+            let _ = crate::crm_followups::stop_active_followups_for_deal_in_tx(
+                &tx,
+                &deal.id,
+                &format!("Stopped automatically: deal closed ({}).", dest.name),
+                now,
+            )?;
+        }
 
         touch_targets(
             &tx,
@@ -3126,9 +3178,12 @@ impl Database {
     }
 
     pub fn archive_crm_deal(&self, deal_id: &str, archived: bool) -> Result<(), String> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to update deal archive status: {e}"))?;
         let now = now_unix_ms();
-        let changed = conn
+        let changed = tx
             .execute(
                 "UPDATE crm_deals SET archived = ?1, updated_at = ?2 WHERE id = ?3",
                 params![i64::from(archived), now, deal_id],
@@ -3137,6 +3192,16 @@ impl Database {
         if changed == 0 {
             return Err("Deal not found.".into());
         }
+        if archived {
+            let _ = crate::crm_followups::stop_active_followups_for_deal_in_tx(
+                &tx,
+                deal_id,
+                "Stopped automatically: deal was archived.",
+                now,
+            )?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed to commit deal archive: {e}"))?;
         Ok(())
     }
 

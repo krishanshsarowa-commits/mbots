@@ -782,7 +782,7 @@ export type CalendarViewMode = 'day' | 'week' | 'month';
 
 export interface CalendarOccurrence {
   occurrenceKey: string;
-  kind: 'scheduled' | 'run';
+  kind: 'scheduled' | 'run' | 'followup';
   automationId: string | null;
   runId: string | null;
   minionId: string | null;
@@ -791,7 +791,7 @@ export interface CalendarOccurrence {
   minionCharacterId: MinionCharacterId;
   minionPaletteId: MinionPaletteId;
   title: string;
-  scheduleKind: ScheduleKind | null;
+  scheduleKind: ScheduleKind | 'one_time' | null;
   scheduleTime: string | null;
   scheduleSummary: string | null;
   scheduledForAt: number;
@@ -805,7 +805,7 @@ export interface CalendarOccurrence {
     | 'failed'
     | 'stopped'
     | 'missed';
-  triggerKind: 'scheduled' | 'manual' | 'catch_up' | 'briefing' | 'missed';
+  triggerKind: 'scheduled' | 'manual' | 'catch_up' | 'briefing' | 'missed' | 'followup';
   isNextRun: boolean;
   clockAdjusted: boolean;
   clockNote: string | null;
@@ -818,6 +818,12 @@ export interface CalendarOccurrence {
   selectionReason?: string | null;
   fallbackState?: FallbackState | null;
   knowledgeCitations?: KnowledgeCitation[];
+  followupId?: string | null;
+  dealId?: string | null;
+  contactId?: string | null;
+  companyId?: string | null;
+  recipientEmail?: string | null;
+  draftRevision?: number | null;
 }
 
 export interface CalendarRangeSnapshot {

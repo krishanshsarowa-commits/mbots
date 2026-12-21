@@ -3,6 +3,7 @@ import { ChatWorkspace } from './components/ChatWorkspace';
 import { EmptyState } from './components/EmptyState';
 import { Sidebar } from './components/Sidebar';
 import type { ReviewInChatResult } from './components/MorningBriefingView';
+import type { CrmInitialTarget } from './components/CrmView';
 import type { OriginatingChatResult } from './components/LibraryPreviewPane';
 import type { LibraryItem } from './lib/libraryApi';
 import { formatApiError, listThreads, type ActionApproval, type Channel } from './lib/api';
@@ -180,6 +181,7 @@ export function App() {
   const [providersModalInitialAccountId, setProvidersModalInitialAccountId] = useState<string | null>(null);
   const [workspaceView, setWorkspaceView] = useState<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
   const [libraryTargetItemId, setLibraryTargetItemId] = useState<string | null>(null);
+  const [crmTarget, setCrmTarget] = useState<CrmInitialTarget | null>(null);
   const calendarReturnView = useRef<'briefing' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
   const calendarReturnFocusRef = useRef<HTMLElement | null>(null);
   const crmReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
@@ -226,6 +228,32 @@ export function App() {
     closeProfile();
     setWorkspaceView('crm');
   }, [closeProfile, workspaceView]);
+  const openCrmFollowup = useCallback(
+    (followupId: string) => {
+      setCrmTarget({ tab: 'followups', followupId });
+      if (workspaceView !== 'crm') {
+        crmReturnView.current = workspaceView;
+        crmReturnFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        closeProfile();
+        setWorkspaceView('crm');
+      }
+    },
+    [closeProfile, workspaceView],
+  );
+  const openCrmDeal = useCallback(
+    (dealId: string) => {
+      setCrmTarget({ tab: 'deals', dealId });
+      if (workspaceView !== 'crm') {
+        crmReturnView.current = workspaceView;
+        crmReturnFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        closeProfile();
+        setWorkspaceView('crm');
+      }
+    },
+    [closeProfile, workspaceView],
+  );
   const closeCrmWorkspace = useCallback(() => {
     setWorkspaceView(crmReturnView.current);
     requestAnimationFrame(() => {
@@ -678,6 +706,7 @@ export function App() {
           <MorningBriefingView
             onOpenAutomations={() => setWorkspaceView('automations')}
             onOpenCalendar={openCalendarWorkspace}
+            onOpenCrmFollowup={openCrmFollowup}
             onOpenUsage={openUsageFromBriefing}
             restoreUsageFocus={briefingRestoreUsageFocus}
             onUsageFocusRestored={() => setBriefingRestoreUsageFocus(false)}
@@ -701,6 +730,8 @@ export function App() {
             }}
             onOpenMinionChat={(id, threadId) => void openMinionChat(id, threadId)}
             onOpenLibraryItem={openLibraryItem}
+            onOpenCrmFollowup={openCrmFollowup}
+            onOpenCrmDeal={openCrmDeal}
             onOpenHire={() => setHireModalOpen(true)}
           />
         </Suspense>
@@ -721,6 +752,9 @@ export function App() {
             onOpenMinionChat={(id, threadId) => void openMinionChat(id, threadId)}
             onOpenChannel={openChannelById}
             onOpenApps={openAppsWorkspace}
+            onOpenCalendar={openCalendarWorkspace}
+            initialTarget={crmTarget}
+            onConsumedInitialTarget={() => setCrmTarget(null)}
           />
         </Suspense>
       ) : workspaceView === 'library' ? (

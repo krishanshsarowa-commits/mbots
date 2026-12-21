@@ -1515,6 +1515,26 @@ fn build_crm_tool_specs() -> Vec<ExposedTool> {
                 tool_name: "crm_get_deal",
             },
         },
+        ExposedTool {
+            exposed_name: "crm_list_followups".into(),
+            app_name: "Customer CRM".into(),
+            tool: AppToolSummary {
+                name: "crm_list_followups".into(),
+                title: "List CRM Follow-Up Reminders".into(),
+                description: "List scheduled, pending-approval, delivered, or stopped one-time CRM customer follow-ups with permission-filtered Library attachments.".into(),
+                risk_level: "read".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "dealId": { "type": "string", "description": "Optional CRM deal id filter" },
+                        "contactId": { "type": "string", "description": "Optional CRM contact id filter" }
+                    }
+                }),
+            },
+            target: ExposedTarget::CustomerCrm {
+                tool_name: "crm_list_followups",
+            },
+        },
     ]
 }
 
@@ -1590,6 +1610,29 @@ fn handle_crm_tool_call(state: &GatewayState, tool_name: &str, args: &Value) -> 
             match state
                 .db
                 .get_deal_for_minion(&state.minion.id, deal_id, 40)
+            {
+                Ok(payload) => mcp_text_result(
+                    &serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                ),
+                Err(e) => mcp_error_result(&e),
+            }
+        }
+        "crm_list_followups" => {
+            let deal_id = args
+                .get("dealId")
+                .or_else(|| args.get("deal_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let contact_id = args
+                .get("contactId")
+                .or_else(|| args.get("contact_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match state
+                .db
+                .list_followups_for_minion(&state.minion.id, deal_id, contact_id, 30)
             {
                 Ok(payload) => mcp_text_result(
                     &serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),

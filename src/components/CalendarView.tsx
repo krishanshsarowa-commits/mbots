@@ -74,6 +74,8 @@ export interface CalendarViewProps {
   onOpenBriefing: () => void;
   onOpenMinionChat: (minionId: string, threadId?: string) => void;
   onOpenLibraryItem?: (itemId: string) => void;
+  onOpenCrmFollowup?: (followupId: string) => void;
+  onOpenCrmDeal?: (dealId: string) => void;
   onOpenHire: () => void;
 }
 
@@ -179,6 +181,13 @@ function statusMeta(occ: CalendarOccurrence): {
   label: string;
   tone: 'default' | 'accent' | 'danger' | 'muted';
 } {
+  if (occ.kind === 'followup') {
+    if (occ.status === 'needs_approval') return { label: 'Needs review', tone: 'danger' };
+    if (occ.status === 'completed') return { label: 'Delivered', tone: 'muted' };
+    if (occ.status === 'stopped') return { label: 'Stopped', tone: 'muted' };
+    if (occ.status === 'failed') return { label: 'Needs revision', tone: 'danger' };
+    return { label: 'Follow-up', tone: 'accent' };
+  }
   if (occ.status === 'needs_approval') return { label: 'Needs approval', tone: 'danger' };
   if (occ.status === 'missed') return { label: 'Missed', tone: 'danger' };
   if (occ.status === 'failed') return { label: 'Failed', tone: 'danger' };
@@ -224,6 +233,8 @@ export function CalendarView({
   onOpenBriefing,
   onOpenMinionChat,
   onOpenLibraryItem,
+  onOpenCrmFollowup,
+  onOpenCrmDeal,
   onOpenHire,
 }: CalendarViewProps): ReactElement {
   const minions = useMinionsStore((s) => s.minions);
@@ -1255,6 +1266,29 @@ export function CalendarView({
 
               {/* Actions */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
+                {selectedOccurrence.kind === 'followup' &&
+                selectedOccurrence.followupId &&
+                onOpenCrmFollowup ? (
+                  <Button
+                    variant="action"
+                    size="sm"
+                    onClick={() => onOpenCrmFollowup(selectedOccurrence.followupId!)}
+                  >
+                    <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Review follow-up in CRM</span>
+                  </Button>
+                ) : null}
+                {selectedOccurrence.kind === 'followup' &&
+                selectedOccurrence.dealId &&
+                onOpenCrmDeal ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => onOpenCrmDeal(selectedOccurrence.dealId!)}
+                  >
+                    <span>Open deal</span>
+                  </Button>
+                ) : null}
                 {selectedOccurrence.automationId ? (
                   <Button
                     variant="primary"
@@ -1316,13 +1350,29 @@ export function CalendarView({
               </div>
 
               <div className="pt-2 border-t border-border-subtle text-[11px] text-fg-muted space-y-1">
-                <p>Synced across Calendar, Schedules, and Morning Briefing.</p>
-                <p>
-                  Missed catch-up:{' '}
-                  <span className="font-mono text-fg-secondary">
-                    {selectedOccurrence.catchUpMissed ? 'Enabled (within 12h)' : 'Off'}
-                  </span>
-                </p>
+                {selectedOccurrence.kind === 'followup' ? (
+                  <>
+                    <p>Synced across Calendar and CRM Follow-ups (one canonical occurrence).</p>
+                    {selectedOccurrence.recipientEmail ? (
+                      <p>
+                        Recipient:{' '}
+                        <span className="font-mono text-fg-secondary">
+                          {selectedOccurrence.recipientEmail}
+                        </span>
+                      </p>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    <p>Synced across Calendar, Schedules, and Morning Briefing.</p>
+                    <p>
+                      Missed catch-up:{' '}
+                      <span className="font-mono text-fg-secondary">
+                        {selectedOccurrence.catchUpMissed ? 'Enabled (within 12h)' : 'Off'}
+                      </span>
+                    </p>
+                  </>
+                )}
               </div>
             </div>
           </aside>

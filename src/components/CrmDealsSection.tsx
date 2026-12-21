@@ -80,6 +80,12 @@ export interface CrmDealsSectionProps {
   onOpenStageManager: () => void;
   onOpenCompany: (companyId: string) => void;
   onOpenContact: (contactId: string) => void;
+  onScheduleFollowup?: (preset: {
+    dealId?: string;
+    companyId?: string;
+    contactId?: string;
+    minionId?: string;
+  }) => void;
   onOpenLibraryItem?: (itemId: string) => void;
   onOpenMinionChat?: (minionId: string, threadId?: string) => void;
   onOpenChannel?: (channelId: string) => void;
@@ -156,6 +162,9 @@ function stageToneClasses(outcome: CrmStageOutcome): string {
 
 function activityKindLabel(act: CrmActivity): string {
   if (act.kind === 'stage_change') return 'Stage';
+  if (act.kind === 'followup_decision') return 'Decision';
+  if (act.kind === 'followup_delivery') return 'Delivered';
+  if (act.kind === 'followup_stopped') return 'Stopped';
   if (act.kind === 'note') return 'Note';
   if (act.kind === 'call') return 'Call';
   if (act.kind === 'meeting') return 'Meeting';
@@ -176,6 +185,7 @@ export function CrmDealsSection({
   onOpenStageManager,
   onOpenCompany,
   onOpenContact,
+  onScheduleFollowup,
   onOpenLibraryItem,
   onOpenMinionChat,
   onOpenChannel,
@@ -909,6 +919,7 @@ export function CrmDealsSection({
             onClose={clearSelection}
             onOpenCompany={onOpenCompany}
             onOpenContact={onOpenContact}
+            onScheduleFollowup={onScheduleFollowup}
             onOpenLibraryItem={onOpenLibraryItem}
             onOpenMinionChat={onOpenMinionChat}
             onOpenChannel={onOpenChannel}
@@ -930,6 +941,12 @@ interface DealInspectorPaneProps {
   onClose: () => void;
   onOpenCompany: (companyId: string) => void;
   onOpenContact: (contactId: string) => void;
+  onScheduleFollowup?: (preset: {
+    dealId?: string;
+    companyId?: string;
+    contactId?: string;
+    minionId?: string;
+  }) => void;
   onOpenLibraryItem?: (itemId: string) => void;
   onOpenMinionChat?: (minionId: string, threadId?: string) => void;
   onOpenChannel?: (channelId: string) => void;
@@ -944,6 +961,7 @@ function DealInspectorPane({
   onClose,
   onOpenCompany,
   onOpenContact,
+  onScheduleFollowup,
   onOpenLibraryItem,
   onOpenMinionChat,
   onOpenChannel,
@@ -1368,6 +1386,23 @@ function DealInspectorPane({
                 >
                   <MessageSquare className="h-3 w-3" aria-hidden="true" />
                   <span>Chat with {deal.ownerMinionName ?? 'bot'}</span>
+                </button>
+              ) : null}
+              {onScheduleFollowup && deal.stageOutcome === 'open' && !deal.archived ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onScheduleFollowup({
+                      dealId: deal.id,
+                      companyId: deal.companyId ?? undefined,
+                      contactId: deal.primaryContactId ?? undefined,
+                      minionId: deal.ownerMinionId ?? undefined,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-full border border-fg-primary bg-fg-primary text-canvas px-2.5 py-0.5 font-medium hover:opacity-90"
+                >
+                  <Calendar className="h-3 w-3" aria-hidden="true" />
+                  <span>Schedule follow-up</span>
                 </button>
               ) : null}
             </div>

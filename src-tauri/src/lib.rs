@@ -4,6 +4,7 @@ mod browser;
 mod cdp;
 mod cli;
 mod crm;
+mod crm_followups;
 mod db;
 mod library;
 mod mcp_gateway;
@@ -3275,6 +3276,63 @@ fn archive_crm_deal(
     db.archive_crm_deal(&deal_id, archived)
 }
 
+#[tauri::command]
+fn list_crm_followups(
+    query: Option<crm_followups::CrmFollowupQuery>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm::CrmListPage<crm_followups::CrmFollowup>, String> {
+    db.list_crm_followups(&query.unwrap_or_default())
+}
+
+#[tauri::command]
+fn get_crm_followup_detail(
+    followup_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_followups::CrmFollowupDetail, String> {
+    db.get_crm_followup_detail(&followup_id)
+}
+
+#[tauri::command]
+fn save_crm_followup(
+    input: crm_followups::SaveCrmFollowupInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_followups::CrmFollowupDetail, String> {
+    db.save_crm_followup(&input)
+}
+
+#[tauri::command]
+fn reschedule_crm_followup(
+    input: crm_followups::RescheduleCrmFollowupInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_followups::CrmFollowupDetail, String> {
+    db.reschedule_crm_followup(&input)
+}
+
+#[tauri::command]
+fn decide_crm_followup(
+    input: crm_followups::DecideCrmFollowupInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_followups::CrmFollowupDetail, String> {
+    db.decide_crm_followup(&input)
+}
+
+#[tauri::command]
+fn stop_crm_followup(
+    followup_id: String,
+    reason: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_followups::CrmFollowupDetail, String> {
+    db.stop_crm_followup(&followup_id, reason.as_deref())
+}
+
+#[tauri::command]
+fn list_crm_test_inbox(
+    limit: Option<i64>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<crm_followups::CrmFollowupDelivery>, String> {
+    db.list_crm_test_inbox(limit.unwrap_or(50))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -3530,7 +3588,14 @@ pub fn run(started_at: Instant) {
             get_crm_deal_detail,
             save_crm_deal,
             move_crm_deal_stage,
-            archive_crm_deal
+            archive_crm_deal,
+            list_crm_followups,
+            get_crm_followup_detail,
+            save_crm_followup,
+            reschedule_crm_followup,
+            decide_crm_followup,
+            stop_crm_followup,
+            list_crm_test_inbox
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

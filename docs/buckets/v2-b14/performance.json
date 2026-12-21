@@ -1,0 +1,103 @@
+{
+  "host": "Microsoft Windows 11 Home Single Language (10.0.26300) · Intel(R) Core(TM) 7 240H (16 logical CPUs) · 15.7 GiB RAM",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes (MiB). Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "All packaged-binary measurements run natively on Windows 11 with strictly scrubbed PATH (C:\\Windows\\System32;C:\\Windows plus empty mock-bin), nonexistent MBOTS_CLI_* override sentinels excluding codex, claude, opencode, and agy binaries, isolated WEBVIEW2_USER_DATA_FOLDER, and disposable MBOTS_DATA_DIR/MBOTS_MINIONS_ROOT workspaces. For archived B.13, B.14 (empty CRM), and B.14 (populated CRM + Follow-ups: 100 companies, 250 contacts, 150 deals, 120 follow-ups with 150 decisions and 30 Local Test Inbox deliveries, 600 activities), seed a 50-bot workspace, record five standalone cold-start launches (MBOTS_PERF_EXIT=1), record 8-second and 24-second full Windows process-tree WorkingSetSize totals (mbots.exe + 6 msedgewebview2.exe processes), run 10 alternating paired cold starts (B.13 vs B.14), measure 20 warm bot switches in offline Chromium (v2-b02/verify.mjs --timing-only), and run the tracked scripts/perf/run.mjs --skip-build harness under the same scrubbed CLI isolation.",
+  "b13_same_session": {
+    "sha256": "9494b8a46f166c2d5bf70828154252a6c70ae73b363273752ac228266baab350",
+    "binary_bytes": 9764352,
+    "nsis_installer_bytes": 3761586,
+    "nsis_installer_mib": 3.59,
+    "startup": {
+      "runs": [556, 495, 506, 477, 487],
+      "median_ms": 495
+    },
+    "idle_8s": {
+      "working_set_mib": 407.84,
+      "process_count": 7,
+      "mbots_exe_mib": 29.55
+    },
+    "idle_24s": {
+      "working_set_mib": 394.68,
+      "process_count": 7,
+      "mbots_exe_mib": 29.59
+    }
+  },
+  "b14": {
+    "sha256": "897ecfd7f53fd28e8f3021cc632b679bceb4d39f0ef3e20b3dea88ac629de53e",
+    "b7_schema8_sha256": "bb2331670d67f6136fef8569b1bf5f247ee21f133663d89e980b76822de28bde",
+    "binary_bytes": 9964032,
+    "nsis_installer_bytes": 3827571,
+    "nsis_installer_mib": 3.65,
+    "nsis_installer_sha256": "59753d8b2eae8f8d0e93b762ef7f31fdcaead03ea9d6ea9f97fcf5702d975033",
+    "main_js_gzip_bytes": 115704,
+    "main_js_vite_gzip_kb": 115.95,
+    "main_css_gzip_kb": 10.20,
+    "lazy_chunks_gzip_bytes": {
+      "CrmView": 34330,
+      "crmApi_vite_kb": 15.61,
+      "CalendarView_vite_kb": 12.94,
+      "LibraryView_vite_kb": 10.07,
+      "LibraryPreviewPane_vite_kb": 7.61,
+      "browserLibrary_vite_kb": 10.78,
+      "ModelPickerPopover_vite_kb": 6.99,
+      "browserRouting_vite_kb": 5.09,
+      "UsageView_vite_kb": 14.16,
+      "browserUsage_vite_kb": 12.69
+    },
+    "startup_empty_crm": {
+      "runs": [566, 521, 480, 488, 511],
+      "median_ms": 511
+    },
+    "startup_populated_crm_120_followups": {
+      "companies": 100,
+      "contacts": 250,
+      "deals": 150,
+      "followups": 120,
+      "activities": 600,
+      "runs": [488, 606, 468, 478, 505],
+      "median_ms": 488
+    },
+    "switch_ms": {
+      "median": 33.3,
+      "p95": 34.7
+    },
+    "idle_8s_empty_crm": {
+      "working_set_mib": 398.27,
+      "process_count": 7,
+      "mbots_exe_mib": 29.54
+    },
+    "idle_24s_empty_crm": {
+      "working_set_mib": 387.95,
+      "process_count": 7,
+      "mbots_exe_mib": 29.71
+    },
+    "idle_8s_populated_crm_120_followups": {
+      "working_set_mib": 398.34,
+      "process_count": 7,
+      "mbots_exe_mib": 29.78
+    },
+    "idle_24s_populated_crm_120_followups": {
+      "working_set_mib": 388.48,
+      "process_count": 7,
+      "mbots_exe_mib": 29.66
+    },
+    "official_harness_scrubbed": {
+      "timestamp": "2026-12-21T04:31:00.981Z",
+      "bundle_mb": 3.65,
+      "startup_runs": [466, 465, 462, 519, 546],
+      "startup_median_ms": 466,
+      "idle_ram_working_set_mb": 411.96,
+      "mbots_exe_mb": 29.74,
+      "process_count": 7,
+      "passed": true
+    }
+  },
+  "paired_cold_start": {
+    "pairs": 10,
+    "b13_runs": [536, 490, 504, 452, 569, 454, 484, 464, 512, 459],
+    "b13_median_ms": 487,
+    "b14_runs": [526, 501, 462, 474, 480, 498, 476, 461, 440, 506],
+    "b14_median_ms": 478
+  }
+}

@@ -7,11 +7,13 @@ import {
   browserArchiveCrmContact,
   browserArchiveCrmDeal,
   browserCheckCrmDuplicates,
+  browserDecideCrmFollowup,
   browserDeleteCrmActivity,
   browserDeleteCrmStage,
   browserGetCrmCompanyDetail,
   browserGetCrmContactDetail,
   browserGetCrmDealDetail,
+  browserGetCrmFollowupDetail,
   browserLinkCrmConversation,
   browserLinkCrmFile,
   browserLinkCrmPermittedMessage,
@@ -19,17 +21,22 @@ import {
   browserListCrmCompanies,
   browserListCrmContacts,
   browserListCrmDeals,
+  browserListCrmFollowups,
   browserListCrmLinkableConversations,
   browserListCrmStages,
+  browserListCrmTestInbox,
   browserListLinkablePermittedMessages,
   browserMergeCrmCompanies,
   browserMergeCrmContacts,
   browserMoveCrmDealStage,
   browserReorderCrmStages,
+  browserRescheduleCrmFollowup,
   browserSaveCrmCompany,
   browserSaveCrmContact,
   browserSaveCrmDeal,
+  browserSaveCrmFollowup,
   browserSaveCrmStage,
+  browserStopCrmFollowup,
 } from './browserCrm';
 
 export type CrmConsentStatus = 'unknown' | 'opted_in' | 'opted_out';
@@ -41,7 +48,19 @@ export type CrmActivityKind =
   | 'message'
   | 'file'
   | 'conversation'
-  | 'stage_change';
+  | 'stage_change'
+  | 'followup_decision'
+  | 'followup_delivery'
+  | 'followup_stopped';
+export type CrmFollowupStatus =
+  | 'scheduled'
+  | 'pending_approval'
+  | 'rejected'
+  | 'approved'
+  | 'delivered'
+  | 'stopped'
+  | 'failed';
+export type CrmFollowupChannelKind = 'test_inbox' | 'connected_app';
 export type CrmStageOutcome = 'open' | 'won' | 'lost';
 export type CrmDealsViewMode = 'board' | 'list';
 export type CrmDealSortBy =
@@ -678,4 +697,216 @@ export async function archiveCrmDeal(dealId: string, archived: boolean): Promise
     return invoke<void>('archive_crm_deal', { dealId, archived });
   }
   browserArchiveCrmDeal(dealId, archived);
+}
+
+// ---- Automated Customer Follow-Ups & Local Test Inbox (B.14) ----
+
+export interface StoredFollowupAttachment {
+  libraryItemId: string;
+  titleSnapshot: string;
+  filenameSnapshot: string;
+  versionNumber: number;
+  sha256: string;
+}
+
+export interface CrmFollowupAttachment extends StoredFollowupAttachment {
+  currentVersion: number | null;
+  isStale: boolean;
+  missingOnDisk: boolean;
+}
+
+export interface CrmFollowup {
+  id: string;
+  occurrenceKey: string;
+  dealId: string | null;
+  dealTitle: string | null;
+  dealStageOutcome: CrmStageOutcome | null;
+  dealArchived: boolean;
+  companyId: string | null;
+  companyName: string | null;
+  contactId: string | null;
+  contactName: string | null;
+  contactEmail: string | null;
+  contactConsentStatus: CrmConsentStatus | null;
+  minionId: string | null;
+  minionName: string | null;
+  minionRoleName: string | null;
+  minionCharacterId: string | null;
+  minionPaletteId: string | null;
+  minionArchived: boolean;
+  dueAt: number;
+  status: CrmFollowupStatus;
+  channelKind: CrmFollowupChannelKind;
+  appId: string | null;
+  appName: string;
+  recipientName: string;
+  recipientEmail: string;
+  recipientEmailDrifted: boolean;
+  subject: string;
+  body: string;
+  attachments: CrmFollowupAttachment[];
+  hasStaleAttachments: boolean;
+  draftRevision: number;
+  draftHash: string;
+  approvedRevision: number | null;
+  approvedHash: string | null;
+  approvedAt: number | null;
+  stoppedReason: string;
+  stoppedAt: number | null;
+  deliveredAt: number | null;
+  lastError: string | null;
+  decisionCount: number;
+  deliveryCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CrmFollowupDecision {
+  id: string;
+  followupId: string;
+  draftRevision: number;
+  draftHash: string;
+  decision: 'approved' | 'rejected' | 'invalidated' | 'stopped';
+  note: string;
+  decidedBy: string;
+  decidedAt: number;
+}
+
+export interface CrmFollowupDelivery {
+  id: string;
+  followupId: string;
+  draftRevision: number;
+  draftHash: string;
+  channelKind: CrmFollowupChannelKind;
+  appId: string | null;
+  appNameSnapshot: string;
+  recipientName: string;
+  recipientEmail: string;
+  subject: string;
+  body: string;
+  attachments: StoredFollowupAttachment[];
+  consentSnapshot: string;
+  status: 'delivered' | 'failed';
+  deliveryRef: string;
+  errorMessage: string | null;
+  deliveredAt: number;
+}
+
+export interface CrmFollowupDetail {
+  followup: CrmFollowup;
+  decisions: CrmFollowupDecision[];
+  deliveries: CrmFollowupDelivery[];
+}
+
+export interface CrmFollowupQuery {
+  dealId?: string | null;
+  contactId?: string | null;
+  companyId?: string | null;
+  status?: CrmFollowupStatus | null;
+  includeTerminal?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SaveCrmFollowupInput {
+  id?: string | null;
+  dealId?: string | null;
+  companyId?: string | null;
+  contactId?: string | null;
+  minionId?: string | null;
+  dueAt: number;
+  channelKind?: CrmFollowupChannelKind | null;
+  appId?: string | null;
+  recipientName?: string | null;
+  recipientEmail: string;
+  subject: string;
+  body: string;
+  attachmentItemIds?: string[];
+  markReadyForReview?: boolean;
+}
+
+export interface RescheduleCrmFollowupInput {
+  followupId: string;
+  dueAt: number;
+}
+
+export interface DecideCrmFollowupInput {
+  followupId: string;
+  action: 'reject' | 'approve' | 'approve_and_send';
+  expectedDraftHash?: string | null;
+  note?: string | null;
+}
+
+export async function listCrmFollowups(
+  query: CrmFollowupQuery = {},
+): Promise<CrmListPage<CrmFollowup>> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmListPage<CrmFollowup>>('list_crm_followups', { query });
+  }
+  return browserListCrmFollowups(browserRuntime, query);
+}
+
+export async function getCrmFollowupDetail(followupId: string): Promise<CrmFollowupDetail> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmFollowupDetail>('get_crm_followup_detail', { followupId });
+  }
+  return browserGetCrmFollowupDetail(browserRuntime, followupId);
+}
+
+export async function saveCrmFollowup(input: SaveCrmFollowupInput): Promise<CrmFollowupDetail> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmFollowupDetail>('save_crm_followup', { input });
+  }
+  return browserSaveCrmFollowup(browserRuntime, input);
+}
+
+export async function rescheduleCrmFollowup(
+  input: RescheduleCrmFollowupInput,
+): Promise<CrmFollowupDetail> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmFollowupDetail>('reschedule_crm_followup', { input });
+  }
+  return browserRescheduleCrmFollowup(browserRuntime, input);
+}
+
+export async function decideCrmFollowup(
+  input: DecideCrmFollowupInput,
+): Promise<CrmFollowupDetail> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmFollowupDetail>('decide_crm_followup', { input });
+  }
+  return browserDecideCrmFollowup(browserRuntime, input);
+}
+
+export async function stopCrmFollowup(
+  followupId: string,
+  reason?: string | null,
+): Promise<CrmFollowupDetail> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmFollowupDetail>('stop_crm_followup', {
+      followupId,
+      reason: reason ?? null,
+    });
+  }
+  return browserStopCrmFollowup(browserRuntime, followupId, reason ?? null);
+}
+
+export async function listCrmTestInbox(limit = 50): Promise<CrmFollowupDelivery[]> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmFollowupDelivery[]>('list_crm_test_inbox', { limit });
+  }
+  return browserListCrmTestInbox(limit);
+}
+
+export function toDatetimeLocalValue(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function fromDatetimeLocalValue(raw: string): number | null {
+  if (!raw.trim()) return null;
+  const parsed = new Date(raw);
+  const ms = parsed.getTime();
+  return Number.isFinite(ms) ? ms : null;
 }

@@ -16,6 +16,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { formatApiError, type ActionApproval, type AutomationRun } from '../lib/api';
+import type { CrmFollowup } from '../lib/crmApi';
 import type { BotExpression } from '../minions';
 import { approvalProgress, findApprovalInState, useAppsStore } from '../stores/appsStore';
 import { useAutomationsStore } from '../stores/automationsStore';
@@ -39,6 +40,7 @@ export type ReviewInChatResult = { ok: true } | { ok: false; message: string };
 export interface MorningBriefingViewProps {
   onOpenAutomations: () => void;
   onOpenCalendar?: () => void;
+  onOpenCrmFollowup?: (followupId: string) => void;
   onOpenUsage?: () => void;
   restoreUsageFocus?: boolean;
   onUsageFocusRestored?: () => void;
@@ -79,6 +81,7 @@ function padCount(n: number): string {
 export function MorningBriefingView({
   onOpenAutomations,
   onOpenCalendar,
+  onOpenCrmFollowup,
   onOpenUsage,
   restoreUsageFocus = false,
   onUsageFocusRestored,
@@ -119,6 +122,7 @@ export function MorningBriefingView({
   // their "Review in chat" links stay visible after leaving pendingApprovals.
   const [visitApprovalOrder, setVisitApprovalOrder] = useState<string[]>([]);
   const [visitSnapshots, setVisitSnapshots] = useState<Record<string, ActionApproval>>({});
+  const [pendingFollowups, setPendingFollowups] = useState<CrmFollowup[]>([]);
 
   useEffect(() => {
     if (!loaded) {
@@ -126,6 +130,16 @@ export function MorningBriefingView({
     } else {
       void refreshBriefing().catch(() => {});
     }
+    let alive = true;
+    void import('../lib/crmApi')
+      .then((m) => m.listCrmFollowups({ status: 'pending_approval', limit: 15 }))
+      .then((res) => {
+        if (alive) setPendingFollowups(res.items);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
   }, [loaded, loadAutomationsData, refreshBriefing, showToast]);
 
   const currentPendingApprovals = useMemo(() => {
@@ -501,6 +515,42 @@ export function MorningBriefingView({
                     />
                   ))}
                 </Suspense>
+              </div>
+            </section>
+          ) : null}
+
+          {pendingFollowups.length > 0 ? (
+            <section aria-label="Customer follow-ups awaiting review" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-sm font-semibold text-fg-primary">
+                  <CalendarClock className="h-4 w-4 shrink-0 text-danger" aria-hidden="true" />
+                  <span>Customer follow-ups waiting for review ({pendingFollowups.length})</span>
+                </div>
+              </div>
+              <div className="space-y-2">
+                {pendingFollowups.map((f) => (
+                  <div
+                    key={f.id}
+                    className="rounded-lg border border-danger-border bg-surface px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-xs"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-xs font-semibold text-fg-primary truncate">{f.subject}</p>
+                      <p className="text-[11px] text-fg-secondary truncate">
+                        To {f.recipientName ? `${f.recipientName} <${f.recipientEmail}>` : f.recipientEmail}
+                        {f.dealTitle ? ` · ${f.dealTitle}` : ''} · Draft v{f.draftRevision}
+                      </p>
+                    </div>
+                    {onOpenCrmFollowup ? (
+                      <Button
+                        variant="action"
+                        size="sm"
+                        onClick={() => onOpenCrmFollowup(f.id)}
+                      >
+                        <span>Review in CRM</span>
+                      </Button>
+                    ) : null}
+                  </div>
+                ))}
               </div>
             </section>
           ) : null}

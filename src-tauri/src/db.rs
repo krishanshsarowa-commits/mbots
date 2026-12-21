@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 18;
+pub const LATEST_SCHEMA_VERSION: u32 = 19;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -2922,6 +2922,14 @@ impl Database {
             params![existing.name, role_name, id],
         )
         .map_err(|e| format!("Failed to preserve CRM deal owner snapshot: {e}"))?;
+        tx.execute(
+            "UPDATE crm_followups
+             SET minion_name_snapshot = ?1,
+                 minion_role_snapshot = ?2
+             WHERE minion_id = ?3",
+            params![existing.name, role_name, id],
+        )
+        .map_err(|e| format!("Failed to preserve CRM follow-up bot snapshot: {e}"))?;
         tx.execute("DELETE FROM minions WHERE id = ?1", params![id])
             .map_err(|e| format!("Failed to remove minion from database: {e}"))?;
         tx.commit()
@@ -9798,6 +9806,98 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 18: {e}"))?;
     }
 
+    if version < 19 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start migration 19: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to read schema version: {e}"))?;
+        if current < 19 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS crm_followups (
+                     id TEXT PRIMARY KEY,
+                     occurrence_key TEXT NOT NULL UNIQUE,
+                     deal_id TEXT REFERENCES crm_deals(id) ON DELETE SET NULL,
+                     company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+                     contact_id TEXT REFERENCES crm_contacts(id) ON DELETE SET NULL,
+                     minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     minion_name_snapshot TEXT,
+                     minion_role_snapshot TEXT,
+                     due_at INTEGER NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'pending_approval', 'rejected', 'approved', 'delivered', 'stopped', 'failed')),
+                     channel_kind TEXT NOT NULL DEFAULT 'test_inbox' CHECK (channel_kind IN ('test_inbox', 'connected_app')),
+                     app_id TEXT REFERENCES connected_apps(id) ON DELETE SET NULL,
+                     recipient_name TEXT NOT NULL DEFAULT '',
+                     recipient_email TEXT NOT NULL DEFAULT '',
+                     subject TEXT NOT NULL DEFAULT '',
+                     body TEXT NOT NULL DEFAULT '',
+                     attachments_json TEXT NOT NULL DEFAULT '[]',
+                     draft_revision INTEGER NOT NULL DEFAULT 1,
+                     draft_hash TEXT NOT NULL DEFAULT '',
+                     approved_revision INTEGER,
+                     approved_hash TEXT,
+                     approved_at INTEGER,
+                     stopped_reason TEXT NOT NULL DEFAULT '',
+                     stopped_at INTEGER,
+                     delivered_at INTEGER,
+                     last_error TEXT,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS crm_followup_decisions (
+                     id TEXT PRIMARY KEY,
+                     followup_id TEXT NOT NULL REFERENCES crm_followups(id) ON DELETE CASCADE,
+                     draft_revision INTEGER NOT NULL,
+                     draft_hash TEXT NOT NULL DEFAULT '',
+                     decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected', 'invalidated', 'stopped')),
+                     note TEXT NOT NULL DEFAULT '',
+                     decided_by TEXT NOT NULL DEFAULT 'Owner',
+                     decided_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS crm_followup_deliveries (
+                     id TEXT PRIMARY KEY,
+                     followup_id TEXT NOT NULL REFERENCES crm_followups(id) ON DELETE CASCADE,
+                     draft_revision INTEGER NOT NULL,
+                     draft_hash TEXT NOT NULL DEFAULT '',
+                     channel_kind TEXT NOT NULL DEFAULT 'test_inbox' CHECK (channel_kind IN ('test_inbox', 'connected_app')),
+                     app_id TEXT REFERENCES connected_apps(id) ON DELETE SET NULL,
+                     app_name_snapshot TEXT NOT NULL DEFAULT 'Local Test Inbox',
+                     recipient_name TEXT NOT NULL DEFAULT '',
+                     recipient_email TEXT NOT NULL DEFAULT '',
+                     subject TEXT NOT NULL DEFAULT '',
+                     body TEXT NOT NULL DEFAULT '',
+                     attachments_json TEXT NOT NULL DEFAULT '[]',
+                     consent_snapshot TEXT NOT NULL DEFAULT 'unknown',
+                     status TEXT NOT NULL DEFAULT 'delivered' CHECK (status IN ('delivered', 'failed')),
+                     delivery_ref TEXT NOT NULL DEFAULT '',
+                     error_message TEXT,
+                     delivered_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_crm_followups_due
+                     ON crm_followups(due_at, status);
+                 CREATE INDEX IF NOT EXISTS idx_crm_followups_deal
+                     ON crm_followups(deal_id, status, due_at);
+                 CREATE INDEX IF NOT EXISTS idx_crm_followups_contact
+                     ON crm_followups(contact_id, status, due_at);
+                 CREATE INDEX IF NOT EXISTS idx_crm_followups_company
+                     ON crm_followups(company_id, status, due_at);
+                 CREATE INDEX IF NOT EXISTS idx_crm_followup_decisions_fid
+                     ON crm_followup_decisions(followup_id, decided_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_followup_deliveries_fid
+                     ON crm_followup_deliveries(followup_id, delivered_at DESC);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_followup_one_delivery
+                     ON crm_followup_deliveries(followup_id)
+                     WHERE status = 'delivered';
+                 PRAGMA user_version = 19;",
+            )
+            .map_err(|e| format!("failed to apply migration 19 schema: {e}"))?;
+            version = 19;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 19: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -9814,7 +9914,16 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v19_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS crm_followup_deliveries;
+             DROP TABLE IF EXISTS crm_followup_decisions;
+             DROP TABLE IF EXISTS crm_followups;",
+        );
+    }
+
     fn drop_v18_tables_and_columns(conn: &Connection) {
+        drop_v19_tables(conn);
         let _ = conn.execute_batch(
             "DROP INDEX IF EXISTS idx_crm_activities_deal_time;
              DROP TABLE IF EXISTS crm_deals;
@@ -12206,7 +12315,7 @@ mod tests {
         assert_eq!(upgraded.list_minions().unwrap().len(), 1);
         assert_eq!(upgraded.list_minions().unwrap()[0].id, minion.id);
 
-        // Verify all 5 CRM tables (v17 + v18) and 20 CRM indexes exist cleanly
+        // Verify all 8 CRM tables (v17 + v18 + v19) and 27 CRM indexes exist cleanly
         let conn = upgraded.lock_conn().unwrap();
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'crm_%' ORDER BY name")
@@ -12217,7 +12326,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             tables,
-            vec!["crm_activities", "crm_companies", "crm_contacts", "crm_deals", "crm_stages"]
+            vec![
+                "crm_activities",
+                "crm_companies",
+                "crm_contacts",
+                "crm_deals",
+                "crm_followup_decisions",
+                "crm_followup_deliveries",
+                "crm_followups",
+                "crm_stages",
+            ]
         );
         let idx_count: i64 = conn
             .query_row(
@@ -12226,7 +12344,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(idx_count, 20);
+        assert_eq!(idx_count, 27);
     }
 
     #[test]
@@ -12287,5 +12405,66 @@ mod tests {
         assert_eq!(stages[4].outcome, "won");
         assert_eq!(stages[5].name, "Lost");
         assert_eq!(stages[5].outcome, "lost");
+    }
+
+    #[test]
+    fn migration_18_to_19_creates_followup_tables_and_preserves_deals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let co = db
+            .save_crm_company(&crate::crm::SaveCrmCompanyInput {
+                id: None,
+                name: "Northstar Studio".into(),
+                domain: Some("northstar.studio".into()),
+                industry: None,
+                website: None,
+                phone: None,
+                location: None,
+                summary: None,
+                owner_minion_id: None,
+                allow_duplicate: None,
+            })
+            .unwrap();
+        let deal = db
+            .save_crm_deal(&crate::crm::SaveCrmDealInput {
+                id: None,
+                title: "Northstar Studio Starter".into(),
+                company_id: Some(co.id.clone()),
+                primary_contact_id: None,
+                stage_id: Some("stage-proposal".into()),
+                amount_minor: Some(2_400_000),
+                currency: Some("USD".into()),
+                manual_probability: None,
+                clear_manual_probability: false,
+                expected_close_date: Some("2027-03-15".into()),
+                close_reason: None,
+                owner_minion_id: None,
+                next_step: None,
+                summary: None,
+            })
+            .unwrap();
+        drop(db);
+
+        // Downgrade to schema 18 (pre-B.14)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v19_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 18;").unwrap();
+        }
+
+        // Reopen -> Migration 18 -> 19 applies cleanly and preserves deals
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let reloaded = upgraded.get_crm_deal_detail(&deal.id).unwrap();
+        assert_eq!(reloaded.deal.title, "Northstar Studio Starter");
+        assert_eq!(reloaded.deal.amount_minor, 2_400_000);
+        assert_eq!(
+            upgraded
+                .list_crm_followups(&crate::crm_followups::CrmFollowupQuery::default())
+                .unwrap()
+                .total,
+            0
+        );
     }
 }

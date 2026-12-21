@@ -11,11 +11,13 @@ import {
   Archive,
   ArrowLeft,
   Building2,
+  CalendarClock,
   Columns3,
   FileText,
   GitMerge,
   Globe,
   Hash,
+  Inbox,
   Loader2,
   Mail,
   MapPin,
@@ -76,6 +78,19 @@ import {
   StageManagerModal,
   type DealPresetContext,
 } from './CrmDealsSection';
+import {
+  CrmFollowupsSection,
+  FollowupFormModal,
+  TestInboxModal,
+  type FollowupPresetContext,
+} from './CrmFollowupsSection';
+
+export interface CrmInitialTarget {
+  tab?: 'deals' | 'followups' | 'contacts' | 'companies';
+  dealId?: string;
+  contactId?: string;
+  followupId?: string;
+}
 
 export interface CrmViewProps {
   onClose?: () => void;
@@ -83,6 +98,9 @@ export interface CrmViewProps {
   onOpenMinionChat?: (minionId: string, threadId?: string) => void;
   onOpenChannel?: (channelId: string) => void;
   onOpenApps?: () => void;
+  onOpenCalendar?: () => void;
+  initialTarget?: CrmInitialTarget | null;
+  onConsumedInitialTarget?: () => void;
 }
 
 type ComposerPanel = 'none' | 'note' | 'message' | 'file' | 'conversation';
@@ -115,6 +133,9 @@ function consentLabel(status: CrmConsentStatus): { text: string; tone: 'neutral'
 
 function activityKindLabel(act: CrmActivity): string {
   if (act.kind === 'stage_change') return 'Stage';
+  if (act.kind === 'followup_decision') return 'Decision';
+  if (act.kind === 'followup_delivery') return 'Delivered';
+  if (act.kind === 'followup_stopped') return 'Stopped';
   if (act.kind === 'note') return 'Note';
   if (act.kind === 'call') return 'Call';
   if (act.kind === 'meeting') return 'Meeting';
@@ -146,6 +167,9 @@ export function CrmView({
   onOpenMinionChat,
   onOpenChannel,
   onOpenApps,
+  onOpenCalendar,
+  initialTarget,
+  onConsumedInitialTarget,
 }: CrmViewProps) {
   const tab = useCrmStore((s) => s.tab);
   const search = useCrmStore((s) => s.search);
@@ -161,6 +185,8 @@ export function CrmView({
   const contactsHasMore = useCrmStore((s) => s.contactsHasMore);
   const stages = useCrmStore((s) => s.stages);
   const dealsTotal = useCrmStore((s) => s.dealsTotal);
+  const followupsTotal = useCrmStore((s) => s.followupsTotal);
+  const testInbox = useCrmStore((s) => s.testInbox);
   const selected = useCrmStore((s) => s.selected);
   const companyDetail = useCrmStore((s) => s.companyDetail);
   const contactDetail = useCrmStore((s) => s.contactDetail);
@@ -176,9 +202,12 @@ export function CrmView({
   const setCompanyTimelineContactFilter = useCrmStore((s) => s.setCompanyTimelineContactFilter);
   const loadDirectory = useCrmStore((s) => s.loadDirectory);
   const loadPipeline = useCrmStore((s) => s.loadPipeline);
+  const loadFollowups = useCrmStore((s) => s.loadFollowups);
+  const loadTestInbox = useCrmStore((s) => s.loadTestInbox);
   const selectCompany = useCrmStore((s) => s.selectCompany);
   const selectContact = useCrmStore((s) => s.selectContact);
   const selectDeal = useCrmStore((s) => s.selectDeal);
+  const selectFollowup = useCrmStore((s) => s.selectFollowup);
   const clearSelection = useCrmStore((s) => s.clearSelection);
   const refreshAll = useCrmStore((s) => s.refreshAll);
 
@@ -193,6 +222,9 @@ export function CrmView({
   const [contactPresetCompanyId, setContactPresetCompanyId] = useState<string>('');
   const [dealModalOpen, setDealModalOpen] = useState(false);
   const [dealModalPreset, setDealModalPreset] = useState<DealPresetContext | null>(null);
+  const [followupModalOpen, setFollowupModalOpen] = useState(false);
+  const [followupModalPreset, setFollowupModalPreset] = useState<FollowupPresetContext | null>(null);
+  const [testInboxOpen, setTestInboxOpen] = useState(false);
   const [stageManagerOpen, setStageManagerOpen] = useState(false);
   const [mergeModal, setMergeModal] = useState<{
     kind: 'company' | 'contact';
@@ -233,6 +265,45 @@ export function CrmView({
     void loadDirectory(false);
   }, [loadDirectory]);
 
+  // Honor deep links from Calendar or Morning Briefing straight to a follow-up or deal
+  useEffect(() => {
+    if (!initialTarget) return;
+    if (initialTarget.followupId) {
+      void Promise.all([loadFollowups(false), loadTestInbox(), loadDirectory(false), loadPipeline(false)])
+        .then(() => selectFollowup(initialTarget.followupId!))
+        .finally(() => onConsumedInitialTarget?.());
+      return;
+    }
+    if (initialTarget.dealId) {
+      void Promise.all([loadPipeline(false), loadDirectory(false)])
+        .then(() => selectDeal(initialTarget.dealId!))
+        .finally(() => onConsumedInitialTarget?.());
+      return;
+    }
+    if (initialTarget.contactId) {
+      void loadDirectory(false)
+        .then(() => selectContact(initialTarget.contactId!))
+        .finally(() => onConsumedInitialTarget?.());
+      return;
+    }
+    if (initialTarget.tab) {
+      void setTab(initialTarget.tab).finally(() => onConsumedInitialTarget?.());
+      return;
+    }
+    onConsumedInitialTarget?.();
+  }, [
+    initialTarget,
+    loadDirectory,
+    loadFollowups,
+    loadPipeline,
+    loadTestInbox,
+    onConsumedInitialTarget,
+    selectContact,
+    selectDeal,
+    selectFollowup,
+    setTab,
+  ]);
+
   const handleSearchChange = (value: string) => {
     setSearch(value);
     if (searchDebounceRef.current !== null) {
@@ -264,6 +335,8 @@ export function CrmView({
     companyModalOpen ||
     contactModalOpen ||
     dealModalOpen ||
+    followupModalOpen ||
+    testInboxOpen ||
     stageManagerOpen ||
     mergeModal !== null;
   useEffect(() => {
@@ -598,6 +671,17 @@ export function CrmView({
     setDealModalOpen(true);
   }, []);
 
+  const openCreateFollowup = useCallback((preset?: FollowupPresetContext) => {
+    void Promise.all([loadDirectory(false), loadPipeline(false)]);
+    setFollowupModalPreset(preset ?? null);
+    setFollowupModalOpen(true);
+  }, [loadDirectory, loadPipeline]);
+
+  const openTestInboxModal = useCallback(() => {
+    void loadTestInbox();
+    setTestInboxOpen(true);
+  }, [loadTestInbox]);
+
   return (
     <main
       aria-label="Customer CRM workspace"
@@ -611,19 +695,26 @@ export function CrmView({
               <DotText text="CRM" label="CRM" height={16} className="text-fg-primary" />
             </h1>
             <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 font-mono text-[10.5px] text-fg-secondary">
-              {dealsTotal} {dealsTotal === 1 ? 'deal' : 'deals'} · {contactsTotal}{' '}
+              {dealsTotal} {dealsTotal === 1 ? 'deal' : 'deals'} · {followupsTotal}{' '}
+              {followupsTotal === 1 ? 'follow-up' : 'follow-ups'} · {contactsTotal}{' '}
               {contactsTotal === 1 ? 'contact' : 'contacts'} · {companiesTotal}{' '}
               {companiesTotal === 1 ? 'company' : 'companies'}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {testInbox.length > 0 && tab !== 'followups' ? (
+              <Button variant="ghost" size="sm" onClick={openTestInboxModal}>
+                <Inbox className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Test Inbox ({testInbox.length})</span>
+              </Button>
+            ) : null}
             <Button variant="secondary" size="sm" onClick={openCreateCompany}>
               <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>New company</span>
             </Button>
             <Button
-              variant={tab === 'deals' ? 'secondary' : 'action'}
+              variant={tab === 'deals' || tab === 'followups' ? 'secondary' : 'action'}
               size="sm"
               onClick={() => openCreateContact(targetCompanyId ?? '')}
             >
@@ -651,7 +742,7 @@ export function CrmView({
           <div
             role="group"
             aria-label="CRM directory view"
-            className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
+            className="inline-flex flex-wrap items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
           >
             <button
               type="button"
@@ -666,6 +757,20 @@ export function CrmView({
             >
               <Columns3 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Deals</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={tab === 'followups'}
+              onClick={() => void setTab('followups')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-full px-3 h-7 text-xs font-semibold transition-colors duration-fast',
+                tab === 'followups'
+                  ? 'bg-accent text-accent-fg shadow-xs'
+                  : 'text-fg-secondary hover:text-fg-primary',
+              )}
+            >
+              <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Follow-ups</span>
             </button>
             <button
               type="button"
@@ -759,10 +864,21 @@ export function CrmView({
             onOpenStageManager={() => setStageManagerOpen(true)}
             onOpenCompany={(coId) => void selectCompany(coId)}
             onOpenContact={(ctId) => void selectContact(ctId)}
+            onScheduleFollowup={(preset) => openCreateFollowup(preset)}
             onOpenLibraryItem={onOpenLibraryItem}
             onOpenMinionChat={onOpenMinionChat}
             onOpenChannel={onOpenChannel}
             onOpenApps={onOpenApps}
+          />
+        ) : tab === 'followups' ? (
+          <CrmFollowupsSection
+            onOpenNewFollowup={openCreateFollowup}
+            onOpenTestInbox={openTestInboxModal}
+            onOpenCompany={(coId) => void selectCompany(coId)}
+            onOpenContact={(ctId) => void selectContact(ctId)}
+            onOpenDeal={(dId) => void selectDeal(dId)}
+            onOpenCalendar={onOpenCalendar}
+            onOpenLibraryItem={onOpenLibraryItem}
           />
         ) : (
         <>
@@ -1233,6 +1349,21 @@ export function CrmView({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {contactDetail.contact.consentStatus !== 'opted_out' ? (
+                        <Button
+                          variant="action"
+                          size="sm"
+                          onClick={() =>
+                            openCreateFollowup({
+                              companyId: contactDetail.contact.companyId ?? undefined,
+                              contactId: contactDetail.contact.id,
+                            })
+                          }
+                        >
+                          <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Schedule follow-up</span>
+                        </Button>
+                      ) : null}
                       <Button
                         variant="secondary"
                         size="sm"
@@ -1825,6 +1956,36 @@ export function CrmView({
         </>
         )}
       </div>
+
+      {/* Create Follow-Up Modal */}
+      {followupModalOpen ? (
+        <FollowupFormModal
+          open={followupModalOpen}
+          preset={followupModalPreset}
+          onClose={() => {
+            setFollowupModalOpen(false);
+            setFollowupModalPreset(null);
+          }}
+          onCreated={(fid) => {
+            setFollowupModalOpen(false);
+            setFollowupModalPreset(null);
+            void useCrmStore
+              .getState()
+              .setTab('followups')
+              .then(() => selectFollowup(fid));
+          }}
+        />
+      ) : null}
+
+      {/* Local Test Inbox Modal */}
+      {testInboxOpen ? (
+        <TestInboxModal
+          open={testInboxOpen}
+          deliveries={testInbox}
+          onClose={() => setTestInboxOpen(false)}
+          onSelectFollowup={(fid) => void selectFollowup(fid)}
+        />
+      ) : null}
 
       {/* Create Deal Modal */}
       {dealModalOpen ? (
