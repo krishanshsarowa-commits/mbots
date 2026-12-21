@@ -29,8 +29,13 @@ import type {
   RemoteJob,
   RemoteJobDetail,
   RemoteJobEvent,
+  RemoteRouteConfig,
   RemoteWorkspaceSnapshot,
+  RouteKind,
+  RoutePrerequisiteCheck,
+  RoutePrerequisiteStatus,
   UpdateLocalComputerInput,
+  UpdateRemoteRouteInput,
   WorkerApprovalOutcomeReport,
 } from './computersApi';
 
@@ -68,14 +73,26 @@ interface PendingWorkerDisconnectOutcome {
   errorText?: string | null;
 }
 
+export interface SimulatedRouteAuthState {
+  status: RoutePrerequisiteStatus;
+  detectedHost?: string | null;
+  detectedTailnet?: string | null;
+}
+
 interface StoredComputersState {
   identity: LocalDeviceIdentity;
   lanAdvertisedHost: string;
+  routes: RemoteRouteConfig[];
+  simulatedRouteAuth: {
+    tailscale: SimulatedRouteAuthState;
+    cloudflare: SimulatedRouteAuthState;
+  };
   invites: Array<PairingInviteView & { secret?: string }>;
   pairedComputers: PairedComputer[];
   activeHome: ActiveHomeConnection | null;
   activity: NetworkActivityEntry[];
   simulatedHome: SimulatedLanHomeFixture | null;
+  simulatedHomesByRoute: Partial<Record<RouteKind, SimulatedLanHomeFixture>>;
   remoteAccounts: RemoteComputerAccount[];
   remoteJobs: RemoteJob[];
   remoteJobEvents: Record<string, RemoteJobEvent[]>;
@@ -141,6 +158,72 @@ function defaultLocalIdentity(now: number): LocalDeviceIdentity {
   };
 }
 
+function defaultRoutes(now: number, lanEnabled = false, lanPort = 48160): RemoteRouteConfig[] {
+  return [
+    {
+      routeKind: 'lan',
+      enabled: lanEnabled,
+      endpointHost: '',
+      endpointPort: lanPort,
+      accessPolicyConfirmed: false,
+      tailnetName: '',
+      lastCheckStatus: 'off',
+      lastCheckDetail: '',
+      lastCheckedAt: null,
+      updatedAt: now,
+    },
+    {
+      routeKind: 'tailscale',
+      enabled: false,
+      endpointHost: '',
+      endpointPort: 48162,
+      accessPolicyConfirmed: false,
+      tailnetName: '',
+      lastCheckStatus: 'off',
+      lastCheckDetail: '',
+      lastCheckedAt: null,
+      updatedAt: now,
+    },
+    {
+      routeKind: 'cloudflare',
+      enabled: false,
+      endpointHost: '',
+      endpointPort: 48163,
+      accessPolicyConfirmed: false,
+      tailnetName: '',
+      lastCheckStatus: 'off',
+      lastCheckDetail: '',
+      lastCheckedAt: null,
+      updatedAt: now,
+    },
+  ];
+}
+
+function defaultSimulatedRouteAuth(): StoredComputersState['simulatedRouteAuth'] {
+  return {
+    tailscale: { status: 'not_installed', detectedHost: null, detectedTailnet: null },
+    cloudflare: { status: 'not_installed', detectedHost: null, detectedTailnet: null },
+  };
+}
+
+function mergeRoutes(
+  raw: RemoteRouteConfig[] | undefined,
+  now: number,
+  lanEnabled: boolean,
+  lanPort: number,
+): RemoteRouteConfig[] {
+  const defaults = defaultRoutes(now, lanEnabled, lanPort);
+  if (!Array.isArray(raw) || raw.length === 0) return defaults;
+  return defaults.map((def) => {
+    const found = raw.find((r) => r.routeKind === def.routeKind);
+    if (!found) return def;
+    if (def.routeKind === 'lan') {
+      return { ...def, ...found, enabled: lanEnabled, endpointPort: lanPort };
+    }
+    return { ...def, ...found };
+  });
+}
+
 function readState(): StoredComputersState {
   const now = Date.now();
   try {
@@ -149,11 +232,14 @@ function readState(): StoredComputersState {
       return {
         identity: defaultLocalIdentity(now),
         lanAdvertisedHost: '192.168.1.42',
+        routes: defaultRoutes(now, false, 48160),
+        simulatedRouteAuth: defaultSimulatedRouteAuth(),
         invites: [],
         pairedComputers: [],
         activeHome: null,
         activity: [],
         simulatedHome: null,
+        simulatedHomesByRoute: {},
         remoteAccounts: [],
         remoteJobs: [],
         remoteJobEvents: {},
@@ -169,11 +255,20 @@ function readState(): StoredComputersState {
     return {
       identity,
       lanAdvertisedHost: parsed.lanAdvertisedHost ?? '192.168.1.42',
+      routes: mergeRoutes(parsed.routes, now, identity.lanEnabled, identity.lanPort),
+      simulatedRouteAuth: {
+        ...defaultSimulatedRouteAuth(),
+        ...(parsed.simulatedRouteAuth ?? {}),
+      },
       invites: Array.isArray(parsed.invites) ? parsed.invites : [],
       pairedComputers: Array.isArray(parsed.pairedComputers) ? parsed.pairedComputers : [],
       activeHome: parsed.activeHome ?? null,
       activity: Array.isArray(parsed.activity) ? parsed.activity : [],
       simulatedHome: parsed.simulatedHome ?? null,
+      simulatedHomesByRoute:
+        parsed.simulatedHomesByRoute && typeof parsed.simulatedHomesByRoute === 'object'
+          ? parsed.simulatedHomesByRoute
+          : {},
       remoteAccounts: Array.isArray(parsed.remoteAccounts) ? parsed.remoteAccounts : [],
       remoteJobs: Array.isArray(parsed.remoteJobs) ? parsed.remoteJobs : [],
       remoteJobEvents:
@@ -189,11 +284,14 @@ function readState(): StoredComputersState {
     return {
       identity: defaultLocalIdentity(now),
       lanAdvertisedHost: '192.168.1.42',
+      routes: defaultRoutes(now, false, 48160),
+      simulatedRouteAuth: defaultSimulatedRouteAuth(),
       invites: [],
       pairedComputers: [],
       activeHome: null,
       activity: [],
       simulatedHome: null,
+      simulatedHomesByRoute: {},
       remoteAccounts: [],
       remoteJobs: [],
       remoteJobEvents: {},
@@ -317,12 +415,67 @@ export function simulateUnpairedAccessAttempt(
   return { denied: true, code: 'PAIRING_REQUIRED', message };
 }
 
+/** Test & preview helper: configure simulated Tailscale or Cloudflare login/installation state. */
+export function setSimulatedRouteAuth(
+  routeKind: 'tailscale' | 'cloudflare',
+  auth: SimulatedRouteAuthState,
+): void {
+  const state = readState();
+  state.simulatedRouteAuth[routeKind] = { ...auth };
+  writeState(state);
+}
+
+/** Test & preview helper: register a simulated Home computer reachable on a specific route. */
+export function seedSimulatedRouteHome(
+  routeKind: RouteKind,
+  home: SimulatedLanHomeFixture,
+): void {
+  const state = readState();
+  state.simulatedHomesByRoute[routeKind] = home;
+  if (routeKind === 'lan') {
+    state.simulatedHome = home;
+  }
+  writeState(state);
+}
+
+/** Test & preview helper: toggle online state for a specific route's simulated Home computer. */
+export function setSimulatedRouteHomeOnline(routeKind: RouteKind, online: boolean): void {
+  const state = readState();
+  if (state.simulatedHomesByRoute[routeKind]) {
+    state.simulatedHomesByRoute[routeKind]!.online = online;
+  }
+  if (routeKind === 'lan' && state.simulatedHome) {
+    state.simulatedHome.online = online;
+  }
+  writeState(state);
+}
+
+function resolveSimulatedHomeForRoute(
+  state: StoredComputersState,
+  routeKind: RouteKind,
+  deviceId?: string,
+): SimulatedLanHomeFixture | null {
+  const byRoute = state.simulatedHomesByRoute[routeKind];
+  if (byRoute && (!deviceId || byRoute.deviceId === deviceId)) return byRoute;
+  if (routeKind === 'lan' && state.simulatedHome && (!deviceId || state.simulatedHome.deviceId === deviceId)) {
+    return state.simulatedHome;
+  }
+  if (deviceId) {
+    for (const candidate of Object.values(state.simulatedHomesByRoute)) {
+      if (candidate && candidate.deviceId === deviceId) return candidate;
+    }
+    if (state.simulatedHome?.deviceId === deviceId) return state.simulatedHome;
+  }
+  return null;
+}
+
 export function browserGetComputersOverview(): ComputersOverview {
   const state = readState();
   const now = Date.now();
   const invites: PairingInviteView[] = state.invites.map((inv) => ({
     id: inv.id,
     scope: inv.scope,
+    routeKind: inv.routeKind ?? 'lan',
     label: inv.label,
     inviteCode: null,
     createdAt: inv.createdAt,
@@ -347,6 +500,7 @@ export function browserGetComputersOverview(): ComputersOverview {
     lanServerRunning: state.identity.lanEnabled,
     lanListenAddr: state.identity.lanEnabled ? `0.0.0.0:${state.identity.lanPort}` : null,
     lanAdvertisedHost: state.lanAdvertisedHost,
+    routes: state.routes,
     activeInvites: invites,
     pairedComputers: paired,
     activeHome: state.activeHome,
@@ -417,10 +571,39 @@ export function browserCreatePairingInvite(
   input: CreatePairingInviteInput = {},
 ): PairingInviteView {
   const state = readState();
-  if (!state.identity.lanEnabled) {
-    state.identity.lanEnabled = true;
-    state.identity.role = 'home';
+  const routeKind: RouteKind =
+    input.routeKind === 'tailscale' || input.routeKind === 'cloudflare'
+      ? input.routeKind
+      : 'lan';
+
+  let hostPart = `${state.lanAdvertisedHost}:${state.identity.lanPort}`;
+  if (routeKind === 'lan') {
+    if (!state.identity.lanEnabled) {
+      state.identity.lanEnabled = true;
+      state.identity.role = 'home';
+    }
+    hostPart = `${state.lanAdvertisedHost}:${state.identity.lanPort}`;
+  } else {
+    const cfg = state.routes.find((r) => r.routeKind === routeKind);
+    if (!cfg || !cfg.enabled) {
+      throw new Error(
+        `Enable ${routeKind === 'tailscale' ? 'Tailscale' : 'Cloudflare Tunnel'} in Connection routes before generating an invite.`,
+      );
+    }
+    const check = browserCheckRemoteRoutePrerequisites(routeKind);
+    if (check.status !== 'ready') {
+      const step = check.recoveryCommand
+        ? ` Next step: run ${check.recoveryCommand} and click Re-check.`
+        : '';
+      throw new Error(
+        `${check.summary}${step} Local network (LAN) continues working independently.`,
+      );
+    }
+    const resolvedHost =
+      cfg.endpointHost.trim() || check.detectedHost || (routeKind === 'tailscale' ? '100.64.0.10' : 'mbots.example.com');
+    hostPart = routeKind === 'cloudflare' ? resolvedHost : `${resolvedHost}:${cfg.endpointPort || 48162}`;
   }
+
   const scope: PairingScope = input.scope === 'workspace_read' ? 'workspace_read' : 'workspace_read_write';
   const label = (input.label ?? '').trim().slice(0, 80);
   const ttl = Math.max(1, Math.min(30, input.ttlMinutes ?? 10));
@@ -431,11 +614,18 @@ export function browserCreatePairingInvite(
     .replace(/\//g, '_')
     .replace(/=+$/, '');
   const fpPrefix = state.identity.fingerprint.slice(0, 9);
-  const inviteCode = `mbots-lan://1/${state.lanAdvertisedHost}:${state.identity.lanPort}/${id}/${secret}/${fpPrefix}`;
+  const scheme =
+    routeKind === 'tailscale'
+      ? 'mbots-ts://1/'
+      : routeKind === 'cloudflare'
+        ? 'mbots-cf://1/'
+        : 'mbots-lan://1/';
+  const inviteCode = `${scheme}${hostPart}/${id}/${secret}/${fpPrefix}`;
 
   const created: PairingInviteView & { secret?: string } = {
     id,
     scope,
+    routeKind,
     label,
     inviteCode,
     secret,
@@ -452,10 +642,10 @@ export function browserCreatePairingInvite(
     eventKind: 'invite_created',
     deviceId: state.identity.deviceId,
     deviceName: state.identity.displayName,
-    routeKind: 'lan',
-    remoteAddr: `${state.lanAdvertisedHost}:${state.identity.lanPort}`,
+    routeKind,
+    remoteAddr: hostPart,
     outcome: 'recorded',
-    detail: `Created single-use pairing invite (expires in ${ttl} min, scope: ${scope}).`,
+    detail: `Created single-use ${routeKind.toUpperCase()} pairing invite (expires in ${ttl} min, scope: ${scope}).`,
   });
   writeState(state);
   return created;
@@ -500,28 +690,55 @@ export function browserScanLanComputers(): DiscoveredLanHost[] {
 export function browserPairWithHome(inviteCode: string): PairedComputer {
   const state = readState();
   const trimmed = inviteCode.trim();
-  if (!trimmed.startsWith('mbots-lan://1/')) {
-    throw new Error('Pairing invite must start with mbots-lan://1/.');
+  let routeKind: RouteKind;
+  let rest: string;
+  if (trimmed.startsWith('mbots-lan://1/')) {
+    routeKind = 'lan';
+    rest = trimmed.slice('mbots-lan://1/'.length);
+  } else if (trimmed.startsWith('mbots-ts://1/')) {
+    routeKind = 'tailscale';
+    rest = trimmed.slice('mbots-ts://1/'.length);
+  } else if (trimmed.startsWith('mbots-cf://1/')) {
+    routeKind = 'cloudflare';
+    rest = trimmed.slice('mbots-cf://1/'.length);
+  } else {
+    throw new Error('Pairing invite must start with mbots-lan://1/, mbots-ts://1/, or mbots-cf://1/.');
   }
-  const rest = trimmed.slice('mbots-lan://1/'.length);
   const parts = rest.split('/');
   if (parts.length !== 4) {
     throw new Error('Pairing invite format is incomplete or invalid.');
   }
   const [endpoint, inviteId, secret, fpPrefix] = parts;
-  const home = state.simulatedHome;
-  if (!home || `${home.host}:${home.port}` !== endpoint) {
+
+  // Enforce Tailscale / Cloudflare login prerequisite check BEFORE pairing!
+  if (routeKind === 'tailscale' || routeKind === 'cloudflare') {
+    const auth = state.simulatedRouteAuth[routeKind];
+    if (auth.status !== 'ready') {
+      const check = browserCheckRemoteRoutePrerequisites(routeKind, endpoint);
+      const step = check.recoveryCommand
+        ? ` Next step: run ${check.recoveryCommand} and click Re-check.`
+        : '';
+      throw new Error(
+        `${check.summary}${step} Local network (LAN) continues working independently.`,
+      );
+    }
+  }
+
+  const home = resolveSimulatedHomeForRoute(state, routeKind);
+  const expectedEndpoint =
+    home && (routeKind === 'cloudflare' ? home.host : `${home.host}:${home.port}`);
+  if (!home || expectedEndpoint !== endpoint) {
     pushActivity(state, {
       eventKind: 'pairing_denied',
       deviceId: null,
       deviceName: 'Unknown computer',
-      routeKind: 'lan',
+      routeKind,
       remoteAddr: endpoint ?? '',
       outcome: 'denied',
-      detail: 'Could not reach a Home computer matching this pairing invite.',
+      detail: `Could not reach a Home computer matching this ${routeKind.toUpperCase()} pairing invite.`,
     });
     writeState(state);
-    throw new Error('Could not reach a Home computer at that local network address.');
+    throw new Error(`Could not reach a Home computer at ${endpoint ?? 'that address'}.`);
   }
   if (!home.online) {
     throw new Error(`Could not reach ${home.displayName} at ${endpoint}. Check that Home is online.`);
@@ -531,7 +748,7 @@ export function browserPairWithHome(inviteCode: string): PairedComputer {
       eventKind: 'pairing_denied',
       deviceId: home.deviceId,
       deviceName: home.displayName,
-      routeKind: 'lan',
+      routeKind,
       remoteAddr: endpoint ?? '',
       outcome: 'denied',
       detail: 'Home computer identity fingerprint did not match this pairing invite.',
@@ -546,7 +763,7 @@ export function browserPairWithHome(inviteCode: string): PairedComputer {
       eventKind: 'pairing_denied',
       deviceId: home.deviceId,
       deviceName: home.displayName,
-      routeKind: 'lan',
+      routeKind,
       remoteAddr: endpoint ?? '',
       outcome: 'denied',
       detail: 'Pairing invite was not found on this Home computer.',
@@ -562,7 +779,7 @@ export function browserPairWithHome(inviteCode: string): PairedComputer {
       eventKind: 'pairing_denied',
       deviceId: home.deviceId,
       deviceName: home.displayName,
-      routeKind: 'lan',
+      routeKind,
       remoteAddr: endpoint ?? '',
       outcome: 'denied',
       detail: 'Pairing invite code did not match.',
@@ -574,6 +791,7 @@ export function browserPairWithHome(inviteCode: string): PairedComputer {
   inv.consumed = true;
   home.revokedLocalDevice = false;
 
+  const savedEndpoint = routeKind === 'cloudflare' ? home.host : `${home.host}:${home.port}`;
   const paired: PairedComputer = {
     deviceId: home.deviceId,
     relation: 'home_host',
@@ -581,8 +799,8 @@ export function browserPairWithHome(inviteCode: string): PairedComputer {
     platform: home.platform,
     fingerprint: home.fingerprint,
     scope: inv.scope,
-    routeKind: 'lan',
-    lastEndpoint: `${home.host}:${home.port}`,
+    routeKind,
+    lastEndpoint: savedEndpoint,
     status: 'paired',
     pairedAt: now,
     lastSeenAt: now,
@@ -597,10 +815,10 @@ export function browserPairWithHome(inviteCode: string): PairedComputer {
     eventKind: 'device_paired',
     deviceId: home.deviceId,
     deviceName: home.displayName,
-    routeKind: 'lan',
-    remoteAddr: `${home.host}:${home.port}`,
+    routeKind,
+    remoteAddr: savedEndpoint,
     outcome: 'allowed',
-    detail: `Paired with Home computer ${home.displayName} (${home.platform}).`,
+    detail: `Paired with Home computer ${home.displayName} (${home.platform}) over ${routeKind.toUpperCase()}.`,
   });
   writeState(state);
   return paired;
@@ -618,9 +836,30 @@ export function browserConnectToHome(
   if (rec.status === 'revoked') {
     throw new Error('Access to this Home computer was revoked. Pair again with a new invite.');
   }
-  const home = state.simulatedHome;
+  const routeKind: RouteKind = rec.routeKind;
+
+  // Enforce Tailscale / Cloudflare login check before connecting / reconnecting!
+  if (routeKind === 'tailscale' || routeKind === 'cloudflare') {
+    const auth = state.simulatedRouteAuth[routeKind];
+    if (auth.status !== 'ready') {
+      const check = browserCheckRemoteRoutePrerequisites(routeKind, rec.lastEndpoint);
+      const step = check.recoveryCommand
+        ? ` Next step: run ${check.recoveryCommand} and click Re-check.`
+        : '';
+      const msg = `${check.summary}${step} Local network (LAN) continues working independently.`;
+      const latest = readState();
+      if (latest.activeHome && latest.activeHome.homeDeviceId === homeDeviceId) {
+        latest.activeHome.status = 'offline';
+        latest.activeHome.statusReason = msg;
+        writeState(latest);
+      }
+      throw new Error(msg);
+    }
+  }
+
+  const home = resolveSimulatedHomeForRoute(state, routeKind, homeDeviceId);
   if (!home || home.deviceId !== homeDeviceId) {
-    throw new Error('Could not reach Home computer on the local network.');
+    throw new Error('Could not reach Home computer on that connection route.');
   }
   if (!home.online) {
     const err = `Could not reach ${home.displayName} at ${rec.lastEndpoint}. Check that Home is online.`;
@@ -632,7 +871,7 @@ export function browserConnectToHome(
       eventKind: 'session_disconnected',
       deviceId: homeDeviceId,
       deviceName: rec.displayName,
-      routeKind: 'lan',
+      routeKind,
       remoteAddr: rec.lastEndpoint,
       outcome: 'disconnected',
       detail: err,
@@ -653,7 +892,7 @@ export function browserConnectToHome(
       eventKind: 'device_revoked',
       deviceId: homeDeviceId,
       deviceName: rec.displayName,
-      routeKind: 'lan',
+      routeKind,
       remoteAddr: rec.lastEndpoint,
       outcome: 'revoked',
       detail: msg,
@@ -665,18 +904,26 @@ export function browserConnectToHome(
   const now = Date.now();
   const wasOffline =
     state.activeHome?.homeDeviceId === homeDeviceId && state.activeHome.status === 'offline';
-  const endpoint = endpointOverride?.trim() || `${home.host}:${home.port}`;
+  const defaultEp = routeKind === 'cloudflare' ? home.host : `${home.host}:${home.port}`;
+  const endpoint = endpointOverride?.trim() || defaultEp;
   rec.lastEndpoint = endpoint;
   rec.lastSeenAt = now;
+  const routeName =
+    routeKind === 'tailscale'
+      ? 'Tailscale'
+      : routeKind === 'cloudflare'
+        ? 'Cloudflare Tunnel'
+        : 'LAN';
   const active: ActiveHomeConnection = {
     homeDeviceId: home.deviceId,
     homeName: home.displayName,
     homePlatform: home.platform,
     homeFingerprint: home.fingerprint,
+    routeKind,
     endpoint,
     scope: rec.scope,
     status: 'connected',
-    statusReason: 'Encrypted local network session active.',
+    statusReason: `Encrypted ${routeName} session active.`,
     connectedAt: now,
     lastSyncedAt: now,
   };
@@ -685,12 +932,12 @@ export function browserConnectToHome(
     eventKind: wasOffline ? 'session_reconnected' : 'session_connected',
     deviceId: home.deviceId,
     deviceName: home.displayName,
-    routeKind: 'lan',
+    routeKind,
     remoteAddr: endpoint,
     outcome: wasOffline ? 'reconnected' : 'allowed',
     detail: wasOffline
-      ? 'Reconnected to Home computer over encrypted LAN session.'
-      : 'Connected to Home computer over encrypted LAN session.',
+      ? `Reconnected to Home computer over encrypted ${routeName} session.`
+      : `Connected to Home computer over encrypted ${routeName} session.`,
   });
   writeState(state);
   return active;
@@ -708,7 +955,7 @@ export function browserDisconnectFromHome(
     eventKind: 'session_disconnected',
     deviceId: state.activeHome.homeDeviceId,
     deviceName: state.activeHome.homeName,
-    routeKind: 'lan',
+    routeKind: state.activeHome.routeKind ?? 'lan',
     remoteAddr: state.activeHome.endpoint,
     outcome: 'disconnected',
     detail: state.activeHome.statusReason,
@@ -758,7 +1005,8 @@ function requireActiveConnectedHome(state: StoredComputersState): SimulatedLanHo
   if (state.activeHome.status === 'revoked') {
     throw new Error(`DEVICE_REVOKED: ${state.activeHome.statusReason}`);
   }
-  const home = state.simulatedHome;
+  const routeKind: RouteKind = state.activeHome.routeKind ?? 'lan';
+  const home = resolveSimulatedHomeForRoute(state, routeKind, state.activeHome.homeDeviceId);
   if (!home || home.deviceId !== state.activeHome.homeDeviceId) {
     throw new Error('HOME_OFFLINE: Home computer is unreachable.');
   }
@@ -887,9 +1135,326 @@ export function browserGetRemoteChannelMessages(
   };
 }
 
-export function browserListNetworkActivity(limit = 50): NetworkActivityEntry[] {
+export function browserListNetworkActivity(
+  limit = 50,
+  routeKind?: RouteKind | 'all' | null,
+): NetworkActivityEntry[] {
   const state = readState();
-  return state.activity.slice(0, Math.max(1, Math.min(200, limit)));
+  const filtered =
+    routeKind && routeKind !== 'all'
+      ? state.activity.filter((e) => e.routeKind === routeKind)
+      : state.activity;
+  return filtered.slice(0, Math.max(1, Math.min(200, limit)));
+}
+
+export function browserListRemoteRouteConfigs(): RemoteRouteConfig[] {
+  return readState().routes;
+}
+
+export function browserCheckRemoteRoutePrerequisites(
+  routeKind: RouteKind,
+  hostnameOverride?: string,
+): RoutePrerequisiteCheck {
+  const state = readState();
+  const now = Date.now();
+  const cfg = state.routes.find((r) => r.routeKind === routeKind) ?? defaultRoutes(now)[0]!;
+
+  if (routeKind === 'lan') {
+    const check: RoutePrerequisiteCheck = {
+      routeKind: 'lan',
+      status: 'ready',
+      summary: state.identity.lanEnabled
+        ? `Local network service ready at ${state.lanAdvertisedHost}:${state.identity.lanPort} (independent of Tailscale & Cloudflare).`
+        : 'Local network (LAN) works directly on your Wi-Fi or Ethernet without external accounts.',
+      nextSteps: [
+        'Local network (LAN) stays completely independent of Tailscale and Cloudflare.',
+      ],
+      recoveryCommand: null,
+      detectedHost: state.lanAdvertisedHost,
+      detectedTailnet: null,
+      policyTemplate: null,
+      checkedAt: now,
+    };
+    cfg.lastCheckStatus = check.status;
+    cfg.lastCheckDetail = check.summary;
+    cfg.lastCheckedAt = now;
+    writeState(state);
+    return check;
+  }
+
+  if (routeKind === 'tailscale') {
+    const port = cfg.endpointPort || 48162;
+    const policyTemplate = `grants: allow autogroup:member -> tag:mbots-home on tcp:${port} only`;
+    const auth = state.simulatedRouteAuth.tailscale;
+    let check: RoutePrerequisiteCheck;
+    if (auth.status === 'ready') {
+      const host = auth.detectedHost || cfg.endpointHost || 'studio-home.founder.ts.net';
+      const tailnet = auth.detectedTailnet || 'founder.ts.net';
+      check = {
+        routeKind: 'tailscale',
+        status: 'ready',
+        summary: `Tailscale is signed in on ${tailnet} (${host}).`,
+        nextSteps: [
+          `Keep your Tailscale Grants limited strictly to port ${port} for M Bots.`,
+          'Browser control, approvals, and AI provider credentials remain on each host.',
+        ],
+        recoveryCommand: null,
+        detectedHost: host,
+        detectedTailnet: tailnet,
+        policyTemplate,
+        checkedAt: now,
+      };
+      if (!cfg.endpointHost) cfg.endpointHost = host;
+      cfg.tailnetName = tailnet;
+    } else if (auth.status === 'login_expired') {
+      check = {
+        routeKind: 'tailscale',
+        status: 'login_expired',
+        summary: 'Your Tailscale login expired on this computer.',
+        nextSteps: [
+          'Sign back in to Tailscale to renew this computer’s node key.',
+          'Run tailscale login (or re-authenticate in the Tailscale app), then click Re-check.',
+          'Local network (LAN) continues working independently.',
+        ],
+        recoveryCommand: 'tailscale login',
+        detectedHost: auth.detectedHost ?? null,
+        detectedTailnet: auth.detectedTailnet ?? null,
+        policyTemplate,
+        checkedAt: now,
+      };
+    } else if (auth.status === 'needs_sign_in') {
+      check = {
+        routeKind: 'tailscale',
+        status: 'needs_sign_in',
+        summary: 'Tailscale is installed, but this computer is not signed in.',
+        nextSteps: [
+          'Run tailscale login or sign in from the Tailscale app.',
+          `Confirm your Tailscale Grants allow port ${port} between your computers, then click Re-check.`,
+          'Local network (LAN) continues working independently.',
+        ],
+        recoveryCommand: 'tailscale login',
+        detectedHost: auth.detectedHost ?? null,
+        detectedTailnet: auth.detectedTailnet ?? null,
+        policyTemplate,
+        checkedAt: now,
+      };
+    } else if (auth.status === 'offline') {
+      check = {
+        routeKind: 'tailscale',
+        status: 'offline',
+        summary: 'Tailscale is currently disconnected on this computer.',
+        nextSteps: [
+          'Reconnect Tailscale (tailscale up), then click Re-check.',
+          'Local network (LAN) continues working independently.',
+        ],
+        recoveryCommand: 'tailscale up',
+        detectedHost: auth.detectedHost ?? null,
+        detectedTailnet: auth.detectedTailnet ?? null,
+        policyTemplate,
+        checkedAt: now,
+      };
+    } else {
+      check = {
+        routeKind: 'tailscale',
+        status: 'not_installed',
+        summary: 'Tailscale is not installed on this computer yet.',
+        nextSteps: [
+          'Install the official Tailscale app on both computers and sign in to your private tailnet.',
+          `Add a Tailscale Grants rule restricting access to port ${port} for M Bots only.`,
+          'Click Re-check once Tailscale is running. Local network (LAN) continues working independently.',
+        ],
+        recoveryCommand: 'tailscale login',
+        detectedHost: null,
+        detectedTailnet: null,
+        policyTemplate,
+        checkedAt: now,
+      };
+    }
+    cfg.lastCheckStatus = check.status;
+    cfg.lastCheckDetail = check.summary;
+    cfg.lastCheckedAt = now;
+    if (check.status === 'login_expired' || check.status === 'needs_sign_in') {
+      pushActivity(state, {
+        eventKind: 'route_auth_expired',
+        deviceId: state.identity.deviceId,
+        deviceName: state.identity.displayName,
+        routeKind: 'tailscale',
+        remoteAddr: check.detectedHost ?? 'local',
+        outcome: 'denied',
+        detail: check.summary,
+      });
+    }
+    writeState(state);
+    return check;
+  }
+
+  // Cloudflare Tunnel + Cloudflare Access
+  const port = cfg.endpointPort || 48163;
+  const host = (hostnameOverride ?? cfg.endpointHost).trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+  const hostLabel = host || 'mbots.yourdomain.com';
+  const policyTemplate = `1. Expose only local M Bots port: cloudflared tunnel --url tcp://127.0.0.1:${port}\n2. Protect https://${hostLabel} with a Cloudflare Access policy limited to your own email.\n3. Sign in on paired computers: cloudflared access login https://${hostLabel}`;
+  const auth = state.simulatedRouteAuth.cloudflare;
+  let check: RoutePrerequisiteCheck;
+  if (auth.status === 'not_installed') {
+    check = {
+      routeKind: 'cloudflare',
+      status: 'not_installed',
+      summary: 'Cloudflare Tunnel client (cloudflared) is not installed on this computer.',
+      nextSteps: [
+        'Install the official cloudflared client on both computers.',
+        'Pair your tunnel hostname with a Cloudflare Access policy before turning Cloudflare on.',
+        'Click Re-check after installing. Local network (LAN) continues working independently.',
+      ],
+      recoveryCommand: null,
+      detectedHost: host || null,
+      detectedTailnet: null,
+      policyTemplate,
+      checkedAt: now,
+    };
+  } else if (!host) {
+    check = {
+      routeKind: 'cloudflare',
+      status: 'misconfigured',
+      summary: 'Enter your Cloudflare Tunnel HTTPS hostname first.',
+      nextSteps: [
+        'Point your Cloudflare Tunnel exclusively to M Bots local service port (never browser control or provider credentials).',
+        'Enter your domain hostname (for example, mbots.yourdomain.com) and confirm Cloudflare Access protection.',
+      ],
+      recoveryCommand: null,
+      detectedHost: null,
+      detectedTailnet: null,
+      policyTemplate,
+      checkedAt: now,
+    };
+  } else if (!hostnameOverride && !cfg.accessPolicyConfirmed) {
+    check = {
+      routeKind: 'cloudflare',
+      status: 'access_policy_required',
+      summary: 'Confirm that Cloudflare Access protects this tunnel hostname before enabling.',
+      nextSteps: [
+        `Create a Cloudflare Access policy for https://${host} limited to your own identity.`,
+        'Check the Cloudflare Access confirmation box, then click Re-check.',
+      ],
+      recoveryCommand: `cloudflared access login https://${host}`,
+      detectedHost: host,
+      detectedTailnet: null,
+      policyTemplate,
+      checkedAt: now,
+    };
+  } else if (auth.status === 'ready') {
+    check = {
+      routeKind: 'cloudflare',
+      status: 'ready',
+      summary: `Cloudflare Access login verified for ${host}.`,
+      nextSteps: [
+        'Keep Cloudflare Access enforced on this hostname and expose only the M Bots service.',
+        'Every invite still expires in 10 minutes and verifies the Home device fingerprint.',
+      ],
+      recoveryCommand: null,
+      detectedHost: host,
+      detectedTailnet: null,
+      policyTemplate,
+      checkedAt: now,
+    };
+  } else {
+    const expired = auth.status === 'login_expired';
+    check = {
+      routeKind: 'cloudflare',
+      status: expired ? 'login_expired' : 'needs_sign_in',
+      summary: expired
+        ? `Your Cloudflare Access login for ${host} expired.`
+        : `Sign in with Cloudflare Access before connecting to ${host}.`,
+      nextSteps: [
+        `Run cloudflared access login https://${host} to refresh your Cloudflare Access session.`,
+        'Click Re-check after signing in to resume pairing or reconnecting over Cloudflare.',
+        'Local network (LAN) continues working independently.',
+      ],
+      recoveryCommand: `cloudflared access login https://${host}`,
+      detectedHost: host,
+      detectedTailnet: null,
+      policyTemplate,
+      checkedAt: now,
+    };
+  }
+  cfg.lastCheckStatus = check.status;
+  cfg.lastCheckDetail = check.summary;
+  cfg.lastCheckedAt = now;
+  if (check.status === 'login_expired' || check.status === 'needs_sign_in') {
+    pushActivity(state, {
+      eventKind: 'route_auth_expired',
+      deviceId: state.identity.deviceId,
+      deviceName: state.identity.displayName,
+      routeKind: 'cloudflare',
+      remoteAddr: host || 'local',
+      outcome: 'denied',
+      detail: check.summary,
+    });
+  }
+  writeState(state);
+  return check;
+}
+
+export function browserUpdateRemoteRouteConfig(
+  input: UpdateRemoteRouteInput,
+): ComputersOverview {
+  const state = readState();
+  const cfg = state.routes.find((r) => r.routeKind === input.routeKind);
+  if (!cfg) throw new Error('Connection route not found.');
+
+  if (input.endpointHost !== undefined && input.endpointHost !== null) {
+    const raw = input.endpointHost.trim();
+    if (input.routeKind === 'cloudflare' && raw) {
+      if (/^http:\/\//i.test(raw)) {
+        throw new Error('Cloudflare Tunnel routes require an HTTPS hostname, not http://.');
+      }
+      const clean = raw.replace(/^https:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+      if (!clean.includes('.') || /[\s/@?#:]/.test(clean)) {
+        throw new Error('Enter a valid Cloudflare Tunnel domain hostname (for example, mbots.yourdomain.com).');
+      }
+      cfg.endpointHost = clean;
+    } else {
+      cfg.endpointHost = raw.slice(0, 200);
+    }
+  }
+  if (input.endpointPort !== undefined && input.endpointPort !== null) {
+    if (input.endpointPort !== 0 && (input.endpointPort < 1024 || input.endpointPort > 65535)) {
+      throw new Error('Choose a service port between 1024 and 65535.');
+    }
+    cfg.endpointPort = input.endpointPort || cfg.endpointPort;
+  }
+  if (input.accessPolicyConfirmed !== undefined && input.accessPolicyConfirmed !== null) {
+    cfg.accessPolicyConfirmed = input.accessPolicyConfirmed;
+  }
+  if (input.enabled !== undefined && input.enabled !== null) {
+    if (input.enabled && input.routeKind === 'cloudflare') {
+      if (!cfg.endpointHost) {
+        throw new Error('Enter your Cloudflare Tunnel HTTPS hostname before enabling Cloudflare.');
+      }
+      if (!cfg.accessPolicyConfirmed) {
+        throw new Error('Confirm that a Cloudflare Access policy protects this tunnel hostname before turning Cloudflare on.');
+      }
+    }
+    cfg.enabled = input.enabled;
+    if (input.routeKind === 'lan') {
+      state.identity.lanEnabled = input.enabled;
+    } else {
+      const label = input.routeKind === 'tailscale' ? 'Tailscale' : 'Cloudflare Tunnel';
+      pushActivity(state, {
+        eventKind: input.enabled ? 'route_enabled' : 'route_disabled',
+        deviceId: state.identity.deviceId,
+        deviceName: state.identity.displayName,
+        routeKind: input.routeKind,
+        remoteAddr: cfg.endpointHost || 'local',
+        outcome: input.enabled ? 'allowed' : 'recorded',
+        detail: input.enabled
+          ? `${label} remote access turned on (LAN stays independent).`
+          : `${label} remote access turned off.`,
+      });
+    }
+  }
+  cfg.updatedAt = Date.now();
+  writeState(state);
+  return browserGetComputersOverview();
 }
 
 // -----------------------------------------------------------------------------

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.18 Optional Tailscale and Cloudflare Connections review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:340px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:72px 1fr 72px;align-items:center;gap:8px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}.metrics{grid-template-columns:1fr}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="b18-01-routes-overview" data-note="Connection routes overview in Settings → Paired Computers: Tailscale and Cloudflare are OFF by default, and Local (LAN) works independently without any external account.">01 · Connection routes overview (OFF by default)</option>
+<option value="b18-02-tailscale-expired" data-note="Expired Tailscale login surfaces clear recovery guidance (copyable tailscale login command, port-scoped Tailscale Grants policy template, and explicit note that Local network LAN continues working independently).">02 · Tailscale expired login recovery</option>
+<option value="b18-03-cloudflare-expired" data-note="Cloudflare Tunnel + Cloudflare Access tab requires confirming Cloudflare Access policy protection before enabling, and surfaces copyable cloudflared access login recovery steps when Access expires.">03 · Cloudflare Access policy &amp; expired login</option>
+<option value="b18-04-multi-route-paired" data-note="Separate pairing, disconnect, and reconnect completed independently over Local (LAN), Tailscale (mbots-ts://1/...), and Cloudflare Tunnel (mbots-cf://1/...), with route tags on each computer and activity entry.">04 · Multi-route paired computers (LAN + Tailscale + Cloudflare)</option>
+<option value="b18-05-revoked-lan-independent" data-note="Revoking Tailscale and Cloudflare peers locks out both remote routes with visible Access Revoked entries in the route-filterable Network activity log while Office LAN Home reconnects independently.">05 · Remote routes revoked · LAN independent</option>
+<option value="b18-06-no-provider-default-off" data-note="Fresh no-provider install keeps all remote routes OFF and gives clear setup next steps when Tailscale is not installed yet, while LAN stays ready anytime.">06 · No-provider install · missing Tailscale guidance</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100x720">1100 × 720</button><button data-size="760x520">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="b18-01-routes-overview-dark-1100x720" width="1100" height="720" alt="Connection routes overview with Local LAN, Tailscale Off, and Cloudflare Off in dark theme at 1100 pixels" src="captures/b18-01-routes-overview-dark-1100x720.png">
+<img hidden id="b18-01-routes-overview-dark-760x520" width="760" height="520" alt="Connection routes overview in dark theme at 760 pixels" src="captures/b18-01-routes-overview-dark-760x520.png">
+<img hidden id="b18-01-routes-overview-light-1100x720" width="1100" height="720" alt="Connection routes overview with Local LAN, Tailscale Off, and Cloudflare Off in light theme at 1100 pixels" src="captures/b18-01-routes-overview-light-1100x720.png">
+<img hidden id="b18-01-routes-overview-light-760x520" width="760" height="520" alt="Connection routes overview in light theme at 760 pixels" src="captures/b18-01-routes-overview-light-760x520.png">
+<img hidden id="b18-02-tailscale-expired-dark-1100x720" width="1100" height="720" alt="Tailscale expired login recovery panel with tailscale login command and Grants template in dark theme at 1100 pixels" src="captures/b18-02-tailscale-expired-dark-1100x720.png">
+<img hidden id="b18-02-tailscale-expired-dark-760x520" width="760" height="520" alt="Tailscale expired login recovery panel in dark theme at 760 pixels" src="captures/b18-02-tailscale-expired-dark-760x520.png">
+<img hidden id="b18-02-tailscale-expired-light-1100x720" width="1100" height="720" alt="Tailscale expired login recovery panel with tailscale login command and Grants template in light theme at 1100 pixels" src="captures/b18-02-tailscale-expired-light-1100x720.png">
+<img hidden id="b18-02-tailscale-expired-light-760x520" width="760" height="520" alt="Tailscale expired login recovery panel in light theme at 760 pixels" src="captures/b18-02-tailscale-expired-light-760x520.png">
+<img hidden id="b18-03-cloudflare-expired-dark-1100x720" width="1100" height="720" alt="Cloudflare Tunnel plus Access policy confirmation and expired login recovery command in dark theme at 1100 pixels" src="captures/b18-03-cloudflare-expired-dark-1100x720.png">
+<img hidden id="b18-03-cloudflare-expired-dark-760x520" width="760" height="520" alt="Cloudflare Tunnel plus Access recovery panel in dark theme at 760 pixels" src="captures/b18-03-cloudflare-expired-dark-760x520.png">
+<img hidden id="b18-03-cloudflare-expired-light-1100x720" width="1100" height="720" alt="Cloudflare Tunnel plus Access policy confirmation and expired login recovery command in light theme at 1100 pixels" src="captures/b18-03-cloudflare-expired-light-1100x720.png">
+<img hidden id="b18-03-cloudflare-expired-light-760x520" width="760" height="520" alt="Cloudflare Tunnel plus Access recovery panel in light theme at 760 pixels" src="captures/b18-03-cloudflare-expired-light-760x520.png">
+<img hidden id="b18-04-multi-route-paired-dark-1100x720" width="1100" height="720" alt="Paired computers showing Office LAN Home, Studio Tailscale Home, and Studio Cloudflare Home in dark theme at 1100 pixels" src="captures/b18-04-multi-route-paired-dark-1100x720.png">
+<img hidden id="b18-04-multi-route-paired-dark-760x520" width="760" height="520" alt="Paired computers across all three routes in dark theme at 760 pixels" src="captures/b18-04-multi-route-paired-dark-760x520.png">
+<img hidden id="b18-04-multi-route-paired-light-1100x720" width="1100" height="720" alt="Paired computers showing Office LAN Home, Studio Tailscale Home, and Studio Cloudflare Home in light theme at 1100 pixels" src="captures/b18-04-multi-route-paired-light-1100x720.png">
+<img hidden id="b18-04-multi-route-paired-light-760x520" width="760" height="520" alt="Paired computers across all three routes in light theme at 760 pixels" src="captures/b18-04-multi-route-paired-light-760x520.png">
+<img hidden id="b18-05-revoked-lan-independent-dark-1100x720" width="1100" height="720" alt="Revoked Tailscale and Cloudflare peers with route-filtered Network Activity Log while Office LAN Home remains connected in dark theme at 1100 pixels" src="captures/b18-05-revoked-lan-independent-dark-1100x720.png">
+<img hidden id="b18-05-revoked-lan-independent-dark-760x520" width="760" height="520" alt="Revoked remote peers with LAN connected in dark theme at 760 pixels" src="captures/b18-05-revoked-lan-independent-dark-760x520.png">
+<img hidden id="b18-05-revoked-lan-independent-light-1100x720" width="1100" height="720" alt="Revoked Tailscale and Cloudflare peers with route-filtered Network Activity Log while Office LAN Home remains connected in light theme at 1100 pixels" src="captures/b18-05-revoked-lan-independent-light-1100x720.png">
+<img hidden id="b18-05-revoked-lan-independent-light-760x520" width="760" height="520" alt="Revoked remote peers with LAN connected in light theme at 760 pixels" src="captures/b18-05-revoked-lan-independent-light-760x520.png">
+<img hidden id="b18-06-no-provider-default-off-dark-1100x720" width="1100" height="720" alt="No-provider fresh install showing Tailscale not installed guidance with remote routes OFF in dark theme at 1100 pixels" src="captures/b18-06-no-provider-default-off-dark-1100x720.png">
+<img hidden id="b18-06-no-provider-default-off-dark-760x520" width="760" height="520" alt="No-provider fresh install missing Tailscale guidance in dark theme at 760 pixels" src="captures/b18-06-no-provider-default-off-dark-760x520.png">
+<img hidden id="b18-06-no-provider-default-off-light-1100x720" width="1100" height="720" alt="No-provider fresh install showing Tailscale not installed guidance with remote routes OFF in light theme at 1100 pixels" src="captures/b18-06-no-provider-default-off-light-1100x720.png">
+<img hidden id="b18-06-no-provider-default-off-light-760x520" width="760" height="520" alt="No-provider fresh install missing Tailscale guidance in light theme at 760 pixels" src="captures/b18-06-no-provider-default-off-light-760x520.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.17 vs B.18 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · 10-pair / 5-run median</h3><div class="line"><span>B.17</span><div class="track" aria-hidden="true"><span style="width:98.91%"></span></div><b>497.5 ms</b></div><div class="line"><span>B.18</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>503.0 ms</b></div><div class="line"><span>Populated</span><div class="track" aria-hidden="true"><span style="width:98.41%"></span></div><b>495 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.17</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>400.5 MiB</b></div><div class="line"><span>B.18</span><div class="track" aria-hidden="true"><span style="width:97.38%"></span></div><b>390.0 MiB</b></div><div class="line"><span>Populated</span><div class="track" aria-hidden="true"><span style="width:97.30%"></span></div><b>389.7 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.17</span><div class="track" aria-hidden="true"><span style="width:99.09%"></span></div><b>32.8 ms</b></div><div class="line"><span>B.18</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.1 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.17</span><div class="track" aria-hidden="true"><span style="width:99.24%"></span></div><b>3.92 MB</b></div><div class="line"><span>B.18</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.95 MB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Official scrubbed harness cold start: 525 ms median (budget &lt;= 2,000 ms). Same-session 10-pair alternating cold start: B.17 497.5 ms vs B.18 503.0 ms. Populated multi-route workspace (3 route configs, 18 paired computers across LAN/Tailscale/Cloudflare, 400 route-tagged activity log entries): 495 ms standalone cold start median, 24 s settled working set 389.70 MiB (mbots.exe 29.69 MiB vs 29.86 MiB default-off). Main JS gzip 116.2 KiB with ComputersView (10.0 KiB) and computersApi (12.0 KiB) strictly lazy and unrequested at Team startup.</p></details>
+<details><summary>About this walkthrough</summary><p>Offline Chromium captures of Bucket B.18 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom + reduced motion and --no-provider default-off checks). Default-off Tailscale and Cloudflare Tunnel + Access routes, Cloudflare Access confirmation gating, expired and missing login recovery guidance, independent pairing, disconnect, reconnect, cross-route replay rejection, and revocation across Local (LAN), Tailscale, and Cloudflare are verified in Rust over live encrypted loopback TCP + mock-CLI probes and in frontend Vitest + Chromium tests on Windows 11. Live external Tailscale tailnet and Cloudflare Tunnel hops across two physical machines remain untested on this single Windows host.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760x520':'1100x720'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

@@ -1726,6 +1726,7 @@ mod tests {
                 scope: Some("workspace_read_write".into()),
                 label: Some("Studio Linux".into()),
                 ttl_minutes: Some(10),
+                route_kind: None,
             })
             .unwrap();
 

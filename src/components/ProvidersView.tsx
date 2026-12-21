@@ -157,7 +157,11 @@ export function ProvidersView({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [statusFilter, setStatusFilter] = useState<ProvidersFilter>('all');
   const [providerFilter, setProviderFilter] = useState<CliProviderId | 'all'>('all');
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState(() => {
+    if (!initialAccountId) return '';
+    const target = accounts.find((a) => a.id === initialAccountId);
+    return target && (target.state !== 'needs_attention' || target.installed) ? target.name : '';
+  });
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [dismissedTestIds, setDismissedTestIds] = useState<Record<string, number>>({});
   const [signingInIds, setSigningInIds] = useState<Record<string, boolean>>({});

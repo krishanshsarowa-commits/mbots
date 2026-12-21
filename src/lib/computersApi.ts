@@ -11,6 +11,7 @@ import type {
 } from './api';
 import {
   browserCancelPairingInvite,
+  browserCheckRemoteRoutePrerequisites,
   browserConnectToHome,
   browserCreatePairingInvite,
   browserDecideRemoteJobApproval,
@@ -24,6 +25,7 @@ import {
   browserListNetworkActivity,
   browserListRemoteComputerAccounts,
   browserListRemoteJobs,
+  browserListRemoteRouteConfigs,
   browserPairWithHome,
   browserReconcileRemoteComputerJobs,
   browserResolveRemoteJobReview,
@@ -34,6 +36,7 @@ import {
   browserStopRemoteJob,
   browserSyncLocalCapabilitiesToHome,
   browserUpdateLocalComputerSettings,
+  browserUpdateRemoteRouteConfig,
 } from './browserComputers';
 
 export type ComputerPlatform = 'windows' | 'linux' | 'macos';
@@ -66,6 +69,7 @@ export interface UpdateLocalComputerInput {
 export interface PairingInviteView {
   id: string;
   scope: PairingScope;
+  routeKind?: RouteKind;
   label: string;
   inviteCode: string | null;
   createdAt: number;
@@ -79,8 +83,52 @@ export interface PairingInviteView {
 
 export interface CreatePairingInviteInput {
   scope?: PairingScope;
+  routeKind?: RouteKind;
   label?: string;
   ttlMinutes?: number;
+}
+
+export type RoutePrerequisiteStatus =
+  | 'off'
+  | 'ready'
+  | 'not_installed'
+  | 'needs_sign_in'
+  | 'login_expired'
+  | 'access_policy_required'
+  | 'misconfigured'
+  | 'offline';
+
+export interface RemoteRouteConfig {
+  routeKind: RouteKind;
+  enabled: boolean;
+  endpointHost: string;
+  endpointPort: number;
+  accessPolicyConfirmed: boolean;
+  tailnetName: string;
+  lastCheckStatus: RoutePrerequisiteStatus | string;
+  lastCheckDetail: string;
+  lastCheckedAt: number | null;
+  updatedAt: number;
+}
+
+export interface RoutePrerequisiteCheck {
+  routeKind: RouteKind;
+  status: RoutePrerequisiteStatus;
+  summary: string;
+  nextSteps: string[];
+  recoveryCommand: string | null;
+  detectedHost: string | null;
+  detectedTailnet: string | null;
+  policyTemplate: string | null;
+  checkedAt: number;
+}
+
+export interface UpdateRemoteRouteInput {
+  routeKind: RouteKind;
+  enabled?: boolean | null;
+  endpointHost?: string | null;
+  endpointPort?: number | null;
+  accessPolicyConfirmed?: boolean | null;
 }
 
 export interface PairedComputer {
@@ -126,6 +174,7 @@ export interface ActiveHomeConnection {
   homeName: string;
   homePlatform: ComputerPlatform;
   homeFingerprint: string;
+  routeKind?: RouteKind;
   endpoint: string;
   scope: PairingScope;
   status: 'connected' | 'offline' | 'revoked';
@@ -139,6 +188,7 @@ export interface ComputersOverview {
   lanServerRunning: boolean;
   lanListenAddr: string | null;
   lanAdvertisedHost: string;
+  routes?: RemoteRouteConfig[];
   activeInvites: PairingInviteView[];
   pairedComputers: PairedComputer[];
   activeHome: ActiveHomeConnection | null;
@@ -269,6 +319,12 @@ export function platformLabel(platform: string): string {
 
 export function scopeLabel(scope: PairingScope | string): string {
   return scope === 'workspace_read' ? 'Read only' : 'Read & chat';
+}
+
+export function routeDisplayLabel(routeKind: RouteKind | string | undefined): string {
+  if (routeKind === 'tailscale') return 'Tailscale';
+  if (routeKind === 'cloudflare') return 'Cloudflare';
+  return 'LAN';
 }
 
 export async function getComputersOverview(): Promise<ComputersOverview> {
@@ -415,11 +471,42 @@ export async function getRemoteChannelMessages(
   return browserGetRemoteChannelMessages(channelId, limit, beforeId ?? null);
 }
 
-export async function listNetworkActivityLog(limit = 50): Promise<NetworkActivityEntry[]> {
+export async function listNetworkActivityLog(
+  limit = 50,
+  routeKind?: RouteKind | 'all' | null,
+): Promise<NetworkActivityEntry[]> {
   if (isTauriEnvironment()) {
-    return invoke<NetworkActivityEntry[]>('list_network_activity_log', { limit });
+    return invoke<NetworkActivityEntry[]>('list_network_activity_log', {
+      limit,
+      routeKind: routeKind ?? null,
+    });
   }
-  return browserListNetworkActivity(limit);
+  return browserListNetworkActivity(limit, routeKind ?? null);
+}
+
+export async function listRemoteRouteConfigs(): Promise<RemoteRouteConfig[]> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteRouteConfig[]>('list_remote_route_configs');
+  }
+  return browserListRemoteRouteConfigs();
+}
+
+export async function checkRemoteRoutePrerequisites(
+  routeKind: RouteKind,
+): Promise<RoutePrerequisiteCheck> {
+  if (isTauriEnvironment()) {
+    return invoke<RoutePrerequisiteCheck>('check_remote_route_prerequisites', { routeKind });
+  }
+  return browserCheckRemoteRoutePrerequisites(routeKind);
+}
+
+export async function updateRemoteRouteConfig(
+  input: UpdateRemoteRouteInput,
+): Promise<ComputersOverview> {
+  if (isTauriEnvironment()) {
+    return invoke<ComputersOverview>('update_remote_route_config', { input });
+  }
+  return browserUpdateRemoteRouteConfig(input);
 }
 
 export async function listRemoteComputerAccounts(

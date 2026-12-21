@@ -23,10 +23,12 @@ import {
 import { formatApiError } from '../lib/api';
 import {
   platformLabel,
+  routeDisplayLabel,
   scopeLabel,
   type NetworkActivityEntry,
   type PairedComputer,
   type PairingScope,
+  type RouteKind,
 } from '../lib/computersApi';
 import { useComputersStore } from '../stores/computersStore';
 import { useToastStore } from '../stores/toastStore';
@@ -87,6 +89,16 @@ function activityEventLabel(kind: string): string {
       return 'LAN sharing on';
     case 'lan_hosting_disabled':
       return 'LAN sharing off';
+    case 'route_enabled':
+      return 'Route enabled';
+    case 'route_disabled':
+      return 'Route off';
+    case 'route_auth_expired':
+      return 'Login needed';
+    case 'remote_runs_enabled':
+      return 'Remote runs on';
+    case 'remote_runs_disabled':
+      return 'Remote runs off';
     default:
       return 'Network event';
   }
@@ -115,10 +127,14 @@ export function ComputersView({
   const latestInvite = useComputersStore((s) => s.latestInvite);
   const remoteAccounts = useComputersStore((s) => s.remoteAccounts);
   const remoteJobs = useComputersStore((s) => s.remoteJobs);
+  const routeChecks = useComputersStore((s) => s.routeChecks);
+  const checkingRoute = useComputersStore((s) => s.checkingRoute);
 
   const loadOverview = useComputersStore((s) => s.loadOverview);
   const loadRemoteAccounts = useComputersStore((s) => s.loadRemoteAccounts);
   const loadRemoteJobs = useComputersStore((s) => s.loadRemoteJobs);
+  const checkRoutePrerequisites = useComputersStore((s) => s.checkRoutePrerequisites);
+  const updateRouteConfig = useComputersStore((s) => s.updateRouteConfig);
   const updateLocalSettings = useComputersStore((s) => s.updateLocalSettings);
   const createInvite = useComputersStore((s) => s.createInvite);
   const cancelInvite = useComputersStore((s) => s.cancelInvite);
@@ -138,9 +154,17 @@ export function ComputersView({
 
   const [pairMode, setPairMode] = useState<'join' | 'share'>('join');
   const [inviteScope, setInviteScope] = useState<PairingScope>('workspace_read_write');
+  const [inviteRoute, setInviteRoute] = useState<RouteKind>('lan');
   const [inviteLabel, setInviteLabel] = useState('');
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
+
+  const [selectedRouteTab, setSelectedRouteTab] = useState<RouteKind>('lan');
+  const [tsHostDraft, setTsHostDraft] = useState('');
+  const [cfHostDraft, setCfHostDraft] = useState('');
+  const [cfAccessConfirmedDraft, setCfAccessConfirmedDraft] = useState(false);
+  const [savingRoute, setSavingRoute] = useState(false);
+  const [copiedPolicyKey, setCopiedPolicyKey] = useState<string | null>(null);
 
   const [inviteInput, setInviteInput] = useState('');
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -148,12 +172,16 @@ export function ComputersView({
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<'all' | 'allowed' | 'blocked'>('all');
+  const [activityRouteFilter, setActivityRouteFilter] = useState<'all' | RouteKind>('all');
 
   const nameInputId = useId();
   const portInputId = useId();
   const inviteScopeId = useId();
+  const inviteRouteId = useId();
   const inviteLabelId = useId();
   const inviteCodeInputId = useId();
+  const tsHostInputId = useId();
+  const cfHostInputId = useId();
 
   useEffect(() => {
     void loadOverview();
@@ -166,6 +194,37 @@ export function ComputersView({
     setDisplayName(overview.identity.displayName);
     setLanPort(String(overview.identity.lanPort || 48160));
   }, [overview?.identity]);
+
+  const identity = overview?.identity ?? null;
+  const activeHome = overview?.activeHome ?? null;
+  const pairedComputers = overview?.pairedComputers ?? [];
+  const routes = useMemo(() => overview?.routes ?? [], [overview?.routes]);
+  const tsRouteCfg = useMemo(
+    () => routes.find((r) => r.routeKind === 'tailscale') ?? null,
+    [routes],
+  );
+  const cfRouteCfg = useMemo(
+    () => routes.find((r) => r.routeKind === 'cloudflare') ?? null,
+    [routes],
+  );
+
+  const tsSavedHost = tsRouteCfg?.endpointHost;
+  const cfSavedHost = cfRouteCfg?.endpointHost;
+  const cfSavedAccessConfirmed = cfRouteCfg?.accessPolicyConfirmed;
+
+  useEffect(() => {
+    if (tsSavedHost !== undefined) setTsHostDraft(tsSavedHost);
+  }, [tsSavedHost]);
+
+  useEffect(() => {
+    if (cfSavedHost !== undefined) setCfHostDraft(cfSavedHost);
+  }, [cfSavedHost]);
+
+  useEffect(() => {
+    if (cfSavedAccessConfirmed !== undefined) {
+      setCfAccessConfirmedDraft(cfSavedAccessConfirmed);
+    }
+  }, [cfSavedAccessConfirmed]);
 
   useEffect(() => {
     if (!onClose) return;
@@ -188,16 +247,15 @@ export function ComputersView({
       unregister();
     };
   }, [confirmRevokeId, onClose]);
-
-  const identity = overview?.identity ?? null;
-  const activeHome = overview?.activeHome ?? null;
-  const pairedComputers = overview?.pairedComputers ?? [];
   const activeInvites = useMemo(
     () => (overview?.activeInvites ?? []).filter((i) => i.active),
     [overview?.activeInvites],
   );
   const filteredActivity = useMemo(() => {
-    const all = overview?.recentActivity ?? [];
+    let all = overview?.recentActivity ?? [];
+    if (activityRouteFilter !== 'all') {
+      all = all.filter((e) => e.routeKind === activityRouteFilter);
+    }
     if (activityFilter === 'allowed') {
       return all.filter((e) => e.outcome === 'allowed' || e.outcome === 'reconnected');
     }
@@ -205,7 +263,7 @@ export function ComputersView({
       return all.filter((e) => e.outcome === 'denied' || e.outcome === 'revoked');
     }
     return all;
-  }, [activityFilter, overview?.recentActivity]);
+  }, [activityFilter, activityRouteFilter, overview?.recentActivity]);
 
   const handleSaveName = async () => {
     if (!displayName.trim()) {
@@ -299,15 +357,89 @@ export function ComputersView({
     try {
       await createInvite({
         scope: inviteScope,
+        routeKind: inviteRoute,
         label: inviteLabel.trim() || undefined,
         ttlMinutes: 10,
       });
       setInviteLabel('');
-      showToast('Created single-use pairing invite (expires in 10 minutes).');
+      showToast(
+        `Created single-use ${routeDisplayLabel(inviteRoute)} pairing invite (expires in 10 minutes).`,
+      );
     } catch (err) {
       showToast(formatApiError(err));
     } finally {
       setCreatingInvite(false);
+    }
+  };
+
+  const handleCheckRoute = async (routeKind: RouteKind) => {
+    try {
+      const res = await checkRoutePrerequisites(routeKind);
+      showToast(res.summary);
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleSaveTailscaleRoute = async (toggleEnable?: boolean) => {
+    setSavingRoute(true);
+    try {
+      const nextEnabled = toggleEnable !== undefined ? toggleEnable : Boolean(tsRouteCfg?.enabled);
+      await updateRouteConfig({
+        routeKind: 'tailscale',
+        endpointHost: tsHostDraft.trim(),
+        enabled: nextEnabled,
+      });
+      if (toggleEnable !== undefined) {
+        showToast(
+          nextEnabled
+            ? 'Tailscale remote access turned on (LAN stays independent).'
+            : 'Tailscale remote access turned off.',
+        );
+      } else {
+        showToast('Saved Tailscale address.');
+      }
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingRoute(false);
+    }
+  };
+
+  const handleSaveCloudflareRoute = async (toggleEnable?: boolean) => {
+    setSavingRoute(true);
+    try {
+      const nextEnabled = toggleEnable !== undefined ? toggleEnable : Boolean(cfRouteCfg?.enabled);
+      await updateRouteConfig({
+        routeKind: 'cloudflare',
+        endpointHost: cfHostDraft.trim(),
+        accessPolicyConfirmed: cfAccessConfirmedDraft,
+        enabled: nextEnabled,
+      });
+      if (toggleEnable !== undefined) {
+        showToast(
+          nextEnabled
+            ? 'Cloudflare Tunnel remote access turned on (LAN stays independent).'
+            : 'Cloudflare Tunnel remote access turned off.',
+        );
+      } else {
+        showToast('Saved Cloudflare Tunnel settings.');
+      }
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingRoute(false);
+    }
+  };
+
+  const handleCopySnippet = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedPolicyKey(key);
+      showToast('Copied to clipboard.');
+      setTimeout(() => setCopiedPolicyKey((cur) => (cur === key ? null : cur)), 1500);
+    } catch {
+      showToast('Select and copy the command shown.');
     }
   };
 
@@ -333,7 +465,9 @@ export function ComputersView({
       const paired = await pairWithHome(code);
       setInviteInput('');
       await connectToHome(paired.deviceId);
-      showToast(`Paired and connected to ${paired.displayName} over encrypted LAN.`);
+      showToast(
+        `Paired and connected to ${paired.displayName} over encrypted ${routeDisplayLabel(paired.routeKind)}.`,
+      );
     } catch (err) {
       showToast(formatApiError(err));
     } finally {
@@ -387,7 +521,7 @@ export function ComputersView({
   const statusPill = useMemo(() => {
     if (activeHome?.status === 'connected') {
       return {
-        label: `Connected to ${activeHome.homeName} · LAN`,
+        label: `Connected to ${activeHome.homeName} · ${routeDisplayLabel(activeHome.routeKind)}`,
         tone: 'border-fg-primary bg-fg-primary text-canvas',
       };
     }
@@ -481,6 +615,7 @@ export function ComputersView({
           {error ? (
             <div
               role="alert"
+              data-testid="computers-error-banner"
               className="rounded-xl border border-danger-border bg-danger-subtle px-3.5 py-2.5 text-xs text-danger-ink flex items-start gap-2"
             >
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
@@ -520,7 +655,7 @@ export function ComputersView({
                       )}
                     >
                       {activeHome.status === 'connected'
-                        ? 'Connected · Encrypted LAN'
+                        ? `Connected · Encrypted ${routeDisplayLabel(activeHome.routeKind)}`
                         : activeHome.status === 'revoked'
                           ? 'Access revoked'
                           : 'Offline'}
@@ -607,6 +742,429 @@ export function ComputersView({
               </div>
             </section>
           ) : null}
+
+          {/* Optional Remote Connection Routes (LAN independent + Tailscale + Cloudflare Tunnel + Access) */}
+          <section
+            aria-label="Connection routes"
+            data-testid="computers-routes-section"
+            className="rounded-2xl border border-border-subtle bg-surface/95 p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-fg-primary">Connection routes</h2>
+                <p className="text-[11px] text-fg-secondary">
+                  Remote routes are off by default. Local network (LAN) always works independently
+                  even if Tailscale or Cloudflare is signed out or off.
+                </p>
+              </div>
+              <div
+                role="tablist"
+                aria-label="Choose connection route"
+                className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
+              >
+                {(
+                  [
+                    ['lan', 'Local (LAN)', Boolean(identity?.lanEnabled)],
+                    ['tailscale', 'Tailscale', Boolean(tsRouteCfg?.enabled)],
+                    ['cloudflare', 'Cloudflare', Boolean(cfRouteCfg?.enabled)],
+                  ] as const
+                ).map(([rk, label, isOn]) => (
+                  <button
+                    key={rk}
+                    type="button"
+                    role="tab"
+                    data-testid={`route-tab-${rk}`}
+                    aria-selected={selectedRouteTab === rk}
+                    onClick={() => setSelectedRouteTab(rk)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-semibold transition-colors duration-fast',
+                      selectedRouteTab === rk
+                        ? 'bg-accent text-accent-fg shadow-xs'
+                        : 'text-fg-secondary hover:text-fg-primary',
+                    )}
+                  >
+                    <span>{label}</span>
+                    <span className="font-mono text-[9.5px] opacity-80">
+                      {isOn ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {selectedRouteTab === 'lan' ? (
+              <div
+                data-testid="route-panel-lan"
+                className="rounded-xl border border-border-subtle bg-canvas p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+              >
+                <div className="space-y-0.5 min-w-0 flex-1">
+                  <p className="font-semibold text-fg-primary">
+                    Local network (LAN) · {identity?.lanEnabled ? 'Hosting active' : 'Off (ready anytime)'}
+                  </p>
+                  <p className="text-[11px] text-fg-secondary leading-relaxed">
+                    Direct encrypted pairing on your local Wi-Fi or Ethernet — requires no external
+                    account and stays unaffected if Tailscale or Cloudflare needs re-login.
+                  </p>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="route-check-lan"
+                  disabled={checkingRoute === 'lan'}
+                  onClick={() => void handleCheckRoute('lan')}
+                >
+                  <RefreshCw
+                    className={cn(
+                      'h-3.5 w-3.5',
+                      checkingRoute === 'lan' ? 'motion-safe:animate-spin' : '',
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span>Check LAN</span>
+                </Button>
+              </div>
+            ) : selectedRouteTab === 'tailscale' ? (
+              <div
+                data-testid="route-panel-tailscale"
+                className="rounded-xl border border-border-subtle bg-canvas p-3.5 space-y-3 text-xs"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2.5">
+                  <div className="space-y-0.5 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="font-semibold text-fg-primary">Tailscale private tailnet</p>
+                      <span
+                        data-testid="route-badge-tailscale"
+                        className={cn(
+                          'rounded-full border px-2 py-px font-mono text-[10px] font-semibold uppercase',
+                          tsRouteCfg?.enabled
+                            ? 'border-fg-primary bg-fg-primary text-canvas'
+                            : 'border-border-subtle bg-surface text-fg-secondary',
+                        )}
+                      >
+                        {tsRouteCfg?.enabled ? 'On' : 'Off'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-fg-secondary leading-relaxed">
+                      Prerequisites: install Tailscale on both computers, sign in to your private
+                      tailnet, and restrict access with Tailscale Grants to M Bots&apos; service
+                      port only.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      data-testid="route-check-tailscale"
+                      disabled={checkingRoute === 'tailscale'}
+                      onClick={() => void handleCheckRoute('tailscale')}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          'h-3.5 w-3.5',
+                          checkingRoute === 'tailscale' ? 'motion-safe:animate-spin' : '',
+                        )}
+                        aria-hidden="true"
+                      />
+                      <span>{checkingRoute === 'tailscale' ? 'Checking…' : 'Check login'}</span>
+                    </Button>
+                    <Button
+                      variant={tsRouteCfg?.enabled ? 'primary' : 'secondary'}
+                      size="sm"
+                      data-testid="route-toggle-tailscale"
+                      aria-pressed={Boolean(tsRouteCfg?.enabled)}
+                      disabled={savingRoute}
+                      onClick={() => void handleSaveTailscaleRoute(!tsRouteCfg?.enabled)}
+                    >
+                      <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{tsRouteCfg?.enabled ? 'On' : 'Off'}</span>
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="flex-1 min-w-[200px] space-y-1">
+                    <label
+                      htmlFor={tsHostInputId}
+                      className="block text-[11px] font-semibold text-fg-primary"
+                    >
+                      Home Tailscale address (IP or MagicDNS)
+                    </label>
+                    <input
+                      id={tsHostInputId}
+                      data-testid="route-ts-host"
+                      type="text"
+                      value={tsHostDraft}
+                      onChange={(e) => setTsHostDraft(e.target.value)}
+                      placeholder="100.64.0.10 or studio-home.tailnet.ts.net"
+                      className="w-full h-8 rounded-lg border border-border-subtle bg-surface px-2.5 font-mono text-xs text-fg-primary focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={savingRoute}
+                    onClick={() => void handleSaveTailscaleRoute()}
+                  >
+                    Save address
+                  </Button>
+                </div>
+
+                {routeChecks.tailscale ? (
+                  <div
+                    role="status"
+                    data-testid="route-status-tailscale"
+                    className={cn(
+                      'rounded-xl border p-3 space-y-2',
+                      routeChecks.tailscale.status === 'ready'
+                        ? 'border-border-strong bg-surface'
+                        : 'border-danger-border bg-danger-subtle',
+                    )}
+                  >
+                    <p
+                      className={cn(
+                        'font-semibold',
+                        routeChecks.tailscale.status === 'ready'
+                          ? 'text-fg-primary'
+                          : 'text-danger-ink',
+                      )}
+                    >
+                      {routeChecks.tailscale.summary}
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-fg-secondary">
+                      {routeChecks.tailscale.nextSteps.map((step) => (
+                        <li key={step}>{step}</li>
+                      ))}
+                    </ul>
+                    {routeChecks.tailscale.recoveryCommand ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-canvas px-2.5 py-1.5">
+                        <code className="font-mono text-[11px] text-fg-primary">
+                          {routeChecks.tailscale.recoveryCommand}
+                        </code>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            void handleCopySnippet(
+                              'ts-cmd',
+                              routeChecks.tailscale!.recoveryCommand!,
+                            )
+                          }
+                        >
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                          <span>{copiedPolicyKey === 'ts-cmd' ? 'Copied' : 'Copy'}</span>
+                        </Button>
+                      </div>
+                    ) : null}
+                    {routeChecks.tailscale.policyTemplate ? (
+                      <details className="rounded-lg border border-border-subtle bg-canvas px-2.5 py-1.5">
+                        <summary className="cursor-pointer text-[11px] font-medium text-fg-primary">
+                          Recommended Tailscale Grants policy (port-scoped)
+                        </summary>
+                        <div className="mt-2 space-y-1.5">
+                          <pre className="overflow-x-auto rounded-md border border-border-subtle bg-surface p-2 font-mono text-[10.5px] text-fg-primary">
+                            {routeChecks.tailscale.policyTemplate}
+                          </pre>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() =>
+                              void handleCopySnippet(
+                                'ts-policy',
+                                routeChecks.tailscale!.policyTemplate!,
+                              )
+                            }
+                          >
+                            <Copy className="h-3 w-3" aria-hidden="true" />
+                            <span>
+                              {copiedPolicyKey === 'ts-policy' ? 'Copied' : 'Copy policy'}
+                            </span>
+                          </Button>
+                        </div>
+                      </details>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div
+                data-testid="route-panel-cloudflare"
+                className="rounded-xl border border-border-subtle bg-canvas p-3.5 space-y-3 text-xs"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2.5">
+                  <div className="space-y-0.5 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="font-semibold text-fg-primary">
+                        Cloudflare Tunnel + Cloudflare Access
+                      </p>
+                      <span
+                        data-testid="route-badge-cloudflare"
+                        className={cn(
+                          'rounded-full border px-2 py-px font-mono text-[10px] font-semibold uppercase',
+                          cfRouteCfg?.enabled
+                            ? 'border-fg-primary bg-fg-primary text-canvas'
+                            : 'border-border-subtle bg-surface text-fg-secondary',
+                        )}
+                      >
+                        {cfRouteCfg?.enabled ? 'On' : 'Off'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-fg-secondary leading-relaxed">
+                      Prerequisites: install cloudflared, expose only M Bots&apos; local service
+                      port, and pair the hostname with a Cloudflare Access policy limited to your
+                      own identity before enabling.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      data-testid="route-check-cloudflare"
+                      disabled={checkingRoute === 'cloudflare'}
+                      onClick={() => void handleCheckRoute('cloudflare')}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          'h-3.5 w-3.5',
+                          checkingRoute === 'cloudflare' ? 'motion-safe:animate-spin' : '',
+                        )}
+                        aria-hidden="true"
+                      />
+                      <span>{checkingRoute === 'cloudflare' ? 'Checking…' : 'Check Access'}</span>
+                    </Button>
+                    <Button
+                      variant={cfRouteCfg?.enabled ? 'primary' : 'secondary'}
+                      size="sm"
+                      data-testid="route-toggle-cloudflare"
+                      aria-pressed={Boolean(cfRouteCfg?.enabled)}
+                      disabled={savingRoute}
+                      onClick={() => void handleSaveCloudflareRoute(!cfRouteCfg?.enabled)}
+                    >
+                      <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{cfRouteCfg?.enabled ? 'On' : 'Off'}</span>
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="flex-1 min-w-[200px] space-y-1">
+                    <label
+                      htmlFor={cfHostInputId}
+                      className="block text-[11px] font-semibold text-fg-primary"
+                    >
+                      Cloudflare Tunnel HTTPS hostname
+                    </label>
+                    <input
+                      id={cfHostInputId}
+                      data-testid="route-cf-hostname"
+                      type="text"
+                      value={cfHostDraft}
+                      onChange={(e) => setCfHostDraft(e.target.value)}
+                      placeholder="mbots.yourdomain.com"
+                      className="w-full h-8 rounded-lg border border-border-subtle bg-surface px-2.5 font-mono text-xs text-fg-primary focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={savingRoute}
+                    onClick={() => void handleSaveCloudflareRoute()}
+                  >
+                    Save hostname
+                  </Button>
+                </div>
+
+                <label className="flex items-start gap-2 text-[11px] text-fg-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="route-cf-access-confirm"
+                    checked={cfAccessConfirmedDraft}
+                    onChange={(e) => setCfAccessConfirmedDraft(e.target.checked)}
+                    className="mt-0.5 rounded border-border-strong"
+                  />
+                  <span>
+                    I have protected this hostname with a Cloudflare Access policy limited to my
+                    account (required before enabling).
+                  </span>
+                </label>
+
+                {routeChecks.cloudflare ? (
+                  <div
+                    role="status"
+                    data-testid="route-status-cloudflare"
+                    className={cn(
+                      'rounded-xl border p-3 space-y-2',
+                      routeChecks.cloudflare.status === 'ready'
+                        ? 'border-border-strong bg-surface'
+                        : 'border-danger-border bg-danger-subtle',
+                    )}
+                  >
+                    <p
+                      className={cn(
+                        'font-semibold',
+                        routeChecks.cloudflare.status === 'ready'
+                          ? 'text-fg-primary'
+                          : 'text-danger-ink',
+                      )}
+                    >
+                      {routeChecks.cloudflare.summary}
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-fg-secondary">
+                      {routeChecks.cloudflare.nextSteps.map((step) => (
+                        <li key={step}>{step}</li>
+                      ))}
+                    </ul>
+                    {routeChecks.cloudflare.recoveryCommand ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-canvas px-2.5 py-1.5">
+                        <code className="font-mono text-[11px] text-fg-primary">
+                          {routeChecks.cloudflare.recoveryCommand}
+                        </code>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            void handleCopySnippet(
+                              'cf-cmd',
+                              routeChecks.cloudflare!.recoveryCommand!,
+                            )
+                          }
+                        >
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                          <span>{copiedPolicyKey === 'cf-cmd' ? 'Copied' : 'Copy'}</span>
+                        </Button>
+                      </div>
+                    ) : null}
+                    {routeChecks.cloudflare.policyTemplate ? (
+                      <details className="rounded-lg border border-border-subtle bg-canvas px-2.5 py-1.5">
+                        <summary className="cursor-pointer text-[11px] font-medium text-fg-primary">
+                          Recommended Cloudflare Tunnel + Access setup
+                        </summary>
+                        <div className="mt-2 space-y-1.5">
+                          <pre className="overflow-x-auto rounded-md border border-border-subtle bg-surface p-2 font-mono text-[10.5px] text-fg-primary">
+                            {routeChecks.cloudflare.policyTemplate}
+                          </pre>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() =>
+                              void handleCopySnippet(
+                                'cf-policy',
+                                routeChecks.cloudflare!.policyTemplate!,
+                              )
+                            }
+                          >
+                            <Copy className="h-3 w-3" aria-hidden="true" />
+                            <span>
+                              {copiedPolicyKey === 'cf-policy' ? 'Copied' : 'Copy setup'}
+                            </span>
+                          </Button>
+                        </div>
+                      </details>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </section>
 
           {/* Main 2-Column Controls: This Computer + Pair & Connect */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -866,7 +1424,7 @@ export function ComputersView({
                       rows={2}
                       value={inviteInput}
                       onChange={(e) => setInviteInput(e.target.value)}
-                      placeholder="mbots-lan://1/192.168.1.50:48160/..."
+                      placeholder="mbots-lan://1/... or mbots-ts://1/... or mbots-cf://1/..."
                       className="w-full rounded-lg border border-border-subtle bg-canvas px-2.5 py-2 font-mono text-[11px] text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
                     />
                     <p className="text-[11px] text-fg-secondary">
@@ -935,7 +1493,26 @@ export function ComputersView({
                 </div>
               ) : (
                 <div className="space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="space-y-1">
+                      <label
+                        htmlFor={inviteRouteId}
+                        className="block text-[11px] font-semibold text-fg-primary"
+                      >
+                        Connection route
+                      </label>
+                      <select
+                        id={inviteRouteId}
+                        data-testid="computers-invite-route"
+                        value={inviteRoute}
+                        onChange={(e) => setInviteRoute(e.target.value as RouteKind)}
+                        className="w-full h-8 rounded-lg border border-border-subtle bg-canvas px-2 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                      >
+                        <option value="lan">Local network (LAN)</option>
+                        <option value="tailscale">Tailscale</option>
+                        <option value="cloudflare">Cloudflare Tunnel</option>
+                      </select>
+                    </div>
                     <div className="space-y-1">
                       <label
                         htmlFor={inviteScopeId}
@@ -1281,33 +1858,65 @@ export function ComputersView({
                   Network activity log ({filteredActivity.length})
                 </h2>
               </div>
-              <div
-                role="group"
-                aria-label="Filter network activity"
-                className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
-              >
-                {(
-                  [
-                    ['all', 'All'],
-                    ['allowed', 'Allowed'],
-                    ['blocked', 'Denied & revoked'],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    aria-pressed={activityFilter === val}
-                    onClick={() => setActivityFilter(val)}
-                    className={cn(
-                      'rounded-full px-2.5 h-6 text-[11px] font-semibold transition-colors duration-fast',
-                      activityFilter === val
-                        ? 'bg-accent text-accent-fg shadow-xs'
-                        : 'text-fg-secondary hover:text-fg-primary',
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div
+                  role="group"
+                  aria-label="Filter network activity by route"
+                  className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
+                >
+                  {(
+                    [
+                      ['all', 'All routes'],
+                      ['lan', 'LAN'],
+                      ['tailscale', 'Tailscale'],
+                      ['cloudflare', 'Cloudflare'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      data-testid={`activity-route-filter-${val}`}
+                      aria-pressed={activityRouteFilter === val}
+                      onClick={() => setActivityRouteFilter(val)}
+                      className={cn(
+                        'rounded-full px-2 h-6 text-[10.5px] font-semibold transition-colors duration-fast',
+                        activityRouteFilter === val
+                          ? 'bg-accent text-accent-fg shadow-xs'
+                          : 'text-fg-secondary hover:text-fg-primary',
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div
+                  role="group"
+                  aria-label="Filter network activity"
+                  className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
+                >
+                  {(
+                    [
+                      ['all', 'All'],
+                      ['allowed', 'Allowed'],
+                      ['blocked', 'Denied & revoked'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      aria-pressed={activityFilter === val}
+                      onClick={() => setActivityFilter(val)}
+                      className={cn(
+                        'rounded-full px-2.5 h-6 text-[11px] font-semibold transition-colors duration-fast',
+                        activityFilter === val
+                          ? 'bg-accent text-accent-fg shadow-xs'
+                          : 'text-fg-secondary hover:text-fg-primary',
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 

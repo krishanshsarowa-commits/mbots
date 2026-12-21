@@ -11,7 +11,10 @@ import type {
   RemoteComputerAccount,
   RemoteJob,
   RemoteWorkspaceSnapshot,
+  RouteKind,
+  RoutePrerequisiteCheck,
   UpdateLocalComputerInput,
+  UpdateRemoteRouteInput,
   WorkerApprovalOutcomeReport,
 } from '../lib/computersApi';
 
@@ -40,7 +43,13 @@ export interface ComputersStoreState {
   remoteJobs: RemoteJob[];
   loadingRemoteJobs: boolean;
 
+  // B.18 Optional remote connection routes (Tailscale + Cloudflare Tunnel/Access)
+  routeChecks: Partial<Record<RouteKind, RoutePrerequisiteCheck>>;
+  checkingRoute: RouteKind | null;
+
   loadOverview: () => Promise<ComputersOverview | null>;
+  checkRoutePrerequisites: (routeKind: RouteKind) => Promise<RoutePrerequisiteCheck>;
+  updateRouteConfig: (input: UpdateRemoteRouteInput) => Promise<ComputersOverview>;
   loadRemoteAccounts: (computerId?: string | null) => Promise<RemoteComputerAccount[]>;
   syncLocalCapabilities: () => Promise<RemoteComputerAccount[]>;
   loadRemoteJobs: (minionId?: string | null, threadId?: string | null) => Promise<RemoteJob[]>;
@@ -101,6 +110,9 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
   remoteJobs: [],
   loadingRemoteJobs: false,
 
+  routeChecks: {},
+  checkingRoute: null,
+
   loadOverview: async () => {
     set({ loading: true, error: null });
     try {
@@ -111,6 +123,37 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
     } catch (err) {
       set({ error: formatApiError(err), loading: false });
       return null;
+    }
+  },
+
+  checkRoutePrerequisites: async (routeKind) => {
+    set({ checkingRoute: routeKind, error: null });
+    try {
+      const api = await import('../lib/computersApi');
+      const check = await api.checkRemoteRoutePrerequisites(routeKind);
+      const overview = await api.getComputersOverview().catch(() => get().overview);
+      set((s) => ({
+        overview,
+        routeChecks: { ...s.routeChecks, [routeKind]: check },
+        checkingRoute: null,
+      }));
+      return check;
+    } catch (err) {
+      set({ error: formatApiError(err), checkingRoute: null });
+      throw err;
+    }
+  },
+
+  updateRouteConfig: async (input) => {
+    const api = await import('../lib/computersApi');
+    try {
+      const overview = await api.updateRemoteRouteConfig(input);
+      set({ overview, error: null });
+      return overview;
+    } catch (err) {
+      const overview = await api.getComputersOverview().catch(() => get().overview);
+      set({ overview, error: formatApiError(err) });
+      throw err;
     }
   },
 
@@ -457,5 +500,7 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
       remoteAccounts: [],
       remoteJobs: [],
       loadingRemoteJobs: false,
+      routeChecks: {},
+      checkingRoute: null,
     }),
 }));

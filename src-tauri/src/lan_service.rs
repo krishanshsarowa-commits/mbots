@@ -137,6 +137,8 @@ pub struct UpdateLocalComputerInput {
 pub struct PairingInviteView {
     pub id: String,
     pub scope: String,
+    #[serde(default = "default_route_kind_lan")]
+    pub route_kind: String,
     pub label: String,
     pub invite_code: Option<String>,
     pub created_at: i64,
@@ -148,12 +150,18 @@ pub struct PairingInviteView {
     pub active: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+fn default_route_kind_lan() -> String {
+    "lan".to_string()
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePairingInviteInput {
     pub scope: Option<String>,
     pub label: Option<String>,
     pub ttl_minutes: Option<i64>,
+    #[serde(default)]
+    pub route_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +215,8 @@ pub struct ActiveHomeConnection {
     pub home_name: String,
     pub home_platform: String,
     pub home_fingerprint: String,
+    #[serde(default = "default_route_kind_lan")]
+    pub route_kind: String,
     pub endpoint: String,
     pub scope: String,
     pub status: String,
@@ -222,6 +232,8 @@ pub struct ComputersOverview {
     pub lan_server_running: bool,
     pub lan_listen_addr: Option<String>,
     pub lan_advertised_host: String,
+    #[serde(default)]
+    pub routes: Vec<crate::remote_routes::RemoteRouteConfigView>,
     pub active_invites: Vec<PairingInviteView>,
     pub paired_computers: Vec<PairedComputer>,
     pub active_home: Option<ActiveHomeConnection>,
@@ -251,6 +263,7 @@ pub struct PairWithHomeInput {
 
 #[derive(Debug, Clone)]
 pub struct ParsedPairingInvite {
+    pub route_kind: String,
     pub host: String,
     pub port: u16,
     pub invite_id: String,
@@ -258,8 +271,12 @@ pub struct ParsedPairingInvite {
     pub expected_fingerprint_prefix: String,
 }
 
-/// Format: `mbots-lan://1/<host>:<port>/<invite-id>/<base64url-secret>/<fp-prefix>`
-pub fn format_pairing_invite_code(
+/// Format:
+/// - LAN:        `mbots-lan://1/<host>:<port>/<invite-id>/<base64url-secret>/<fp-prefix>`
+/// - Tailscale:  `mbots-ts://1/<tailscale-host>:<port>/<invite-id>/<base64url-secret>/<fp-prefix>`
+/// - Cloudflare: `mbots-cf://1/<https-hostname>/<invite-id>/<base64url-secret>/<fp-prefix>`
+pub fn format_pairing_invite_code_for_route(
+    route_kind: &str,
     host: &str,
     port: u16,
     invite_id: &str,
@@ -267,39 +284,86 @@ pub fn format_pairing_invite_code(
     fingerprint: &str,
 ) -> String {
     let fp_prefix: String = fingerprint.chars().take(9).collect();
-    format!(
-        "mbots-lan://1/{}:{}/{}/{}/{}",
-        host.trim(),
-        port,
-        invite_id.trim(),
-        base64url_encode(secret_bytes),
-        fp_prefix
-    )
+    let encoded_secret = base64url_encode(secret_bytes);
+    match route_kind {
+        "tailscale" => format!(
+            "mbots-ts://1/{}:{}/{}/{}/{}",
+            host.trim(),
+            port,
+            invite_id.trim(),
+            encoded_secret,
+            fp_prefix
+        ),
+        "cloudflare" => format!(
+            "mbots-cf://1/{}/{}/{}/{}",
+            host.trim(),
+            invite_id.trim(),
+            encoded_secret,
+            fp_prefix
+        ),
+        _ => format!(
+            "mbots-lan://1/{}:{}/{}/{}/{}",
+            host.trim(),
+            port,
+            invite_id.trim(),
+            encoded_secret,
+            fp_prefix
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub fn format_pairing_invite_code(
+    host: &str,
+    port: u16,
+    invite_id: &str,
+    secret_bytes: &[u8],
+    fingerprint: &str,
+) -> String {
+    format_pairing_invite_code_for_route("lan", host, port, invite_id, secret_bytes, fingerprint)
 }
 
 pub fn parse_pairing_invite_code(raw: &str) -> Result<ParsedPairingInvite, String> {
     let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("mbots-lan://1/")
-        .ok_or_else(|| "Pairing invite must start with mbots-lan://1/.".to_string())?;
+    let (route_kind, rest) = if let Some(r) = trimmed.strip_prefix("mbots-lan://1/") {
+        ("lan".to_string(), r)
+    } else if let Some(r) = trimmed.strip_prefix("mbots-ts://1/") {
+        ("tailscale".to_string(), r)
+    } else if let Some(r) = trimmed.strip_prefix("mbots-cf://1/") {
+        ("cloudflare".to_string(), r)
+    } else {
+        return Err(
+            "Pairing invite must start with mbots-lan://1/, mbots-ts://1/, or mbots-cf://1/."
+                .to_string(),
+        );
+    };
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() != 4 {
         return Err("Pairing invite format is incomplete or invalid.".into());
     }
-    let host_port = parts[0].trim();
-    let (host, port_str) = host_port
-        .rsplit_once(':')
-        .ok_or_else(|| "Pairing invite is missing a valid host:port.".to_string())?;
-    let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if clean_host.is_empty() || clean_host.chars().any(char::is_whitespace) {
-        return Err("Pairing invite contains an invalid host.".into());
-    }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| "Pairing invite contains an invalid port.".to_string())?;
-    if port == 0 {
-        return Err("Pairing invite port must be non-zero.".into());
-    }
+    let (clean_host, port) = if route_kind == "cloudflare" {
+        let cf_host = crate::remote_routes::validate_cloudflare_hostname(parts[0])?;
+        if cf_host.is_empty() {
+            return Err("Cloudflare pairing invite is missing a valid HTTPS hostname.".into());
+        }
+        (cf_host, 443u16)
+    } else {
+        let host_port = parts[0].trim();
+        let (host, port_str) = host_port
+            .rsplit_once(':')
+            .ok_or_else(|| "Pairing invite is missing a valid host:port.".to_string())?;
+        let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if clean.is_empty() || clean.chars().any(char::is_whitespace) {
+            return Err("Pairing invite contains an invalid host.".into());
+        }
+        let parsed_port: u16 = port_str
+            .parse()
+            .map_err(|_| "Pairing invite contains an invalid port.".to_string())?;
+        if parsed_port == 0 {
+            return Err("Pairing invite port must be non-zero.".into());
+        }
+        (clean.to_string(), parsed_port)
+    };
     let invite_id = parts[1].trim().to_string();
     if invite_id.is_empty() || invite_id.len() > 80 {
         return Err("Pairing invite ID is invalid.".into());
@@ -313,7 +377,8 @@ pub fn parse_pairing_invite_code(raw: &str) -> Result<ParsedPairingInvite, Strin
         return Err("Pairing invite is missing Home computer fingerprint.".into());
     }
     Ok(ParsedPairingInvite {
-        host: clean_host.to_string(),
+        route_kind,
+        host: clean_host,
         port,
         invite_id,
         secret_bytes,
@@ -537,7 +602,7 @@ impl Database {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, scope, label, created_at, expires_at, consumed_at,
+                "SELECT id, scope, route_kind, label, created_at, expires_at, consumed_at,
                         consumed_by_device_id, revoked_at, failed_attempts
                  FROM pairing_invites
                  ORDER BY created_at DESC
@@ -546,10 +611,10 @@ impl Database {
             .map_err(|e| format!("Failed to query pairing invites: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
-                let expires_at: i64 = r.get(4)?;
-                let consumed_at: Option<i64> = r.get(5)?;
-                let revoked_at: Option<i64> = r.get(7)?;
-                let failed_attempts: i64 = r.get(8)?;
+                let expires_at: i64 = r.get(5)?;
+                let consumed_at: Option<i64> = r.get(6)?;
+                let revoked_at: Option<i64> = r.get(8)?;
+                let failed_attempts: i64 = r.get(9)?;
                 let active = consumed_at.is_none()
                     && revoked_at.is_none()
                     && now <= expires_at
@@ -557,12 +622,13 @@ impl Database {
                 Ok(PairingInviteView {
                     id: r.get(0)?,
                     scope: r.get(1)?,
-                    label: r.get(2)?,
+                    route_kind: r.get(2)?,
+                    label: r.get(3)?,
                     invite_code: None,
-                    created_at: r.get(3)?,
+                    created_at: r.get(4)?,
                     expires_at,
                     consumed_at,
-                    consumed_by_device_id: r.get(6)?,
+                    consumed_by_device_id: r.get(7)?,
                     revoked_at,
                     failed_attempts,
                     active,
@@ -918,6 +984,7 @@ struct ActivePeerClient {
     home_name: String,
     home_platform: String,
     home_fingerprint: String,
+    route_kind: String,
     endpoint: String,
     scope: String,
     status: String,
@@ -935,6 +1002,7 @@ impl ActivePeerClient {
             home_name: self.home_name.clone(),
             home_platform: self.home_platform.clone(),
             home_fingerprint: self.home_fingerprint.clone(),
+            route_kind: self.route_kind.clone(),
             endpoint: self.endpoint.clone(),
             scope: self.scope.clone(),
             status: self.status.clone(),
@@ -948,7 +1016,7 @@ impl ActivePeerClient {
 pub struct LanRuntime {
     db: Arc<Database>,
     secrets: Arc<SecretStore>,
-    host: Mutex<Option<RunningLanHost>>,
+    hosts: Mutex<HashMap<String, RunningLanHost>>,
     peer: Mutex<Option<ActivePeerClient>>,
 }
 
@@ -958,15 +1026,15 @@ impl LanRuntime {
         Self {
             db,
             secrets,
-            host: Mutex::new(None),
+            hosts: Mutex::new(HashMap::new()),
             peer: Mutex::new(None),
         }
     }
 
-    /// Deferred startup hook (called only after window is interactive): resumes Home LAN hosting
-    /// ONLY if the owner previously enabled `lan_enabled = 1`.
+    /// Deferred startup hook (called only after window is interactive): resumes enabled route
+    /// hosts ONLY if the owner previously enabled them (all OFF by default).
     pub fn start_if_previously_enabled(&self) {
-        let should_start = self
+        let should_start_lan = self
             .db
             .lock_conn()
             .ok()
@@ -982,34 +1050,52 @@ impl LanRuntime {
             })
             .unwrap_or(0)
             != 0;
-        if should_start {
+        if should_start_lan {
             let _ = self.ensure_host_running(None);
+        }
+        if let Ok(routes) = self.db.ensure_remote_route_configs() {
+            for r in routes {
+                if r.enabled && r.route_kind != "lan" {
+                    let bind = if r.route_kind == "cloudflare" {
+                        Some(Ipv4Addr::LOCALHOST)
+                    } else {
+                        None
+                    };
+                    let _ = self.ensure_route_host_running(&r.route_kind, bind, Some(r.endpoint_port));
+                }
+            }
         }
     }
 
     pub fn shutdown(&self) {
-        self.stop_host();
+        self.stop_all_hosts();
         let _ = self.disconnect_home("Application shutting down");
     }
 
     pub fn get_overview(&self) -> Result<ComputersOverview, String> {
         let identity = self.db.ensure_local_device_identity(&self.secrets)?;
+        let routes = self.db.ensure_remote_route_configs()?;
         let (lan_server_running, lan_listen_addr, lan_advertised_host, online_peer_ids) = {
-            let guard = self.host.lock().map_err(|_| "LAN host lock poisoned.")?;
-            if let Some(ref h) = *guard {
-                let ids: Vec<String> = h
-                    .active_peers
-                    .lock()
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
+            let guard = self.hosts.lock().map_err(|_| "Remote host lock poisoned.")?;
+            let mut all_online = Vec::new();
+            for host in guard.values() {
+                if let Ok(map) = host.active_peers.lock() {
+                    for id in map.keys() {
+                        if !all_online.contains(id) {
+                            all_online.push(id.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(h) = guard.get("lan") {
                 (
                     true,
                     Some(h.listen_addr.to_string()),
                     h.advertised_host.clone(),
-                    ids,
+                    all_online,
                 )
             } else {
-                (false, None, detect_lan_ipv4(), Vec::new())
+                (false, None, detect_lan_ipv4(), all_online)
             }
         };
 
@@ -1039,6 +1125,7 @@ impl LanRuntime {
             lan_server_running,
             lan_listen_addr,
             lan_advertised_host,
+            routes,
             active_invites,
             paired_computers,
             active_home,
@@ -1054,10 +1141,10 @@ impl LanRuntime {
             .db
             .update_local_computer_identity(&self.secrets, input)?;
         if updated.lan_enabled {
-            self.stop_host();
+            self.stop_route_host("lan");
             self.ensure_host_running(None)?;
         } else {
-            self.stop_host();
+            self.stop_route_host("lan");
             let _ = self.db.record_network_activity(
                 "lan_hosting_disabled",
                 Some(&updated.device_id),
@@ -1071,35 +1158,162 @@ impl LanRuntime {
         self.get_overview()
     }
 
-    /// Starts the encrypted Home TCP service (and optional UDP LAN discovery responder).
-    /// `bind_ip_override` lets unit/integration tests bind strictly to `127.0.0.1:0`.
+    pub fn check_remote_route_prerequisites(
+        &self,
+        route_kind: &str,
+    ) -> Result<crate::remote_routes::RoutePrerequisiteCheck, String> {
+        let rk = route_kind.trim().to_ascii_lowercase();
+        if !crate::remote_routes::is_valid_route_kind(&rk) {
+            return Err("Choose LAN, Tailscale, or Cloudflare as the connection route.".into());
+        }
+        let identity = self.db.ensure_local_device_identity(&self.secrets)?;
+        let cfg = self.db.get_remote_route_config(&rk)?;
+        let check = match rk.as_str() {
+            "tailscale" => crate::remote_routes::probe_tailscale_prerequisites(cfg.endpoint_port),
+            "cloudflare" => crate::remote_routes::probe_cloudflare_prerequisites(
+                &cfg.endpoint_host,
+                cfg.access_policy_confirmed,
+                cfg.endpoint_port,
+            ),
+            _ => crate::remote_routes::probe_lan_prerequisites(identity.lan_enabled, identity.lan_port),
+        };
+        self.db.save_remote_route_check(&check)?;
+        if matches!(check.status.as_str(), "login_expired" | "needs_sign_in") {
+            let _ = self.db.record_network_activity(
+                "route_auth_expired",
+                Some(&identity.device_id),
+                &identity.display_name,
+                &rk,
+                check.detected_host.as_deref().unwrap_or("local"),
+                "denied",
+                &check.summary,
+            );
+        }
+        Ok(check)
+    }
+
+    pub fn update_remote_route_config(
+        &self,
+        input: &crate::remote_routes::UpdateRemoteRouteInput,
+    ) -> Result<ComputersOverview, String> {
+        let identity = self.db.ensure_local_device_identity(&self.secrets)?;
+        let updated = self.db.update_remote_route_config_db(input)?;
+        if updated.route_kind == "lan" {
+            if updated.enabled {
+                self.stop_route_host("lan");
+                self.ensure_route_host_running("lan", None, Some(updated.endpoint_port))?;
+            } else {
+                self.stop_route_host("lan");
+            }
+        } else if updated.enabled {
+            self.stop_route_host(&updated.route_kind);
+            let bind_override = if updated.route_kind == "cloudflare" {
+                // Cloudflare Tunnel exposes ONLY the local loopback M Bots TCP port!
+                Some(Ipv4Addr::LOCALHOST)
+            } else {
+                None
+            };
+            self.ensure_route_host_running(
+                &updated.route_kind,
+                bind_override,
+                Some(updated.endpoint_port),
+            )?;
+            let _ = self.db.record_network_activity(
+                "route_enabled",
+                Some(&identity.device_id),
+                &identity.display_name,
+                &updated.route_kind,
+                &updated.endpoint_host,
+                "allowed",
+                &format!(
+                    "{} remote access turned on (LAN stays independent).",
+                    crate::remote_routes::route_display_label(&updated.route_kind)
+                ),
+            );
+        } else {
+            self.stop_route_host(&updated.route_kind);
+            let _ = self.db.record_network_activity(
+                "route_disabled",
+                Some(&identity.device_id),
+                &identity.display_name,
+                &updated.route_kind,
+                "local",
+                "recorded",
+                &format!(
+                    "{} remote access turned off.",
+                    crate::remote_routes::route_display_label(&updated.route_kind)
+                ),
+            );
+        }
+        self.get_overview()
+    }
+
+    /// Starts the encrypted Home TCP service for the LAN route (backward-compatible B.16/B.17 API).
     pub fn ensure_host_running(&self, bind_ip_override: Option<Ipv4Addr>) -> Result<SocketAddr, String> {
+        self.ensure_route_host_running("lan", bind_ip_override, None)
+    }
+
+    /// Starts an encrypted Home TCP listener dedicated to one route (`lan`, `tailscale`, or `cloudflare`)
+    /// so each route tags connections accurately and stays 100% independent of the other routes.
+    pub fn ensure_route_host_running(
+        &self,
+        route_kind: &str,
+        bind_ip_override: Option<Ipv4Addr>,
+        port_override: Option<u16>,
+    ) -> Result<SocketAddr, String> {
+        let rk = route_kind.trim().to_ascii_lowercase();
+        if !crate::remote_routes::is_valid_route_kind(&rk) {
+            return Err("Invalid connection route.".into());
+        }
         let identity = self.db.ensure_local_device_identity(&self.secrets)?;
         {
-            let guard = self.host.lock().map_err(|_| "LAN host lock poisoned.")?;
-            if let Some(ref running) = *guard {
+            let guard = self.hosts.lock().map_err(|_| "Remote host lock poisoned.")?;
+            if let Some(running) = guard.get(&rk) {
                 return Ok(running.listen_addr);
             }
         }
 
-        let bind_ip = bind_ip_override.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let bind_addr = SocketAddr::new(IpAddr::V4(bind_ip), identity.lan_port);
+        let target_port = match port_override {
+            Some(p) => p,
+            None if rk == "lan" => identity.lan_port,
+            None => self.db.get_remote_route_config(&rk)?.endpoint_port,
+        };
+        let bind_ip = bind_ip_override.unwrap_or_else(|| {
+            if rk == "cloudflare" {
+                Ipv4Addr::LOCALHOST
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            }
+        });
+        let bind_addr = SocketAddr::new(IpAddr::V4(bind_ip), target_port);
         let listener = TcpListener::bind(bind_addr).map_err(|e| {
             format!(
-                "Could not start local network service on port {}: {e}. Try another port in Computers settings.",
-                identity.lan_port
+                "Could not start {} service on port {}: {e}. Try another port in Computers settings.",
+                crate::remote_routes::route_display_label(&rk),
+                target_port
             )
         })?;
         listener
             .set_nonblocking(true)
-            .map_err(|e| format!("Failed to configure local network listener: {e}"))?;
+            .map_err(|e| format!("Failed to configure network listener: {e}"))?;
         let actual_addr = listener
             .local_addr()
-            .map_err(|e| format!("Failed to inspect local network listener address: {e}"))?;
-        let advertised_host = if let Some(ip) = bind_ip_override {
-            ip.to_string()
+            .map_err(|e| format!("Failed to inspect listener address: {e}"))?;
+        let advertised_host = if rk == "lan" {
+            if let Some(ip) = bind_ip_override {
+                ip.to_string()
+            } else {
+                detect_lan_ipv4()
+            }
         } else {
-            detect_lan_ipv4()
+            let cfg = self.db.get_remote_route_config(&rk)?;
+            if !cfg.endpoint_host.is_empty() {
+                cfg.endpoint_host
+            } else if let Some(ip) = bind_ip_override {
+                ip.to_string()
+            } else {
+                detect_lan_ipv4()
+            }
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1112,9 +1326,10 @@ impl LanRuntime {
         let stop_tcp = Arc::clone(&stop);
         let peers_tcp = Arc::clone(&active_peers);
         let count_tcp = Arc::clone(&active_conn_count);
+        let route_for_thread = rk.clone();
 
         thread::Builder::new()
-            .name("mbots-lan-host".to_string())
+            .name(format!("mbots-host-{rk}"))
             .spawn(move || {
                 while !stop_tcp.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -1129,12 +1344,14 @@ impl LanRuntime {
                             let stop_c = Arc::clone(&stop_tcp);
                             let peers_c = Arc::clone(&peers_tcp);
                             let count_c = Arc::clone(&count_tcp);
+                            let rk_c = route_for_thread.clone();
                             let _ = thread::Builder::new()
-                                .name("mbots-lan-conn".to_string())
+                                .name("mbots-route-conn".to_string())
                                 .spawn(move || {
                                     handle_home_client_connection(
                                         stream,
                                         remote_addr,
+                                        &rk_c,
                                         db_c,
                                         sec_c,
                                         stop_c,
@@ -1152,10 +1369,9 @@ impl LanRuntime {
                     }
                 }
             })
-            .map_err(|e| format!("Failed to spawn local network host thread: {e}"))?;
+            .map_err(|e| format!("Failed to spawn route listener thread: {e}"))?;
 
-        // Optional lightweight UDP LAN discovery responder (only when owner enabled discovery AND not loopback-only test)
-        if identity.discovery_enabled && bind_ip_override.is_none() {
+        if rk == "lan" && identity.discovery_enabled && bind_ip_override.is_none() {
             let db_udp = Arc::clone(&self.db);
             let sec_udp = Arc::clone(&self.secrets);
             let stop_udp = Arc::clone(&stop);
@@ -1168,30 +1384,59 @@ impl LanRuntime {
         }
 
         {
-            let mut guard = self.host.lock().map_err(|_| "LAN host lock poisoned.")?;
-            *guard = Some(RunningLanHost {
-                stop,
-                listen_addr: actual_addr,
-                advertised_host: advertised_host.clone(),
-                active_peers,
-            });
+            let mut guard = self.hosts.lock().map_err(|_| "Remote host lock poisoned.")?;
+            guard.insert(
+                rk.clone(),
+                RunningLanHost {
+                    stop,
+                    listen_addr: actual_addr,
+                    advertised_host: advertised_host.clone(),
+                    active_peers,
+                },
+            );
         }
 
-        let _ = self.db.record_network_activity(
-            "lan_hosting_enabled",
-            Some(&identity.device_id),
-            &identity.display_name,
-            "lan",
-            &format!("{advertised_host}:{}", actual_addr.port()),
-            "allowed",
-            "Encrypted local network service started.",
-        );
+        if rk == "lan" {
+            let _ = self.db.record_network_activity(
+                "lan_hosting_enabled",
+                Some(&identity.device_id),
+                &identity.display_name,
+                "lan",
+                &format!("{advertised_host}:{}", actual_addr.port()),
+                "allowed",
+                "Encrypted local network service started.",
+            );
+        }
         Ok(actual_addr)
     }
 
-    pub fn stop_host(&self) {
-        let taken = self.host.lock().ok().and_then(|mut g| g.take());
+    pub fn stop_route_host(&self, route_kind: &str) {
+        let taken = self.hosts.lock().ok().and_then(|mut g| g.remove(route_kind));
         if let Some(running) = taken {
+            running.stop.store(true, Ordering::SeqCst);
+            if let Ok(mut peers) = running.active_peers.lock() {
+                for (_, handles) in peers.drain() {
+                    for h in handles {
+                        let _ = h.stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn stop_host(&self) {
+        self.stop_route_host("lan");
+    }
+
+    pub fn stop_all_hosts(&self) {
+        let all: Vec<RunningLanHost> = self
+            .hosts
+            .lock()
+            .ok()
+            .map(|mut g| g.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for running in all {
             running.stop.store(true, Ordering::SeqCst);
             if let Ok(mut peers) = running.active_peers.lock() {
                 for (_, handles) in peers.drain() {
@@ -1208,9 +1453,19 @@ impl LanRuntime {
         input: &CreatePairingInviteInput,
     ) -> Result<PairingInviteView, String> {
         let identity = self.db.ensure_local_device_identity(&self.secrets)?;
-        let (advertised_host, listen_port) = {
-            let guard = self.host.lock().map_err(|_| "LAN host lock poisoned.")?;
-            if let Some(ref h) = *guard {
+        let route_kind = input
+            .route_kind
+            .as_deref()
+            .unwrap_or("lan")
+            .trim()
+            .to_ascii_lowercase();
+        if !crate::remote_routes::is_valid_route_kind(&route_kind) {
+            return Err("Choose LAN, Tailscale, or Cloudflare as the pairing route.".into());
+        }
+
+        let (advertised_host, listen_port) = if route_kind == "lan" {
+            let guard = self.hosts.lock().map_err(|_| "Remote host lock poisoned.")?;
+            if let Some(h) = guard.get("lan") {
                 (h.advertised_host.clone(), h.listen_addr.port())
             } else {
                 drop(guard);
@@ -1226,13 +1481,58 @@ impl LanRuntime {
                         },
                     )?;
                 }
-                let addr = self.ensure_host_running(None)?;
-                let g2 = self.host.lock().map_err(|_| "LAN host lock poisoned.")?;
+                let addr = self.ensure_route_host_running("lan", None, None)?;
+                let g2 = self.hosts.lock().map_err(|_| "Remote host lock poisoned.")?;
                 let host_str = g2
-                    .as_ref()
+                    .get("lan")
                     .map(|h| h.advertised_host.clone())
                     .unwrap_or_else(detect_lan_ipv4);
                 (host_str, addr.port())
+            }
+        } else {
+            // Tailscale & Cloudflare: verify login & prerequisites BEFORE issuing an invite!
+            let cfg = self.db.get_remote_route_config(&route_kind)?;
+            if !cfg.enabled {
+                return Err(format!(
+                    "Enable {} in Settings → Paired Computers before generating a {} pairing invite.",
+                    crate::remote_routes::route_display_label(&route_kind),
+                    crate::remote_routes::route_display_label(&route_kind)
+                ));
+            }
+            let check = self.check_remote_route_prerequisites(&route_kind)?;
+            if check.status != "ready" {
+                let step = check
+                    .recovery_command
+                    .as_deref()
+                    .map(|c| format!(" Next step: run `{c}` and click Re-check."))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "{}{step} Local network (LAN) continues working independently.",
+                    check.summary
+                ));
+            }
+            let guard = self.hosts.lock().map_err(|_| "Remote host lock poisoned.")?;
+            if let Some(h) = guard.get(&route_kind) {
+                let host = if !cfg.endpoint_host.is_empty() {
+                    cfg.endpoint_host
+                } else {
+                    check.detected_host.unwrap_or_else(|| h.advertised_host.clone())
+                };
+                (host, h.listen_addr.port())
+            } else {
+                drop(guard);
+                let bind_override = if route_kind == "cloudflare" {
+                    Some(Ipv4Addr::LOCALHOST)
+                } else {
+                    None
+                };
+                let addr = self.ensure_route_host_running(&route_kind, bind_override, Some(cfg.endpoint_port))?;
+                let host = if !cfg.endpoint_host.is_empty() {
+                    cfg.endpoint_host
+                } else {
+                    check.detected_host.unwrap_or_else(detect_lan_ipv4)
+                };
+                (host, addr.port())
             }
         };
 
@@ -1266,33 +1566,43 @@ impl LanRuntime {
             let conn = self.db.lock_conn()?;
             conn.execute(
                 "INSERT INTO pairing_invites
-                 (id, invite_code_hash, scope, label, created_at, expires_at, failed_attempts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-                params![invite_id, invite_code_hash, scope, label, now, expires_at],
+                 (id, invite_code_hash, scope, route_kind, label, created_at, expires_at, failed_attempts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                params![invite_id, invite_code_hash, scope, route_kind, label, now, expires_at],
             )
             .map_err(|e| format!("Failed to save pairing invite: {e}"))?;
         }
 
-        let invite_code = format_pairing_invite_code(
+        let invite_code = format_pairing_invite_code_for_route(
+            &route_kind,
             &advertised_host,
             listen_port,
             &invite_id,
             &secret,
             &identity.fingerprint,
         );
+        let display_endpoint = if route_kind == "cloudflare" {
+            advertised_host.clone()
+        } else {
+            format!("{advertised_host}:{listen_port}")
+        };
         let _ = self.db.record_network_activity(
             "invite_created",
             Some(&identity.device_id),
             &identity.display_name,
-            "lan",
-            &format!("{advertised_host}:{listen_port}"),
+            &route_kind,
+            &display_endpoint,
             "recorded",
-            &format!("Created single-use pairing invite (expires in {ttl_minutes} min, scope: {scope})."),
+            &format!(
+                "Created single-use {} pairing invite (expires in {ttl_minutes} min, scope: {scope}).",
+                crate::remote_routes::route_display_label(&route_kind)
+            ),
         );
 
         Ok(PairingInviteView {
             id: invite_id,
             scope,
+            route_kind,
             label,
             invite_code: Some(invite_code),
             created_at: now,
@@ -1399,14 +1709,81 @@ impl LanRuntime {
         Ok(out)
     }
 
-    /// Pairs this computer (as Peer) with a Home computer using an expiring pairing invite over
-    /// an ephemeral X25519 + ChaCha20 + HMAC-SHA256 encrypted TCP connection.
+    /// Pairs this computer (as Peer) with a Home computer over LAN, Tailscale, or Cloudflare
+    /// using an expiring route-bound invite over an ephemeral X25519 + ChaCha20 + HMAC-SHA256 session.
     pub fn pair_with_home(&self, invite_code: &str) -> Result<PairedComputer, String> {
+        self.pair_with_home_override(invite_code, None)
+    }
+
+    pub fn pair_with_home_override(
+        &self,
+        invite_code: &str,
+        transport_endpoint_override: Option<&str>,
+    ) -> Result<PairedComputer, String> {
         let parsed = parse_pairing_invite_code(invite_code)?;
         let identity = self.db.ensure_local_device_identity(&self.secrets)?;
-        let endpoint = format!("{}:{}", parsed.host, parsed.port);
+        let route_kind = parsed.route_kind.clone();
+        let saved_endpoint = if route_kind == "cloudflare" {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
 
-        let mut stream = dial_tcp(&endpoint)?;
+        // Check Tailscale / Cloudflare login prerequisites on Peer BEFORE dialing!
+        if route_kind == "tailscale" {
+            let check = crate::remote_routes::probe_tailscale_prerequisites(parsed.port);
+            let _ = self.db.save_remote_route_check(&check);
+            if check.status != "ready" {
+                let _ = self.db.record_network_activity(
+                    "route_auth_expired",
+                    Some(&identity.device_id),
+                    &identity.display_name,
+                    "tailscale",
+                    &saved_endpoint,
+                    "denied",
+                    &check.summary,
+                );
+                let step = check
+                    .recovery_command
+                    .as_deref()
+                    .map(|c| format!(" Next step: run `{c}` and click Re-check."))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "{}{step} Local network (LAN) continues working independently.",
+                    check.summary
+                ));
+            }
+        } else if route_kind == "cloudflare" {
+            let check = crate::remote_routes::probe_cloudflare_prerequisites(&parsed.host, true, 443);
+            let _ = self.db.save_remote_route_check(&check);
+            if check.status != "ready" {
+                let _ = self.db.record_network_activity(
+                    "route_auth_expired",
+                    Some(&identity.device_id),
+                    &identity.display_name,
+                    "cloudflare",
+                    &saved_endpoint,
+                    "denied",
+                    &check.summary,
+                );
+                let step = check
+                    .recovery_command
+                    .as_deref()
+                    .map(|c| format!(" Next step: run `{c}` and click Re-check."))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "{}{step} Local network (LAN) continues working independently.",
+                    check.summary
+                ));
+            }
+        }
+
+        let dial_endpoint = transport_endpoint_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&saved_endpoint)
+            .to_string();
+        let mut stream = dial_tcp(&dial_endpoint)?;
         let (mut cipher, server_hello) = client_handshake(&mut stream, "pair")?;
 
         if !server_hello
@@ -1418,8 +1795,8 @@ impl LanRuntime {
                 "pairing_denied",
                 Some(&server_hello.home_device_id),
                 &server_hello.home_name,
-                "lan",
-                &endpoint,
+                &route_kind,
+                &saved_endpoint,
                 "denied",
                 "Home computer fingerprint did not match the pairing invite.",
             );
@@ -1456,8 +1833,8 @@ impl LanRuntime {
                 "pairing_denied",
                 Some(&server_hello.home_device_id),
                 &server_hello.home_name,
-                "lan",
-                &endpoint,
+                &route_kind,
+                &saved_endpoint,
                 "denied",
                 &msg,
             );
@@ -1488,19 +1865,20 @@ impl LanRuntime {
                 "INSERT INTO paired_computers
                  (device_id, relation, display_name, platform, fingerprint, scope, route_kind,
                   last_endpoint, auth_token_hash, status, paired_at, last_seen_at, revoked_at, revoked_reason)
-                 VALUES (?1, 'home_host', ?2, ?3, ?4, ?5, 'lan', ?6, '', 'paired', ?7, ?7, NULL, '')
+                 VALUES (?1, 'home_host', ?2, ?3, ?4, ?5, ?6, ?7, '', 'paired', ?8, ?8, NULL, '')
                  ON CONFLICT(device_id) DO UPDATE SET
                      display_name = excluded.display_name,
                      platform = excluded.platform,
                      fingerprint = excluded.fingerprint,
                      scope = excluded.scope,
+                     route_kind = excluded.route_kind,
                      last_endpoint = excluded.last_endpoint,
                      status = 'paired',
                      paired_at = excluded.paired_at,
                      last_seen_at = excluded.last_seen_at,
                      revoked_at = NULL,
                      revoked_reason = ''",
-                params![home_id, home_name, home_platform, home_fp, scope, endpoint, now],
+                params![home_id, home_name, home_platform, home_fp, scope, route_kind, saved_endpoint, now],
             )
             .map_err(|e| format!("Failed to store paired Home computer: {e}"))?;
             conn.execute(
@@ -1514,10 +1892,13 @@ impl LanRuntime {
             "device_paired",
             Some(&home_id),
             &home_name,
-            "lan",
-            &endpoint,
+            &route_kind,
+            &saved_endpoint,
             "allowed",
-            &format!("Paired with Home computer {home_name} ({home_platform})."),
+            &format!(
+                "Paired with Home computer {home_name} ({home_platform}) over {}.",
+                crate::remote_routes::route_display_label(&route_kind)
+            ),
         );
 
         Ok(PairedComputer {
@@ -1527,8 +1908,8 @@ impl LanRuntime {
             platform: home_platform,
             fingerprint: home_fp,
             scope,
-            route_kind: "lan".to_string(),
-            last_endpoint: endpoint,
+            route_kind,
+            last_endpoint: saved_endpoint,
             status: "paired".to_string(),
             paired_at: now,
             last_seen_at: Some(now),
@@ -1538,8 +1919,8 @@ impl LanRuntime {
         })
     }
 
-    /// Connects (or reconnects) this Peer to an already-paired Home computer over a fresh
-    /// X25519 + ChaCha20 + HMAC-SHA256 encrypted session.
+    /// Connects (or reconnects) this Peer to an already-paired Home computer over its paired route
+    /// (`lan`, `tailscale`, or `cloudflare`) using a fresh X25519 + ChaCha20 + HMAC-SHA256 session.
     pub fn connect_to_home(
         &self,
         home_device_id: &str,
@@ -1554,14 +1935,75 @@ impl LanRuntime {
         if home_row.status == "revoked" {
             return Err("Access to this Home computer was revoked. Pair again with a new invite.".into());
         }
+        let route_kind = home_row.route_kind.clone();
         let endpoint = endpoint_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&home_row.last_endpoint)
             .to_string();
         if endpoint.is_empty() {
-            return Err("No local network address saved for this Home computer.".into());
+            return Err("No saved address for this Home computer.".into());
         }
+
+        // Verify Tailscale / Cloudflare login before reconnecting!
+        if route_kind == "tailscale" {
+            let check = crate::remote_routes::probe_tailscale_prerequisites(
+                crate::remote_routes::DEFAULT_TAILSCALE_PORT,
+            );
+            let _ = self.db.save_remote_route_check(&check);
+            if check.status != "ready" {
+                let step = check
+                    .recovery_command
+                    .as_deref()
+                    .map(|c| format!(" Run `{c}` and click Re-check."))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "{}{step} Local network (LAN) continues working independently.",
+                    check.summary
+                );
+                self.mark_peer_offline_if_matching(home_device_id, &msg);
+                let _ = self.db.record_network_activity(
+                    "route_auth_expired",
+                    Some(home_device_id),
+                    &home_row.display_name,
+                    "tailscale",
+                    &endpoint,
+                    "denied",
+                    &msg,
+                );
+                return Err(msg);
+            }
+        } else if route_kind == "cloudflare" {
+            let check = crate::remote_routes::probe_cloudflare_prerequisites(
+                &home_row.last_endpoint,
+                true,
+                443,
+            );
+            let _ = self.db.save_remote_route_check(&check);
+            if check.status != "ready" {
+                let step = check
+                    .recovery_command
+                    .as_deref()
+                    .map(|c| format!(" Run `{c}` and click Re-check."))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "{}{step} Local network (LAN) continues working independently.",
+                    check.summary
+                );
+                self.mark_peer_offline_if_matching(home_device_id, &msg);
+                let _ = self.db.record_network_activity(
+                    "route_auth_expired",
+                    Some(home_device_id),
+                    &home_row.display_name,
+                    "cloudflare",
+                    &home_row.last_endpoint,
+                    "denied",
+                    &msg,
+                );
+                return Err(msg);
+            }
+        }
+
         let auth_token = self
             .secrets
             .get(&peer_token_secret_key(home_device_id))?
@@ -1575,7 +2017,7 @@ impl LanRuntime {
                     "session_disconnected",
                     Some(home_device_id),
                     &home_row.display_name,
-                    "lan",
+                    &route_kind,
                     &endpoint,
                     "disconnected",
                     &err,
@@ -1595,7 +2037,7 @@ impl LanRuntime {
                 "auth_denied",
                 Some(home_device_id),
                 &home_row.display_name,
-                "lan",
+                &route_kind,
                 &endpoint,
                 "denied",
                 "Home computer identity fingerprint mismatch during reconnect.",
@@ -1639,7 +2081,7 @@ impl LanRuntime {
                     "device_revoked",
                     Some(home_device_id),
                     &home_row.display_name,
-                    "lan",
+                    &route_kind,
                     &endpoint,
                     "revoked",
                     &msg,
@@ -1649,7 +2091,7 @@ impl LanRuntime {
                     "auth_denied",
                     Some(home_device_id),
                     &home_row.display_name,
-                    "lan",
+                    &route_kind,
                     &endpoint,
                     "denied",
                     &msg,
@@ -1661,10 +2103,15 @@ impl LanRuntime {
         let now = now_ms();
         let scope = resp.scope.unwrap_or_else(|| home_row.scope.clone());
         let home_name = resp.home_name.unwrap_or(home_row.display_name);
+        let persist_endpoint = if route_kind == "cloudflare" && endpoint_override.is_some() {
+            home_row.last_endpoint.clone()
+        } else {
+            endpoint.clone()
+        };
         let _ = self.db.lock_conn().map(|conn| {
             conn.execute(
                 "UPDATE paired_computers SET display_name = ?1, last_endpoint = ?2, scope = ?3, last_seen_at = ?4 WHERE device_id = ?5",
-                params![home_name, endpoint, scope, now, home_device_id],
+                params![home_name, persist_endpoint, scope, now, home_device_id],
             )
         });
 
@@ -1675,15 +2122,17 @@ impl LanRuntime {
                 .unwrap_or(false)
         };
 
+        let route_label = crate::remote_routes::route_display_label(&route_kind);
         let client = ActivePeerClient {
             home_device_id: home_device_id.to_string(),
             home_name: home_name.clone(),
             home_platform: server_hello.home_platform,
             home_fingerprint: server_hello.home_fingerprint,
-            endpoint: endpoint.clone(),
+            route_kind: route_kind.clone(),
+            endpoint: persist_endpoint.clone(),
             scope,
             status: "connected".to_string(),
-            status_reason: "Encrypted local network session active.".to_string(),
+            status_reason: format!("Encrypted {route_label} session active."),
             connected_at: now,
             last_synced_at: now,
             stream: Some(stream),
@@ -1708,13 +2157,13 @@ impl LanRuntime {
             },
             Some(home_device_id),
             &home_name,
-            "lan",
-            &endpoint,
+            &route_kind,
+            &persist_endpoint,
             if was_offline { "reconnected" } else { "allowed" },
-            if was_offline {
-                "Reconnected to Home computer over encrypted LAN session."
+            &if was_offline {
+                format!("Reconnected to Home computer over encrypted {route_label} session.")
             } else {
-                "Connected to Home computer over encrypted LAN session."
+                format!("Connected to Home computer over encrypted {route_label} session.")
             },
         );
         Ok(view)
@@ -1737,7 +2186,7 @@ impl LanRuntime {
                 "session_disconnected",
                 Some(&client.home_device_id),
                 &client.home_name,
-                "lan",
+                &client.route_kind,
                 &client.endpoint,
                 "disconnected",
                 &client.status_reason,
@@ -1792,9 +2241,9 @@ impl LanRuntime {
         // Remove any Peer-side saved secret for this Home device
         let _ = self.secrets.delete(&peer_token_secret_key(clean_id));
 
-        // Immediately sever any live Home-side TCP sessions for this Peer device!
-        if let Ok(guard) = self.host.lock() {
-            if let Some(ref running) = *guard {
+        // Immediately sever any live Home-side TCP sessions across ALL routes for this Peer device!
+        if let Ok(guard) = self.hosts.lock() {
+            for running in guard.values() {
                 if let Ok(mut peers) = running.active_peers.lock() {
                     if let Some(handles) = peers.remove(clean_id) {
                         for h in handles {
@@ -1900,7 +2349,7 @@ impl LanRuntime {
                     "session_disconnected",
                     Some(&client.home_device_id),
                     &client.home_name,
-                    "lan",
+                    &client.route_kind,
                     &client.endpoint,
                     "disconnected",
                     &client.status_reason,
@@ -1929,6 +2378,7 @@ impl LanRuntime {
                 let home_id = client.home_device_id.clone();
                 let home_name = client.home_name.clone();
                 let endpoint = client.endpoint.clone();
+                let rk = client.route_kind.clone();
                 let now = now_ms();
                 let _ = self.db.lock_conn().map(|conn| {
                     conn.execute(
@@ -1941,7 +2391,7 @@ impl LanRuntime {
                     "device_revoked",
                     Some(&home_id),
                     &home_name,
-                    "lan",
+                    &rk,
                     &endpoint,
                     "revoked",
                     &msg,
@@ -2161,6 +2611,7 @@ fn client_handshake(
 fn handle_home_client_connection(
     mut stream: TcpStream,
     remote_addr: SocketAddr,
+    route_kind: &str,
     db: Arc<Database>,
     secrets: Arc<SecretStore>,
     stop: Arc<AtomicBool>,
@@ -2189,7 +2640,7 @@ fn handle_home_client_connection(
             "unpaired_denied",
             None,
             "Unknown computer",
-            "lan",
+            route_kind,
             &remote_str,
             "denied",
             "Rejected malformed connection attempt.",
@@ -2252,6 +2703,7 @@ fn handle_home_client_connection(
             &mut reader,
             &mut stream,
             &mut cipher,
+            route_kind,
             &remote_str,
             &db,
             &identity,
@@ -2265,7 +2717,7 @@ fn handle_home_client_connection(
             "unpaired_denied",
             None,
             "Unknown computer",
-            "lan",
+            route_kind,
             &remote_str,
             "denied",
             "Rejected unauthenticated encrypted session handshake.",
@@ -2282,7 +2734,7 @@ fn handle_home_client_connection(
             "unpaired_denied",
             Some(&auth.device_id),
             &auth.display_name,
-            "lan",
+            route_kind,
             &remote_str,
             "denied",
             "Blocked unpaired computer from opening the workspace.",
@@ -2308,7 +2760,7 @@ fn handle_home_client_connection(
             "revoked_denied",
             Some(&auth.device_id),
             &peer_rec.display_name,
-            "lan",
+            route_kind,
             &remote_str,
             "revoked",
             "Blocked revoked device from reconnecting.",
@@ -2335,7 +2787,7 @@ fn handle_home_client_connection(
             "auth_denied",
             Some(&auth.device_id),
             &peer_rec.display_name,
-            "lan",
+            route_kind,
             &remote_str,
             "denied",
             "Rejected session with invalid device credentials.",
@@ -2380,10 +2832,14 @@ fn handle_home_client_connection(
         "session_connected",
         Some(&auth.device_id),
         &auth.display_name,
-        "lan",
+        route_kind,
         &remote_str,
         "allowed",
-        &format!("Authenticated encrypted LAN session ({}).", peer_rec.scope),
+        &format!(
+            "Authenticated encrypted {} session ({}).",
+            crate::remote_routes::route_display_label(route_kind),
+            peer_rec.scope
+        ),
     );
 
     let ok_resp = SessionAuthResponse {
@@ -2481,6 +2937,7 @@ fn handle_home_pairing(
     reader: &mut BufReader<TcpStream>,
     stream: &mut TcpStream,
     cipher: &mut SessionCipher,
+    route_kind: &str,
     remote_str: &str,
     db: &Arc<Database>,
     identity: &LocalDeviceIdentity,
@@ -2525,6 +2982,7 @@ fn handle_home_pairing(
         struct InviteRow {
             invite_code_hash: String,
             scope: String,
+            route_kind: String,
             expires_at: i64,
             consumed_at: Option<i64>,
             revoked_at: Option<i64>,
@@ -2532,17 +2990,18 @@ fn handle_home_pairing(
         }
         let inv = tx
             .query_row(
-                "SELECT invite_code_hash, scope, expires_at, consumed_at, revoked_at, failed_attempts
+                "SELECT invite_code_hash, scope, route_kind, expires_at, consumed_at, revoked_at, failed_attempts
                  FROM pairing_invites WHERE id = ?1",
                 params![req.invite_id],
                 |r| {
                     Ok(InviteRow {
                         invite_code_hash: r.get(0)?,
                         scope: r.get(1)?,
-                        expires_at: r.get(2)?,
-                        consumed_at: r.get(3)?,
-                        revoked_at: r.get(4)?,
-                        failed_attempts: r.get(5)?,
+                        route_kind: r.get(2)?,
+                        expires_at: r.get(3)?,
+                        consumed_at: r.get(4)?,
+                        revoked_at: r.get(5)?,
+                        failed_attempts: r.get(6)?,
                     })
                 },
             )
@@ -2550,6 +3009,16 @@ fn handle_home_pairing(
             .map_err(|e| ("INTERNAL", format!("Failed to read invite: {e}")))?
             .ok_or(("INVALID_INVITE", "Pairing invite was not found on this Home computer.".to_string()))?;
 
+        if inv.route_kind != route_kind {
+            return Err((
+                "ROUTE_MISMATCH",
+                format!(
+                    "This pairing invite was issued for {} and cannot be redeemed over {}.",
+                    crate::remote_routes::route_display_label(&inv.route_kind),
+                    crate::remote_routes::route_display_label(route_kind),
+                ),
+            ));
+        }
         if inv.revoked_at.is_some() {
             return Err(("INVITE_REVOKED", "This pairing invite was cancelled.".to_string()));
         }
@@ -2610,12 +3079,13 @@ fn handle_home_pairing(
             "INSERT INTO paired_computers
              (device_id, relation, display_name, platform, fingerprint, scope, route_kind,
               last_endpoint, auth_token_hash, status, paired_at, last_seen_at, revoked_at, revoked_reason)
-             VALUES (?1, 'peer_client', ?2, ?3, ?4, ?5, 'lan', ?6, ?7, 'paired', ?8, ?8, NULL, '')
+             VALUES (?1, 'peer_client', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'paired', ?9, ?9, NULL, '')
              ON CONFLICT(device_id) DO UPDATE SET
                  display_name = excluded.display_name,
                  platform = excluded.platform,
                  fingerprint = excluded.fingerprint,
                  scope = excluded.scope,
+                 route_kind = excluded.route_kind,
                  last_endpoint = excluded.last_endpoint,
                  auth_token_hash = excluded.auth_token_hash,
                  status = 'paired',
@@ -2629,6 +3099,7 @@ fn handle_home_pairing(
                 peer_platform,
                 req.fingerprint,
                 inv.scope,
+                route_kind,
                 remote_str,
                 auth_token_hash,
                 now,
@@ -2647,10 +3118,16 @@ fn handle_home_pairing(
                 "device_paired",
                 Some(&req.device_id),
                 &req.display_name,
-                "lan",
+                route_kind,
                 remote_str,
                 "allowed",
-                &format!("Paired {} ({}) with scope {}.", req.display_name, req.platform, scope),
+                &format!(
+                    "Paired {} ({}) over {} with scope {}.",
+                    req.display_name,
+                    req.platform,
+                    crate::remote_routes::route_display_label(route_kind),
+                    scope
+                ),
             );
             let ok = PairResponsePayload {
                 ok: true,
@@ -2672,7 +3149,7 @@ fn handle_home_pairing(
                 "pairing_denied",
                 Some(&req.device_id),
                 &req.display_name,
-                "lan",
+                route_kind,
                 remote_str,
                 "denied",
                 &msg,
@@ -3032,6 +3509,7 @@ mod tests {
                 scope: Some("workspace_read_write".into()),
                 label: Some("Windows travel laptop".into()),
                 ttl_minutes: Some(10),
+                route_kind: None,
             })
             .unwrap();
         let invite_code = invite.invite_code.clone().unwrap();

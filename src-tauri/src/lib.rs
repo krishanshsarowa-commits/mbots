@@ -10,6 +10,7 @@ mod db;
 mod lan_crypto;
 mod lan_service;
 mod remote_jobs;
+mod remote_routes;
 mod library;
 mod mcp_gateway;
 mod roles;
@@ -3414,11 +3415,7 @@ fn create_pairing_invite(
     input: Option<lan_service::CreatePairingInviteInput>,
     lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
 ) -> Result<lan_service::PairingInviteView, String> {
-    lan.create_pairing_invite(&input.unwrap_or(lan_service::CreatePairingInviteInput {
-        scope: None,
-        label: None,
-        ttl_minutes: None,
-    }))
+    lan.create_pairing_invite(&input.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -3517,9 +3514,38 @@ fn get_remote_channel_messages(
 #[tauri::command]
 fn list_network_activity_log(
     limit: Option<usize>,
+    route_kind: Option<String>,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<Vec<lan_service::NetworkActivityEntry>, String> {
-    db.list_network_activity(limit.unwrap_or(50))
+    let entries = db.list_network_activity(limit.unwrap_or(50))?;
+    if let Some(rk) = route_kind.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+        Ok(entries.into_iter().filter(|e| e.route_kind == rk).collect())
+    } else {
+        Ok(entries)
+    }
+}
+
+#[tauri::command]
+fn list_remote_route_configs(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<remote_routes::RemoteRouteConfigView>, String> {
+    db.ensure_remote_route_configs()
+}
+
+#[tauri::command]
+fn check_remote_route_prerequisites(
+    route_kind: String,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<remote_routes::RoutePrerequisiteCheck, String> {
+    lan.check_remote_route_prerequisites(&route_kind)
+}
+
+#[tauri::command]
+fn update_remote_route_config(
+    input: remote_routes::UpdateRemoteRouteInput,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<lan_service::ComputersOverview, String> {
+    lan.update_remote_route_config(&input)
 }
 
 #[tauri::command]
@@ -3923,6 +3949,9 @@ pub fn run(started_at: Instant) {
             send_remote_thread_message,
             get_remote_channel_messages,
             list_network_activity_log,
+            list_remote_route_configs,
+            check_remote_route_prerequisites,
+            update_remote_route_config,
             set_minion_assigned_computer,
             list_remote_computer_accounts,
             sync_local_capabilities_to_home,

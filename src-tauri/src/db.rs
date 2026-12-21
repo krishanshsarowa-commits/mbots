@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 22;
+pub const LATEST_SCHEMA_VERSION: u32 = 23;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -9926,7 +9926,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 
     if version < 18 {
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("failed to start migration 18: {e}"))?;
         let current: u32 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -10038,7 +10038,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 
     if version < 19 {
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("failed to start migration 19: {e}"))?;
         let current: u32 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -10130,7 +10130,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 
     if version < 20 {
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("failed to start migration 20: {e}"))?;
         let current: u32 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -10205,7 +10205,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 
     if version < 21 {
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("failed to start migration 21: {e}"))?;
         let current: u32 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -10291,7 +10291,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 
     if version < 22 {
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("failed to start migration 22: {e}"))?;
         let current: u32 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -10409,6 +10409,56 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 22: {e}"))?;
     }
 
+    if version < 23 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 23: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to check schema version before migration 23: {e}"))?;
+        if current < 23 {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(\"pairing_invites\")")
+                .map_err(|e| format!("failed to inspect pairing_invites: {e}"))?;
+            let cols: std::collections::HashSet<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| format!("failed to read pairing_invites columns: {e}"))?
+                .filter_map(Result::ok)
+                .collect();
+            drop(stmt);
+            if !cols.contains("route_kind") {
+                tx.execute_batch(
+                    "ALTER TABLE pairing_invites ADD COLUMN route_kind TEXT NOT NULL DEFAULT 'lan';",
+                )
+                .map_err(|e| format!("failed to add pairing_invites.route_kind in migration 23: {e}"))?;
+            }
+
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS remote_route_configs (
+                     route_kind TEXT PRIMARY KEY CHECK (route_kind IN ('lan', 'tailscale', 'cloudflare')),
+                     enabled INTEGER NOT NULL DEFAULT 0,
+                     endpoint_host TEXT NOT NULL DEFAULT '',
+                     endpoint_port INTEGER NOT NULL DEFAULT 48160,
+                     access_policy_confirmed INTEGER NOT NULL DEFAULT 0,
+                     tailnet_name TEXT NOT NULL DEFAULT '',
+                     last_check_status TEXT NOT NULL DEFAULT 'off',
+                     last_check_detail TEXT NOT NULL DEFAULT '',
+                     last_checked_at INTEGER,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_pairing_invites_route
+                     ON pairing_invites(route_kind, expires_at);
+                 CREATE INDEX IF NOT EXISTS idx_network_activity_route
+                     ON network_activity_log(route_kind, created_at DESC);
+                 PRAGMA user_version = 23;",
+            )
+            .map_err(|e| format!("failed to apply migration 23 schema: {e}"))?;
+            version = 23;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 23: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -10425,7 +10475,17 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v23_tables_and_columns(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_pairing_invites_route;
+             DROP INDEX IF EXISTS idx_network_activity_route;
+             DROP TABLE IF EXISTS remote_route_configs;",
+        );
+        let _ = conn.execute("ALTER TABLE pairing_invites DROP COLUMN route_kind", []);
+    }
+
     fn drop_v22_tables_and_columns(conn: &Connection) {
+        drop_v23_tables_and_columns(conn);
         let _ = conn.execute_batch(
             "DROP INDEX IF EXISTS idx_usage_records_remote_job;
              DROP TABLE IF EXISTS remote_job_events;
@@ -13247,5 +13307,105 @@ mod tests {
             )
             .unwrap();
         assert_eq!(new_indexes, 7);
+    }
+
+    #[test]
+    fn migration_22_to_23_creates_remote_route_configs_and_preserves_b17_remote_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let secrets = crate::secrets::SecretStore::new(dir.path().to_path_buf());
+        let _id = db.ensure_local_device_identity(&secrets).unwrap();
+        let now = now_unix_ms();
+        let bot_id = "bot-b18";
+        let thr_id = "thr-b18";
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, created_at, updated_at)
+                 VALUES (?1, 'Bramble', 'sales', 'bramble', 'sky', 'bramble', 'ask', ?2, ?2)",
+                params![bot_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads
+                 (id, minion_id, title, is_main, created_at, updated_at)
+                 VALUES (?1, ?2, 'Main chat', 1, ?3, ?3)",
+                params![thr_id, bot_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paired_computers
+                 (device_id, relation, display_name, platform, fingerprint, scope, route_kind,
+                  last_endpoint, auth_token_hash, status, paired_at, last_seen_at, revoked_at, revoked_reason)
+                 VALUES ('dev-linux-b18', 'peer_client', 'Studio Linux', 'linux', 'E7C4-88A1-3F20-9B55',
+                         'workspace_read_write', 'lan', '192.168.1.50:48160', 'hash-b18', 'paired', ?1, ?1, NULL, '')",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO remote_jobs
+                 (id, minion_id, minion_name_snapshot, thread_id, assigned_computer_id,
+                  assigned_computer_name, prompt_text, status, created_at, updated_at)
+                 VALUES ('rjob-b18', ?1, 'Bramble', ?2, 'dev-linux-b18', 'Studio Linux',
+                         'Audit pipeline', 'completed', ?3, ?3)",
+                params![bot_id, thr_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pairing_invites
+                 (id, invite_code_hash, scope, label, created_at, expires_at, failed_attempts)
+                 VALUES ('inv-b17', 'hash-inv', 'workspace_read_write', 'LAN peer', ?1, ?2, 0)",
+                params![now, now + 600_000],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Downgrade cleanly to schema 22 (pre-B.18)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v23_tables_and_columns(&conn);
+            conn.execute_batch("PRAGMA user_version = 22;").unwrap();
+        }
+
+        // Reopen -> Migration 22 -> 23 applies cleanly and preserves B.17 data
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let conn = upgraded.lock_conn().unwrap();
+        let job_status: String = conn
+            .query_row(
+                "SELECT status FROM remote_jobs WHERE id = 'rjob-b18'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(job_status, "completed");
+        let invite_route: String = conn
+            .query_row(
+                "SELECT route_kind FROM pairing_invites WHERE id = 'inv-b17'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(invite_route, "lan");
+        let route_table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='remote_route_configs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(route_table_count, 1);
+        let route_indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN ('idx_pairing_invites_route', 'idx_network_activity_route')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(route_indexes, 2);
     }
 }

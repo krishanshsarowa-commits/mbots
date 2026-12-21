@@ -1,0 +1,86 @@
+{
+  "bucket": "B.18",
+  "title": "Optional Tailscale and Cloudflare connections",
+  "captured_at": "2026-12-21T20:38:20.211Z",
+  "platform": "win32",
+  "arch": "x64",
+  "host": "Windows 11 Home Single Language 10.0.26300 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM)",
+  "isolation": "Scrubbed allowlisted env, PATH excluding real CLI binaries, MBOTS_CLI_CODEX/CLAUDE/OPENCODE/ANTIGRAVITY/TAILSCALE/CLOUDFLARED pointed to nonexistent mock paths, disposable WebView2 and data directories",
+  "new_dependencies": {
+    "npm": 0,
+    "cargo": 0
+  },
+  "artifacts": {
+    "binary_name": "mbots.exe",
+    "binary_bytes": 10899456,
+    "binary_mib": 10.39,
+    "binary_sha256": "fd39112c814ee96d6e40c55fb3ce2cbc4e9b19088e54be11dbe5a9eb1d2ff3ec",
+    "nsis_installer_name": "M Bots_0.1.0_x64-setup.exe",
+    "nsis_installer_bytes": 4138991,
+    "nsis_installer_mb": 3.95,
+    "nsis_installer_sha256": "77a6dab3595b312d220c8f28006052f5434483c12ad5d41d5acb9890b523ddd8",
+    "installer_budget_mb": 100,
+    "installer_budget_pass": true
+  },
+  "official_scrubbed_harness": {
+    "seeded_minions": 50,
+    "startup_runs_ms": [525, 492, 525, 541, 503],
+    "startup_median_ms": 525,
+    "startup_budget_ms": 2000,
+    "startup_budget_pass": true,
+    "idle_ram_total_mb": 415.58,
+    "idle_ram_process_count": 7,
+    "mbots_exe_rss_mb": 29.95
+  },
+  "executable_isolated_comparison": {
+    "b17_baseline": {
+      "sha256": "ba34be7d77c6a28a5283588541b877ff225490c9a1c15650e46a352efd125e31",
+      "binary_bytes": 10826752,
+      "startup_runs_ms": [531, 488, 553, 656, 499],
+      "startup_median_ms": 531,
+      "idle_8s_total_mib": 411.18,
+      "idle_24s_total_mib": 400.52,
+      "idle_24s_mbots_mib": 30.0,
+      "process_count": 7
+    },
+    "b18_default_off": {
+      "sha256": "fd39112c814ee96d6e40c55fb3ce2cbc4e9b19088e54be11dbe5a9eb1d2ff3ec",
+      "binary_bytes": 10899456,
+      "startup_runs_ms": [538, 552, 490, 533, 492],
+      "startup_median_ms": 533,
+      "idle_8s_total_mib": 404.5,
+      "idle_24s_total_mib": 390.02,
+      "idle_24s_mbots_mib": 29.86,
+      "process_count": 7
+    },
+    "b18_populated_multi_route": {
+      "description": "50 bots + 3 route configs + 18 paired computers across LAN/Tailscale/Cloudflare + 400 route-tagged activity entries",
+      "startup_runs_ms": [429, 495, 514, 536, 466],
+      "startup_median_ms": 495,
+      "idle_8s_total_mib": 398.31,
+      "idle_24s_total_mib": 389.7,
+      "idle_24s_mbots_mib": 29.69,
+      "process_count": 7
+    },
+    "paired_cold_start_10_alternating": {
+      "pairs": 10,
+      "b17_runs_ms": [512, 477, 518, 468, 531, 487, 510, 463, 497, 498],
+      "b17_median_ms": 497.5,
+      "b18_runs_ms": [508, 499, 462, 508, 465, 499, 507, 518, 478, 553],
+      "b18_median_ms": 503.0
+    }
+  },
+  "warm_bot_switch_50_bots": {
+    "switches": 20,
+    "median_ms": 33.1,
+    "p95_ms": 34.2
+  },
+  "vite_chunks_gzip_bytes": {
+    "index": 119016,
+    "ComputersView": 10250,
+    "computersApi": 12279,
+    "RemoteWorkspaceView": 3650,
+    "RemoteJobCard": 2750,
+    "startup_computers_bytes": 0
+  }
+}
