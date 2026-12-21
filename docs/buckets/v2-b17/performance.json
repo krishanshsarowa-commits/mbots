@@ -1,0 +1,102 @@
+{
+  "host": "Microsoft Windows 11 Home Single Language (10.0.26300) · Intel(R) Core(TM) 7 240H (16 logical CPUs) · 15.7 GiB RAM (Balanced scheme, battery power)",
+  "bots": 50,
+  "units": "Installer and memory sizes in units of 1,048,576 bytes (MiB). Bundle transfers use gzip in bytes. Durations in milliseconds.",
+  "method": "All packaged-binary measurements run natively on Windows 11 (host on battery power, Balanced power scheme) with strictly scrubbed PATH (C:\\Windows\\System32;C:\\Windows plus empty mock-bin), nonexistent MBOTS_CLI_* override sentinels excluding codex, claude, opencode, and agy binaries, isolated WEBVIEW2_USER_DATA_FOLDER, and disposable MBOTS_DATA_DIR/MBOTS_MINIONS_ROOT workspaces. For archived B.16, B.17 (default local-only allow_remote_runs=0 / LAN OFF), and B.17 (populated remote workspace with 15 paired peers, 30 synced remote accounts, 10 bots assigned remotely, 120 remote jobs, 120 remote job events, and 120 remote usage records), seed a 50-bot workspace, record five standalone cold-start launches (MBOTS_PERF_EXIT=1), record 8-second and 24-second full Windows process-tree WorkingSetSize totals (mbots.exe + 6 msedgewebview2.exe processes), run 10 alternating paired cold starts (B.16 vs B.17), measure 20 warm bot switches in offline Chromium (v2-b02/verify.mjs --timing-only), and run the tracked scripts/perf/run.mjs --skip-build harness under the same scrubbed CLI isolation.",
+  "b16_same_session": {
+    "sha256": "260784acefac4a73578962ba63f3962ddc9f34a8fefc8632880d92c9fbeb25ce",
+    "binary_bytes": 10562560,
+    "nsis_installer_bytes": 4029123,
+    "nsis_installer_mib": 3.84,
+    "startup": {
+      "runs": [962, 959, 967, 1034, 1694],
+      "median_ms": 967
+    },
+    "idle_8s": {
+      "working_set_mib": 415.45,
+      "process_count": 7,
+      "mbots_exe_mib": 29.95
+    },
+    "idle_24s": {
+      "working_set_mib": 403.46,
+      "process_count": 7,
+      "mbots_exe_mib": 29.81
+    }
+  },
+  "b17": {
+    "sha256": "ba34be7d77c6a28a5283588541b877ff225490c9a1c15650e46a352efd125e31",
+    "b7_schema8_sha256": "bb2331670d67f6136fef8569b1bf5f247ee21f133663d89e980b76822de28bde",
+    "binary_bytes": 10826752,
+    "nsis_installer_bytes": 4114392,
+    "nsis_installer_mib": 3.92,
+    "nsis_installer_sha256": "ab7c2f70e7dc44db7ae8cdfc168a5f315ae23fc12579a5ad3687252139b5e429",
+    "main_js_gzip_bytes": 118917,
+    "main_js_vite_gzip_kb": 119.14,
+    "main_css_gzip_kb": 10.33,
+    "lazy_chunks_gzip_kb": {
+      "RemoteJobCard_vite_kb": 2.75,
+      "ComputersView_vite_kb": 8.02,
+      "RemoteWorkspaceView_vite_kb": 3.64,
+      "computersApi_vite_kb": 9.19,
+      "ProvidersView_vite_kb": 12.20,
+      "UsageView_vite_kb": 14.15,
+      "CrmView_vite_kb": 43.65,
+      "CalendarView_vite_kb": 12.94,
+      "LibraryView_vite_kb": 10.07
+    },
+    "startup_default_off": {
+      "runs": [790, 870, 869, 876, 963],
+      "median_ms": 870
+    },
+    "startup_populated_remote": {
+      "paired_peers": 15,
+      "synced_remote_accounts": 30,
+      "remote_assigned_bots": 10,
+      "remote_jobs": 120,
+      "remote_usage_records": 120,
+      "runs": [807, 883, 961, 845, 881],
+      "median_ms": 881
+    },
+    "switch_ms": {
+      "median": 32.8,
+      "p95": 40.7
+    },
+    "idle_8s_default_off": {
+      "working_set_mib": 418.70,
+      "process_count": 7,
+      "mbots_exe_mib": 29.80
+    },
+    "idle_24s_default_off": {
+      "working_set_mib": 389.39,
+      "process_count": 7,
+      "mbots_exe_mib": 29.59
+    },
+    "idle_8s_populated_remote": {
+      "working_set_mib": 414.46,
+      "process_count": 7,
+      "mbots_exe_mib": 30.07
+    },
+    "idle_24s_populated_remote": {
+      "working_set_mib": 389.32,
+      "process_count": 7,
+      "mbots_exe_mib": 30.17
+    },
+    "official_harness_scrubbed": {
+      "timestamp": "2026-12-21T19:56:35.793Z",
+      "bundle_mb": 3.92,
+      "startup_runs": [965, 904, 837, 1151, 845],
+      "startup_median_ms": 904,
+      "idle_ram_working_set_mb": 417.26,
+      "mbots_exe_mb": 29.88,
+      "process_count": 7,
+      "passed": true
+    }
+  },
+  "paired_cold_start": {
+    "pairs": 10,
+    "b16_runs": [836, 830, 904, 870, 1122, 859, 916, 970, 945, 763],
+    "b16_median_ms": 887,
+    "b17_runs": [882, 861, 933, 883, 767, 959, 877, 980, 896, 915],
+    "b17_median_ms": 889.5
+  }
+}

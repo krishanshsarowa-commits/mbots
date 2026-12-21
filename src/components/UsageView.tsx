@@ -387,6 +387,14 @@ export function UsageView({
           },
           { keepDay: true, keepAnchor: true },
         ).catch(() => toastCurrentDashboardError());
+      } else if (dim === 'computer') {
+        void setFilters(
+          {
+            ...query.filters,
+            computerIds: row.computerId ? [row.computerId] : query.filters.computerIds,
+          },
+          { keepDay: true, keepAnchor: true },
+        ).catch(() => toastCurrentDashboardError());
       }
       expandAndFocusLedger();
     },

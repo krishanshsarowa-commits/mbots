@@ -23,6 +23,7 @@ import {
   FolderPlus,
   GitFork,
   History,
+  Laptop,
   Loader2,
   MessageSquare,
   Plug,
@@ -48,6 +49,7 @@ import {
   type Role,
   type ToolEvent,
 } from '../lib/api';
+import type { RemoteComputerAccount } from '../lib/computersApi';
 import { formatEffortLabel } from '../lib/modelChoices';
 import {
   getPermissionMeta,
@@ -61,6 +63,7 @@ import { useBotActivityStore, useBotExpression } from '../stores/botActivityStor
 import { DismissBotAlert } from './DismissBotAlert';
 import { ModelPickerTrigger } from './ModelPickerTrigger';
 import { useChatStore } from '../stores/chatStore';
+import { useComputersStore } from '../stores/computersStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
   PROVIDER_LABELS,
@@ -84,9 +87,14 @@ const MarkdownContent = lazy(() =>
   import('./MarkdownContent').then((m) => ({ default: m.MarkdownContent })),
 );
 
+const RemoteJobCard = lazy(() =>
+  import('./RemoteJobCard').then((m) => ({ default: m.RemoteJobCard })),
+);
+
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const EMPTY_DELEGATIONS: DelegationRecord[] = [];
 const EMPTY_APPROVALS: ActionApproval[] = [];
+const EMPTY_REMOTE_ACCOUNTS: RemoteComputerAccount[] = [];
 
 export interface ChatWorkspaceProps {
   minion: Minion;
@@ -716,6 +724,57 @@ export function ChatWorkspace({
   const sendMessage = useChatStore((state) => state.sendMessage);
   const stopGeneration = useChatStore((state) => state.stopGeneration);
 
+  // Strictly lazy B.17 remote execution state (never triggers network/bundle load for local bots)
+  const assignedComputerId =
+    minion.assignedComputerId && minion.assignedComputerId !== 'local'
+      ? minion.assignedComputerId
+      : null;
+  const computersOverview = useComputersStore((state) =>
+    assignedComputerId ? state.overview : null,
+  );
+  const remoteAccounts = useComputersStore((state) =>
+    assignedComputerId ? state.remoteAccounts : EMPTY_REMOTE_ACCOUNTS,
+  );
+  const allRemoteJobs = useComputersStore((state) => state.remoteJobs);
+  const threadRemoteJobs = useMemo(() => {
+    if (!activeThreadId) return [];
+    return allRemoteJobs
+      .filter((j) => j.threadId === activeThreadId && j.minionId === minion.id)
+      .slice()
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }, [activeThreadId, allRemoteJobs, minion.id]);
+  const assignedComputer = useMemo(
+    () =>
+      assignedComputerId
+        ? (computersOverview?.pairedComputers ?? []).find(
+            (p) => p.deviceId === assignedComputerId,
+          ) ?? null
+        : null,
+    [assignedComputerId, computersOverview?.pairedComputers],
+  );
+  const resolvedRemoteAccount = useMemo(() => {
+    if (!assignedComputerId) return null;
+    const onComp = remoteAccounts.filter((a) => a.computerId === assignedComputerId);
+    if (minion.remoteAccountId) {
+      return onComp.find((a) => a.accountId === minion.remoteAccountId) ?? null;
+    }
+    return onComp.find((a) => a.state === 'ready') ?? onComp[0] ?? null;
+  }, [assignedComputerId, minion.remoteAccountId, remoteAccounts]);
+  const assignedComputerName =
+    assignedComputer?.displayName ??
+    threadRemoteJobs[threadRemoteJobs.length - 1]?.assignedComputerName ??
+    (assignedComputerId ? 'Paired computer' : null);
+  const activeRemoteJob = useMemo(
+    () =>
+      threadRemoteJobs.find(
+        (j) =>
+          j.status === 'queued' ||
+          j.status === 'running' ||
+          j.status === 'awaiting_approval',
+      ) ?? null,
+    [threadRemoteJobs],
+  );
+
   const setPermission = useMinionsStore((state) => state.setPermission);
   const providers = useProvidersStore((state) => state.providers);
   const accounts = useProvidersStore((state) => state.accounts);
@@ -844,6 +903,39 @@ export function ChatWorkspace({
     void loadThreadApprovals(activeThreadId).catch(() => {});
   }, [activeThreadId, loadThreadApprovals]);
 
+  // Lazily load remote computer metadata & jobs ONLY when this bot is assigned remotely.
+  useEffect(() => {
+    if (!assignedComputerId) return;
+    const store = useComputersStore.getState();
+    if (!store.overview) {
+      void store.loadOverview().catch(() => {});
+    }
+    void store.loadRemoteAccounts(assignedComputerId).catch(() => {});
+    if (activeThreadId) {
+      void store.loadRemoteJobs(minion.id, activeThreadId).catch(() => {});
+    }
+  }, [activeThreadId, assignedComputerId, minion.id]);
+
+  // Listen for live remote job state updates in browser preview mode only when remotely assigned.
+  useEffect(() => {
+    if (!assignedComputerId || !activeThreadId) return;
+    const handleRemoteChanged = () => {
+      void useComputersStore
+        .getState()
+        .loadRemoteJobs(minion.id, activeThreadId)
+        .then((jobs) => {
+          if (jobs.some((j) => j.status === 'completed' && j.assistantMessageId)) {
+            void useChatStore.getState().refreshScheduledMessages(activeThreadId).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('mbots-remote-jobs-changed', handleRemoteChanged);
+    return () => {
+      window.removeEventListener('mbots-remote-jobs-changed', handleRemoteChanged);
+    };
+  }, [activeThreadId, assignedComputerId, minion.id]);
+
   const closeThreads = () => {
     setThreadsOpen(false);
     threadButtonRef.current?.focus();
@@ -938,7 +1030,37 @@ export function ChatWorkspace({
       if (!trimmed || sending || changingAccount || isThreadStreaming) return;
 
       const targetThreadId = activeThreadId;
-      if (!targetThreadId || !pageReady || !providersLoaded) return;
+      if (!targetThreadId || !pageReady) return;
+
+      if (assignedComputerId) {
+        setSending(true);
+        setIsolationBlockError(null);
+        stickToBottomRef.current = true;
+        try {
+          await useComputersStore.getState().dispatchRemoteJob({
+            minionId: minion.id,
+            threadId: targetThreadId,
+            promptText: trimmed,
+            requestedAccountId: minion.remoteAccountId ?? null,
+          });
+          if (useChatStore.getState().drafts[targetThreadId] === text) {
+            setDraft(targetThreadId, '');
+          }
+          await useChatStore.getState().refreshScheduledMessages(targetThreadId);
+        } catch (err) {
+          const msg = formatApiError(err);
+          if (/protected\s+(library\s+)?knowledge/i.test(msg)) {
+            setIsolationBlockError(msg);
+          } else {
+            showToast(msg);
+          }
+        } finally {
+          setSending(false);
+        }
+        return;
+      }
+
+      if (!providersLoaded) return;
       if (!effectiveProvider.ready) {
         onOpenProviders(effectiveProvider.accountId);
         return;
@@ -960,7 +1082,7 @@ export function ChatWorkspace({
         setSending(false);
       }
     },
-    [activeThreadId, changingAccount, effectiveProvider.accountId, effectiveProvider.ready, isThreadStreaming, minion.id, onOpenProviders, pageReady, providersLoaded, sendMessage, sending, setDraft, showToast],
+    [activeThreadId, assignedComputerId, changingAccount, effectiveProvider.accountId, effectiveProvider.ready, isThreadStreaming, minion.id, minion.remoteAccountId, onOpenProviders, pageReady, providersLoaded, sendMessage, sending, setDraft, showToast],
   );
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -992,7 +1114,7 @@ export function ChatWorkspace({
   };
 
   const showSetupBanner =
-    providersLoaded && !effectiveProvider.ready && !bannerDismissed;
+    !assignedComputerId && providersLoaded && !effectiveProvider.ready && !bannerDismissed;
 
   const sideThreadCount = Math.max(0, (threads?.length ?? 1) - 1);
 
@@ -1018,6 +1140,23 @@ export function ChatWorkspace({
                   {minion.name}
                 </h1>
                 {role ? <RoleBadge label={role.name} tone={role.tone} /> : null}
+                {assignedComputerName ? (
+                  <button
+                    type="button"
+                    data-testid="chat-remote-computer-badge"
+                    onClick={onOpenProfile}
+                    title={`Runs on ${assignedComputerName}. Click to change computer or remote account.`}
+                    className="inline-flex items-center gap-1 rounded-full border border-fg-primary/80 bg-surface-2 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-fg-primary hover:bg-hover transition-colors duration-fast"
+                  >
+                    <Laptop className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span className="truncate max-w-[160px]">{assignedComputerName}</span>
+                    {resolvedRemoteAccount ? (
+                      <span className="hidden min-[900px]:inline font-normal text-fg-secondary">
+                        · {resolvedRemoteAccount.name}
+                      </span>
+                    ) : null}
+                  </button>
+                ) : null}
                 {directReportCount > 0 && onOpenOrgChart ? (
                   <button
                     type="button"
@@ -1050,11 +1189,24 @@ export function ChatWorkspace({
               </div>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
                 <BotStatusBadge
-                  expression={botExpression}
+                  expression={
+                    activeRemoteJob
+                      ? activeRemoteJob.status === 'awaiting_approval'
+                        ? 'waiting'
+                        : 'working'
+                      : botExpression
+                  }
                   label={
-                    providersLoaded && !effectiveProvider.ready && botExpression === 'idle'
-                      ? 'Setup needed'
-                      : undefined
+                    activeRemoteJob
+                      ? activeRemoteJob.status === 'awaiting_approval'
+                        ? 'Waiting for approval'
+                        : 'Running remotely'
+                      : !assignedComputerId &&
+                          providersLoaded &&
+                          !effectiveProvider.ready &&
+                          botExpression === 'idle'
+                        ? 'Setup needed'
+                        : undefined
                   }
                   className="shrink-0"
                 />
@@ -1269,7 +1421,9 @@ export function ChatWorkspace({
                   <Button variant="secondary" onClick={openConversation}>Try loading chat again</Button>
                 ) : 'Opening conversation…'}
               </div>
-            ) : messages.length === 0 && unlinkedApprovals.length === 0 ? (
+            ) : messages.length === 0 &&
+              unlinkedApprovals.length === 0 &&
+              threadRemoteJobs.length === 0 ? (
               <div className="py-6 flex flex-col items-center text-center">
                 <div className="mb-4 flex h-24 w-24 items-center justify-center rounded-full border border-border-subtle bg-surface shadow-sm">
                   <Avatar
@@ -1365,6 +1519,38 @@ export function ChatWorkspace({
                     ))}
                   </div>
                 ) : null}
+                {threadRemoteJobs.length > 0 ? (
+                  <div className="space-y-2.5" data-testid="chat-remote-jobs-list">
+                    {threadRemoteJobs.map((job) => (
+                      <Suspense
+                        key={job.id}
+                        fallback={
+                          <div
+                            role="status"
+                            className="rounded-xl border border-border-subtle bg-surface px-3 py-2 text-xs text-fg-secondary"
+                          >
+                            Loading remote run status…
+                          </div>
+                        }
+                      >
+                        <RemoteJobCard
+                          job={job}
+                          onJobUpdated={(updated) => {
+                            if (
+                              activeThreadId &&
+                              (updated.status === 'completed' || updated.assistantMessageId)
+                            ) {
+                              void useChatStore
+                                .getState()
+                                .refreshScheduledMessages(activeThreadId)
+                                .catch(() => {});
+                            }
+                          }}
+                        />
+                      </Suspense>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             )}
             </div>
@@ -1433,12 +1619,35 @@ export function ChatWorkspace({
                   <Square className="h-3.5 w-3.5 fill-current" />
                   <span>Stop</span>
                 </Button>
+              ) : activeRemoteJob ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  data-testid="composer-stop-remote-btn"
+                  onClick={() =>
+                    void useComputersStore
+                      .getState()
+                      .stopRemoteJob(activeRemoteJob.id)
+                      .catch((err) => showToast(formatApiError(err)))
+                  }
+                  aria-label={`Stop remote run on ${activeRemoteJob.assignedComputerName}`}
+                  className="shrink-0"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  <span>Stop</span>
+                </Button>
               ) : (
                 <Button
                   variant="action"
                   size="sm"
                   onClick={() => void handleSendText(draft)}
-                  disabled={!draft.trim() || sending || changingAccount || !pageReady || !providersLoaded}
+                  disabled={
+                    !draft.trim() ||
+                    sending ||
+                    changingAccount ||
+                    !pageReady ||
+                    (!assignedComputerId && !providersLoaded)
+                  }
                   aria-label="Send message"
                   className="shrink-0"
                 >
@@ -1449,11 +1658,24 @@ export function ChatWorkspace({
             </div>
             <div className="mt-1.5 flex items-center justify-between px-1 font-mono text-2xs tabular-nums text-fg-muted">
               <span className="shrink-0">Enter to send · Shift+Enter for a new line</span>
-              <span className="ml-3 truncate">
-                {providersLoaded ? effectiveProvider.accountName : 'Checking AI tools…'}
-                {effectiveProvider.modelId ? ` · ${effectiveProvider.modelId}` : ''}
-                {minion.reasoningEffort ? ` · ${formatEffortLabel(minion.reasoningEffort)}` : ''} ·{' '}
-                {permMeta.shortLabel}
+              <span className="ml-3 truncate" data-testid="chat-composer-target">
+                {assignedComputerName ? (
+                  <>
+                    {assignedComputerName}
+                    {resolvedRemoteAccount ? ` · ${resolvedRemoteAccount.name}` : ' · Remote AI'}
+                    {resolvedRemoteAccount?.defaultModel
+                      ? ` · ${resolvedRemoteAccount.defaultModel}`
+                      : ''}{' '}
+                    · {permMeta.shortLabel}
+                  </>
+                ) : (
+                  <>
+                    {providersLoaded ? effectiveProvider.accountName : 'Checking AI tools…'}
+                    {effectiveProvider.modelId ? ` · ${effectiveProvider.modelId}` : ''}
+                    {minion.reasoningEffort ? ` · ${formatEffortLabel(minion.reasoningEffort)}` : ''} ·{' '}
+                    {permMeta.shortLabel}
+                  </>
+                )}
               </span>
             </div>
           </div>

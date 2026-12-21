@@ -6,6 +6,7 @@ import {
   letGoMinion as apiLetGoMinion,
   listMinions as apiListMinions,
   setMinionInstructions as apiSetMinionInstructions,
+  setMinionAssignedComputer as apiSetMinionAssignedComputer,
   setMinionManager as apiSetMinionManager,
   setMinionPermission as apiSetMinionPermission,
   setMinionPinned as apiSetMinionPinned,
@@ -35,6 +36,11 @@ export interface MinionsState {
   hireMinion: (input: CreateMinionInput) => Promise<Minion>;
   updateMinion: (input: UpdateMinionInput) => Promise<Minion>;
   setPermission: (id: string, level: PermissionLevel) => Promise<Minion>;
+  setAssignedComputer: (
+    id: string,
+    computerId: string | null,
+    remoteAccountId?: string | null,
+  ) => Promise<Minion>;
   setProvider: (
     id: string,
     providerId: CliProviderId | null,
@@ -115,6 +121,14 @@ export const useMinionsStore = create<MinionsState>((set) => ({
 
   setPermission: async (id, level) => {
     const updated = await apiSetMinionPermission(id, level);
+    set((state) => ({
+      minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
+    }));
+    return updated;
+  },
+
+  setAssignedComputer: async (id, computerId, remoteAccountId = null) => {
+    const updated = await apiSetMinionAssignedComputer(id, computerId, remoteAccountId);
     set((state) => ({
       minions: state.minions.map((m) => (m.id === updated.id ? updated : m)),
     }));

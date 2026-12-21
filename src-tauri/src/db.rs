@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 21;
+pub const LATEST_SCHEMA_VERSION: u32 = 22;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -409,6 +409,10 @@ pub struct Minion {
     pub backup_provider_account_id: Option<String>,
     pub backup_model_id: Option<String>,
     pub permission_level: String,
+    #[serde(default)]
+    pub assigned_computer_id: Option<String>,
+    #[serde(default)]
+    pub remote_account_id: Option<String>,
     pub last_message_preview: Option<String>,
     pub last_message_at: Option<i64>,
     pub created_at: i64,
@@ -1311,7 +1315,7 @@ impl HireTransaction<'_> {
                         manager_id, provider_id, provider_account_id, model_id,
                         backup_provider_id, backup_provider_account_id, backup_model_id,
                         permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                        reasoning_effort, model_selection_mode
+                        reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id
                  FROM minions
                  ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
             )
@@ -1487,6 +1491,8 @@ impl HireTransaction<'_> {
             backup_provider_account_id: None,
             backup_model_id: None,
             permission_level: clean_permission,
+            assigned_computer_id: None,
+            remote_account_id: None,
             last_message_preview: None,
             last_message_at: None,
             created_at,
@@ -2628,6 +2634,8 @@ impl Database {
             backup_provider_account_id: existing.backup_provider_account_id,
             backup_model_id: existing.backup_model_id,
             permission_level: existing.permission_level,
+            assigned_computer_id: existing.assigned_computer_id,
+            remote_account_id: existing.remote_account_id,
             last_message_preview: existing.last_message_preview,
             last_message_at: existing.last_message_at,
             created_at: existing.created_at,
@@ -2825,6 +2833,73 @@ impl Database {
         })
     }
 
+    pub fn set_minion_assigned_computer(
+        &self,
+        id: &str,
+        computer_id: Option<&str>,
+        remote_account_id: Option<&str>,
+    ) -> Result<Minion, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing = get_minion_with_conn(&tx, id)?;
+
+        let clean_computer = computer_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != LOCAL_COMPUTER_ID)
+            .map(str::to_string);
+
+        let clean_remote_account = if let Some(ref cid) = clean_computer {
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM paired_computers WHERE device_id = ?1 AND revoked_at IS NULL",
+                    params![cid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to verify paired computer: {e}"))?;
+            if status.as_deref() != Some("paired") {
+                return Err(
+                    "That computer is not paired or its access was revoked. Pair it first in Paired Computers."
+                        .to_string(),
+                );
+            }
+            remote_account_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(128).collect::<String>())
+        } else {
+            None
+        };
+
+        let now = now_unix_ms();
+        tx.execute(
+            "UPDATE minions
+             SET assigned_computer_id = ?1, remote_account_id = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![clean_computer, clean_remote_account, now, id],
+        )
+        .map_err(|e| format!("Failed to assign bot computer: {e}"))?;
+
+        if existing.assigned_computer_id != clean_computer
+            || existing.remote_account_id != clean_remote_account
+        {
+            tx.execute(
+                "UPDATE threads SET cli_provider = NULL, cli_account_id = NULL, cli_session_id = NULL
+                 WHERE minion_id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("Failed to clear previous computer session: {e}"))?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok(Minion {
+            assigned_computer_id: clean_computer,
+            remote_account_id: clean_remote_account,
+            updated_at: now,
+            ..existing
+        })
+    }
+
     pub fn set_minion_pinned(&self, id: &str, pinned: bool) -> Result<Minion, String> {
         self.hire_transaction(|tx| tx.set_minion_pinned(id, pinned))
     }
@@ -2845,7 +2920,7 @@ impl Database {
                         manager_id, provider_id, provider_account_id, model_id,
                         backup_provider_id, backup_provider_account_id, backup_model_id,
                         permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                        reasoning_effort, model_selection_mode
+                        reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id
                  FROM minions
                  WHERE manager_id = ?1
                  ORDER BY created_at DESC, rowid DESC",
@@ -5577,6 +5652,159 @@ impl Database {
         Ok(record)
     }
 
+    /// Idempotent cross-computer usage ingestion keyed by `remote_job_id`.
+    /// Returns `(record, true)` when newly inserted or `(existing_record, false)` on duplicate replay.
+    pub fn insert_remote_usage_record(
+        &self,
+        remote_job_id: &str,
+        input: &NewUsageRecord,
+    ) -> Result<(UsageRecord, bool), String> {
+        let clean_job = remote_job_id.trim();
+        if clean_job.is_empty() {
+            return Err("Remote usage record requires a durable job id.".to_string());
+        }
+        let validated = validate_usage_record(input)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin remote usage record write: {e}"))?;
+
+        if let Some(existing_id) = tx
+            .query_row(
+                "SELECT id FROM usage_records WHERE remote_job_id = ?1 LIMIT 1",
+                params![clean_job],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to check existing remote usage record: {e}"))?
+        {
+            let existing = get_usage_record_with_conn(&tx, &existing_id)?;
+            tx.commit()
+                .map_err(|e| format!("Failed to finish remote usage dedup check: {e}"))?;
+            return Ok((existing, false));
+        }
+
+        let id = format!("use-{}", generate_id());
+        let created_at = now_unix_ms();
+        tx.execute(
+            "INSERT INTO usage_records (
+                id, source, dedup_key, computer_id, provider_id, account_id,
+                account_name_snapshot, model_id, attempt_kind, attempt_number,
+                status, minion_id, minion_name_snapshot, thread_id, channel_id,
+                automation_run_id, external_session_id,
+                uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                output_tokens, reasoning_tokens, usage_coverage,
+                estimated_cost_usd, estimated_cache_savings_usd, reported_cost_usd,
+                pricing_version, started_at, completed_at, duration_ms, created_at,
+                selection_mode, selection_reason, fallback_state, remote_job_id
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17,
+                ?18, ?19, ?20,
+                ?21, ?22, ?23,
+                ?24, ?25, ?26,
+                ?27, ?28, ?29, ?30, ?31,
+                ?32, ?33, ?34, ?35
+             )",
+            params![
+                id,
+                validated.source,
+                validated.dedup_key,
+                validated.computer_id,
+                validated.provider_id,
+                validated.account_id,
+                validated.account_name_snapshot,
+                validated.model_id,
+                validated.attempt_kind,
+                validated.attempt_number,
+                validated.status,
+                validated.minion_id,
+                validated.minion_name_snapshot,
+                validated.thread_id,
+                validated.channel_id,
+                validated.automation_run_id,
+                validated.external_session_id,
+                validated.uncached_input_tokens,
+                validated.cache_read_tokens,
+                validated.cache_write_tokens,
+                validated.output_tokens,
+                validated.reasoning_tokens,
+                validated.usage_coverage,
+                validated.estimated_cost_usd,
+                validated.estimated_cache_savings_usd,
+                validated.reported_cost_usd,
+                validated.pricing_version,
+                validated.started_at,
+                validated.completed_at,
+                validated.duration_ms,
+                created_at,
+                validated.selection_mode,
+                validated.selection_reason,
+                validated.fallback_state,
+                clean_job
+            ],
+        )
+        .map_err(|e| format!("Failed to record remote usage attempt: {e}"))?;
+        let record = get_usage_record_with_conn(&tx, &id)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit remote usage record: {e}"))?;
+        self.bump_usage_write_rev();
+        Ok((record, true))
+    }
+
+    /// Upserts a non-local read-only mirror entry in `provider_accounts` (with `auto_eligible = 0`)
+    /// so `provider_quota_snapshots` can track shared subscription limits across paired computers
+    /// without exposing credentials or letting local routing select a remote account directly.
+    pub fn upsert_remote_mirror_account(
+        &self,
+        computer_id: &str,
+        remote_account_id: &str,
+        provider_id: &str,
+        name: &str,
+        default_model: Option<&str>,
+    ) -> Result<String, String> {
+        let clean_comp = validate_computer_id(computer_id)?;
+        if clean_comp == LOCAL_COMPUTER_ID {
+            return Err("Remote mirror account requires a non-local computer id.".to_string());
+        }
+        let clean_prov = validate_provider_id(provider_id)?;
+        let clean_aid = remote_account_id.trim();
+        if clean_aid.is_empty() {
+            return Err("Remote account id is required.".to_string());
+        }
+        let mirror_id = format!("rem:{clean_comp}:{clean_aid}");
+        let clean_name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        let display_name = if clean_name.is_empty() {
+            clean_aid.to_string()
+        } else {
+            clean_name
+        };
+        let clean_model = validate_optional_model(default_model)?;
+        let now = now_unix_ms();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO provider_accounts (
+                 id, computer_id, provider_id, name, profile_kind, profile_slug,
+                 binary_override, default_model, enabled, auto_eligible, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 'system', NULL, NULL, ?5, 1, 0, ?6, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 provider_id = excluded.provider_id,
+                 name = excluded.name,
+                 default_model = excluded.default_model,
+                 updated_at = excluded.updated_at",
+            params![mirror_id, clean_comp, clean_prov, display_name, clean_model, now],
+        )
+        .map_err(|e| format!("Failed to mirror remote provider account: {e}"))?;
+        Ok(mirror_id)
+    }
+
     pub fn insert_imported_usage_record(
         &self,
         input: &NewUsageRecord,
@@ -8169,6 +8397,8 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
         backup_provider_account_id: row.get(12)?,
         backup_model_id: row.get(13)?,
         permission_level: row.get(14)?,
+        assigned_computer_id: row.get(21)?,
+        remote_account_id: row.get(22)?,
         last_message_preview: row.get(15)?,
         last_message_at: row.get(16)?,
         created_at: row.get(17)?,
@@ -8312,7 +8542,7 @@ fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
                 manager_id, provider_id, provider_account_id, model_id,
                 backup_provider_id, backup_provider_account_id, backup_model_id,
                 permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                reasoning_effort, model_selection_mode
+                reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id
          FROM minions
          WHERE id = ?1",
         params![id],
@@ -10059,6 +10289,126 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 21: {e}"))?;
     }
 
+    if version < 22 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start migration 22: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to read schema version: {e}"))?;
+        if current < 22 {
+            let ensure_col = |table: &str, col: &str, def: &str| -> Result<(), String> {
+                let mut stmt = tx
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .map_err(|e| format!("failed to inspect {table} columns: {e}"))?;
+                let cols: HashSet<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| format!("failed to read {table} columns: {e}"))?
+                    .filter_map(Result::ok)
+                    .collect();
+                if !cols.contains(col) {
+                    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def};"))
+                        .map_err(|e| format!("failed to add {table}.{col} in migration 22: {e}"))?;
+                }
+                Ok(())
+            };
+            ensure_col("minions", "assigned_computer_id", "TEXT")?;
+            ensure_col("minions", "remote_account_id", "TEXT")?;
+            ensure_col(
+                "local_device_identity",
+                "allow_remote_runs",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_col("usage_records", "remote_job_id", "TEXT")?;
+
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS remote_computer_accounts (
+                     computer_id TEXT NOT NULL,
+                     account_id TEXT NOT NULL,
+                     provider_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     state TEXT NOT NULL DEFAULT 'ready'
+                         CHECK (state IN ('ready', 'needs_sign_in', 'not_installed', 'disabled', 'needs_attention')),
+                     default_model TEXT,
+                     models_json TEXT NOT NULL DEFAULT '[]',
+                     account_fingerprint TEXT,
+                     supports_isolation INTEGER NOT NULL DEFAULT 0,
+                     auto_eligible INTEGER NOT NULL DEFAULT 1,
+                     synced_at INTEGER NOT NULL,
+                     PRIMARY KEY (computer_id, account_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS remote_jobs (
+                     id TEXT PRIMARY KEY,
+                     minion_id TEXT NOT NULL REFERENCES minions(id) ON DELETE CASCADE,
+                     minion_name_snapshot TEXT NOT NULL DEFAULT '',
+                     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                     user_message_id TEXT,
+                     assistant_message_id TEXT,
+                     assigned_computer_id TEXT NOT NULL,
+                     assigned_computer_name TEXT NOT NULL DEFAULT '',
+                     executor_device_id TEXT,
+                     requested_account_id TEXT,
+                     resolved_account_id TEXT,
+                     resolved_account_name TEXT,
+                     resolved_provider_id TEXT,
+                     resolved_model_id TEXT,
+                     prompt_text TEXT NOT NULL DEFAULT '',
+                     status TEXT NOT NULL DEFAULT 'queued'
+                         CHECK (status IN ('queued', 'running', 'awaiting_approval', 'disconnected', 'needs_review', 'completed', 'stopped', 'error')),
+                     connection_state TEXT NOT NULL DEFAULT 'online'
+                         CHECK (connection_state IN ('online', 'disconnected', 'reconciled')),
+                     stop_requested INTEGER NOT NULL DEFAULT 0,
+                     approval_id TEXT,
+                     approval_summary TEXT NOT NULL DEFAULT '',
+                     approval_decision TEXT CHECK (approval_decision IS NULL OR approval_decision IN ('approve', 'decline')),
+                     approval_outcome TEXT NOT NULL DEFAULT 'none'
+                         CHECK (approval_outcome IN ('none', 'pending', 'approved_executed', 'declined_blocked', 'uncertain')),
+                     progress_stage TEXT NOT NULL DEFAULT 'queued',
+                     progress_text TEXT NOT NULL DEFAULT '',
+                     partial_content TEXT NOT NULL DEFAULT '',
+                     tool_events_json TEXT NOT NULL DEFAULT '[]',
+                     error_text TEXT,
+                     usage_record_id TEXT,
+                     protected_knowledge_required INTEGER NOT NULL DEFAULT 0,
+                     idempotency_key TEXT,
+                     created_at INTEGER NOT NULL,
+                     started_at INTEGER,
+                     updated_at INTEGER NOT NULL,
+                     completed_at INTEGER
+                 );
+                 CREATE TABLE IF NOT EXISTS remote_job_events (
+                     id TEXT PRIMARY KEY,
+                     job_id TEXT NOT NULL REFERENCES remote_jobs(id) ON DELETE CASCADE,
+                     seq INTEGER NOT NULL,
+                     event_kind TEXT NOT NULL,
+                     detail TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_records_remote_job
+                     ON usage_records(remote_job_id)
+                     WHERE remote_job_id IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_remote_accounts_computer
+                     ON remote_computer_accounts(computer_id, provider_id, name);
+                 CREATE INDEX IF NOT EXISTS idx_remote_jobs_computer_status
+                     ON remote_jobs(assigned_computer_id, status, created_at ASC);
+                 CREATE INDEX IF NOT EXISTS idx_remote_jobs_thread
+                     ON remote_jobs(thread_id, created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_remote_jobs_minion
+                     ON remote_jobs(minion_id, created_at DESC);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_jobs_idempotency
+                     ON remote_jobs(idempotency_key)
+                     WHERE idempotency_key IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_remote_job_events_job
+                     ON remote_job_events(job_id, seq ASC);
+                 PRAGMA user_version = 22;",
+            )
+            .map_err(|e| format!("failed to apply migration 22 schema: {e}"))?;
+            version = 22;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 22: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -10075,7 +10425,24 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v22_tables_and_columns(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_usage_records_remote_job;
+             DROP TABLE IF EXISTS remote_job_events;
+             DROP TABLE IF EXISTS remote_jobs;
+             DROP TABLE IF EXISTS remote_computer_accounts;",
+        );
+        let _ = conn.execute("ALTER TABLE minions DROP COLUMN assigned_computer_id", []);
+        let _ = conn.execute("ALTER TABLE minions DROP COLUMN remote_account_id", []);
+        let _ = conn.execute(
+            "ALTER TABLE local_device_identity DROP COLUMN allow_remote_runs",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE usage_records DROP COLUMN remote_job_id", []);
+    }
+
     fn drop_v21_tables(conn: &Connection) {
+        drop_v22_tables_and_columns(conn);
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS network_activity_log;
              DROP TABLE IF EXISTS paired_computers;
@@ -12807,5 +13174,78 @@ mod tests {
             )
             .unwrap();
         assert_eq!(lan_indexes, 6);
+    }
+
+    #[test]
+    fn migration_21_to_22_creates_remote_job_tables_and_preserves_b16_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let secrets = crate::secrets::SecretStore::new(dir.path().to_path_buf());
+        let id = db.ensure_local_device_identity(&secrets).unwrap();
+        let now = now_unix_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO paired_computers
+                 (device_id, relation, display_name, platform, fingerprint, scope, route_kind,
+                  last_endpoint, auth_token_hash, status, paired_at, last_seen_at, revoked_at, revoked_reason)
+                 VALUES ('dev-linux-1', 'peer_client', 'Studio Linux', 'linux', 'E7C4-88A1-3F20-9B55',
+                         'workspace_read_write', 'lan', '192.168.1.50:48160', 'hash-1', 'paired', ?1, ?1, NULL, '')",
+                params![now],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Downgrade cleanly to schema 21 (pre-B.17)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v22_tables_and_columns(&conn);
+            conn.execute_batch("PRAGMA user_version = 21;").unwrap();
+        }
+
+        // Reopen -> Migration 21 -> 22 applies cleanly and preserves B.16 identity & paired computer
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let id_after = upgraded.ensure_local_device_identity(&secrets).unwrap();
+        assert_eq!(id_after.device_id, id.device_id);
+        assert!(!id_after.allow_remote_runs);
+
+        let conn = upgraded.lock_conn().unwrap();
+        let paired_name: String = conn
+            .query_row(
+                "SELECT display_name FROM paired_computers WHERE device_id = 'dev-linux-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(paired_name, "Studio Linux");
+        let new_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('remote_computer_accounts','remote_jobs','remote_job_events')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_tables, 3);
+        let new_indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN (
+                     'idx_usage_records_remote_job',
+                     'idx_remote_accounts_computer',
+                     'idx_remote_jobs_computer_status',
+                     'idx_remote_jobs_thread',
+                     'idx_remote_jobs_minion',
+                     'idx_remote_jobs_idempotency',
+                     'idx_remote_job_events_job'
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_indexes, 7);
     }
 }

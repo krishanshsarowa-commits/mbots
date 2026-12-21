@@ -10,6 +10,7 @@ import {
   FolderOpen,
   GitFork,
   Globe,
+  Laptop,
   Pause,
   Pencil,
   Pin,
@@ -45,6 +46,7 @@ import { useBotExpression } from '../stores/botActivityStore';
 import { useBrowserStore } from '../stores/browserStore';
 import { useChannelsStore } from '../stores/channelsStore';
 import { useChatStore } from '../stores/chatStore';
+import { useComputersStore } from '../stores/computersStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
   resolveEffectiveAccount,
@@ -101,7 +103,12 @@ export function MinionProfile({
   const setPermission = useMinionsStore((state) => state.setPermission);
   const setProviderAccount = useMinionsStore((state) => state.setProviderAccount);
   const setBackupProviderAccount = useMinionsStore((state) => state.setBackupProviderAccount);
+  const setAssignedComputer = useMinionsStore((state) => state.setAssignedComputer);
   const letGoMinion = useMinionsStore((state) => state.letGoMinion);
+  const computersOverview = useComputersStore((state) => state.overview);
+  const remoteAccounts = useComputersStore((state) => state.remoteAccounts);
+  const loadComputersOverview = useComputersStore((state) => state.loadOverview);
+  const loadRemoteAccounts = useComputersStore((state) => state.loadRemoteAccounts);
   const clearMinionState = useChatStore((state) => state.clearMinionState);
   const isBotStreaming = useChatStore((state) => {
     const list = state.threadsByMinionId[minion.id] ?? [];
@@ -138,6 +145,9 @@ export function MinionProfile({
   const memoryId = useId();
   const permSelectId = useId();
   const managerSelectId = useId();
+  const computerSelectId = useId();
+  const remoteAccountSelectId = useId();
+  const [savingComputer, setSavingComputer] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ProfileTab>(initialTab);
   const [autoEditorOpen, setAutoEditorOpen] = useState(false);
@@ -210,6 +220,76 @@ export function MinionProfile({
       void loadAutomationsData().catch(() => {});
     }
   }, [activeTab, automationsLoaded, loadAutomationsData]);
+
+  useEffect(() => {
+    void loadComputersOverview().catch(() => {});
+    void loadRemoteAccounts(null).catch(() => {});
+  }, [loadComputersOverview, loadRemoteAccounts]);
+
+  const pairedComputers = useMemo(
+    () => (computersOverview?.pairedComputers ?? []).filter((c) => c.status === 'paired'),
+    [computersOverview?.pairedComputers],
+  );
+  const assignedComputerId =
+    minion.assignedComputerId && minion.assignedComputerId !== 'local'
+      ? minion.assignedComputerId
+      : null;
+  const assignedComputerObj = useMemo(
+    () =>
+      assignedComputerId
+        ? (computersOverview?.pairedComputers ?? []).find((c) => c.deviceId === assignedComputerId) ??
+          null
+        : null,
+    [assignedComputerId, computersOverview?.pairedComputers],
+  );
+  const accountsOnAssignedComputer = useMemo(
+    () =>
+      assignedComputerId
+        ? remoteAccounts.filter((a) => a.computerId === assignedComputerId)
+        : [],
+    [assignedComputerId, remoteAccounts],
+  );
+
+  const handleAssignedComputerChange = async (nextComputerId: string) => {
+    if (savingComputer) return;
+    setSavingComputer(true);
+    const normalized = nextComputerId || null;
+    try {
+      const firstReady = normalized
+        ? remoteAccounts.find((a) => a.computerId === normalized && a.state === 'ready')?.accountId ??
+          null
+        : null;
+      await setAssignedComputer(minion.id, normalized, firstReady);
+      if (!normalized) {
+        showToast(`${minion.name} now runs on This computer`);
+      } else {
+        const target = pairedComputers.find((p) => p.deviceId === normalized);
+        showToast(`${minion.name} assigned to ${target?.displayName ?? 'paired computer'}`);
+      }
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingComputer(false);
+    }
+  };
+
+  const handleRemoteAccountChange = async (nextAccountId: string) => {
+    if (savingComputer || !assignedComputerId) return;
+    setSavingComputer(true);
+    try {
+      await setAssignedComputer(minion.id, assignedComputerId, nextAccountId || null);
+      const acct = accountsOnAssignedComputer.find((a) => a.accountId === nextAccountId);
+      showToast(
+        acct
+          ? `${minion.name} will run with ${acct.name}`
+          : `${minion.name} will use the first ready account on ${assignedComputerObj?.displayName ?? 'the paired computer'}`,
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingComputer(false);
+    }
+  };
 
   // The profile is keyed by minion. Changing models must not reset either editor.
   useEffect(() => {
@@ -647,8 +727,83 @@ export function MinionProfile({
             </div>
           </div>
 
+          {/* Assigned Computer (This computer vs Paired Computer) */}
+          <div className="rounded-lg border border-border-subtle bg-surface px-3 py-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 items-end">
+              <div>
+                <label
+                  htmlFor={computerSelectId}
+                  className="flex items-center gap-1 text-2xs font-medium text-fg-primary mb-1"
+                >
+                  <Laptop className="h-3 w-3" aria-hidden="true" />
+                  <span>Assigned computer</span>
+                </label>
+                <select
+                  id={computerSelectId}
+                  data-testid="profile-assigned-computer"
+                  disabled={savingComputer || isBotStreaming}
+                  value={assignedComputerId ?? ''}
+                  onChange={(e) => void handleAssignedComputerChange(e.target.value)}
+                  className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                >
+                  <option value="">This computer</option>
+                  {pairedComputers.map((pc) => (
+                    <option key={pc.deviceId} value={pc.deviceId}>
+                      {pc.displayName} ({pc.platform === 'windows' ? 'Windows' : pc.platform === 'macos' ? 'macOS' : 'Linux'})
+                    </option>
+                  ))}
+                  {assignedComputerId &&
+                  !pairedComputers.some((pc) => pc.deviceId === assignedComputerId) ? (
+                    <option value={assignedComputerId}>
+                      {assignedComputerObj?.displayName ?? assignedComputerId} (unavailable)
+                    </option>
+                  ) : null}
+                </select>
+              </div>
+
+              {assignedComputerId ? (
+                <div>
+                  <label
+                    htmlFor={remoteAccountSelectId}
+                    className="flex items-center gap-1 text-2xs font-medium text-fg-primary mb-1"
+                  >
+                    <Cpu className="h-3 w-3" aria-hidden="true" />
+                    <span>Remote AI account</span>
+                  </label>
+                  <select
+                    id={remoteAccountSelectId}
+                    data-testid="profile-remote-account"
+                    disabled={savingComputer || isBotStreaming}
+                    value={minion.remoteAccountId ?? ''}
+                    onChange={(e) => void handleRemoteAccountChange(e.target.value)}
+                    className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                  >
+                    <option value="">
+                      Auto (first ready on {assignedComputerObj?.displayName ?? 'remote'})
+                    </option>
+                    {accountsOnAssignedComputer.map((acct) => (
+                      <option key={acct.accountId} value={acct.accountId}>
+                        {acct.name}
+                        {acct.defaultModel ? ` · ${acct.defaultModel}` : ''}
+                        {acct.state !== 'ready' ? ' (Not ready)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+
+              <p className="text-2xs leading-snug text-fg-secondary sm:col-span-2 lg:col-span-1">
+                {assignedComputerId
+                  ? `Runs on ${assignedComputerObj?.displayName ?? 'this paired computer'} using its own AI accounts. Credentials stay strictly on that computer.`
+                  : pairedComputers.length > 0
+                    ? 'Runs locally on This computer. Choose a paired computer to dispatch this bot remotely.'
+                    : 'Runs locally on This computer. Pair another computer in Settings → Computers to run bots remotely.'}
+              </p>
+            </div>
+          </div>
+
           {/* Primary account disabled / needs-setup inline warning with direct jump to repair */}
-          {providersLoaded && !effectivePrimary.ready ? (
+          {!assignedComputerId && providersLoaded && !effectivePrimary.ready ? (
             <div
               role="status"
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger-border bg-danger-subtle px-3 py-2 text-xs text-fg-primary"

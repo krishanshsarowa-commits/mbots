@@ -5,10 +5,14 @@ import type {
   ComputersOverview,
   CreatePairingInviteInput,
   DiscoveredLanHost,
+  DispatchRemoteJobInput,
   PairedComputer,
   PairingInviteView,
+  RemoteComputerAccount,
+  RemoteJob,
   RemoteWorkspaceSnapshot,
   UpdateLocalComputerInput,
+  WorkerApprovalOutcomeReport,
 } from '../lib/computersApi';
 
 // Strictly lazy: computersApi & browserComputers are dynamically imported only when a user
@@ -31,7 +35,31 @@ export interface ComputersStoreState {
   remoteDraftsByMinionId: Record<string, string>;
   loadingRemoteMessages: boolean;
 
+  // B.17 Remote bot execution (synced remote accounts + dispatched remote jobs)
+  remoteAccounts: RemoteComputerAccount[];
+  remoteJobs: RemoteJob[];
+  loadingRemoteJobs: boolean;
+
   loadOverview: () => Promise<ComputersOverview | null>;
+  loadRemoteAccounts: (computerId?: string | null) => Promise<RemoteComputerAccount[]>;
+  syncLocalCapabilities: () => Promise<RemoteComputerAccount[]>;
+  loadRemoteJobs: (minionId?: string | null, threadId?: string | null) => Promise<RemoteJob[]>;
+  dispatchRemoteJob: (input: DispatchRemoteJobInput) => Promise<RemoteJob>;
+  stopRemoteJob: (jobId: string) => Promise<RemoteJob>;
+  decideRemoteJobApproval: (
+    jobId: string,
+    decision: 'approve' | 'decline',
+    note?: string | null,
+  ) => Promise<RemoteJob>;
+  resolveRemoteJobReview: (
+    jobId: string,
+    outcomeConfirmed: 'completed' | 'stopped',
+    note?: string | null,
+  ) => Promise<RemoteJob>;
+  reconcileRemoteJobs: (
+    workerDeviceId: string,
+    reports?: WorkerApprovalOutcomeReport[],
+  ) => Promise<RemoteJob[]>;
   updateLocalSettings: (input: UpdateLocalComputerInput) => Promise<ComputersOverview>;
   createInvite: (input?: CreatePairingInviteInput) => Promise<PairingInviteView>;
   cancelInvite: (inviteId: string) => Promise<void>;
@@ -69,6 +97,10 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
   remoteDraftsByMinionId: {},
   loadingRemoteMessages: false,
 
+  remoteAccounts: [],
+  remoteJobs: [],
+  loadingRemoteJobs: false,
+
   loadOverview: async () => {
     set({ loading: true, error: null });
     try {
@@ -80,6 +112,106 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
       set({ error: formatApiError(err), loading: false });
       return null;
     }
+  },
+
+  loadRemoteAccounts: async (computerId = null) => {
+    try {
+      const api = await import('../lib/computersApi');
+      const list = await api.listRemoteComputerAccounts(computerId);
+      set((s) => {
+        if (!computerId) return { remoteAccounts: list };
+        const rest = s.remoteAccounts.filter((a) => a.computerId !== computerId);
+        return { remoteAccounts: [...rest, ...list] };
+      });
+      return list;
+    } catch (err) {
+      set({ error: formatApiError(err) });
+      return [];
+    }
+  },
+
+  syncLocalCapabilities: async () => {
+    const api = await import('../lib/computersApi');
+    const list = await api.syncLocalCapabilitiesToHome();
+    const all = await api.listRemoteComputerAccounts(null).catch(() => list);
+    set({ remoteAccounts: all, error: null });
+    return list;
+  },
+
+  loadRemoteJobs: async (minionId = null, threadId = null) => {
+    set({ loadingRemoteJobs: true });
+    try {
+      const api = await import('../lib/computersApi');
+      const jobs = await api.listRemoteJobs(minionId, threadId, 60);
+      set((s) => {
+        if (!minionId && !threadId) {
+          return { remoteJobs: jobs, loadingRemoteJobs: false };
+        }
+        const byId = new Map<string, RemoteJob>();
+        for (const existing of s.remoteJobs) byId.set(existing.id, existing);
+        for (const fresh of jobs) byId.set(fresh.id, fresh);
+        const merged = Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+        return { remoteJobs: merged, loadingRemoteJobs: false };
+      });
+      return jobs;
+    } catch (err) {
+      set({ loadingRemoteJobs: false, error: formatApiError(err) });
+      return [];
+    }
+  },
+
+  dispatchRemoteJob: async (input) => {
+    const api = await import('../lib/computersApi');
+    const job = await api.dispatchRemoteJob(input);
+    set((s) => ({
+      remoteJobs: [job, ...s.remoteJobs.filter((j) => j.id !== job.id)],
+      error: null,
+    }));
+    return job;
+  },
+
+  stopRemoteJob: async (jobId) => {
+    const api = await import('../lib/computersApi');
+    const job = await api.stopRemoteJob(jobId);
+    set((s) => ({
+      remoteJobs: s.remoteJobs.map((j) => (j.id === job.id ? job : j)),
+      error: null,
+    }));
+    return job;
+  },
+
+  decideRemoteJobApproval: async (jobId, decision, note = null) => {
+    const api = await import('../lib/computersApi');
+    const job = await api.decideRemoteJobApproval(jobId, decision, note);
+    set((s) => ({
+      remoteJobs: s.remoteJobs.map((j) => (j.id === job.id ? job : j)),
+      error: null,
+    }));
+    return job;
+  },
+
+  resolveRemoteJobReview: async (jobId, outcomeConfirmed, note = null) => {
+    const api = await import('../lib/computersApi');
+    const job = await api.resolveRemoteJobReview(jobId, outcomeConfirmed, note);
+    set((s) => ({
+      remoteJobs: s.remoteJobs.map((j) => (j.id === job.id ? job : j)),
+      error: null,
+    }));
+    return job;
+  },
+
+  reconcileRemoteJobs: async (workerDeviceId, reports = []) => {
+    const api = await import('../lib/computersApi');
+    const reconciled = await api.reconcileRemoteComputerJobs(workerDeviceId, reports);
+    set((s) => {
+      const byId = new Map(s.remoteJobs.map((j) => [j.id, j]));
+      for (const j of reconciled) byId.set(j.id, j);
+      return {
+        remoteJobs: Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt),
+        error: null,
+      };
+    });
+    return reconciled;
   },
 
   updateLocalSettings: async (input) => {
@@ -322,5 +454,8 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
       remoteMessagesByThreadId: {},
       remoteDraftsByMinionId: {},
       loadingRemoteMessages: false,
+      remoteAccounts: [],
+      remoteJobs: [],
+      loadingRemoteJobs: false,
     }),
 }));

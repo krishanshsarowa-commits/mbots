@@ -748,6 +748,7 @@ export function UsageDashboardPanel({
                   { id: 'day', label: 'Day' },
                   { id: 'bot', label: 'Bot' },
                   { id: 'account', label: 'Account' },
+                  { id: 'computer', label: 'Computer' },
                 ] as const
               ).map((dim) => (
                 <button

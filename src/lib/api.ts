@@ -81,6 +81,8 @@ export interface Minion {
   backupProviderAccountId?: string | null;
   backupModelId: string | null;
   permissionLevel: PermissionLevel;
+  assignedComputerId?: string | null;
+  remoteAccountId?: string | null;
   lastMessagePreview: string | null;
   lastMessageAt: number | null;
   createdAt: number;
@@ -2010,6 +2012,36 @@ export async function setMinionPermission(
   const existing = db.minions.find((m) => m.id === id);
   if (!existing) throw new Error('Minion was not found.');
   const updated: Minion = { ...existing, permissionLevel, updatedAt: Date.now() };
+  writeBrowserDb({
+    ...db,
+    minions: db.minions.map((m) => (m.id === id ? updated : m)),
+  });
+  return updated;
+}
+
+export async function setMinionAssignedComputer(
+  id: string,
+  computerId: string | null,
+  remoteAccountId: string | null = null,
+): Promise<Minion> {
+  if (isTauriEnvironment()) {
+    return invoke<Minion>('set_minion_assigned_computer', {
+      id,
+      computerId,
+      remoteAccountId,
+    });
+  }
+  const db = readBrowserDb();
+  const existing = db.minions.find((m) => m.id === id);
+  if (!existing) throw new Error('Minion was not found.');
+  const cleanComp = computerId && computerId.trim() && computerId !== 'local' ? computerId.trim() : null;
+  const cleanAcct = cleanComp && remoteAccountId?.trim() ? remoteAccountId.trim() : null;
+  const updated: Minion = {
+    ...existing,
+    assignedComputerId: cleanComp,
+    remoteAccountId: cleanAcct,
+    updatedAt: Date.now(),
+  };
   writeBrowserDb({
     ...db,
     minions: db.minions.map((m) => (m.id === id ? updated : m)),

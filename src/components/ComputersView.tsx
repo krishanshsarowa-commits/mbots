@@ -42,6 +42,7 @@ import {
 export interface ComputersViewProps {
   onClose?: () => void;
   onOpenSharedWorkspace?: () => void;
+  onOpenMinionChat?: (minionId: string) => void;
 }
 
 function formatDateTime(ts: number | null): string {
@@ -101,15 +102,23 @@ function outcomeTone(outcome: NetworkActivityEntry['outcome']): string {
   return 'border-border-subtle bg-canvas text-fg-secondary';
 }
 
-export function ComputersView({ onClose, onOpenSharedWorkspace }: ComputersViewProps) {
+export function ComputersView({
+  onClose,
+  onOpenSharedWorkspace,
+  onOpenMinionChat,
+}: ComputersViewProps) {
   const overview = useComputersStore((s) => s.overview);
   const loading = useComputersStore((s) => s.loading);
   const error = useComputersStore((s) => s.error);
   const discoveredHosts = useComputersStore((s) => s.discoveredHosts);
   const scanning = useComputersStore((s) => s.scanning);
   const latestInvite = useComputersStore((s) => s.latestInvite);
+  const remoteAccounts = useComputersStore((s) => s.remoteAccounts);
+  const remoteJobs = useComputersStore((s) => s.remoteJobs);
 
   const loadOverview = useComputersStore((s) => s.loadOverview);
+  const loadRemoteAccounts = useComputersStore((s) => s.loadRemoteAccounts);
+  const loadRemoteJobs = useComputersStore((s) => s.loadRemoteJobs);
   const updateLocalSettings = useComputersStore((s) => s.updateLocalSettings);
   const createInvite = useComputersStore((s) => s.createInvite);
   const cancelInvite = useComputersStore((s) => s.cancelInvite);
@@ -148,7 +157,9 @@ export function ComputersView({ onClose, onOpenSharedWorkspace }: ComputersViewP
 
   useEffect(() => {
     void loadOverview();
-  }, [loadOverview]);
+    void loadRemoteAccounts(null);
+    void loadRemoteJobs(null, null);
+  }, [loadOverview, loadRemoteAccounts, loadRemoteJobs]);
 
   useEffect(() => {
     if (!overview?.identity) return;
@@ -256,6 +267,24 @@ export function ComputersView({ onClose, onOpenSharedWorkspace }: ComputersViewP
         !identity.discoveryEnabled
           ? 'This computer is now discoverable by nearby M Bots apps on your LAN.'
           : 'Local network discovery turned off.',
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleToggleAllowRemoteRuns = async () => {
+    if (!identity) return;
+    const next = !identity.allowRemoteRuns;
+    setSavingSettings(true);
+    try {
+      await updateLocalSettings({ allowRemoteRuns: next });
+      showToast(
+        next
+          ? 'This computer will now accept remote bot runs from paired Home workspaces.'
+          : 'Remote bot execution turned off on this computer.',
       );
     } catch (err) {
       showToast(formatApiError(err));
@@ -684,6 +713,30 @@ export function ComputersView({ onClose, onOpenSharedWorkspace }: ComputersViewP
                       </div>
                     ) : null}
 
+                    {/* Accept Remote Bot Runs Toggle (OFF by default) */}
+                    <div className="pt-2 border-t border-border-subtle flex items-start justify-between gap-3">
+                      <div className="space-y-0.5 min-w-0">
+                        <p className="text-xs font-semibold text-fg-primary">
+                          Accept remote bot runs on this computer
+                        </p>
+                        <p className="text-[11px] text-fg-secondary leading-relaxed">
+                          Off by default. Allow your paired Home computer to run bots assigned to
+                          this computer using this computer&apos;s own AI accounts.
+                        </p>
+                      </div>
+                      <Button
+                        variant={identity.allowRemoteRuns ? 'primary' : 'secondary'}
+                        size="sm"
+                        data-testid="computers-allow-remote-runs-toggle"
+                        aria-pressed={Boolean(identity.allowRemoteRuns)}
+                        disabled={savingSettings}
+                        onClick={() => void handleToggleAllowRemoteRuns()}
+                      >
+                        <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{identity.allowRemoteRuns ? 'On' : 'Off'}</span>
+                      </Button>
+                    </div>
+
                     {/* Collapsible Advanced Setup */}
                     <div className="pt-1 border-t border-border-subtle">
                       <button
@@ -1030,6 +1083,9 @@ export function ComputersView({ onClose, onOpenSharedWorkspace }: ComputersViewP
                 {pairedComputers.map((pc) => {
                   const isRevoked = pc.status === 'revoked';
                   const confirming = confirmRevokeId === pc.deviceId;
+                  const readyAccountsOnPc = remoteAccounts.filter(
+                    (a) => a.computerId === pc.deviceId && a.state === 'ready',
+                  ).length;
                   return (
                     <div
                       key={pc.deviceId}
@@ -1046,6 +1102,10 @@ export function ComputersView({ onClose, onOpenSharedWorkspace }: ComputersViewP
                           </span>
                           <span className="rounded-full border border-border-subtle bg-surface px-2 py-px font-mono text-[10px] text-fg-secondary">
                             {pc.relation === 'home_host' ? 'Home' : 'Peer'} · {pc.routeKind.toUpperCase()}
+                          </span>
+                          <span className="rounded-full border border-border-subtle bg-surface px-2 py-px font-mono text-[10px] text-fg-secondary">
+                            {readyAccountsOnPc}{' '}
+                            {readyAccountsOnPc === 1 ? 'AI account ready' : 'AI accounts ready'}
                           </span>
                           <span
                             className={cn(
@@ -1132,6 +1192,81 @@ export function ComputersView({ onClose, onOpenSharedWorkspace }: ComputersViewP
               </div>
             )}
           </section>
+
+          {/* Recent Remote Bot Runs */}
+          {remoteJobs.length > 0 ? (
+            <section
+              aria-label="Recent remote runs"
+              data-testid="computers-remote-jobs"
+              className="rounded-2xl border border-border-subtle bg-surface/95 p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-fg-primary">
+                  Recent remote runs ({remoteJobs.length})
+                </h2>
+                <span className="font-mono text-[10.5px] text-fg-secondary">
+                  Usage rolls into combined and per-computer totals
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {remoteJobs.slice(0, 10).map((job) => {
+                  const needsAttention =
+                    job.status === 'needs_review' ||
+                    job.status === 'disconnected' ||
+                    job.status === 'awaiting_approval';
+                  return (
+                    <div
+                      key={job.id}
+                      data-remote-job-row={job.id}
+                      className={cn(
+                        'rounded-xl border bg-canvas px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs',
+                        needsAttention ? 'border-danger-border' : 'border-border-subtle',
+                      )}
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-fg-primary">{job.minionName}</span>
+                          <span className="font-mono text-[10px] text-fg-secondary">
+                            → {job.assignedComputerName}
+                          </span>
+                          {job.resolvedAccountName ? (
+                            <span className="rounded-full border border-border-subtle bg-surface px-2 py-px font-mono text-[10px] text-fg-secondary">
+                              {job.resolvedAccountName}
+                              {job.resolvedModelId ? ` · ${job.resolvedModelId}` : ''}
+                            </span>
+                          ) : null}
+                          <span
+                            className={cn(
+                              'rounded-full border px-2 py-px font-mono text-[9.5px] font-semibold uppercase',
+                              needsAttention
+                                ? 'border-danger-border bg-danger-subtle text-danger-ink'
+                                : job.status === 'completed'
+                                  ? 'border-fg-primary bg-fg-primary text-canvas'
+                                  : 'border-border-subtle bg-surface text-fg-secondary',
+                            )}
+                          >
+                            {job.status.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-fg-secondary truncate">
+                          {job.progressText || job.promptText}
+                        </p>
+                      </div>
+                      {onOpenMinionChat ? (
+                        <Button
+                          variant={needsAttention ? 'action' : 'secondary'}
+                          size="sm"
+                          onClick={() => onOpenMinionChat(job.minionId)}
+                        >
+                          <span>{needsAttention ? 'Review in chat' : 'Open chat'}</span>
+                        </Button>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
 
           {/* Visible Network Activity Log */}
           <section

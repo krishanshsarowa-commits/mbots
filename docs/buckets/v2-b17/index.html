@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.17 Assign a Bot to a Computer and Run Remotely review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:320px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:72px 1fr 72px;align-items:center;gap:8px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}.metrics{grid-template-columns:1fr}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="remote-providers" data-note="AI Providers switched to paired computer Studio Linux: shows read-only synced accounts (Claude · Studio Pro with Isolated knowledge, Codex · Studio blocked on restricted files) while keeping credentials strictly on Studio Linux.">01 · Paired computer accounts (AI Providers)</option>
+<option value="remote-assign" data-note="Bot profile assigning Bramble to Studio Linux (Linux) with Claude · Studio Pro · sonnet selected — credentials stay on Studio Linux while Bramble runs remotely.">02 · Assign bot to named computer</option>
+<option value="remote-progress" data-note="Chat with Bramble running remotely on Studio Linux: header badge shows Studio Linux · Claude · Studio Pro, live progress streams inside RemoteJobCard, and Stop cancels cleanly without celebrating.">03 · Live remote progress &amp; Stop</option>
+<option value="remote-disconnect-approval" data-note="After disconnecting during a remote approval on Studio Linux, M Bots pauses with a clear Disconnected during approval card, refuses to silently resend a side-effecting task, and offers Reconnect &amp; check outcome.">04 · Disconnect during approval</option>
+<option value="remote-reconciled" data-note="On return, M Bots reconciles the authoritative outcome with Studio Linux — displaying Verified on return · Approved &amp; executed and appending the verified reply cleanly into chat.">05 · Reconnected outcome verified</option>
+<option value="remote-usage-reconcile" data-note="Usage Breakdown By computer reconciling Studio Linux (2,645 tokens · 65.4% · 2 attempts) + This computer (1,400 tokens · 34.6% · 1 attempt) exactly to the 4,045-token combined total.">06 · Per-computer Usage reconciliation</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="remote-providers-dark-1100" width="1100" height="720" alt="AI Providers showing synced read-only accounts on Studio Linux in dark theme at 1100 pixels" src="captures/remote-providers-dark-1100.png">
+<img hidden id="remote-providers-dark-760" width="760" height="520" alt="AI Providers showing Studio Linux accounts in dark theme at 760 pixels" src="captures/remote-providers-dark-760.png">
+<img hidden id="remote-providers-light-1100" width="1100" height="720" alt="AI Providers showing synced read-only accounts on Studio Linux in light theme at 1100 pixels" src="captures/remote-providers-light-1100.png">
+<img hidden id="remote-providers-light-760" width="760" height="520" alt="AI Providers showing Studio Linux accounts in light theme at 760 pixels" src="captures/remote-providers-light-760.png">
+<img hidden id="remote-assign-dark-1100" width="1100" height="720" alt="Bramble bot profile assigned to Studio Linux with Claude Studio Pro remote account in dark theme at 1100 pixels" src="captures/remote-assign-dark-1100.png">
+<img hidden id="remote-assign-dark-760" width="760" height="520" alt="Bramble bot profile assigned to Studio Linux in dark theme at 760 pixels" src="captures/remote-assign-dark-760.png">
+<img hidden id="remote-assign-light-1100" width="1100" height="720" alt="Bramble bot profile assigned to Studio Linux with Claude Studio Pro remote account in light theme at 1100 pixels" src="captures/remote-assign-light-1100.png">
+<img hidden id="remote-assign-light-760" width="760" height="520" alt="Bramble bot profile assigned to Studio Linux in light theme at 760 pixels" src="captures/remote-assign-light-760.png">
+<img hidden id="remote-progress-dark-1100" width="1100" height="720" alt="Chat showing live remote progress on Studio Linux with Claude Studio Pro and Stop button in dark theme at 1100 pixels" src="captures/remote-progress-dark-1100.png">
+<img hidden id="remote-progress-dark-760" width="760" height="520" alt="Chat showing live remote progress on Studio Linux in dark theme at 760 pixels" src="captures/remote-progress-dark-760.png">
+<img hidden id="remote-progress-light-1100" width="1100" height="720" alt="Chat showing live remote progress on Studio Linux with Claude Studio Pro and Stop button in light theme at 1100 pixels" src="captures/remote-progress-light-1100.png">
+<img hidden id="remote-progress-light-760" width="760" height="520" alt="Chat showing live remote progress on Studio Linux in light theme at 760 pixels" src="captures/remote-progress-light-760.png">
+<img hidden id="remote-disconnect-approval-dark-1100" width="1100" height="720" alt="Chat showing Stopped prior run and Disconnected during approval card with Reconnect and check outcome button in dark theme at 1100 pixels" src="captures/remote-disconnect-approval-dark-1100.png">
+<img hidden id="remote-disconnect-approval-dark-760" width="760" height="520" alt="Chat showing Disconnected during approval card in dark theme at 760 pixels" src="captures/remote-disconnect-approval-dark-760.png">
+<img hidden id="remote-disconnect-approval-light-1100" width="1100" height="720" alt="Chat showing Stopped prior run and Disconnected during approval card with Reconnect and check outcome button in light theme at 1100 pixels" src="captures/remote-disconnect-approval-light-1100.png">
+<img hidden id="remote-disconnect-approval-light-760" width="760" height="520" alt="Chat showing Disconnected during approval card in light theme at 760 pixels" src="captures/remote-disconnect-approval-light-760.png">
+<img hidden id="remote-reconciled-dark-1100" width="1100" height="720" alt="Chat after reconnecting showing Verified on return Approved and executed badge and verified assistant reply in dark theme at 1100 pixels" src="captures/remote-reconciled-dark-1100.png">
+<img hidden id="remote-reconciled-dark-760" width="760" height="520" alt="Chat after reconnecting showing Verified on return outcome in dark theme at 760 pixels" src="captures/remote-reconciled-dark-760.png">
+<img hidden id="remote-reconciled-light-1100" width="1100" height="720" alt="Chat after reconnecting showing Verified on return Approved and executed badge and verified assistant reply in light theme at 1100 pixels" src="captures/remote-reconciled-light-1100.png">
+<img hidden id="remote-reconciled-light-760" width="760" height="520" alt="Chat after reconnecting showing Verified on return outcome in light theme at 760 pixels" src="captures/remote-reconciled-light-760.png">
+<img hidden id="remote-usage-reconcile-dark-1100" width="1100" height="720" alt="Usage Breakdown By computer showing Studio Linux 2,645 tokens and This computer 1,400 tokens reconciling to 4,045 total tokens in dark theme at 1100 pixels" src="captures/remote-usage-reconcile-dark-1100.png">
+<img hidden id="remote-usage-reconcile-dark-760" width="760" height="520" alt="Usage Breakdown By computer reconciling Studio Linux and This computer in dark theme at 760 pixels" src="captures/remote-usage-reconcile-dark-760.png">
+<img hidden id="remote-usage-reconcile-light-1100" width="1100" height="720" alt="Usage Breakdown By computer showing Studio Linux 2,645 tokens and This computer 1,400 tokens reconciling to 4,045 total tokens in light theme at 1100 pixels" src="captures/remote-usage-reconcile-light-1100.png">
+<img hidden id="remote-usage-reconcile-light-760" width="760" height="520" alt="Usage Breakdown By computer reconciling Studio Linux and This computer in light theme at 760 pixels" src="captures/remote-usage-reconcile-light-760.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.16 vs B.17 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · paired / 5-run median</h3><div class="line"><span>B.16</span><div class="track" aria-hidden="true"><span style="width:99.72%"></span></div><b>887 ms</b></div><div class="line"><span>B.17</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>889.5 ms</b></div><div class="line"><span>Populated</span><div class="track" aria-hidden="true"><span style="width:99.04%"></span></div><b>881 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.16</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>403.5 MiB</b></div><div class="line"><span>B.17</span><div class="track" aria-hidden="true"><span style="width:96.51%"></span></div><b>389.4 MiB</b></div><div class="line"><span>Populated</span><div class="track" aria-hidden="true"><span style="width:96.49%"></span></div><b>389.3 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.16</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.5 ms</b></div><div class="line"><span>B.17</span><div class="track" aria-hidden="true"><span style="width:97.91%"></span></div><b>32.8 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.16</span><div class="track" aria-hidden="true"><span style="width:97.96%"></span></div><b>3.84 MiB</b></div><div class="line"><span>B.17</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.92 MiB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM, Balanced scheme on battery power) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Official scrubbed harness cold start: 904 ms median (budget &lt;= 2,000 ms). Same-session 10-pair alternating cold start: B.16 887 ms vs B.17 889.5 ms. Populated remote workspace (15 paired peers, 30 synced remote accounts, 10 remotely assigned bots, 120 remote jobs &amp; usage records): 881 ms standalone cold start median, 24 s settled working set 389.32 MiB (mbots.exe 30.17 MiB vs 29.59 MiB default-off). Main JS gzip 119.14 kB with RemoteJobCard (2.75 kB), ComputersView (8.02 kB), RemoteWorkspaceView (3.64 kB), and computersApi (9.19 kB) strictly lazy and unrequested at Team startup.</p></details>
+<details><summary>About this walkthrough</summary><p>Offline Chromium captures of Bucket B.17 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom + reduced motion and --no-provider default-off checks). Inspecting synced read-only remote accounts in AI Providers, assigning a bot to Studio Linux, sending work and seeing live progress, stopping cleanly, disconnecting during approval and verifying the authoritative outcome on return (plus uncertain Needs review resolution and B.10 protected-knowledge isolation blocking), and reconciling per-computer Usage (This computer + Studio Linux == combined total with shared subscription quota collapse) are verified offline and natively in Rust over encrypted loopback TCP sessions on Windows 11.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

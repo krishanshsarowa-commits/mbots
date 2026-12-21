@@ -49,7 +49,7 @@ const GROUP_PAGE_SIZE = 50;
 const FACET_PAGE_SIZE = 50;
 const MAX_FILTER_ITEMS = 100;
 const VALID_RANGES = new Set(['24h', '7d', '30d', '90d']);
-const VALID_GROUP_BY = new Set(['model', 'day', 'bot', 'account']);
+const VALID_GROUP_BY = new Set(['model', 'day', 'bot', 'account', 'computer']);
 const VALID_SOURCES = new Set(['mbots', 'imported']);
 const VALID_PROVIDERS = new Set(['codex', 'claude', 'opencode', 'antigravity']);
 const SUPPORTED_PROVIDER_ORDER: readonly CliProviderId[] = [
@@ -170,8 +170,28 @@ function providerDisplayLabel(providerId: string): string {
   }
 }
 
+function readPairedComputerDisplayName(computerId: string): string | null {
+  try {
+    const raw = window.localStorage.getItem('mbots-v2-computers-preview-v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      pairedComputers?: Array<{ deviceId?: string; displayName?: string }>;
+      identity?: { deviceId?: string; displayName?: string };
+    };
+    const found = parsed.pairedComputers?.find((p) => p.deviceId === computerId);
+    if (found?.displayName?.trim()) return found.displayName.trim();
+    if (parsed.identity?.deviceId === computerId && parsed.identity.displayName?.trim()) {
+      return parsed.identity.displayName.trim();
+    }
+  } catch {
+    // ignore storage error
+  }
+  return null;
+}
+
 function computerDisplayLabel(computerId: string): string {
-  return computerId === LOCAL_COMPUTER_ID ? 'This computer' : computerId.trim();
+  if (computerId === LOCAL_COMPUTER_ID) return 'This computer';
+  return readPairedComputerDisplayName(computerId) ?? computerId.trim();
 }
 
 function providerSortRank(providerId: string): number {
@@ -772,6 +792,35 @@ async function getLiveAccountsMap(
         name: extra.name,
       });
     }
+  }
+  // Include synced B.17 remote computer accounts from preview storage.
+  try {
+    const raw = window.localStorage.getItem('mbots-v2-computers-preview-v1');
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        remoteAccounts?: Array<{
+          computerId?: string;
+          accountId?: string;
+          providerId?: CliProviderId;
+          name?: string;
+        }>;
+      };
+      for (const rem of parsed.remoteAccounts ?? []) {
+        if (!rem.computerId || !rem.accountId || !rem.providerId || !rem.name) continue;
+        if (!byId.has(rem.accountId)) byId.set(rem.accountId, rem.name);
+        const key = `${rem.computerId}\0${rem.accountId}`;
+        if (!byCompAndId.has(key)) {
+          byCompAndId.set(key, {
+            computerId: rem.computerId,
+            id: rem.accountId,
+            providerId: rem.providerId,
+            name: rem.name,
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore storage read error
   }
   return { byId, byCompAndId };
 }
@@ -1996,6 +2045,27 @@ export async function browserGetUsageDashboard(
         };
       })
       .sort((a, b) => b.totals.attempts - a.totals.attempts || cmpCodeUnit(a.key, b.key));
+  } else if (groupBy === 'computer') {
+    const map = new Map<string, UsageRecord[]>();
+    for (const r of filtered) {
+      const comp = r.computerId || LOCAL_COMPUTER_ID;
+      const list = map.get(comp) ?? [];
+      list.push(r);
+      map.set(comp, list);
+    }
+    allGroups = Array.from(map.entries())
+      .map(([comp, rows]) => ({
+        key: comp,
+        filterValue: comp,
+        label: computerDisplayLabel(comp),
+        secondaryLabel: comp === LOCAL_COMPUTER_ID ? 'Local computer' : 'Paired computer',
+        providerId: null,
+        computerId: comp,
+        isUnknown: false,
+        isUnavailable: false,
+        totals: aggregateRecords(rows),
+      }))
+      .sort((a, b) => b.totals.attempts - a.totals.attempts || cmpCodeUnit(a.key, b.key));
   } else {
     const map = new Map<
       string,
@@ -2597,4 +2667,47 @@ export async function browserAcknowledgeUsageBudgetAlert(
     saveUsageState(runtime, state);
     emitBrowserUsageChanged();
   }
+}
+
+export async function recordBrowserRemoteUsage(
+  runtime: BrowserRuntime,
+  input: Omit<UsageRecord, 'id' | 'createdAt'>,
+  quotaSnapshot?: Omit<ProviderQuotaSnapshot, 'id'> | null,
+): Promise<{ record: UsageRecord; inserted: boolean }> {
+  const state = getUsageState(runtime);
+  const { byId } = await getLiveAccountsMap(runtime);
+  if (input.dedupKey) {
+    const existing = state.records.find((r) => r.dedupKey === input.dedupKey);
+    if (existing) {
+      return { record: existing, inserted: false };
+    }
+  }
+  const now = Date.now();
+  const record: UsageRecord = {
+    ...input,
+    id: `use-${runtime.randomHexId()}`,
+    createdAt: now,
+  };
+  state.records.unshift(record);
+
+  if (quotaSnapshot) {
+    const qKey = quotaSnapshot.accountId;
+    const existingList = (state.quotaByAccountId[qKey] ?? []).filter(
+      (q) =>
+        !(
+          q.computerId === quotaSnapshot.computerId &&
+          q.windowLabel.toLowerCase() === quotaSnapshot.windowLabel.toLowerCase()
+        ),
+    );
+    existingList.push({
+      ...quotaSnapshot,
+      id: `qta-${runtime.randomHexId()}`,
+    });
+    state.quotaByAccountId[qKey] = existingList;
+  }
+
+  evaluateBrowserBudgetsInState(runtime, state, byId, now);
+  saveUsageState(runtime, state);
+  emitBrowserUsageChanged();
+  return { record, inserted: true };
 }

@@ -2,15 +2,16 @@
 // Pair computers on the local network (Windows <-> Linux), open the same bot and conversation,
 // disconnect while preserving unsent drafts, reconnect and reconcile, revoke one device, and
 // reject unpaired access attempts cleanly.
-import type {
-  Channel,
-  ChannelMessage,
-  ChannelMessagePage,
-  ChatMessage,
-  MessagePage,
-  Minion,
-  Role,
-  Thread,
+import {
+  browserRuntime,
+  type Channel,
+  type ChannelMessage,
+  type ChannelMessagePage,
+  type ChatMessage,
+  type MessagePage,
+  type Minion,
+  type Role,
+  type Thread,
 } from './api';
 import type {
   ActiveHomeConnection,
@@ -18,16 +19,23 @@ import type {
   ComputersOverview,
   CreatePairingInviteInput,
   DiscoveredLanHost,
+  DispatchRemoteJobInput,
   LocalDeviceIdentity,
   NetworkActivityEntry,
   PairedComputer,
   PairingInviteView,
   PairingScope,
+  RemoteComputerAccount,
+  RemoteJob,
+  RemoteJobDetail,
+  RemoteJobEvent,
   RemoteWorkspaceSnapshot,
   UpdateLocalComputerInput,
+  WorkerApprovalOutcomeReport,
 } from './computersApi';
 
 export const BROWSER_COMPUTERS_STORAGE_KEY = 'mbots-v2-computers-preview-v1';
+export const BROWSER_REMOTE_JOBS_CHANGED_EVENT = 'mbots-remote-jobs-changed';
 
 export interface SimulatedLanHomeFixture {
   deviceId: string;
@@ -54,6 +62,12 @@ export interface SimulatedLanHomeFixture {
   channelMessagesByChannel: Record<string, ChannelMessage[]>;
 }
 
+interface PendingWorkerDisconnectOutcome {
+  outcome: WorkerApprovalOutcomeReport['outcome'];
+  finalContent?: string | null;
+  errorText?: string | null;
+}
+
 interface StoredComputersState {
   identity: LocalDeviceIdentity;
   lanAdvertisedHost: string;
@@ -62,6 +76,47 @@ interface StoredComputersState {
   activeHome: ActiveHomeConnection | null;
   activity: NetworkActivityEntry[];
   simulatedHome: SimulatedLanHomeFixture | null;
+  remoteAccounts: RemoteComputerAccount[];
+  remoteJobs: RemoteJob[];
+  remoteJobEvents: Record<string, RemoteJobEvent[]>;
+  pendingDisconnectOutcomes: Record<string, PendingWorkerDisconnectOutcome>;
+}
+
+const activeRemoteJobTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+
+function clearRemoteJobTimers(jobId?: string): void {
+  if (jobId) {
+    const list = activeRemoteJobTimers.get(jobId) ?? [];
+    for (const t of list) clearTimeout(t);
+    activeRemoteJobTimers.delete(jobId);
+    return;
+  }
+  for (const list of activeRemoteJobTimers.values()) {
+    for (const t of list) clearTimeout(t);
+  }
+  activeRemoteJobTimers.clear();
+}
+
+function scheduleRemoteJobTimer(jobId: string, fn: () => void, ms: number): void {
+  const list = activeRemoteJobTimers.get(jobId) ?? [];
+  const t = setTimeout(() => {
+    const cur = activeRemoteJobTimers.get(jobId);
+    if (cur) {
+      activeRemoteJobTimers.set(
+        jobId,
+        cur.filter((x) => x !== t),
+      );
+    }
+    fn();
+  }, ms);
+  list.push(t);
+  activeRemoteJobTimers.set(jobId, list);
+}
+
+function emitRemoteJobsChanged(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(BROWSER_REMOTE_JOBS_CHANGED_EVENT));
+  }
 }
 
 let seq = 1;
@@ -80,6 +135,7 @@ function defaultLocalIdentity(now: number): LocalDeviceIdentity {
     lanEnabled: false,
     lanPort: 48160,
     discoveryEnabled: false,
+    allowRemoteRuns: false,
     createdAt: now,
     updatedAt: now,
   };
@@ -98,17 +154,36 @@ function readState(): StoredComputersState {
         activeHome: null,
         activity: [],
         simulatedHome: null,
+        remoteAccounts: [],
+        remoteJobs: [],
+        remoteJobEvents: {},
+        pendingDisconnectOutcomes: {},
       };
     }
     const parsed = JSON.parse(raw) as Partial<StoredComputersState>;
+    const identity: LocalDeviceIdentity = {
+      ...defaultLocalIdentity(now),
+      ...(parsed.identity ?? {}),
+      allowRemoteRuns: Boolean(parsed.identity?.allowRemoteRuns),
+    };
     return {
-      identity: parsed.identity ?? defaultLocalIdentity(now),
+      identity,
       lanAdvertisedHost: parsed.lanAdvertisedHost ?? '192.168.1.42',
       invites: Array.isArray(parsed.invites) ? parsed.invites : [],
       pairedComputers: Array.isArray(parsed.pairedComputers) ? parsed.pairedComputers : [],
       activeHome: parsed.activeHome ?? null,
       activity: Array.isArray(parsed.activity) ? parsed.activity : [],
       simulatedHome: parsed.simulatedHome ?? null,
+      remoteAccounts: Array.isArray(parsed.remoteAccounts) ? parsed.remoteAccounts : [],
+      remoteJobs: Array.isArray(parsed.remoteJobs) ? parsed.remoteJobs : [],
+      remoteJobEvents:
+        parsed.remoteJobEvents && typeof parsed.remoteJobEvents === 'object'
+          ? parsed.remoteJobEvents
+          : {},
+      pendingDisconnectOutcomes:
+        parsed.pendingDisconnectOutcomes && typeof parsed.pendingDisconnectOutcomes === 'object'
+          ? parsed.pendingDisconnectOutcomes
+          : {},
     };
   } catch {
     return {
@@ -119,6 +194,10 @@ function readState(): StoredComputersState {
       activeHome: null,
       activity: [],
       simulatedHome: null,
+      remoteAccounts: [],
+      remoteJobs: [],
+      remoteJobEvents: {},
+      pendingDisconnectOutcomes: {},
     };
   }
 }
@@ -128,6 +207,7 @@ function writeState(state: StoredComputersState): void {
 }
 
 export function resetBrowserComputersState(): void {
+  clearRemoteJobTimers();
   try {
     window.localStorage.removeItem(BROWSER_COMPUTERS_STORAGE_KEY);
   } catch {
@@ -313,6 +393,20 @@ export function browserUpdateLocalComputerSettings(
   }
   if (input.discoveryEnabled !== undefined && input.discoveryEnabled !== null) {
     state.identity.discoveryEnabled = input.discoveryEnabled;
+  }
+  if (input.allowRemoteRuns !== undefined && input.allowRemoteRuns !== null) {
+    state.identity.allowRemoteRuns = input.allowRemoteRuns;
+    pushActivity(state, {
+      eventKind: input.allowRemoteRuns ? 'remote_runs_enabled' : 'remote_runs_disabled',
+      deviceId: state.identity.deviceId,
+      deviceName: state.identity.displayName,
+      routeKind: 'lan',
+      remoteAddr: 'local',
+      outcome: input.allowRemoteRuns ? 'allowed' : 'recorded',
+      detail: input.allowRemoteRuns
+        ? 'This computer now accepts remote bot runs from paired Home workspaces.'
+        : 'Remote bot execution turned off on this computer.',
+    });
   }
   state.identity.updatedAt = Date.now();
   writeState(state);
@@ -796,4 +890,780 @@ export function browserGetRemoteChannelMessages(
 export function browserListNetworkActivity(limit = 50): NetworkActivityEntry[] {
   const state = readState();
   return state.activity.slice(0, Math.max(1, Math.min(200, limit)));
+}
+
+// -----------------------------------------------------------------------------
+// B.17 Remote Bot Assignment, Live Progress, Approval Disconnect & Usage Parity
+// -----------------------------------------------------------------------------
+
+function appendRemoteJobEvent(
+  state: StoredComputersState,
+  jobId: string,
+  eventKind: string,
+  detail: string,
+): void {
+  const list = state.remoteJobEvents[jobId] ?? [];
+  const nextSeq = list.length + 1;
+  list.push({
+    id: makeId('rje'),
+    jobId,
+    seq: nextSeq,
+    eventKind,
+    detail,
+    createdAt: Date.now(),
+  });
+  state.remoteJobEvents[jobId] = list;
+}
+
+function hasProtectedLibraryKnowledgeInBrowser(): boolean {
+  try {
+    const raw = window.localStorage.getItem('mbots-v2-library-preview-v1');
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as {
+      items?: Array<{
+        accessScope?: string;
+        requiresIsolation?: boolean;
+        deletedAt?: number | null;
+      }>;
+    };
+    return (parsed.items ?? []).some(
+      (item) =>
+        !item.deletedAt &&
+        (Boolean(item.requiresIsolation) ||
+          item.accessScope === 'private' ||
+          item.accessScope === 'selected'),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function appendBrowserThreadMessage(
+  threadId: string,
+  minionId: string,
+  msg: ChatMessage,
+): void {
+  const db = browserRuntime.readBrowserDb();
+  const list = [...(db.messagesByThreadId[threadId] ?? [])];
+  if (!list.some((m) => m.id === msg.id)) {
+    list.push(msg);
+  }
+  const minions = db.minions.map((m) =>
+    m.id === minionId
+      ? {
+          ...m,
+          lastMessagePreview: msg.content.slice(0, 120),
+          lastMessageAt: msg.createdAt,
+        }
+      : m,
+  );
+  browserRuntime.writeBrowserDb({
+    ...db,
+    minions,
+    messagesByThreadId: {
+      ...db.messagesByThreadId,
+      [threadId]: list,
+    },
+  });
+}
+
+async function ingestBrowserRemoteJobUsage(
+  job: RemoteJob,
+  status: 'completed' | 'stopped' | 'error',
+  tokens: { input: number; cacheRead: number; output: number; costUsd: number },
+  accountFingerprint: string | null,
+): Promise<string | null> {
+  if (!job.resolvedProviderId) return null;
+  const { recordBrowserRemoteUsage } = await import('./browserUsage');
+  const now = Date.now();
+  const quotaSnapshot = accountFingerprint
+    ? {
+        computerId: job.assignedComputerId,
+        accountId: job.resolvedAccountId ?? `rem-${job.resolvedProviderId}`,
+        providerId: job.resolvedProviderId,
+        vendorAccountFingerprint: accountFingerprint,
+        planLabel: 'Shared Pro',
+        windowLabel: '5-hour window',
+        usedPercent: 34,
+        resetsAt: now + 3 * 3_600_000,
+        status: 'available' as const,
+        note: `Reported via ${job.assignedComputerName}`,
+        capturedAt: now,
+      }
+    : null;
+
+  const { record } = await recordBrowserRemoteUsage(
+    browserRuntime,
+    {
+      source: 'mbots',
+      dedupKey: `remote-job:${job.id}`,
+      computerId: job.assignedComputerId,
+      providerId: job.resolvedProviderId,
+      accountId: job.resolvedAccountId,
+      accountNameSnapshot: job.resolvedAccountName ?? job.resolvedProviderId,
+      modelId: job.resolvedModelId,
+      attemptKind: 'chat',
+      attemptNumber: 1,
+      status,
+      minionId: job.minionId,
+      minionNameSnapshot: job.minionName,
+      threadId: job.threadId,
+      channelId: null,
+      automationRunId: null,
+      externalSessionId: job.id,
+      uncachedInputTokens: tokens.input,
+      cacheReadTokens: tokens.cacheRead,
+      cacheWriteTokens: 0,
+      outputTokens: tokens.output,
+      reasoningTokens: 0,
+      usageCoverage: 'measured',
+      reportedCostUsd: tokens.costUsd,
+      estimatedCostUsd: tokens.costUsd,
+      estimatedCacheSavingsUsd: null,
+      pricingVersion: '2026-12-v1',
+      durationMs: Math.max(400, now - (job.startedAt ?? job.createdAt)),
+      startedAt: job.startedAt ?? job.createdAt,
+      completedAt: now,
+    },
+    quotaSnapshot,
+  );
+  return record.id;
+}
+
+/** Test & preview helper: register a paired remote computer and its synced read-only accounts. */
+export function seedPairedRemoteComputerWithAccounts(
+  computer: Omit<PairedComputer, 'pairedAt' | 'lastSeenAt' | 'revokedAt' | 'revokedReason'>,
+  accounts: RemoteComputerAccount[],
+): void {
+  const state = readState();
+  const now = Date.now();
+  const paired: PairedComputer = {
+    ...computer,
+    pairedAt: now - 300_000,
+    lastSeenAt: now,
+    revokedAt: null,
+    revokedReason: '',
+  };
+  state.pairedComputers = [
+    paired,
+    ...state.pairedComputers.filter((p) => p.deviceId !== computer.deviceId),
+  ];
+  state.remoteAccounts = [
+    ...state.remoteAccounts.filter((a) => a.computerId !== computer.deviceId),
+    ...accounts.map((a) => ({ ...a, computerId: computer.deviceId, syncedAt: now })),
+  ];
+  writeState(state);
+  emitRemoteJobsChanged();
+}
+
+/** Test & preview helper: replace synced remote accounts for a paired computer. */
+export function seedRemoteComputerAccounts(
+  computerId: string,
+  accounts: RemoteComputerAccount[],
+): void {
+  const state = readState();
+  const now = Date.now();
+  state.remoteAccounts = [
+    ...state.remoteAccounts.filter((a) => a.computerId !== computerId),
+    ...accounts.map((a) => ({ ...a, computerId, syncedAt: now })),
+  ];
+  writeState(state);
+  emitRemoteJobsChanged();
+}
+
+/**
+ * Test & preview helper: simulate a LAN drop mid-run or mid-approval and configure
+ * the authoritative outcome that the worker will report upon reconnect.
+ */
+export function simulateRemoteJobDisconnect(
+  jobId: string,
+  workerOutcomeOnReturn: WorkerApprovalOutcomeReport['outcome'] = 'approved_executed',
+  finalContent?: string | null,
+  errorText?: string | null,
+): RemoteJob | null {
+  clearRemoteJobTimers(jobId);
+  const state = readState();
+  const job = state.remoteJobs.find((j) => j.id === jobId);
+  if (!job) return null;
+  const now = Date.now();
+  job.status = 'disconnected';
+  job.connectionState = 'disconnected';
+  job.progressStage = job.approvalId
+    ? 'Disconnected during approval'
+    : 'Connection lost';
+  job.progressText = job.approvalId
+    ? `Lost connection to ${job.assignedComputerName} while waiting on approval. M Bots will not retry automatically — reconnect to verify the actual outcome.`
+    : `Lost connection to ${job.assignedComputerName}. Reconnect to verify status.`;
+  job.updatedAt = now;
+
+  state.pendingDisconnectOutcomes[jobId] = {
+    outcome: workerOutcomeOnReturn,
+    finalContent: finalContent ?? null,
+    errorText: errorText ?? null,
+  };
+  appendRemoteJobEvent(
+    state,
+    jobId,
+    'disconnected',
+    `Connection dropped to ${job.assignedComputerName} during ${job.approvalId ? 'approval' : 'execution'}.`,
+  );
+  pushActivity(state, {
+    eventKind: 'remote_job_disconnected',
+    deviceId: job.assignedComputerId,
+    deviceName: job.assignedComputerName,
+    routeKind: 'lan',
+    remoteAddr: '',
+    outcome: 'disconnected',
+    detail: `Connection lost during ${job.minionName} remote run (${job.progressStage}).`,
+  });
+  writeState(state);
+  emitRemoteJobsChanged();
+  return { ...job };
+}
+
+/** Test & preview helper: deterministically finalize a running browser remote job immediately. */
+export async function completeBrowserRemoteJobNow(
+  jobId: string,
+  finalContent?: string,
+): Promise<RemoteJob | null> {
+  clearRemoteJobTimers(jobId);
+  const state = readState();
+  const job = state.remoteJobs.find((j) => j.id === jobId);
+  if (!job) return null;
+  if (job.status === 'stopped' || job.status === 'completed') return { ...job };
+
+  const now = Date.now();
+  const replyText =
+    finalContent?.trim() ||
+    `Completed on ${job.assignedComputerName} using ${job.resolvedAccountName ?? 'remote account'}${job.resolvedModelId ? ` (${job.resolvedModelId})` : ''}.\n\nSummary for: "${job.promptText}" — all requested checks finished cleanly.`;
+
+  const assistantMsgId = makeId('msg-rem-asst');
+  appendBrowserThreadMessage(job.threadId, job.minionId, {
+    id: assistantMsgId,
+    threadId: job.threadId,
+    role: 'assistant',
+    content: replyText,
+    thinking: null,
+    toolEvents: job.toolEvents.map((t) => ({ ...t, status: 'done' })),
+    status: 'completed',
+    providerId: job.resolvedProviderId,
+    modelId: job.resolvedModelId,
+    errorText: null,
+    createdAt: now,
+    completedAt: now,
+  });
+
+  const acct = state.remoteAccounts.find(
+    (a) => a.computerId === job.assignedComputerId && a.accountId === job.resolvedAccountId,
+  );
+  const usageId = await ingestBrowserRemoteJobUsage(
+    job,
+    'completed',
+    { input: 1420, cacheRead: 280, output: 540, costUsd: 0.0145 },
+    acct?.accountFingerprint ?? null,
+  );
+
+  // Re-read after async usage write to avoid clobbering concurrent updates.
+  const latest = readState();
+  const target = latest.remoteJobs.find((j) => j.id === jobId);
+  if (!target) return null;
+  target.status = 'completed';
+  target.assistantMessageId = assistantMsgId;
+  target.progressStage = 'Completed';
+  target.progressText = `Finished on ${target.assignedComputerName} (${target.resolvedAccountName ?? 'remote account'}).`;
+  target.partialContent = replyText;
+  target.toolEvents = target.toolEvents.map((t) => ({ ...t, status: 'done' }));
+  target.usageRecordId = usageId;
+  target.completedAt = now;
+  target.updatedAt = now;
+  appendRemoteJobEvent(latest, jobId, 'completed', target.progressText);
+  writeState(latest);
+  emitRemoteJobsChanged();
+  return { ...target };
+}
+
+export function browserListRemoteComputerAccounts(
+  computerId?: string | null,
+): RemoteComputerAccount[] {
+  const state = readState();
+  if (!computerId) return [...state.remoteAccounts];
+  return state.remoteAccounts.filter((a) => a.computerId === computerId);
+}
+
+export function browserSyncLocalCapabilitiesToHome(): RemoteComputerAccount[] {
+  const state = readState();
+  const now = Date.now();
+  const synced: RemoteComputerAccount[] = [
+    {
+      computerId: state.identity.deviceId,
+      accountId: 'sys-claude',
+      providerId: 'claude',
+      name: `Claude · ${state.identity.displayName}`,
+      state: 'ready',
+      defaultModel: 'sonnet',
+      models: ['sonnet', 'opus', 'haiku'],
+      accountFingerprint: null,
+      supportsIsolation: true,
+      autoEligible: true,
+      syncedAt: now,
+    },
+  ];
+  state.remoteAccounts = [
+    ...state.remoteAccounts.filter((a) => a.computerId !== state.identity.deviceId),
+    ...synced,
+  ];
+  writeState(state);
+  emitRemoteJobsChanged();
+  return synced;
+}
+
+export function browserDispatchRemoteJob(input: DispatchRemoteJobInput): RemoteJob {
+  const state = readState();
+  const db = browserRuntime.readBrowserDb();
+  const minion = db.minions.find((m) => m.id === input.minionId);
+  if (!minion) {
+    throw new Error('Bot not found.');
+  }
+  const assignedComputerId = minion.assignedComputerId;
+  if (!assignedComputerId || assignedComputerId === 'local') {
+    throw new Error(`${minion.name} is assigned to This computer, not a paired remote computer.`);
+  }
+  const paired = state.pairedComputers.find((p) => p.deviceId === assignedComputerId);
+  if (!paired) {
+    throw new Error('Assigned paired computer was not found. Check Settings → Computers.');
+  }
+  if (paired.status === 'revoked') {
+    throw new Error(
+      `Access to ${paired.displayName} was revoked. Re-pair or reassign ${minion.name} to This computer.`,
+    );
+  }
+
+  const cleanPrompt = input.promptText.trim();
+  if (!cleanPrompt) {
+    throw new Error('Enter a message before sending work to a remote computer.');
+  }
+
+  if (input.idempotencyKey) {
+    const existing = state.remoteJobs.find((j) => j.idempotencyKey === input.idempotencyKey);
+    if (existing) return { ...existing };
+  }
+
+  const computerAccounts = state.remoteAccounts.filter(
+    (a) => a.computerId === assignedComputerId,
+  );
+  const requestedAccountId = input.requestedAccountId ?? minion.remoteAccountId ?? null;
+  let resolvedAccount: RemoteComputerAccount | undefined;
+  if (requestedAccountId) {
+    resolvedAccount = computerAccounts.find((a) => a.accountId === requestedAccountId);
+    if (!resolvedAccount) {
+      throw new Error(
+        `The selected AI account on ${paired.displayName} is no longer available. Pick another account in ${minion.name}’s profile.`,
+      );
+    }
+    if (resolvedAccount.state !== 'ready') {
+      throw new Error(
+        `${resolvedAccount.name} on ${paired.displayName} is not ready (${resolvedAccount.state.replace(/_/g, ' ')}). Sign in on ${paired.displayName} first.`,
+      );
+    }
+  } else {
+    resolvedAccount = computerAccounts.find((a) => a.state === 'ready');
+    if (!resolvedAccount) {
+      throw new Error(
+        `${paired.displayName} has no ready AI account synced yet. Sign in to an AI account on ${paired.displayName} first.`,
+      );
+    }
+  }
+
+  const protectedKnowledgeRequired = hasProtectedLibraryKnowledgeInBrowser();
+  if (
+    protectedKnowledgeRequired &&
+    (!resolvedAccount.supportsIsolation ||
+      resolvedAccount.providerId === 'codex' ||
+      resolvedAccount.providerId === 'antigravity')
+  ) {
+    throw new Error(
+      `Protected Library knowledge is active. ${resolvedAccount.name} on ${paired.displayName} cannot enforce private file isolation — switch to an isolated Claude Code or OpenCode account on ${paired.displayName}.`,
+    );
+  }
+
+  const now = Date.now();
+  const userMessageId = makeId('msg-rem-user');
+  appendBrowserThreadMessage(input.threadId, minion.id, {
+    id: userMessageId,
+    threadId: input.threadId,
+    role: 'user',
+    content: cleanPrompt,
+    thinking: null,
+    toolEvents: [],
+    status: 'completed',
+    providerId: null,
+    modelId: null,
+    errorText: null,
+    createdAt: now,
+    completedAt: now,
+  });
+
+  const jobId = makeId('rjob');
+  const job: RemoteJob = {
+    id: jobId,
+    minionId: minion.id,
+    minionName: minion.name,
+    threadId: input.threadId,
+    userMessageId,
+    assistantMessageId: null,
+    assignedComputerId: paired.deviceId,
+    assignedComputerName: paired.displayName,
+    executorDeviceId: paired.deviceId,
+    requestedAccountId,
+    resolvedAccountId: resolvedAccount.accountId,
+    resolvedAccountName: resolvedAccount.name,
+    resolvedProviderId: resolvedAccount.providerId,
+    resolvedModelId: resolvedAccount.defaultModel ?? resolvedAccount.models[0] ?? null,
+    promptText: cleanPrompt,
+    status: 'running',
+    connectionState: 'online',
+    stopRequested: false,
+    approvalId: null,
+    approvalSummary: '',
+    approvalDecision: null,
+    approvalOutcome: 'none',
+    progressStage: `Running on ${paired.displayName}`,
+    progressText: `Using ${resolvedAccount.name}${resolvedAccount.defaultModel ? ` (${resolvedAccount.defaultModel})` : ''} on ${paired.displayName}…`,
+    partialContent: '',
+    toolEvents: [
+      {
+        id: makeId('rtool'),
+        name: `Connected to ${paired.displayName}`,
+        summary: `Account: ${resolvedAccount.name}`,
+        status: 'done',
+      },
+      {
+        id: makeId('rtool'),
+        name: 'Executing task remotely',
+        summary: `Streaming live progress from ${paired.displayName}`,
+        status: 'running',
+      },
+    ],
+    errorText: null,
+    usageRecordId: null,
+    protectedKnowledgeRequired,
+    idempotencyKey: input.idempotencyKey ?? null,
+    createdAt: now,
+    startedAt: now,
+    updatedAt: now,
+    completedAt: null,
+  };
+
+  state.remoteJobs.unshift(job);
+  appendRemoteJobEvent(
+    state,
+    jobId,
+    'dispatched',
+    `Dispatched to ${paired.displayName} using ${resolvedAccount.name}.`,
+  );
+  pushActivity(state, {
+    eventKind: 'remote_job_dispatched',
+    deviceId: paired.deviceId,
+    deviceName: paired.displayName,
+    routeKind: paired.routeKind,
+    remoteAddr: paired.lastEndpoint,
+    outcome: 'allowed',
+    detail: `Sent ${minion.name} task to ${paired.displayName} (${resolvedAccount.name}).`,
+  });
+  writeState(state);
+  emitRemoteJobsChanged();
+
+  const triggersApproval =
+    /\b(send|email|publish|invoice|approve|approval|post|submit|transfer|wire|delete)\b/i.test(
+      cleanPrompt,
+    );
+
+  if (triggersApproval) {
+    scheduleRemoteJobTimer(
+      jobId,
+      () => {
+        const cur = readState();
+        const j = cur.remoteJobs.find((x) => x.id === jobId);
+        if (!j || j.status !== 'running' || j.stopRequested) return;
+        const t = Date.now();
+        j.status = 'awaiting_approval';
+        j.approvalId = makeId('rappr');
+        j.approvalSummary = `Approve remote action on ${j.assignedComputerName}: "${j.promptText.slice(0, 96)}"`;
+        j.approvalOutcome = 'pending';
+        j.progressStage = 'Waiting for your approval';
+        j.progressText = `${j.assignedComputerName} paused before taking an external action.`;
+        j.updatedAt = t;
+        appendRemoteJobEvent(cur, jobId, 'awaiting_approval', j.approvalSummary);
+        writeState(cur);
+        emitRemoteJobsChanged();
+      },
+      60,
+    );
+  } else {
+    scheduleRemoteJobTimer(
+      jobId,
+      () => {
+        const cur = readState();
+        const j = cur.remoteJobs.find((x) => x.id === jobId);
+        if (!j || j.status !== 'running' || j.stopRequested) return;
+        j.progressStage = `Drafting reply on ${j.assignedComputerName}`;
+        j.progressText = `Streaming response from ${j.resolvedAccountName ?? 'remote account'}…`;
+        j.partialContent = `Working on "${j.promptText.slice(0, 80)}" via ${j.assignedComputerName}…`;
+        j.updatedAt = Date.now();
+        writeState(cur);
+        emitRemoteJobsChanged();
+      },
+      350,
+    );
+    scheduleRemoteJobTimer(
+      jobId,
+      () => {
+        void completeBrowserRemoteJobNow(jobId);
+      },
+      2600,
+    );
+  }
+
+  return { ...job };
+}
+
+export function browserListRemoteJobs(
+  minionId?: string | null,
+  threadId?: string | null,
+  limit = 40,
+): RemoteJob[] {
+  const state = readState();
+  return state.remoteJobs
+    .filter((j) => {
+      if (minionId && j.minionId !== minionId) return false;
+      if (threadId && j.threadId !== threadId) return false;
+      return true;
+    })
+    .slice(0, Math.max(1, Math.min(200, limit)));
+}
+
+export function browserGetRemoteJobDetail(jobId: string): RemoteJobDetail {
+  const state = readState();
+  const job = state.remoteJobs.find((j) => j.id === jobId);
+  if (!job) throw new Error('Remote job not found.');
+  return {
+    job: { ...job },
+    events: [...(state.remoteJobEvents[jobId] ?? [])],
+  };
+}
+
+export async function browserStopRemoteJob(jobId: string): Promise<RemoteJob> {
+  clearRemoteJobTimers(jobId);
+  const state = readState();
+  const job = state.remoteJobs.find((j) => j.id === jobId);
+  if (!job) throw new Error('Remote job not found.');
+  if (job.status === 'completed' || job.status === 'stopped' || job.status === 'error') {
+    return { ...job };
+  }
+  const now = Date.now();
+  job.stopRequested = true;
+  job.status = 'stopped';
+  job.progressStage = 'Stopped';
+  job.progressText = `Stopped on ${job.assignedComputerName} by owner.`;
+  job.toolEvents = job.toolEvents.map((t) =>
+    t.status === 'running' ? { ...t, status: 'error', summary: 'Stopped by owner' } : t,
+  );
+  job.completedAt = now;
+  job.updatedAt = now;
+  appendRemoteJobEvent(state, jobId, 'stopped', job.progressText);
+  pushActivity(state, {
+    eventKind: 'remote_job_stopped',
+    deviceId: job.assignedComputerId,
+    deviceName: job.assignedComputerName,
+    routeKind: 'lan',
+    remoteAddr: '',
+    outcome: 'recorded',
+    detail: `Stopped ${job.minionName} remote run on ${job.assignedComputerName}.`,
+  });
+  writeState(state);
+
+  const acct = state.remoteAccounts.find(
+    (a) => a.computerId === job.assignedComputerId && a.accountId === job.resolvedAccountId,
+  );
+  const usageId = await ingestBrowserRemoteJobUsage(
+    job,
+    'stopped',
+    { input: 320, cacheRead: 0, output: 85, costUsd: 0.0028 },
+    acct?.accountFingerprint ?? null,
+  );
+  const latest = readState();
+  const updated = latest.remoteJobs.find((j) => j.id === jobId);
+  if (updated) {
+    updated.usageRecordId = usageId;
+    writeState(latest);
+    emitRemoteJobsChanged();
+    return { ...updated };
+  }
+  emitRemoteJobsChanged();
+  return { ...job };
+}
+
+export async function browserDecideRemoteJobApproval(
+  jobId: string,
+  decision: 'approve' | 'decline',
+  note?: string | null,
+): Promise<RemoteJob> {
+  clearRemoteJobTimers(jobId);
+  const state = readState();
+  const job = state.remoteJobs.find((j) => j.id === jobId);
+  if (!job) throw new Error('Remote job not found.');
+  if (job.status !== 'awaiting_approval') {
+    throw new Error('This remote run is not waiting for an approval decision.');
+  }
+  const now = Date.now();
+  job.approvalDecision = decision;
+  if (decision === 'decline') {
+    job.status = 'stopped';
+    job.approvalOutcome = 'declined_blocked';
+    job.progressStage = 'Declined';
+    job.progressText = note?.trim()
+      ? `Declined on ${job.assignedComputerName}: ${note.trim()}`
+      : `Action declined — stopped cleanly on ${job.assignedComputerName}.`;
+    job.toolEvents = job.toolEvents.map((t) =>
+      t.status === 'running' ? { ...t, status: 'error', summary: 'Declined by owner' } : t,
+    );
+    job.completedAt = now;
+    job.updatedAt = now;
+    appendRemoteJobEvent(state, jobId, 'approval_declined', job.progressText);
+    writeState(state);
+    emitRemoteJobsChanged();
+    return { ...job };
+  }
+
+  job.approvalOutcome = 'approved_executed';
+  job.progressStage = 'Approved — completing';
+  job.progressText = `Approved and executing on ${job.assignedComputerName}…`;
+  job.updatedAt = now;
+  appendRemoteJobEvent(
+    state,
+    jobId,
+    'approval_approved',
+    `Owner approved action on ${job.assignedComputerName}.`,
+  );
+  writeState(state);
+  const completed = await completeBrowserRemoteJobNow(
+    jobId,
+    `Approved and completed on ${job.assignedComputerName} (${job.resolvedAccountName ?? 'remote account'}).\n\nAction executed: ${job.approvalSummary}`,
+  );
+  return completed ?? { ...job };
+}
+
+export function browserResolveRemoteJobReview(
+  jobId: string,
+  outcomeConfirmed: 'completed' | 'stopped',
+  note?: string | null,
+): RemoteJob {
+  const state = readState();
+  const job = state.remoteJobs.find((j) => j.id === jobId);
+  if (!job) throw new Error('Remote job not found.');
+  if (job.status !== 'needs_review') {
+    throw new Error('Only remote runs marked Needs review can be manually resolved.');
+  }
+  const now = Date.now();
+  job.status = outcomeConfirmed;
+  job.connectionState = 'reconciled';
+  job.progressStage =
+    outcomeConfirmed === 'completed' ? 'Reviewed · Confirmed completed' : 'Reviewed · Confirmed stopped';
+  job.progressText = note?.trim()
+    ? note.trim()
+    : outcomeConfirmed === 'completed'
+      ? `Owner verified the action completed on ${job.assignedComputerName}.`
+      : `Owner verified the action did not run on ${job.assignedComputerName}.`;
+  job.completedAt = now;
+  job.updatedAt = now;
+  appendRemoteJobEvent(state, jobId, 'review_resolved', job.progressText);
+  writeState(state);
+  emitRemoteJobsChanged();
+  return { ...job };
+}
+
+export async function browserReconcileRemoteComputerJobs(
+  workerDeviceId: string,
+  reports: WorkerApprovalOutcomeReport[],
+): Promise<RemoteJob[]> {
+  const state = readState();
+  const reportByJobId = new Map<string, WorkerApprovalOutcomeReport>();
+  for (const rep of reports) {
+    reportByJobId.set(rep.jobId, rep);
+  }
+
+  const candidateIds = state.remoteJobs
+    .filter(
+      (j) =>
+        j.assignedComputerId === workerDeviceId &&
+        (j.status === 'disconnected' ||
+          j.status === 'awaiting_approval' ||
+          j.status === 'running' ||
+          reportByJobId.has(j.id)),
+    )
+    .map((j) => j.id);
+
+  const reconciled: RemoteJob[] = [];
+  for (const jobId of candidateIds) {
+    const curState = readState();
+    const job = curState.remoteJobs.find((j) => j.id === jobId);
+    if (!job) continue;
+
+    const explicit = reportByJobId.get(jobId);
+    const pendingSim = curState.pendingDisconnectOutcomes[jobId];
+    const outcome: WorkerApprovalOutcomeReport['outcome'] =
+      explicit?.outcome ?? pendingSim?.outcome ?? 'uncertain';
+    const finalContent = explicit?.finalContent ?? pendingSim?.finalContent ?? null;
+    const errorText = explicit?.errorText ?? pendingSim?.errorText ?? null;
+    delete curState.pendingDisconnectOutcomes[jobId];
+
+    const now = Date.now();
+    job.connectionState = 'reconciled';
+    job.approvalOutcome = outcome;
+    job.updatedAt = now;
+
+    if (outcome === 'approved_executed') {
+      appendRemoteJobEvent(
+        curState,
+        jobId,
+        'reconciled_approved_executed',
+        `${job.assignedComputerName} confirmed the approved action already executed.`,
+      );
+      writeState(curState);
+      const done = await completeBrowserRemoteJobNow(
+        jobId,
+        finalContent ||
+          `Verified on reconnect: ${job.assignedComputerName} already executed the approved action cleanly (${job.resolvedAccountName ?? 'remote account'}).`,
+      );
+      if (done) reconciled.push(done);
+    } else if (outcome === 'declined_blocked') {
+      job.status = 'stopped';
+      job.progressStage = 'Verified on return · Not executed';
+      job.progressText = `${job.assignedComputerName} confirmed the action was declined and did not run.`;
+      job.completedAt = now;
+      appendRemoteJobEvent(curState, jobId, 'reconciled_declined_blocked', job.progressText);
+      writeState(curState);
+      reconciled.push({ ...job });
+    } else if (outcome === 'pending') {
+      job.status = 'awaiting_approval';
+      job.progressStage = 'Reconnected · Still waiting for approval';
+      job.progressText = `${job.assignedComputerName} is still waiting for your Approve or Decline decision.`;
+      appendRemoteJobEvent(curState, jobId, 'reconciled_pending', job.progressText);
+      writeState(curState);
+      reconciled.push({ ...job });
+    } else {
+      job.status = 'needs_review';
+      job.progressStage = 'Needs review';
+      job.progressText =
+        errorText ||
+        `${job.assignedComputerName} reconnected, but the approval outcome could not be verified automatically. Review before retrying.`;
+      job.errorText = errorText ?? null;
+      appendRemoteJobEvent(curState, jobId, 'reconciled_needs_review', job.progressText);
+      writeState(curState);
+      reconciled.push({ ...job });
+    }
+  }
+
+  emitRemoteJobsChanged();
+  return reconciled;
 }

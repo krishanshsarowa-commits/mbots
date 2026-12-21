@@ -36,6 +36,7 @@ import {
   type ProviderCapabilities,
 } from '../lib/api';
 import { plainText } from '../lib/ownerText';
+import { useComputersStore } from '../stores/computersStore';
 import { useMinionsStore } from '../stores/minionsStore';
 import {
   PROVIDER_IDS,
@@ -148,6 +149,10 @@ export function ProvidersView({
 
   const minions = useMinionsStore((s) => s.minions);
   const showToast = useToastStore((s) => s.showToast);
+  const computersOverview = useComputersStore((s) => s.overview);
+  const remoteAccounts = useComputersStore((s) => s.remoteAccounts);
+  const loadComputersOverview = useComputersStore((s) => s.loadOverview);
+  const loadRemoteAccounts = useComputersStore((s) => s.loadRemoteAccounts);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [statusFilter, setStatusFilter] = useState<ProvidersFilter>('all');
@@ -201,6 +206,29 @@ export function ProvidersView({
       void hydrateProviders();
     }
   }, [hydrateProviders, loaded, loading]);
+
+  useEffect(() => {
+    void loadComputersOverview().catch(() => {});
+    void loadRemoteAccounts(null).catch(() => {});
+  }, [loadComputersOverview, loadRemoteAccounts]);
+
+  const pairedComputers = useMemo(
+    () => (computersOverview?.pairedComputers ?? []).filter((c) => c.status === 'paired'),
+    [computersOverview?.pairedComputers],
+  );
+  const selectedPairedComputer = useMemo(
+    () =>
+      selectedComputerId !== 'local'
+        ? pairedComputers.find((c) => c.deviceId === selectedComputerId) ?? null
+        : null,
+    [pairedComputers, selectedComputerId],
+  );
+  const selectedRemoteReadyCount = useMemo(() => {
+    if (!selectedPairedComputer) return 0;
+    return remoteAccounts.filter(
+      (a) => a.computerId === selectedPairedComputer.deviceId && a.state === 'ready',
+    ).length;
+  }, [remoteAccounts, selectedPairedComputer]);
 
   // Only a broken program path needs the editor. Keep sign-in and enable within reach.
   const openedInitialRef = useRef<string | null>(null);
@@ -304,6 +332,20 @@ export function ProvidersView({
   );
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
+  const selectedRemoteAccounts = useMemo(() => {
+    if (!selectedPairedComputer) return [];
+    return remoteAccounts.filter((a) => {
+      if (a.computerId !== selectedPairedComputer.deviceId) return false;
+      if (providerFilter !== 'all' && a.providerId !== providerFilter) return false;
+      if (statusFilter === 'ready' && a.state !== 'ready') return false;
+      if (statusFilter === 'needs_setup' && a.state === 'ready') return false;
+      if (normalizedQuery) {
+        const hay = `${a.name} ${PROVIDER_LABELS[a.providerId]} ${a.defaultModel ?? ''}`.toLowerCase();
+        if (!hay.includes(normalizedQuery)) return false;
+      }
+      return true;
+    });
+  }, [normalizedQuery, providerFilter, remoteAccounts, selectedPairedComputer, statusFilter]);
   const filteredAccounts = useMemo(() => {
     return accounts.filter((a) => {
       if (providerFilter !== 'all' && a.providerId !== providerFilter) return false;
@@ -999,7 +1041,9 @@ export function ProvidersView({
                   <DotText text="AI PROVIDERS" label="AI Providers" height={16} />
                 </h1>
                 <p className="mt-0.5 text-xs text-fg-secondary truncate">
-                  This computer · {readyCount} {readyCount === 1 ? 'account' : 'accounts'} ready
+                  {selectedPairedComputer
+                    ? `${selectedPairedComputer.displayName} · ${selectedRemoteReadyCount} ${selectedRemoteReadyCount === 1 ? 'account' : 'accounts'} ready`
+                    : `This computer · ${readyCount} ${readyCount === 1 ? 'account' : 'accounts'} ready`}
                 </p>
               </div>
             </div>
@@ -1009,7 +1053,13 @@ export function ProvidersView({
                 variant="secondary"
                 size="sm"
                 disabled={loading}
-                onClick={() => void handleRecheck()}
+                onClick={() => {
+                  if (selectedPairedComputer) {
+                    void loadRemoteAccounts(selectedPairedComputer.deviceId);
+                  } else {
+                    void handleRecheck();
+                  }
+                }}
               >
                 <RefreshCw
                   className={cn('h-3.5 w-3.5', loading && 'motion-safe:animate-spin')}
@@ -1017,10 +1067,12 @@ export function ProvidersView({
                 />
                 <span>{loading ? 'Checking…' : 'Re-check'}</span>
               </Button>
-              <Button variant="primary" size="sm" onClick={() => openAddModal('codex')}>
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Add account</span>
-              </Button>
+              {!selectedPairedComputer ? (
+                <Button variant="primary" size="sm" onClick={() => openAddModal('codex')}>
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Add account</span>
+                </Button>
+              ) : null}
             </div>
           </div>
         </header>
@@ -1085,7 +1137,7 @@ export function ProvidersView({
             </p>
           ) : null}
 
-          {loaded && readyCount === 0 && !loading ? (
+          {!selectedPairedComputer && loaded && readyCount === 0 && !loading ? (
             <div
               role="status"
               className="rounded-xl border border-danger-border bg-danger-subtle p-3.5 text-xs text-fg-primary"
@@ -1129,6 +1181,91 @@ export function ProvidersView({
             />
           </div>
 
+          {selectedPairedComputer ? (
+            <div className="space-y-3" data-testid="providers-remote-accounts-panel">
+              <div
+                role="note"
+                className="rounded-xl border border-border-strong bg-surface-2 px-3.5 py-2.5 text-xs text-fg-secondary leading-relaxed"
+              >
+                <strong className="text-fg-primary">
+                  Synced accounts on {selectedPairedComputer.displayName}:
+                </strong>{' '}
+                Sign-in and credentials stay strictly on {selectedPairedComputer.displayName}. M Bots
+                syncs only account names, readiness, models, and isolation support so you can assign
+                bots to run on that computer.
+              </div>
+
+              {selectedRemoteAccounts.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border-strong bg-surface p-6 text-center space-y-1.5">
+                  <p className="text-sm font-medium text-fg-primary">
+                    No synced accounts match on {selectedPairedComputer.displayName}.
+                  </p>
+                  <p className="text-xs text-fg-secondary">
+                    Sign in to an AI provider on {selectedPairedComputer.displayName} and keep it
+                    connected over your encrypted session to sync its ready accounts.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {selectedRemoteAccounts.map((acct) => {
+                    const assignedBotsCount = minions.filter(
+                      (m) =>
+                        m.assignedComputerId === selectedPairedComputer.deviceId &&
+                        (!m.remoteAccountId || m.remoteAccountId === acct.accountId),
+                    ).length;
+                    return (
+                      <article
+                        key={`${acct.computerId}:${acct.accountId}`}
+                        data-remote-account-card={acct.accountId}
+                        className="rounded-xl border border-border-subtle bg-surface p-3.5 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <h3 className="text-sm font-semibold text-fg-primary">
+                                {acct.name}
+                              </h3>
+                              <StatusPill state={acct.state} />
+                              <span className="rounded-full border border-border-subtle bg-subtle px-2 py-0.5 text-2xs font-medium text-fg-secondary">
+                                {PROVIDER_LABELS[acct.providerId]}
+                              </span>
+                              {acct.defaultModel ? (
+                                <span className="rounded-full border border-border-subtle bg-canvas px-2 py-0.5 font-mono text-[10px] text-fg-secondary">
+                                  {acct.defaultModel}
+                                </span>
+                              ) : null}
+                              <span
+                                className={cn(
+                                  'rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium',
+                                  acct.supportsIsolation
+                                    ? 'border-border-strong bg-surface-2 text-fg-primary'
+                                    : 'border-border-subtle bg-subtle text-fg-muted',
+                                )}
+                              >
+                                {acct.supportsIsolation
+                                  ? 'Isolated knowledge'
+                                  : 'Blocked on restricted files'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-fg-secondary">
+                              Credentials stay on {selectedPairedComputer.displayName}
+                              {assignedBotsCount > 0
+                                ? ` · ${assignedBotsCount} ${assignedBotsCount === 1 ? 'bot' : 'bots'} assigned`
+                                : ''}
+                            </p>
+                          </div>
+                          <span className="rounded-full border border-border-subtle bg-canvas px-2 py-0.5 font-mono text-[10px] text-fg-secondary">
+                            Read only
+                          </span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
           {/* Grouped account sections by provider */}
           {groupedProviders.length === 0 ? (
             <div className="rounded-xl border border-border-subtle bg-surface p-6 text-center space-y-1.5">
@@ -1415,6 +1552,8 @@ export function ProvidersView({
               </Button>
             </section>
           ) : null}
+            </>
+          )}
         </div>
       </div>
 
@@ -2052,16 +2191,22 @@ export function ProvidersView({
           aria-label="Provider filters"
           className="w-sidebar shrink-0 h-full flex flex-col border-r border-border-subtle bg-sidebar min-h-0 overflow-y-auto mbots-scroll px-2 min-[900px]:px-2.5 py-3 space-y-5"
         >
-          {/* Computers section — structured for paired remote computers in B.16–B.17 */}
+          {/* Computers section — local + paired computers */}
           <section aria-label="Computers" className="space-y-1.5">
             <h2 className="px-2 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-fg-muted">
               Computer
             </h2>
             <button
               type="button"
+              data-testid="providers-computer-local"
               aria-pressed={selectedComputerId === 'local'}
               onClick={() => setSelectedComputer('local')}
-              className="w-full flex items-center justify-between gap-2 rounded-lg border border-border-strong bg-surface px-2.5 py-2 text-left shadow-xs"
+              className={cn(
+                'w-full flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors duration-fast',
+                selectedComputerId === 'local'
+                  ? 'border-border-strong bg-surface shadow-xs'
+                  : 'border-transparent hover:bg-hover',
+              )}
             >
               <span className="flex items-center gap-2 min-w-0">
                 <Laptop className="h-3.5 w-3.5 shrink-0 text-fg-primary" aria-hidden="true" />
@@ -2082,6 +2227,47 @@ export function ProvidersView({
                 aria-hidden="true"
               />
             </button>
+
+            {pairedComputers.map((pc) => {
+              const pcReadyCount = remoteAccounts.filter(
+                (a) => a.computerId === pc.deviceId && a.state === 'ready',
+              ).length;
+              const selected = selectedComputerId === pc.deviceId;
+              return (
+                <button
+                  key={pc.deviceId}
+                  type="button"
+                  data-testid={`providers-computer-${pc.deviceId}`}
+                  aria-pressed={selected}
+                  onClick={() => setSelectedComputer(pc.deviceId)}
+                  className={cn(
+                    'w-full flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors duration-fast',
+                    selected
+                      ? 'border-border-strong bg-surface shadow-xs'
+                      : 'border-transparent hover:bg-hover',
+                  )}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Laptop className="h-3.5 w-3.5 shrink-0 text-fg-secondary" aria-hidden="true" />
+                    <span className="min-w-0">
+                      <span className="block text-xs font-semibold text-fg-primary truncate">
+                        {pc.displayName}
+                      </span>
+                      <span className="block text-[11px] text-fg-muted truncate">
+                        {pcReadyCount} {pcReadyCount === 1 ? 'account' : 'accounts'} ready
+                      </span>
+                    </span>
+                  </span>
+                  <span
+                    className={cn(
+                      'h-2 w-2 shrink-0 rounded-full',
+                      pcReadyCount > 0 ? 'bg-fg-primary' : 'bg-border-strong',
+                    )}
+                    aria-hidden="true"
+                  />
+                </button>
+              );
+            })}
           </section>
 
           {/* Status filters */}

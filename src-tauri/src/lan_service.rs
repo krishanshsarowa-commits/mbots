@@ -115,6 +115,8 @@ pub struct LocalDeviceIdentity {
     pub lan_enabled: bool,
     pub lan_port: u16,
     pub discovery_enabled: bool,
+    #[serde(default)]
+    pub allow_remote_runs: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -126,6 +128,8 @@ pub struct UpdateLocalComputerInput {
     pub lan_enabled: Option<bool>,
     pub lan_port: Option<u16>,
     pub discovery_enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_remote_runs: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,7 +332,8 @@ impl Database {
         let existing = conn
             .query_row(
                 "SELECT device_id, display_name, platform, fingerprint, role,
-                        lan_enabled, lan_port, discovery_enabled, created_at, updated_at
+                        lan_enabled, lan_port, discovery_enabled, allow_remote_runs,
+                        created_at, updated_at
                  FROM local_device_identity WHERE id = 1",
                 [],
                 |r| {
@@ -341,8 +346,9 @@ impl Database {
                         lan_enabled: r.get::<_, i64>(5)? != 0,
                         lan_port: r.get::<_, i64>(6)? as u16,
                         discovery_enabled: r.get::<_, i64>(7)? != 0,
-                        created_at: r.get(8)?,
-                        updated_at: r.get(9)?,
+                        allow_remote_runs: r.get::<_, i64>(8)? != 0,
+                        created_at: r.get(9)?,
+                        updated_at: r.get(10)?,
                     })
                 },
             )
@@ -369,8 +375,9 @@ impl Database {
 
         conn.execute(
             "INSERT INTO local_device_identity
-             (id, device_id, display_name, platform, fingerprint, role, lan_enabled, lan_port, discovery_enabled, created_at, updated_at)
-             VALUES (1, ?1, ?2, ?3, ?4, 'standalone', 0, ?5, 0, ?6, ?6)",
+             (id, device_id, display_name, platform, fingerprint, role, lan_enabled, lan_port,
+              discovery_enabled, allow_remote_runs, created_at, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, 'standalone', 0, ?5, 0, 0, ?6, ?6)",
             params![device_id, display_name, platform, fingerprint, DEFAULT_LAN_PORT as i64, now],
         )
         .map_err(|e| format!("Failed to save local device identity: {e}"))?;
@@ -384,6 +391,7 @@ impl Database {
             lan_enabled: false,
             lan_port: DEFAULT_LAN_PORT,
             discovery_enabled: false,
+            allow_remote_runs: false,
             created_at: now,
             updated_at: now,
         })
@@ -420,6 +428,9 @@ impl Database {
         if let Some(disc) = input.discovery_enabled {
             current.discovery_enabled = disc;
         }
+        if let Some(allow_runs) = input.allow_remote_runs {
+            current.allow_remote_runs = allow_runs;
+        }
         if current.lan_enabled {
             current.role = "home".to_string();
         } else if current.role == "home" {
@@ -431,7 +442,7 @@ impl Database {
         conn.execute(
             "UPDATE local_device_identity
              SET display_name = ?1, role = ?2, lan_enabled = ?3, lan_port = ?4,
-                 discovery_enabled = ?5, updated_at = ?6
+                 discovery_enabled = ?5, allow_remote_runs = ?6, updated_at = ?7
              WHERE id = 1",
             params![
                 current.display_name,
@@ -439,6 +450,7 @@ impl Database {
                 if current.lan_enabled { 1 } else { 0 },
                 current.lan_port as i64,
                 if current.discovery_enabled { 1 } else { 0 },
+                if current.allow_remote_runs { 1 } else { 0 },
                 now,
             ],
         )
@@ -1210,6 +1222,7 @@ impl LanRuntime {
                             lan_enabled: Some(true),
                             lan_port: None,
                             discovery_enabled: None,
+                            allow_remote_runs: None,
                         },
                     )?;
                 }
@@ -2001,6 +2014,68 @@ impl LanRuntime {
         serde_json::from_value(val)
             .map_err(|e| format!("Failed to parse shared channel messages: {e}"))
     }
+
+    // ---- B.17 Encrypted Worker Execution RPC Client Methods ----
+    // Used by worker-side capability sync, live dual-instance TCP tests, and worker loops.
+
+    pub fn register_worker_capabilities(
+        &self,
+        caps: &crate::remote_jobs::SyncedWorkerCapabilitiesInput,
+    ) -> Result<Vec<crate::remote_jobs::RemoteComputerAccount>, String> {
+        let params = serde_json::to_value(caps).map_err(|e| e.to_string())?;
+        let val = self.call_home_rpc("worker.register_capabilities", params)?;
+        serde_json::from_value(val)
+            .map_err(|e| format!("Failed to parse synced remote account response: {e}"))
+    }
+
+    #[allow(dead_code)]
+    pub fn claim_next_worker_job(&self) -> Result<Option<crate::remote_jobs::RemoteJob>, String> {
+        let val = self.call_home_rpc("worker.claim_job", json!({}))?;
+        serde_json::from_value(val)
+            .map_err(|e| format!("Failed to parse claimed remote job: {e}"))
+    }
+
+    #[allow(dead_code)]
+    pub fn report_worker_job_event(
+        &self,
+        progress: &crate::remote_jobs::WorkerJobProgressInput,
+    ) -> Result<crate::remote_jobs::WorkerControlAck, String> {
+        let params = serde_json::to_value(progress).map_err(|e| e.to_string())?;
+        let val = self.call_home_rpc("worker.report_event", params)?;
+        serde_json::from_value(val)
+            .map_err(|e| format!("Failed to parse worker event acknowledgment: {e}"))
+    }
+
+    #[allow(dead_code)]
+    pub fn poll_worker_job_control(
+        &self,
+        job_id: &str,
+    ) -> Result<crate::remote_jobs::WorkerControlAck, String> {
+        let val = self.call_home_rpc("worker.poll_control", json!({ "jobId": job_id }))?;
+        serde_json::from_value(val)
+            .map_err(|e| format!("Failed to parse worker control acknowledgment: {e}"))
+    }
+
+    #[allow(dead_code)]
+    pub fn reconcile_worker_jobs_with_home(
+        &self,
+        reports: &[crate::remote_jobs::WorkerApprovalOutcomeReport],
+    ) -> Result<Vec<crate::remote_jobs::RemoteJob>, String> {
+        let val = self.call_home_rpc("worker.reconcile_jobs", json!({ "reports": reports }))?;
+        serde_json::from_value(val)
+            .map_err(|e| format!("Failed to parse reconciled remote jobs: {e}"))
+    }
+
+    #[allow(dead_code)]
+    pub fn report_worker_usage_to_home(
+        &self,
+        usage: &crate::remote_jobs::WorkerUsageReport,
+    ) -> Result<crate::remote_jobs::RemoteUsageIngestResult, String> {
+        let params = serde_json::to_value(usage).map_err(|e| e.to_string())?;
+        let val = self.call_home_rpc("worker.report_usage", params)?;
+        serde_json::from_value(val)
+            .map_err(|e| format!("Failed to parse remote usage ingestion reply: {e}"))
+    }
 }
 
 // ---- TCP Dial & Ephemeral X25519 Handshake Helpers ----
@@ -2373,7 +2448,7 @@ fn handle_home_client_connection(
             )
         });
 
-        let rpc_resp = dispatch_home_rpc(&db, &identity, &live_rec.scope, req);
+        let rpc_resp = dispatch_home_rpc(&db, &identity, &auth.device_id, &live_rec.scope, req);
         if serde_json::to_vec(&rpc_resp)
             .ok()
             .and_then(|b| cipher.write_encrypted_frame(&mut stream, &b).ok())
@@ -2384,6 +2459,7 @@ fn handle_home_client_connection(
     }
 
     unregister_peer_handle(&active_peers, &auth.device_id, &conn_id);
+    let _ = db.mark_remote_computer_disconnected(&auth.device_id, "LAN session closed");
 }
 
 fn unregister_peer_handle(
@@ -2609,6 +2685,7 @@ fn handle_home_pairing(
 fn dispatch_home_rpc(
     db: &Database,
     identity: &LocalDeviceIdentity,
+    peer_device_id: &str,
     scope: &str,
     req: RpcRequest,
 ) -> RpcResponse {
@@ -2698,6 +2775,95 @@ fn dispatch_home_rpc(
                 .list_channel_messages(channel_id, limit, before_id)
                 .map_err(|e| ("DB_ERR", e))?;
             serde_json::to_value(page).map_err(|e| ("SER_ERR", e.to_string()))
+        })(),
+        "worker.register_capabilities" => (|| {
+            if scope != "workspace_read_write" {
+                return Err((
+                    "SCOPE_DENIED",
+                    "Read-only computers cannot register as remote execution workers.".to_string(),
+                ));
+            }
+            let input: crate::remote_jobs::SyncedWorkerCapabilitiesInput =
+                serde_json::from_value(req.params)
+                    .map_err(|e| ("BAD_PARAMS", format!("Invalid capabilities payload: {e}")))?;
+            let saved = db
+                .upsert_remote_computer_capabilities(peer_device_id, &input)
+                .map_err(|e| ("DB_ERR", e))?;
+            serde_json::to_value(saved).map_err(|e| ("SER_ERR", e.to_string()))
+        })(),
+        "worker.claim_job" => (|| {
+            if scope != "workspace_read_write" {
+                return Err((
+                    "SCOPE_DENIED",
+                    "Read-only computers cannot claim remote jobs.".to_string(),
+                ));
+            }
+            let claimed = db
+                .claim_next_remote_job(peer_device_id)
+                .map_err(|e| ("DB_ERR", e))?;
+            serde_json::to_value(claimed).map_err(|e| ("SER_ERR", e.to_string()))
+        })(),
+        "worker.report_event" => (|| {
+            if scope != "workspace_read_write" {
+                return Err((
+                    "SCOPE_DENIED",
+                    "Read-only computers cannot update remote jobs.".to_string(),
+                ));
+            }
+            let input: crate::remote_jobs::WorkerJobProgressInput =
+                serde_json::from_value(req.params)
+                    .map_err(|e| ("BAD_PARAMS", format!("Invalid progress payload: {e}")))?;
+            let ack = db
+                .record_worker_job_progress(peer_device_id, &input)
+                .map_err(|e| ("DB_ERR", e))?;
+            serde_json::to_value(ack).map_err(|e| ("SER_ERR", e.to_string()))
+        })(),
+        "worker.poll_control" => (|| {
+            let job_id = req
+                .params
+                .get("jobId")
+                .and_then(|v| v.as_str())
+                .ok_or(("BAD_PARAMS", "Missing jobId.".to_string()))?;
+            let ack = db
+                .poll_worker_job_control(peer_device_id, job_id)
+                .map_err(|e| ("DB_ERR", e))?;
+            serde_json::to_value(ack).map_err(|e| ("SER_ERR", e.to_string()))
+        })(),
+        "worker.reconcile_jobs" => (|| {
+            if scope != "workspace_read_write" {
+                return Err((
+                    "SCOPE_DENIED",
+                    "Read-only computers cannot reconcile remote jobs.".to_string(),
+                ));
+            }
+            let reports: Vec<crate::remote_jobs::WorkerApprovalOutcomeReport> = req
+                .params
+                .get("reports")
+                .cloned()
+                .ok_or(("BAD_PARAMS", "Missing reports list.".to_string()))
+                .and_then(|v| {
+                    serde_json::from_value(v)
+                        .map_err(|e| ("BAD_PARAMS", format!("Invalid reconcile reports: {e}")))
+                })?;
+            let reconciled = db
+                .reconcile_worker_jobs(peer_device_id, &reports)
+                .map_err(|e| ("DB_ERR", e))?;
+            serde_json::to_value(reconciled).map_err(|e| ("SER_ERR", e.to_string()))
+        })(),
+        "worker.report_usage" => (|| {
+            if scope != "workspace_read_write" {
+                return Err((
+                    "SCOPE_DENIED",
+                    "Read-only computers cannot submit remote usage.".to_string(),
+                ));
+            }
+            let usage: crate::remote_jobs::WorkerUsageReport =
+                serde_json::from_value(req.params)
+                    .map_err(|e| ("BAD_PARAMS", format!("Invalid usage payload: {e}")))?;
+            let res = db
+                .ingest_remote_job_usage(peer_device_id, &usage)
+                .map_err(|e| ("DB_ERR", e))?;
+            serde_json::to_value(res).map_err(|e| ("SER_ERR", e.to_string()))
         })(),
         _ => Err(("UNKNOWN_METHOD", "Unsupported workspace request.".to_string())),
     };
@@ -2803,6 +2969,7 @@ mod tests {
                     lan_enabled: Some(true),
                     lan_port: Some(0),
                     discovery_enabled: Some(false),
+                    allow_remote_runs: None,
                 },
             )
             .unwrap();
@@ -2855,6 +3022,7 @@ mod tests {
                     lan_enabled: Some(false),
                     lan_port: None,
                     discovery_enabled: Some(false),
+                    allow_remote_runs: None,
                 },
             )
             .unwrap();

@@ -837,6 +837,10 @@ export function App() {
           <ComputersView
             onClose={closeComputersWorkspace}
             onOpenSharedWorkspace={() => setWorkspaceView(null)}
+            onOpenMinionChat={(id) => {
+              setWorkspaceView(null);
+              void openMinionChat(id);
+            }}
           />
         </Suspense>
       ) : workspaceView === 'usage' ? (

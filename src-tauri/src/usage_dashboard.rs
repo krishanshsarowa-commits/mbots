@@ -18,7 +18,7 @@ pub const FACET_PAGE_SIZE: usize = 50;
 pub const GROUP_PAGE_SIZE: usize = 50;
 
 pub const VALID_RANGES: &[&str] = &["24h", "7d", "30d", "90d"];
-pub const VALID_GROUP_BY: &[&str] = &["model", "day", "bot", "account"];
+pub const VALID_GROUP_BY: &[&str] = &["model", "day", "bot", "account", "computer"];
 pub const VALID_SOURCES: &[&str] = &["mbots", "imported"];
 pub const VALID_FACET_FIELDS: &[&str] = &[
     "provider", "account", "model", "bot", "computer", "source",
@@ -634,6 +634,44 @@ pub fn computer_display_label(computer_id: &str) -> String {
     } else {
         computer_id.trim().to_string()
     }
+}
+
+fn computer_label_for(live_computers: &HashMap<String, String>, computer_id: &str) -> String {
+    if computer_id == LOCAL_COMPUTER_ID {
+        "This computer".to_string()
+    } else if let Some(name) = live_computers.get(computer_id) {
+        if !name.trim().is_empty() {
+            return name.clone();
+        }
+        computer_display_label(computer_id)
+    } else {
+        computer_display_label(computer_id)
+    }
+}
+
+fn load_live_computer_names(conn: &Connection) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT device_id, display_name FROM paired_computers") {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for row in rows.flatten() {
+                if !row.1.trim().is_empty() {
+                    map.insert(row.0, row.1);
+                }
+            }
+        }
+    }
+    if let Ok((dev_id, name)) = conn.query_row(
+        "SELECT device_id, display_name FROM local_device_identity WHERE id = 1",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ) {
+        if !name.trim().is_empty() {
+            map.entry(dev_id).or_insert(name);
+        }
+    }
+    map
 }
 
 fn provider_display_label(provider_id: &str) -> String {
@@ -1654,6 +1692,12 @@ pub fn usage_breakdown_with_conn(
             "COUNT(DISTINCT json_array(u.computer_id, u.provider_id, COALESCE(u.account_id, '__null__')))",
             "attempts DESC, g_comp ASC, g_prov ASC, COALESCE(g_val, '') ASC",
         ),
+        "computer" => (
+            "u.computer_id",
+            "NULL AS g_prov, u.computer_id AS g_val, u.computer_id AS g_comp, NULL AS g_snap",
+            "COUNT(DISTINCT u.computer_id)",
+            "attempts DESC, g_comp ASC",
+        ),
         _ => return Err("Unsupported breakdown grouping.".to_string()),
     };
 
@@ -1664,9 +1708,10 @@ pub fn usage_breakdown_with_conn(
         .query_row(params_from_iter(params.iter()), |r| r.get(0))
         .map_err(|e| format!("Failed to count breakdown rows: {e}"))?;
 
-    // Lookup live names for bots & accounts so renames appear cleanly and removals show unavailable.
+    // Lookup live names for bots, accounts, and paired computers so renames appear cleanly.
     let live_bots = load_live_minion_names(conn)?;
     let live_accounts = load_live_account_names(conn)?;
+    let live_computers = load_live_computer_names(conn);
 
     let sql = format!(
         "{cte} SELECT {select_meta}, {cols} FROM filtered u GROUP BY {group_expr} ORDER BY {order_sql} LIMIT ? OFFSET ?"
@@ -1758,7 +1803,7 @@ pub fn usage_breakdown_with_conn(
                         Some(format!(
                             "{} · {}",
                             provider_display_label(&prov),
-                            computer_display_label(&comp)
+                            computer_label_for(&live_computers, &comp)
                         )),
                         false,
                     ),
@@ -1768,7 +1813,7 @@ pub fn usage_breakdown_with_conn(
                             Some(format!(
                                 "{} · {}",
                                 provider_display_label(&prov),
-                                computer_display_label(&comp)
+                                computer_label_for(&live_computers, &comp)
                             )),
                             false,
                         ),
@@ -1779,7 +1824,7 @@ pub fn usage_breakdown_with_conn(
                             Some(format!(
                                 "{} · {} · Removed",
                                 provider_display_label(&prov),
-                                computer_display_label(&comp)
+                                computer_label_for(&live_computers, &comp)
                             )),
                             true,
                         ),
@@ -1797,6 +1842,27 @@ pub fn usage_breakdown_with_conn(
                     computer_id: Some(comp),
                     is_unknown,
                     is_unavailable: unavailable,
+                    totals,
+                }
+            }
+            "computer" => {
+                let comp = g_comp.clone().unwrap_or_else(|| LOCAL_COMPUTER_ID.to_string());
+                let is_local = comp == LOCAL_COMPUTER_ID;
+                let label = computer_label_for(&live_computers, &comp);
+                let secondary = if is_local {
+                    Some("Local computer".to_string())
+                } else {
+                    Some("Paired computer".to_string())
+                };
+                UsageBreakdownRow {
+                    key: comp.clone(),
+                    filter_value: Some(comp.clone()),
+                    label,
+                    secondary_label: secondary,
+                    provider_id: None,
+                    computer_id: Some(comp),
+                    is_unknown: false,
+                    is_unavailable: false,
                     totals,
                 }
             }
@@ -1840,6 +1906,7 @@ pub fn usage_page_with_conn(
 
     let live_bots = load_live_minion_names(conn)?;
     let live_accounts = load_live_account_names(conn)?;
+    let live_computers = load_live_computer_names(conn);
 
     let mut stmt = conn
         .prepare(&sql)
@@ -1871,7 +1938,7 @@ pub fn usage_page_with_conn(
         out.push(UsageLedgerRow {
             id: row.get(0).map_err(map_err)?,
             source: row.get(1).map_err(map_err)?,
-            computer_label: computer_display_label(&computer_id),
+            computer_label: computer_label_for(&live_computers, &computer_id),
             computer_id,
             provider_id: row.get(3).map_err(map_err)?,
             account_id,
@@ -1974,6 +2041,7 @@ pub fn usage_facets_with_conn(
     };
 
     // 2. Accounts (range records + any accounts with quota/history on selected computers)
+    let live_computers_facets = load_live_computer_names(conn);
     let accounts = {
         let (search, offset) = search_for("account");
         let sql = format!(
@@ -2017,7 +2085,7 @@ pub fn usage_facets_with_conn(
                         Some(format!(
                             "{} · {}",
                             provider_display_label(&prov),
-                            computer_display_label(&comp)
+                            computer_label_for(&live_computers_facets, &comp)
                         )),
                         false,
                     )
@@ -2058,7 +2126,7 @@ pub fn usage_facets_with_conn(
             let sec = Some(format!(
                 "{} · {}",
                 provider_display_label(&prov),
-                computer_display_label(&comp)
+                computer_label_for(&live_computers_facets, &comp)
             ));
             if search.is_empty()
                 || name.to_ascii_lowercase().contains(&search)
@@ -2189,7 +2257,7 @@ pub fn usage_facets_with_conn(
         page_facet_options(all, offset)
     };
 
-    // 5. Computers (union of range records, provider_accounts, and quota snapshots)
+    // 5. Computers (union of range records, provider_accounts, paired_computers, and quota snapshots)
     let computers = {
         let (search, offset) = search_for("computer");
         let sql = format!(
@@ -2211,6 +2279,7 @@ pub fn usage_facets_with_conn(
         for extra_sql in [
             "SELECT DISTINCT computer_id FROM provider_accounts",
             "SELECT DISTINCT computer_id FROM provider_quota_snapshots",
+            "SELECT DISTINCT device_id FROM paired_computers WHERE status = 'paired'",
         ] {
             if let Ok(mut s) = conn.prepare(extra_sql) {
                 if let Ok(mut rs) = s.query([]) {
@@ -2225,7 +2294,7 @@ pub fn usage_facets_with_conn(
         let mut all: Vec<UsageFacetOption> = counts
             .into_iter()
             .filter_map(|(cid, cnt)| {
-                let label = computer_display_label(&cid);
+                let label = computer_label_for(&live_computers_facets, &cid);
                 if search.is_empty()
                     || label.to_ascii_lowercase().contains(&search)
                     || cid.to_ascii_lowercase().contains(&search)
@@ -2357,6 +2426,21 @@ fn load_live_account_names(
     for row in rows {
         let (comp, id, name) = row.map_err(|e| format!("Failed to collect account name: {e}"))?;
         map.insert((comp, id), name);
+    }
+    if let Ok(mut rstmt) =
+        conn.prepare("SELECT computer_id, account_id, name FROM remote_computer_accounts")
+    {
+        if let Ok(rrows) = rstmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (comp, aid, name) in rrows.flatten() {
+                map.entry((comp, aid)).or_insert(name);
+            }
+        }
     }
     Ok(map)
 }
@@ -2561,6 +2645,7 @@ pub fn collapse_quota_windows_with_conn(
         windows: BTreeMap<String, RawSnap>,
     }
 
+    let live_computers = load_live_computer_names(conn);
     let mut groups: BTreeMap<GroupKey, GroupBucket> = BTreeMap::new();
     for snap in snaps {
         let valid_fp = is_valid_vendor_fingerprint(snap.fingerprint.as_deref());
@@ -2589,7 +2674,7 @@ pub fn collapse_quota_windows_with_conn(
         bucket.members.insert(
             (snap.computer_id.clone(), snap.account_id.clone()),
             QuotaMemberRef {
-                computer_label: computer_display_label(&snap.computer_id),
+                computer_label: computer_label_for(&live_computers, &snap.computer_id),
                 computer_id: snap.computer_id.clone(),
                 account_id: snap.account_id.clone(),
                 account_name: acct_name,
@@ -2659,7 +2744,7 @@ pub fn collapse_quota_windows_with_conn(
             captured_at: None,
             note: Some(note),
             members: vec![QuotaMemberRef {
-                computer_label: computer_display_label(&comp),
+                computer_label: computer_label_for(&live_computers, &comp),
                 computer_id: comp,
                 account_id: aid,
                 account_name: name,

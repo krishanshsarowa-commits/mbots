@@ -13,17 +13,26 @@ import {
   browserCancelPairingInvite,
   browserConnectToHome,
   browserCreatePairingInvite,
+  browserDecideRemoteJobApproval,
   browserDisconnectFromHome,
+  browserDispatchRemoteJob,
   browserGetComputersOverview,
   browserGetRemoteChannelMessages,
+  browserGetRemoteJobDetail,
   browserGetRemoteThreadMessages,
   browserGetRemoteWorkspaceSnapshot,
   browserListNetworkActivity,
+  browserListRemoteComputerAccounts,
+  browserListRemoteJobs,
   browserPairWithHome,
+  browserReconcileRemoteComputerJobs,
+  browserResolveRemoteJobReview,
   browserReturnToLocalWorkspace,
   browserRevokePairedComputer,
   browserScanLanComputers,
   browserSendRemoteThreadMessage,
+  browserStopRemoteJob,
+  browserSyncLocalCapabilitiesToHome,
   browserUpdateLocalComputerSettings,
 } from './browserComputers';
 
@@ -41,6 +50,7 @@ export interface LocalDeviceIdentity {
   lanEnabled: boolean;
   lanPort: number;
   discoveryEnabled: boolean;
+  allowRemoteRuns?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -50,6 +60,7 @@ export interface UpdateLocalComputerInput {
   lanEnabled?: boolean | null;
   lanPort?: number | null;
   discoveryEnabled?: boolean | null;
+  allowRemoteRuns?: boolean | null;
 }
 
 export interface PairingInviteView {
@@ -145,6 +156,109 @@ export interface RemoteWorkspaceSnapshot {
   threadsByMinion: Record<string, Thread[]>;
   channels: Channel[];
   syncedAt: number;
+}
+
+export type RemoteJobStatus =
+  | 'queued'
+  | 'running'
+  | 'awaiting_approval'
+  | 'disconnected'
+  | 'needs_review'
+  | 'completed'
+  | 'stopped'
+  | 'error';
+
+export type RemoteApprovalOutcome =
+  | 'none'
+  | 'pending'
+  | 'approved_executed'
+  | 'declined_blocked'
+  | 'uncertain';
+
+export interface RemoteComputerAccount {
+  computerId: string;
+  accountId: string;
+  providerId: 'codex' | 'claude' | 'opencode' | 'antigravity';
+  name: string;
+  state: 'ready' | 'needs_sign_in' | 'not_installed' | 'disabled' | 'needs_attention';
+  defaultModel: string | null;
+  models: string[];
+  accountFingerprint: string | null;
+  supportsIsolation: boolean;
+  autoEligible: boolean;
+  syncedAt: number;
+}
+
+export interface RemoteJobEvent {
+  id: string;
+  jobId: string;
+  seq: number;
+  eventKind: string;
+  detail: string;
+  createdAt: number;
+}
+
+export interface RemoteJob {
+  id: string;
+  minionId: string;
+  minionName: string;
+  threadId: string;
+  userMessageId: string | null;
+  assistantMessageId: string | null;
+  assignedComputerId: string;
+  assignedComputerName: string;
+  executorDeviceId: string | null;
+  requestedAccountId: string | null;
+  resolvedAccountId: string | null;
+  resolvedAccountName: string | null;
+  resolvedProviderId: 'codex' | 'claude' | 'opencode' | 'antigravity' | null;
+  resolvedModelId: string | null;
+  promptText: string;
+  status: RemoteJobStatus;
+  connectionState: 'online' | 'disconnected' | 'reconciled';
+  stopRequested: boolean;
+  approvalId: string | null;
+  approvalSummary: string;
+  approvalDecision: 'approve' | 'decline' | null;
+  approvalOutcome: RemoteApprovalOutcome;
+  progressStage: string;
+  progressText: string;
+  partialContent: string;
+  toolEvents: Array<{
+    id: string;
+    name: string;
+    summary: string;
+    status: 'running' | 'done' | 'error';
+  }>;
+  errorText: string | null;
+  usageRecordId: string | null;
+  protectedKnowledgeRequired: boolean;
+  idempotencyKey: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface RemoteJobDetail {
+  job: RemoteJob;
+  events: RemoteJobEvent[];
+}
+
+export interface DispatchRemoteJobInput {
+  minionId: string;
+  threadId: string;
+  promptText: string;
+  requestedAccountId?: string | null;
+  idempotencyKey?: string | null;
+}
+
+export interface WorkerApprovalOutcomeReport {
+  jobId: string;
+  approvalId?: string | null;
+  outcome: 'pending' | 'approved_executed' | 'declined_blocked' | 'uncertain';
+  finalContent?: string | null;
+  errorText?: string | null;
 }
 
 export function platformLabel(platform: string): string {
@@ -306,4 +420,101 @@ export async function listNetworkActivityLog(limit = 50): Promise<NetworkActivit
     return invoke<NetworkActivityEntry[]>('list_network_activity_log', { limit });
   }
   return browserListNetworkActivity(limit);
+}
+
+export async function listRemoteComputerAccounts(
+  computerId?: string | null,
+): Promise<RemoteComputerAccount[]> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteComputerAccount[]>('list_remote_computer_accounts', {
+      computerId: computerId ?? null,
+    });
+  }
+  return browserListRemoteComputerAccounts(computerId ?? null);
+}
+
+export async function syncLocalCapabilitiesToHome(): Promise<RemoteComputerAccount[]> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteComputerAccount[]>('sync_local_capabilities_to_home');
+  }
+  return browserSyncLocalCapabilitiesToHome();
+}
+
+export async function dispatchRemoteJob(input: DispatchRemoteJobInput): Promise<RemoteJob> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteJob>('dispatch_remote_job', { input });
+  }
+  return browserDispatchRemoteJob(input);
+}
+
+export async function listRemoteJobs(
+  minionId?: string | null,
+  threadId?: string | null,
+  limit = 40,
+): Promise<RemoteJob[]> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteJob[]>('list_remote_jobs', {
+      minionId: minionId ?? null,
+      threadId: threadId ?? null,
+      limit,
+    });
+  }
+  return browserListRemoteJobs(minionId ?? null, threadId ?? null, limit);
+}
+
+export async function getRemoteJobDetail(jobId: string): Promise<RemoteJobDetail> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteJobDetail>('get_remote_job_detail', { jobId });
+  }
+  return browserGetRemoteJobDetail(jobId);
+}
+
+export async function stopRemoteJob(jobId: string): Promise<RemoteJob> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteJob>('stop_remote_job', { jobId });
+  }
+  return browserStopRemoteJob(jobId);
+}
+
+export async function decideRemoteJobApproval(
+  jobId: string,
+  decision: 'approve' | 'decline',
+  note?: string | null,
+): Promise<RemoteJob> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteJob>('decide_remote_job_approval', {
+      jobId,
+      decision,
+      note: note ?? null,
+    });
+  }
+  return browserDecideRemoteJobApproval(jobId, decision, note ?? null);
+}
+
+export async function resolveRemoteJobReview(
+  jobId: string,
+  outcomeConfirmed: 'completed' | 'stopped',
+  note?: string | null,
+): Promise<RemoteJob> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteJob>('resolve_remote_job_review', {
+      jobId,
+      outcomeConfirmed,
+      note: note ?? null,
+    });
+  }
+  return browserResolveRemoteJobReview(jobId, outcomeConfirmed, note ?? null);
+}
+
+export async function reconcileRemoteComputerJobs(
+  workerDeviceId: string,
+  reports: WorkerApprovalOutcomeReport[],
+): Promise<RemoteJob[]> {
+  if (isTauriEnvironment()) {
+    return invoke<RemoteJob[]>('reconcile_remote_computer_jobs', {
+      workerDeviceId,
+      reports,
+    });
+  }
+  return browserReconcileRemoteComputerJobs(workerDeviceId, reports);
 }

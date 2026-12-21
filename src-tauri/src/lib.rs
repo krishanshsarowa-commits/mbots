@@ -9,6 +9,7 @@ mod crm_reports;
 mod db;
 mod lan_crypto;
 mod lan_service;
+mod remote_jobs;
 mod library;
 mod mcp_gateway;
 mod roles;
@@ -3521,6 +3522,118 @@ fn list_network_activity_log(
     db.list_network_activity(limit.unwrap_or(50))
 }
 
+#[tauri::command]
+fn set_minion_assigned_computer(
+    id: String,
+    computer_id: Option<String>,
+    remote_account_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Minion, String> {
+    db.set_minion_assigned_computer(&id, computer_id.as_deref(), remote_account_id.as_deref())
+}
+
+#[tauri::command]
+fn list_remote_computer_accounts(
+    computer_id: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<remote_jobs::RemoteComputerAccount>, String> {
+    db.list_remote_computer_accounts(computer_id.as_deref())
+}
+
+#[tauri::command]
+fn sync_local_capabilities_to_home(
+    db: tauri::State<'_, Arc<Database>>,
+    accounts_root: tauri::State<'_, ProviderAccountsRoot>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<Vec<remote_jobs::RemoteComputerAccount>, String> {
+    let accounts = db.list_provider_accounts(Some(db::LOCAL_COMPUTER_ID))?;
+    let mut announced = Vec::new();
+    for acct in accounts {
+        let Ok(provider_id) = cli::CliProviderId::from_str_id(&acct.provider_id) else {
+            continue;
+        };
+        let status = cli::detect_single_account(&acct, 0, &accounts_root, &runtime);
+        announced.push(remote_jobs::WorkerAccountAnnouncement {
+            account_id: acct.id,
+            provider_id: provider_id.as_str().to_string(),
+            name: acct.name,
+            state: status.state,
+            default_model: acct.default_model,
+            models: status.models,
+            account_fingerprint: None,
+            auto_eligible: Some(acct.auto_eligible),
+        });
+    }
+    lan.register_worker_capabilities(&remote_jobs::SyncedWorkerCapabilitiesInput {
+        accounts: announced,
+        quota_snapshots: Vec::new(),
+    })
+}
+
+#[tauri::command]
+fn dispatch_remote_job(
+    input: remote_jobs::DispatchRemoteJobInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<remote_jobs::RemoteJob, String> {
+    db.dispatch_remote_job(&input)
+}
+
+#[tauri::command]
+fn list_remote_jobs(
+    minion_id: Option<String>,
+    thread_id: Option<String>,
+    limit: Option<usize>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<remote_jobs::RemoteJob>, String> {
+    db.list_remote_jobs(minion_id.as_deref(), thread_id.as_deref(), limit)
+}
+
+#[tauri::command]
+fn get_remote_job_detail(
+    job_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<remote_jobs::RemoteJobDetail, String> {
+    db.get_remote_job_detail(&job_id)
+}
+
+#[tauri::command]
+fn stop_remote_job(
+    job_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<remote_jobs::RemoteJob, String> {
+    db.request_stop_remote_job(&job_id)
+}
+
+#[tauri::command]
+fn decide_remote_job_approval(
+    job_id: String,
+    decision: String,
+    note: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<remote_jobs::RemoteJob, String> {
+    db.decide_remote_job_approval(&job_id, &decision, note.as_deref())
+}
+
+#[tauri::command]
+fn resolve_remote_job_review(
+    job_id: String,
+    outcome_confirmed: String,
+    note: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<remote_jobs::RemoteJob, String> {
+    db.resolve_remote_job_review(&job_id, &outcome_confirmed, note.as_deref())
+}
+
+#[tauri::command]
+fn reconcile_remote_computer_jobs(
+    worker_device_id: String,
+    reports: Vec<remote_jobs::WorkerApprovalOutcomeReport>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<remote_jobs::RemoteJob>, String> {
+    db.reconcile_worker_jobs(&worker_device_id, &reports)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -3809,7 +3922,17 @@ pub fn run(started_at: Instant) {
             get_remote_thread_messages,
             send_remote_thread_message,
             get_remote_channel_messages,
-            list_network_activity_log
+            list_network_activity_log,
+            set_minion_assigned_computer,
+            list_remote_computer_accounts,
+            sync_local_capabilities_to_home,
+            dispatch_remote_job,
+            list_remote_jobs,
+            get_remote_job_detail,
+            stop_remote_job,
+            decide_remote_job_approval,
+            resolve_remote_job_review,
+            reconcile_remote_computer_jobs
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");
