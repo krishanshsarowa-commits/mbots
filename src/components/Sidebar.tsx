@@ -46,7 +46,18 @@ import {
 import { ProfileMenu } from './ProfileMenu';
 
 export interface SidebarProps {
-  activeWorkspace?: 'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null;
+  activeWorkspace?:
+    | 'briefing'
+    | 'calendar'
+    | 'automations'
+    | 'crm'
+    | 'library'
+    | 'apps'
+    | 'providers'
+    | 'computers'
+    | 'usage'
+    | null;
+  remoteWorkspaceActive?: boolean;
   listCollapsed?: boolean;
   onToggleListCollapsed?: () => void;
   onOpenTeam?: () => void;
@@ -64,6 +75,7 @@ export interface SidebarProps {
   onOpenNewChannel: () => void;
   onOpenRoles: () => void;
   onOpenProviders: () => void;
+  onOpenComputers?: () => void;
   onSelectMinion?: (id: string) => void;
   onSelectChannel?: (id: string) => void;
 }
@@ -251,6 +263,7 @@ const ChannelRow = memo(function ChannelRow({
 
 export function Sidebar({
   activeWorkspace = null,
+  remoteWorkspaceActive = false,
   listCollapsed: controlledCollapsed,
   onToggleListCollapsed,
   onOpenTeam,
@@ -268,6 +281,7 @@ export function Sidebar({
   onOpenNewChannel,
   onOpenRoles,
   onOpenProviders,
+  onOpenComputers,
   onSelectMinion,
   onSelectChannel,
 }: SidebarProps) {
@@ -735,17 +749,20 @@ export function Sidebar({
           onOpenApps={onOpenAppsModal ?? onOpenApps}
           onOpenRoles={onOpenRoles}
           onOpenProviders={onOpenProviders}
+          onOpenComputers={onOpenComputers}
           providerAttention={providersLoaded && !hasReadyProvider}
         />
       </nav>
 
       {/* Collapsible Contextual Team List — 240px desktop / 186px compact */}
       {!isCollapsed &&
+      !remoteWorkspaceActive &&
       activeWorkspace !== 'calendar' &&
       activeWorkspace !== 'crm' &&
       activeWorkspace !== 'library' &&
       activeWorkspace !== 'apps' &&
       activeWorkspace !== 'providers' &&
+      activeWorkspace !== 'computers' &&
       activeWorkspace !== 'usage' ? (
         <div
           aria-label="Team list panel"

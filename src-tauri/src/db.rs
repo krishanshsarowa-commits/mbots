@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 20;
+pub const LATEST_SCHEMA_VERSION: u32 = 21;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -9973,6 +9973,92 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 20: {e}"))?;
     }
 
+    if version < 21 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start migration 21: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to read schema version: {e}"))?;
+        if current < 21 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS local_device_identity (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     device_id TEXT NOT NULL UNIQUE,
+                     display_name TEXT NOT NULL,
+                     platform TEXT NOT NULL CHECK (platform IN ('windows', 'linux', 'macos')),
+                     fingerprint TEXT NOT NULL,
+                     role TEXT NOT NULL DEFAULT 'standalone' CHECK (role IN ('standalone', 'home', 'peer')),
+                     lan_enabled INTEGER NOT NULL DEFAULT 0,
+                     lan_port INTEGER NOT NULL DEFAULT 48160 CHECK (lan_port >= 0 AND lan_port <= 65535),
+                     discovery_enabled INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS pairing_invites (
+                     id TEXT PRIMARY KEY,
+                     invite_code_hash TEXT NOT NULL UNIQUE,
+                     scope TEXT NOT NULL DEFAULT 'workspace_read_write'
+                         CHECK (scope IN ('workspace_read', 'workspace_read_write')),
+                     label TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL,
+                     expires_at INTEGER NOT NULL,
+                     consumed_at INTEGER,
+                     consumed_by_device_id TEXT,
+                     revoked_at INTEGER,
+                     failed_attempts INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS paired_computers (
+                     device_id TEXT PRIMARY KEY,
+                     relation TEXT NOT NULL CHECK (relation IN ('peer_client', 'home_host')),
+                     display_name TEXT NOT NULL,
+                     platform TEXT NOT NULL CHECK (platform IN ('windows', 'linux', 'macos')),
+                     fingerprint TEXT NOT NULL,
+                     scope TEXT NOT NULL DEFAULT 'workspace_read_write'
+                         CHECK (scope IN ('workspace_read', 'workspace_read_write')),
+                     route_kind TEXT NOT NULL DEFAULT 'lan'
+                         CHECK (route_kind IN ('lan', 'tailscale', 'cloudflare')),
+                     last_endpoint TEXT NOT NULL DEFAULT '',
+                     auth_token_hash TEXT NOT NULL DEFAULT '',
+                     status TEXT NOT NULL DEFAULT 'paired' CHECK (status IN ('paired', 'revoked')),
+                     paired_at INTEGER NOT NULL,
+                     last_seen_at INTEGER,
+                     revoked_at INTEGER,
+                     revoked_reason TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE IF NOT EXISTS network_activity_log (
+                     id TEXT PRIMARY KEY,
+                     event_kind TEXT NOT NULL,
+                     device_id TEXT,
+                     device_name TEXT NOT NULL DEFAULT '',
+                     route_kind TEXT NOT NULL DEFAULT 'lan',
+                     remote_addr TEXT NOT NULL DEFAULT '',
+                     outcome TEXT NOT NULL CHECK (outcome IN ('allowed', 'denied', 'revoked', 'disconnected', 'reconnected', 'recorded')),
+                     detail TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_pairing_invites_expires
+                     ON pairing_invites(expires_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_pairing_invites_hash
+                     ON pairing_invites(invite_code_hash);
+                 CREATE INDEX IF NOT EXISTS idx_paired_computers_relation
+                     ON paired_computers(relation, status, paired_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_paired_computers_status
+                     ON paired_computers(status, last_seen_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_network_activity_created
+                     ON network_activity_log(created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_network_activity_device
+                     ON network_activity_log(device_id, created_at DESC)
+                     WHERE device_id IS NOT NULL;
+                 PRAGMA user_version = 21;",
+            )
+            .map_err(|e| format!("failed to apply migration 21 schema: {e}"))?;
+            version = 21;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 21: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -9989,7 +10075,17 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v21_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS network_activity_log;
+             DROP TABLE IF EXISTS paired_computers;
+             DROP TABLE IF EXISTS pairing_invites;
+             DROP TABLE IF EXISTS local_device_identity;",
+        );
+    }
+
     fn drop_v20_tables(conn: &Connection) {
+        drop_v21_tables(conn);
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS crm_score_audit_events;
              DROP TABLE IF EXISTS crm_lead_scores;
@@ -12625,5 +12721,91 @@ mod tests {
             .unwrap();
         assert_eq!(report.currencies.len(), 1);
         assert_eq!(report.currencies[0].open_weighted_minor, 2_372_500);
+    }
+
+    #[test]
+    fn migration_20_to_21_creates_lan_pairing_tables_and_preserves_b15_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let co = db
+            .save_crm_company(&crate::crm::SaveCrmCompanyInput {
+                id: None,
+                name: "Northstar Studio".into(),
+                domain: Some("northstar.studio".into()),
+                industry: None,
+                website: None,
+                phone: None,
+                location: None,
+                summary: None,
+                owner_minion_id: None,
+                allow_duplicate: None,
+            })
+            .unwrap();
+        let deal = db
+            .save_crm_deal(&crate::crm::SaveCrmDealInput {
+                id: None,
+                title: "Northstar LAN Deal".into(),
+                company_id: Some(co.id),
+                primary_contact_id: None,
+                stage_id: Some("stage-proposal".into()),
+                amount_minor: Some(2_000_000),
+                currency: Some("USD".into()),
+                manual_probability: Some(50),
+                clear_manual_probability: false,
+                expected_close_date: Some("2027-06-01".into()),
+                close_reason: None,
+                owner_minion_id: None,
+                next_step: None,
+                summary: None,
+            })
+            .unwrap();
+        let _ = db
+            .set_crm_deal_score_override(&crate::crm_reports::SetCrmLeadScoreOverrideInput {
+                deal_id: deal.id.clone(),
+                override_score: Some(88),
+                reason: Some("Prior B.15 override".into()),
+            })
+            .unwrap();
+        drop(db);
+
+        // Downgrade cleanly to schema 20 (pre-B.16)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v21_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 20;").unwrap();
+        }
+
+        // Reopen -> Migration 20 -> 21 applies cleanly and preserves B.15 data
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let intel = upgraded.get_crm_deal_intelligence(&deal.id).unwrap();
+        assert_eq!(intel.lead_score.owner_override_score, Some(88));
+        let conn = upgraded.lock_conn().unwrap();
+        let lan_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('local_device_identity','pairing_invites','paired_computers','network_activity_log')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lan_tables, 4);
+        let lan_indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN (
+                     'idx_pairing_invites_expires',
+                     'idx_pairing_invites_hash',
+                     'idx_paired_computers_relation',
+                     'idx_paired_computers_status',
+                     'idx_network_activity_created',
+                     'idx_network_activity_device'
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lan_indexes, 6);
     }
 }

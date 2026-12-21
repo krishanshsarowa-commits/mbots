@@ -5,6 +5,7 @@ import {
   CalendarClock,
   Cpu,
   GitFork,
+  Laptop,
   Monitor,
   Moon,
   Plug,
@@ -12,6 +13,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useAppsStore } from '../stores/appsStore';
+import { useComputersStore } from '../stores/computersStore';
 import { useScheduleCounts } from '../stores/scheduleCounts';
 import { useProvidersStore } from '../stores/providersStore';
 import {
@@ -57,6 +59,7 @@ export function ProfileMenuItems({
   onOpenApps,
   onOpenRoles,
   onOpenProviders,
+  onOpenComputers,
 }: ProfileMenuProps & { close: () => void }) {
   const preference = useThemeStore((state) => state.preference);
   const setTheme = useThemeStore((state) => state.setTheme);
@@ -79,6 +82,17 @@ export function ProfileMenuItems({
   );
   const { active: activeAutomationsCount, unread } = useScheduleCounts();
   const briefingUnread = unread + useAppsStore((state) => state.pendingApprovals.length);
+  const computersOverview = useComputersStore((state) => state.overview);
+  const computersBadge =
+    computersOverview?.activeHome?.status === 'connected'
+      ? 'LAN'
+      : computersOverview?.activeHome?.status === 'offline'
+        ? 'Offline'
+        : computersOverview?.activeHome?.status === 'revoked'
+          ? 'Revoked'
+          : computersOverview?.lanServerRunning
+            ? 'Home'
+            : null;
 
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -232,6 +246,34 @@ export function ProfileMenuItems({
           </span>
         ) : null}
       </button>
+      {onOpenComputers ? (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            close();
+            onOpenComputers();
+          }}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        >
+          <span className="flex items-center gap-2">
+            <Laptop className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Paired Computers</span>
+          </span>
+          {computersBadge ? (
+            <span
+              className={cn(
+                'rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none',
+                computersBadge === 'Revoked'
+                  ? 'border-danger-border bg-danger-subtle text-danger-ink'
+                  : 'border-border-strong bg-subtle text-fg-primary',
+              )}
+            >
+              {computersBadge}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
       <button
         type="button"
         role="menuitem"

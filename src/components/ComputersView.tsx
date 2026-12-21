@@ -1,0 +1,1223 @@
+import { useEffect, useId, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  KeyRound,
+  Laptop,
+  Link2,
+  Loader2,
+  Power,
+  Radar,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { formatApiError } from '../lib/api';
+import {
+  platformLabel,
+  scopeLabel,
+  type NetworkActivityEntry,
+  type PairedComputer,
+  type PairingScope,
+} from '../lib/computersApi';
+import { useComputersStore } from '../stores/computersStore';
+import { useToastStore } from '../stores/toastStore';
+import {
+  Button,
+  DotText,
+  IndustrialBackdrop,
+  isTopOverlayLayer,
+  registerOverlayLayer,
+  cn,
+} from '../ui';
+
+export interface ComputersViewProps {
+  onClose?: () => void;
+  onOpenSharedWorkspace?: () => void;
+}
+
+function formatDateTime(ts: number | null): string {
+  if (!ts) return 'Never';
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(new Date(ts));
+  } catch {
+    return '';
+  }
+}
+
+function activityEventLabel(kind: string): string {
+  switch (kind) {
+    case 'device_paired':
+      return 'Device paired';
+    case 'session_connected':
+      return 'Connected';
+    case 'session_reconnected':
+      return 'Reconnected';
+    case 'session_disconnected':
+      return 'Disconnected';
+    case 'device_revoked':
+      return 'Access revoked';
+    case 'unpaired_denied':
+      return 'Unpaired blocked';
+    case 'revoked_denied':
+      return 'Revoked blocked';
+    case 'auth_denied':
+      return 'Auth blocked';
+    case 'pairing_denied':
+      return 'Pairing denied';
+    case 'invite_created':
+      return 'Invite created';
+    case 'invite_cancelled':
+      return 'Invite cancelled';
+    case 'lan_hosting_enabled':
+      return 'LAN sharing on';
+    case 'lan_hosting_disabled':
+      return 'LAN sharing off';
+    default:
+      return 'Network event';
+  }
+}
+
+function outcomeTone(outcome: NetworkActivityEntry['outcome']): string {
+  if (outcome === 'denied' || outcome === 'revoked') {
+    return 'border-danger-border bg-danger-subtle text-danger-ink';
+  }
+  if (outcome === 'allowed' || outcome === 'reconnected') {
+    return 'border-fg-primary bg-fg-primary text-canvas';
+  }
+  return 'border-border-subtle bg-canvas text-fg-secondary';
+}
+
+export function ComputersView({ onClose, onOpenSharedWorkspace }: ComputersViewProps) {
+  const overview = useComputersStore((s) => s.overview);
+  const loading = useComputersStore((s) => s.loading);
+  const error = useComputersStore((s) => s.error);
+  const discoveredHosts = useComputersStore((s) => s.discoveredHosts);
+  const scanning = useComputersStore((s) => s.scanning);
+  const latestInvite = useComputersStore((s) => s.latestInvite);
+
+  const loadOverview = useComputersStore((s) => s.loadOverview);
+  const updateLocalSettings = useComputersStore((s) => s.updateLocalSettings);
+  const createInvite = useComputersStore((s) => s.createInvite);
+  const cancelInvite = useComputersStore((s) => s.cancelInvite);
+  const scanLan = useComputersStore((s) => s.scanLan);
+  const pairWithHome = useComputersStore((s) => s.pairWithHome);
+  const connectToHome = useComputersStore((s) => s.connectToHome);
+  const openSharedWorkspace = useComputersStore((s) => s.openSharedWorkspace);
+  const disconnectHome = useComputersStore((s) => s.disconnectHome);
+  const returnToLocal = useComputersStore((s) => s.returnToLocal);
+  const revokeComputer = useComputersStore((s) => s.revokeComputer);
+  const showToast = useToastStore((s) => s.showToast);
+
+  const [displayName, setDisplayName] = useState('');
+  const [lanPort, setLanPort] = useState('48160');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  const [pairMode, setPairMode] = useState<'join' | 'share'>('join');
+  const [inviteScope, setInviteScope] = useState<PairingScope>('workspace_read_write');
+  const [inviteLabel, setInviteLabel] = useState('');
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+
+  const [inviteInput, setInviteInput] = useState('');
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [connectingId, setConnectingId] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [activityFilter, setActivityFilter] = useState<'all' | 'allowed' | 'blocked'>('all');
+
+  const nameInputId = useId();
+  const portInputId = useId();
+  const inviteScopeId = useId();
+  const inviteLabelId = useId();
+  const inviteCodeInputId = useId();
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  useEffect(() => {
+    if (!overview?.identity) return;
+    setDisplayName(overview.identity.displayName);
+    setLanPort(String(overview.identity.lanPort || 48160));
+  }, [overview?.identity]);
+
+  useEffect(() => {
+    if (!onClose) return;
+    const layerId = 'computers-workspace';
+    const unregister = registerOverlayLayer(layerId);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || !isTopOverlayLayer(layerId)) return;
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (confirmRevokeId) {
+        e.stopPropagation();
+        setConfirmRevokeId(null);
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      unregister();
+    };
+  }, [confirmRevokeId, onClose]);
+
+  const identity = overview?.identity ?? null;
+  const activeHome = overview?.activeHome ?? null;
+  const pairedComputers = overview?.pairedComputers ?? [];
+  const activeInvites = useMemo(
+    () => (overview?.activeInvites ?? []).filter((i) => i.active),
+    [overview?.activeInvites],
+  );
+  const filteredActivity = useMemo(() => {
+    const all = overview?.recentActivity ?? [];
+    if (activityFilter === 'allowed') {
+      return all.filter((e) => e.outcome === 'allowed' || e.outcome === 'reconnected');
+    }
+    if (activityFilter === 'blocked') {
+      return all.filter((e) => e.outcome === 'denied' || e.outcome === 'revoked');
+    }
+    return all;
+  }, [activityFilter, overview?.recentActivity]);
+
+  const handleSaveName = async () => {
+    if (!displayName.trim()) {
+      showToast('Enter a computer name first.');
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      await updateLocalSettings({ displayName: displayName.trim() });
+      showToast('Saved computer name.');
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleToggleLan = async () => {
+    if (!identity) return;
+    const next = !identity.lanEnabled;
+    setSavingSettings(true);
+    try {
+      await updateLocalSettings({ lanEnabled: next });
+      showToast(
+        next
+          ? 'Local network sharing turned on. Generate a 10-minute invite to pair another computer.'
+          : 'Local network sharing turned off.',
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleSaveAdvanced = async () => {
+    const parsedPort = Number(lanPort.trim());
+    if (!Number.isInteger(parsedPort) || (parsedPort !== 0 && (parsedPort < 1024 || parsedPort > 65535))) {
+      showToast('Port must be between 1024 and 65535 (or 0 for automatic).');
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      await updateLocalSettings({ lanPort: parsedPort });
+      showToast('Updated local network port.');
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleToggleDiscovery = async () => {
+    if (!identity) return;
+    setSavingSettings(true);
+    try {
+      await updateLocalSettings({ discoveryEnabled: !identity.discoveryEnabled });
+      showToast(
+        !identity.discoveryEnabled
+          ? 'This computer is now discoverable by nearby M Bots apps on your LAN.'
+          : 'Local network discovery turned off.',
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleCreateInvite = async () => {
+    setCreatingInvite(true);
+    setCopiedInvite(false);
+    try {
+      await createInvite({
+        scope: inviteScope,
+        label: inviteLabel.trim() || undefined,
+        ttlMinutes: 10,
+      });
+      setInviteLabel('');
+      showToast('Created single-use pairing invite (expires in 10 minutes).');
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setCreatingInvite(false);
+    }
+  };
+
+  const handleCopyInvite = async () => {
+    if (!latestInvite?.inviteCode) return;
+    try {
+      await navigator.clipboard?.writeText(latestInvite.inviteCode);
+      setCopiedInvite(true);
+      showToast('Copied pairing invite.');
+    } catch {
+      showToast('Select and copy the pairing invite code.');
+    }
+  };
+
+  const handlePairAndConnect = async () => {
+    const code = inviteInput.trim();
+    if (!code) {
+      showToast('Paste the pairing invite code from your Home computer first.');
+      return;
+    }
+    setPairingBusy(true);
+    try {
+      const paired = await pairWithHome(code);
+      setInviteInput('');
+      await connectToHome(paired.deviceId);
+      showToast(`Paired and connected to ${paired.displayName} over encrypted LAN.`);
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
+  const handleConnect = async (pc: PairedComputer) => {
+    setConnectingId(pc.deviceId);
+    try {
+      await connectToHome(pc.deviceId);
+      showToast(`Connected to ${pc.displayName}.`);
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setConnectingId(null);
+    }
+  };
+
+  const handleOpenShared = async () => {
+    try {
+      await openSharedWorkspace();
+      onOpenSharedWorkspace?.();
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleDisconnect = async () => {
+    try {
+      await disconnectHome('Disconnected by owner. Local unsent drafts are preserved.');
+      showToast('Disconnected from Home computer. Unsent local drafts stay safe.');
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  };
+
+  const handleRevoke = async (pc: PairedComputer) => {
+    setRevokingId(pc.deviceId);
+    try {
+      await revokeComputer(pc.deviceId, 'Revoked by owner in Computers settings');
+      setConfirmRevokeId(null);
+      showToast(`Revoked access for ${pc.displayName}.`);
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  const statusPill = useMemo(() => {
+    if (activeHome?.status === 'connected') {
+      return {
+        label: `Connected to ${activeHome.homeName} · LAN`,
+        tone: 'border-fg-primary bg-fg-primary text-canvas',
+      };
+    }
+    if (activeHome?.status === 'offline') {
+      return {
+        label: `${activeHome.homeName} offline`,
+        tone: 'border-border-strong bg-surface-2 text-fg-primary',
+      };
+    }
+    if (activeHome?.status === 'revoked') {
+      return {
+        label: 'Access revoked by Home',
+        tone: 'border-danger-border bg-danger-subtle text-danger-ink',
+      };
+    }
+    if (overview?.lanServerRunning) {
+      return {
+        label: `Home hosting · ${overview.lanAdvertisedHost}:${identity?.lanPort ?? 48160}`,
+        tone: 'border-fg-primary bg-surface-2 text-fg-primary',
+      };
+    }
+    return {
+      label: 'Local only · LAN off',
+      tone: 'border-border-subtle bg-canvas text-fg-secondary',
+    };
+  }, [activeHome, identity?.lanPort, overview?.lanAdvertisedHost, overview?.lanServerRunning]);
+
+  return (
+    <main
+      aria-label="Paired computers workspace"
+      data-testid="computers-workspace"
+      className="relative flex-1 min-w-0 h-full flex flex-col bg-canvas text-fg-primary overflow-hidden"
+    >
+      {/* Header */}
+      <header className="shrink-0 border-b border-border-subtle bg-surface px-3 min-[900px]:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+          {onClose ? (
+            <Button variant="ghost" size="sm" onClick={onClose}>
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Back</span>
+            </Button>
+          ) : null}
+          <h1 className="flex items-center gap-2 min-w-0">
+            <DotText text="COMPUTERS" label="Paired Computers" height={16} className="text-fg-primary" />
+          </h1>
+          <span
+            data-testid="computers-header-status"
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10.5px] font-medium',
+              statusPill.tone,
+            )}
+          >
+            {overview?.lanServerRunning || activeHome?.status === 'connected' ? (
+              <Wifi className="h-3 w-3 shrink-0" aria-hidden="true" />
+            ) : (
+              <WifiOff className="h-3 w-3 shrink-0" aria-hidden="true" />
+            )}
+            <span className="truncate">{statusPill.label}</span>
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={loading}
+            onClick={() => void loadOverview()}
+          >
+            <RefreshCw
+              className={cn('h-3.5 w-3.5', loading ? 'motion-safe:animate-spin' : '')}
+              aria-hidden="true"
+            />
+            <span>Refresh</span>
+          </Button>
+        </div>
+      </header>
+
+      {/* Scrollable Body */}
+      <div className="relative flex-1 min-h-0 overflow-y-auto mbots-scroll">
+        <IndustrialBackdrop />
+
+        <div className="relative z-10 mx-auto max-w-5xl p-3 min-[900px]:p-5 space-y-4">
+          {/* Distinction Banner */}
+          <p className="rounded-xl border border-border-subtle bg-surface/95 px-3.5 py-2 text-xs text-fg-secondary leading-relaxed">
+            <strong className="text-fg-primary">Single-owner Home model:</strong> One designated
+            Home computer holds your workspace database. Paired computers connect over an encrypted
+            local network session — browser control, connected-app credentials, and AI accounts stay
+            strictly on their host computer.
+          </p>
+
+          {error ? (
+            <div
+              role="alert"
+              className="rounded-xl border border-danger-border bg-danger-subtle px-3.5 py-2.5 text-xs text-danger-ink flex items-start gap-2"
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          ) : null}
+
+          {/* Active Home Connection Card */}
+          {activeHome ? (
+            <section
+              aria-label="Active Home connection"
+              data-testid="computers-active-home"
+              className={cn(
+                'rounded-2xl border-2 bg-surface p-4 space-y-3',
+                activeHome.status === 'revoked'
+                  ? 'border-danger-border'
+                  : activeHome.status === 'connected'
+                    ? 'border-fg-primary'
+                    : 'border-border-strong',
+              )}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2.5">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
+                      Shared Home workspace
+                    </span>
+                    <span
+                      data-testid="computers-active-home-status"
+                      className={cn(
+                        'rounded-full border px-2 py-px font-mono text-[10px] font-semibold uppercase',
+                        activeHome.status === 'connected'
+                          ? 'border-fg-primary bg-fg-primary text-canvas'
+                          : activeHome.status === 'revoked'
+                            ? 'border-danger-border bg-danger-subtle text-danger-ink'
+                            : 'border-border-strong bg-surface-2 text-fg-primary',
+                      )}
+                    >
+                      {activeHome.status === 'connected'
+                        ? 'Connected · Encrypted LAN'
+                        : activeHome.status === 'revoked'
+                          ? 'Access revoked'
+                          : 'Offline'}
+                    </span>
+                  </div>
+                  <h2 className="text-sm font-semibold text-fg-primary">
+                    {activeHome.homeName}{' '}
+                    <span className="font-normal text-fg-secondary">
+                      ({platformLabel(activeHome.homePlatform)})
+                    </span>
+                  </h2>
+                  <p className="font-mono text-[11px] text-fg-secondary">
+                    Fingerprint {activeHome.homeFingerprint} · {activeHome.endpoint} ·{' '}
+                    {scopeLabel(activeHome.scope)}
+                  </p>
+                  <p className="text-xs text-fg-secondary">{activeHome.statusReason}</p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {activeHome.status === 'connected' ? (
+                    <>
+                      <Button
+                        variant="action"
+                        size="sm"
+                        data-testid="computers-open-shared-btn"
+                        onClick={() => void handleOpenShared()}
+                      >
+                        <Laptop className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Open shared workspace</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="computers-disconnect-btn"
+                        onClick={() => void handleDisconnect()}
+                      >
+                        <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Disconnect</span>
+                      </Button>
+                    </>
+                  ) : activeHome.status === 'offline' ? (
+                    <>
+                      <Button
+                        variant="action"
+                        size="sm"
+                        data-testid="computers-reconnect-btn"
+                        disabled={connectingId === activeHome.homeDeviceId}
+                        onClick={() => {
+                          const matched = pairedComputers.find(
+                            (p) => p.deviceId === activeHome.homeDeviceId,
+                          );
+                          if (matched) void handleConnect(matched);
+                        }}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Reconnect</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void handleOpenShared()}
+                      >
+                        <span>View preserved drafts</span>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void returnToLocal()}
+                      >
+                        <span>Switch to Local</span>
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      data-testid="computers-return-local-btn"
+                      onClick={() => void returnToLocal()}
+                    >
+                      <span>Return to Local</span>
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          {/* Main 2-Column Controls: This Computer + Pair & Connect */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* 1. This Computer */}
+            <section
+              aria-label="This computer identity and local network hosting"
+              data-testid="computers-identity-card"
+              className="rounded-2xl border border-border-subtle bg-surface/95 p-4 space-y-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Laptop className="h-4 w-4 text-fg-primary" aria-hidden="true" />
+                  <h2 className="text-sm font-semibold text-fg-primary">This computer</h2>
+                </div>
+                {identity ? (
+                  <span className="rounded-full border border-border-strong bg-canvas px-2 py-0.5 font-mono text-[10.5px] font-medium text-fg-primary">
+                    {platformLabel(identity.platform)}
+                  </span>
+                ) : null}
+              </div>
+
+              {loading && !identity ? (
+                <div className="py-8 flex items-center justify-center gap-2 text-xs text-fg-secondary">
+                  <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
+                  <span>Loading device identity…</span>
+                </div>
+              ) : identity ? (
+                <>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={nameInputId}
+                      className="block text-[11px] font-semibold text-fg-primary"
+                    >
+                      Computer name
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        id={nameInputId}
+                        type="text"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        className="flex-1 min-w-0 h-8 rounded-lg border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                      />
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={savingSettings || displayName.trim() === identity.displayName}
+                        onClick={() => void handleSaveName()}
+                      >
+                        Save
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-border-subtle bg-canvas px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="block font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
+                        Verified device fingerprint
+                      </span>
+                      <span
+                        data-testid="computers-local-fingerprint"
+                        className="font-mono text-xs font-bold text-fg-primary tracking-wider"
+                      >
+                        {identity.fingerprint}
+                      </span>
+                    </div>
+                    <ShieldCheck className="h-4 w-4 text-fg-primary shrink-0" aria-hidden="true" />
+                  </div>
+
+                  {/* Local Network Sharing Toggle (OFF by default) */}
+                  <div className="rounded-xl border border-border-subtle bg-canvas p-3 space-y-2.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="space-y-0.5 min-w-0">
+                        <p className="text-xs font-semibold text-fg-primary">
+                          Local network sharing (Home mode)
+                        </p>
+                        <p className="text-[11px] text-fg-secondary leading-relaxed">
+                          Off by default. Turn on to let your paired computers open this workspace
+                          over an encrypted local network session.
+                        </p>
+                      </div>
+                      <Button
+                        variant={identity.lanEnabled ? 'primary' : 'secondary'}
+                        size="sm"
+                        data-testid="computers-lan-toggle"
+                        aria-pressed={identity.lanEnabled}
+                        disabled={savingSettings}
+                        onClick={() => void handleToggleLan()}
+                      >
+                        <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{identity.lanEnabled ? 'On' : 'Off'}</span>
+                      </Button>
+                    </div>
+
+                    {identity.lanEnabled && overview ? (
+                      <div
+                        data-testid="computers-lan-address"
+                        className="rounded-lg border border-border-subtle bg-surface px-2.5 py-2 font-mono text-[11px] text-fg-primary flex flex-wrap items-center justify-between gap-1.5"
+                      >
+                        <span>
+                          LAN address: {overview.lanAdvertisedHost}:{identity.lanPort}
+                        </span>
+                        <span className="text-[10px] text-fg-secondary">Encrypted TCP</span>
+                      </div>
+                    ) : null}
+
+                    {/* Collapsible Advanced Setup */}
+                    <div className="pt-1 border-t border-border-subtle">
+                      <button
+                        type="button"
+                        aria-expanded={advancedOpen}
+                        onClick={() => setAdvancedOpen((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-secondary hover:text-fg-primary"
+                      >
+                        {advancedOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>Advanced network settings</span>
+                      </button>
+
+                      {advancedOpen ? (
+                        <div className="mt-2.5 space-y-2.5">
+                          <div className="flex items-end gap-2">
+                            <div className="flex-1 space-y-1">
+                              <label
+                                htmlFor={portInputId}
+                                className="block text-[11px] font-medium text-fg-primary"
+                              >
+                                Local network port
+                              </label>
+                              <input
+                                id={portInputId}
+                                type="number"
+                                min={1024}
+                                max={65535}
+                                value={lanPort}
+                                onChange={(e) => setLanPort(e.target.value)}
+                                className="w-full h-8 rounded-lg border border-border-subtle bg-surface px-2.5 font-mono text-xs text-fg-primary focus:border-accent focus:outline-none"
+                              />
+                            </div>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={savingSettings}
+                              onClick={() => void handleSaveAdvanced()}
+                            >
+                              Apply port
+                            </Button>
+                          </div>
+
+                          <label className="flex items-start gap-2 text-xs text-fg-secondary cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={identity.discoveryEnabled}
+                              disabled={savingSettings}
+                              onChange={() => void handleToggleDiscovery()}
+                              className="mt-0.5 rounded border-border-strong"
+                            />
+                            <span>
+                              Allow nearby M Bots apps on this local network to discover this
+                              computer&apos;s name and fingerprint (still requires a pairing invite).
+                            </span>
+                          </label>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </section>
+
+            {/* 2. Pair & Connect Card */}
+            <section
+              aria-label="Pair or connect a computer"
+              data-testid="computers-pair-card"
+              className="rounded-2xl border border-border-subtle bg-surface/95 p-4 space-y-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Link2 className="h-4 w-4 text-fg-primary" aria-hidden="true" />
+                  <h2 className="text-sm font-semibold text-fg-primary">Pair a computer</h2>
+                </div>
+                <div
+                  role="group"
+                  aria-label="Pairing direction"
+                  className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
+                >
+                  <button
+                    type="button"
+                    data-testid="computers-mode-join"
+                    aria-pressed={pairMode === 'join'}
+                    onClick={() => setPairMode('join')}
+                    className={cn(
+                      'rounded-full px-2.5 h-6 text-[11px] font-semibold transition-colors duration-fast',
+                      pairMode === 'join'
+                        ? 'bg-accent text-accent-fg shadow-xs'
+                        : 'text-fg-secondary hover:text-fg-primary',
+                    )}
+                  >
+                    Join Home
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="computers-mode-share"
+                    aria-pressed={pairMode === 'share'}
+                    onClick={() => setPairMode('share')}
+                    className={cn(
+                      'rounded-full px-2.5 h-6 text-[11px] font-semibold transition-colors duration-fast',
+                      pairMode === 'share'
+                        ? 'bg-accent text-accent-fg shadow-xs'
+                        : 'text-fg-secondary hover:text-fg-primary',
+                    )}
+                  >
+                    Share (Home)
+                  </button>
+                </div>
+              </div>
+
+              {pairMode === 'join' ? (
+                <div className="space-y-3">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={inviteCodeInputId}
+                      className="block text-[11px] font-semibold text-fg-primary"
+                    >
+                      Pairing invite code from your Home computer
+                    </label>
+                    <textarea
+                      id={inviteCodeInputId}
+                      data-testid="computers-invite-input"
+                      rows={2}
+                      value={inviteInput}
+                      onChange={(e) => setInviteInput(e.target.value)}
+                      placeholder="mbots-lan://1/192.168.1.50:48160/..."
+                      className="w-full rounded-lg border border-border-subtle bg-canvas px-2.5 py-2 font-mono text-[11px] text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
+                    />
+                    <p className="text-[11px] text-fg-secondary">
+                      Single-use, expires in 10 minutes, and verifies Home&apos;s fingerprint before
+                      opening an encrypted session.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="action"
+                      size="sm"
+                      data-testid="computers-pair-submit"
+                      disabled={pairingBusy || !inviteInput.trim()}
+                      onClick={() => void handlePairAndConnect()}
+                    >
+                      <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{pairingBusy ? 'Pairing…' : 'Pair & connect'}</span>
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      data-testid="computers-scan-lan"
+                      disabled={scanning}
+                      onClick={() => void scanLan()}
+                    >
+                      <Radar
+                        className={cn('h-3.5 w-3.5', scanning ? 'motion-safe:animate-spin' : '')}
+                        aria-hidden="true"
+                      />
+                      <span>{scanning ? 'Scanning…' : 'Scan local network'}</span>
+                    </Button>
+                  </div>
+
+                  {discoveredHosts.length > 0 ? (
+                    <div
+                      data-testid="computers-discovered-list"
+                      className="rounded-xl border border-border-subtle bg-canvas p-2.5 space-y-1.5"
+                    >
+                      <span className="block font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
+                        Nearby Home computers ({discoveredHosts.length})
+                      </span>
+                      {discoveredHosts.map((h) => (
+                        <div
+                          key={h.deviceId}
+                          className="rounded-lg border border-border-subtle bg-surface px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-fg-primary">
+                              {h.displayName}{' '}
+                              <span className="font-normal text-fg-secondary">
+                                ({platformLabel(h.platform)})
+                              </span>
+                            </p>
+                            <p className="font-mono text-[10.5px] text-fg-secondary">
+                              {h.host}:{h.port} · Fingerprint {h.fingerprint}
+                            </p>
+                          </div>
+                          <span className="rounded-full border border-border-subtle bg-canvas px-2 py-0.5 font-mono text-[10px] text-fg-secondary">
+                            Invite required
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <label
+                        htmlFor={inviteScopeId}
+                        className="block text-[11px] font-semibold text-fg-primary"
+                      >
+                        Access scope
+                      </label>
+                      <select
+                        id={inviteScopeId}
+                        value={inviteScope}
+                        onChange={(e) => setInviteScope(e.target.value as PairingScope)}
+                        className="w-full h-8 rounded-lg border border-border-subtle bg-canvas px-2 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                      >
+                        <option value="workspace_read_write">Read &amp; chat</option>
+                        <option value="workspace_read">Read only</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label
+                        htmlFor={inviteLabelId}
+                        className="block text-[11px] font-semibold text-fg-primary"
+                      >
+                        Device note (optional)
+                      </label>
+                      <input
+                        id={inviteLabelId}
+                        type="text"
+                        value={inviteLabel}
+                        onChange={(e) => setInviteLabel(e.target.value)}
+                        placeholder="e.g. Linux desktop"
+                        className="w-full h-8 rounded-lg border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <Button
+                    variant="action"
+                    size="sm"
+                    data-testid="computers-generate-invite"
+                    disabled={creatingInvite}
+                    onClick={() => void handleCreateInvite()}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {creatingInvite ? 'Generating…' : 'Generate 10-minute invite'}
+                    </span>
+                  </Button>
+
+                  {latestInvite?.inviteCode ? (
+                    <div
+                      data-testid="computers-invite-box"
+                      className="rounded-xl border border-fg-primary bg-canvas p-3 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-primary">
+                          Single-use pairing invite · {scopeLabel(latestInvite.scope)}
+                        </span>
+                        <span className="font-mono text-[10px] text-fg-secondary">
+                          Expires {formatDateTime(latestInvite.expiresAt)}
+                        </span>
+                      </div>
+                      <code
+                        data-testid="computers-invite-code"
+                        className="block rounded-lg border border-border-subtle bg-surface px-2.5 py-2 font-mono text-[10.5px] text-fg-primary break-all select-all"
+                      >
+                        {latestInvite.inviteCode}
+                      </code>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Button variant="secondary" size="sm" onClick={() => void handleCopyInvite()}>
+                          {copiedInvite ? (
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>{copiedInvite ? 'Copied' : 'Copy invite'}</span>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void cancelInvite(latestInvite.id)}
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Cancel invite</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ) : activeInvites.length > 0 ? (
+                    <div className="rounded-xl border border-border-subtle bg-canvas p-2.5 space-y-1.5">
+                      <span className="block font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
+                        Pending invites ({activeInvites.length})
+                      </span>
+                      {activeInvites.map((inv) => (
+                        <div
+                          key={inv.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface px-2.5 py-1.5 text-xs"
+                        >
+                          <span className="truncate text-fg-secondary">
+                            {inv.label || scopeLabel(inv.scope)} · expires{' '}
+                            {formatDateTime(inv.expiresAt)}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => void cancelInvite(inv.id)}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Paired Computers List */}
+          <section
+            aria-label="Paired computers"
+            data-testid="computers-paired-list"
+            className="rounded-2xl border border-border-subtle bg-surface/95 p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-fg-primary">
+                Paired computers ({pairedComputers.length})
+              </h2>
+              <span className="font-mono text-[10.5px] text-fg-secondary">
+                Unpaired machines are denied automatically
+              </span>
+            </div>
+
+            {pairedComputers.length === 0 ? (
+              <div
+                data-testid="computers-paired-empty"
+                className="rounded-xl border border-dashed border-border-strong bg-canvas/80 px-4 py-6 text-center space-y-1.5"
+              >
+                <p className="text-xs font-semibold text-fg-primary">No paired computers yet</p>
+                <p className="text-[11px] text-fg-secondary max-w-md mx-auto leading-relaxed">
+                  Generate a single-use 10-minute invite on your Home computer and paste it on your
+                  other Windows or Linux computer to open the same bots and conversations securely.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {pairedComputers.map((pc) => {
+                  const isRevoked = pc.status === 'revoked';
+                  const confirming = confirmRevokeId === pc.deviceId;
+                  return (
+                    <div
+                      key={pc.deviceId}
+                      data-computer-device={pc.deviceId}
+                      className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-3 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="min-w-[200px] flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-semibold text-fg-primary">
+                            {pc.displayName}
+                          </span>
+                          <span className="rounded-full border border-border-subtle bg-surface px-2 py-px font-mono text-[10px] text-fg-secondary">
+                            {platformLabel(pc.platform)}
+                          </span>
+                          <span className="rounded-full border border-border-subtle bg-surface px-2 py-px font-mono text-[10px] text-fg-secondary">
+                            {pc.relation === 'home_host' ? 'Home' : 'Peer'} · {pc.routeKind.toUpperCase()}
+                          </span>
+                          <span
+                            className={cn(
+                              'rounded-full border px-2 py-px font-mono text-[10px] font-semibold',
+                              isRevoked
+                                ? 'border-danger-border bg-danger-subtle text-danger-ink'
+                                : pc.online
+                                  ? 'border-fg-primary bg-fg-primary text-canvas'
+                                  : 'border-border-strong bg-surface text-fg-primary',
+                            )}
+                          >
+                            {isRevoked ? 'Revoked' : pc.online ? 'Connected' : 'Paired'}
+                          </span>
+                        </div>
+                        <p className="font-mono text-[10.5px] text-fg-secondary">
+                          Fingerprint {pc.fingerprint} · {scopeLabel(pc.scope)} · Last seen{' '}
+                          {formatDateTime(pc.lastSeenAt)}
+                        </p>
+                        {isRevoked && pc.revokedReason ? (
+                          <p className="text-[11px] text-danger-ink">{pc.revokedReason}</p>
+                        ) : null}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {!isRevoked && pc.relation === 'home_host' ? (
+                          pc.online ? (
+                            <Button
+                              variant="action"
+                              size="sm"
+                              onClick={() => void handleOpenShared()}
+                            >
+                              Open workspace
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              data-testid={`computers-connect-${pc.deviceId}`}
+                              disabled={connectingId === pc.deviceId}
+                              onClick={() => void handleConnect(pc)}
+                            >
+                              {connectingId === pc.deviceId ? 'Connecting…' : 'Connect'}
+                            </Button>
+                          )
+                        ) : null}
+
+                        {!isRevoked ? (
+                          confirming ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                data-testid={`computers-confirm-revoke-${pc.deviceId}`}
+                                disabled={revokingId === pc.deviceId}
+                                onClick={() => void handleRevoke(pc)}
+                              >
+                                <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Confirm revoke</span>
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => setConfirmRevokeId(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          ) : (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              data-testid={`computers-revoke-${pc.deviceId}`}
+                              onClick={() => setConfirmRevokeId(pc.deviceId)}
+                            >
+                              <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Revoke access</span>
+                            </Button>
+                          )
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Visible Network Activity Log */}
+          <section
+            aria-label="Network activity log"
+            data-testid="computers-activity-log"
+            className="rounded-2xl border border-border-subtle bg-surface/95 p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 text-fg-primary" aria-hidden="true" />
+                <h2 className="text-sm font-semibold text-fg-primary">
+                  Network activity log ({filteredActivity.length})
+                </h2>
+              </div>
+              <div
+                role="group"
+                aria-label="Filter network activity"
+                className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
+              >
+                {(
+                  [
+                    ['all', 'All'],
+                    ['allowed', 'Allowed'],
+                    ['blocked', 'Denied & revoked'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    aria-pressed={activityFilter === val}
+                    onClick={() => setActivityFilter(val)}
+                    className={cn(
+                      'rounded-full px-2.5 h-6 text-[11px] font-semibold transition-colors duration-fast',
+                      activityFilter === val
+                        ? 'bg-accent text-accent-fg shadow-xs'
+                        : 'text-fg-secondary hover:text-fg-primary',
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredActivity.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-border-subtle bg-canvas px-3 py-4 text-center text-xs text-fg-secondary">
+                No network activity recorded yet.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {filteredActivity.slice(0, 20).map((entry) => (
+                  <div
+                    key={entry.id}
+                    data-network-activity={entry.eventKind}
+                    className="rounded-xl border border-border-subtle bg-canvas px-3 py-2 flex flex-wrap items-start justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={cn(
+                            'rounded-full border px-2 py-px font-mono text-[9.5px] font-semibold uppercase',
+                            outcomeTone(entry.outcome),
+                          )}
+                        >
+                          {activityEventLabel(entry.eventKind)}
+                        </span>
+                        <span className="font-semibold text-fg-primary">
+                          {entry.deviceName || 'Unknown computer'}
+                        </span>
+                        <span className="font-mono text-[10px] text-fg-secondary">
+                          {entry.routeKind.toUpperCase()}
+                          {entry.remoteAddr ? ` · ${entry.remoteAddr}` : ''}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-fg-secondary">{entry.detail}</p>
+                    </div>
+                    <span className="font-mono text-[10px] text-fg-secondary shrink-0">
+                      {formatDateTime(entry.createdAt)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    </main>
+  );
+}

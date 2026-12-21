@@ -7,6 +7,8 @@ mod crm;
 mod crm_followups;
 mod crm_reports;
 mod db;
+mod lan_crypto;
+mod lan_service;
 mod library;
 mod mcp_gateway;
 mod roles;
@@ -259,6 +261,7 @@ fn report_ready(
     app: tauri::AppHandle,
     state: tauri::State<'_, StartupState>,
     db: tauri::State<'_, Arc<Database>>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
 ) -> Result<u64, String> {
     let (startup_ms, first_call) = state.record_once()?;
 
@@ -274,6 +277,12 @@ fn report_ready(
         } else {
             db.budget_gate()
                 .flush_after_ready(Arc::clone(db.inner()), app.clone());
+            let lan_bg = Arc::clone(lan.inner());
+            let _ = thread::Builder::new()
+                .name("mbots-lan-autostart".to_string())
+                .spawn(move || {
+                    lan_bg.start_if_previously_enabled();
+                });
         }
     }
 
@@ -3382,6 +3391,136 @@ fn get_crm_sales_report(
     db.get_crm_sales_report(&query.unwrap_or_default())
 }
 
+// ---- Paired Computers & Encrypted Local Network Service (B.16) ----
+
+#[tauri::command]
+fn get_computers_overview(
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<lan_service::ComputersOverview, String> {
+    lan.get_overview()
+}
+
+#[tauri::command]
+fn update_local_computer_settings(
+    input: lan_service::UpdateLocalComputerInput,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<lan_service::ComputersOverview, String> {
+    lan.update_local_settings(&input)
+}
+
+#[tauri::command]
+fn create_pairing_invite(
+    input: Option<lan_service::CreatePairingInviteInput>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<lan_service::PairingInviteView, String> {
+    lan.create_pairing_invite(&input.unwrap_or(lan_service::CreatePairingInviteInput {
+        scope: None,
+        label: None,
+        ttl_minutes: None,
+    }))
+}
+
+#[tauri::command]
+fn cancel_pairing_invite(
+    invite_id: String,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<(), String> {
+    lan.cancel_pairing_invite(&invite_id)
+}
+
+#[tauri::command]
+fn scan_lan_computers(
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<Vec<lan_service::DiscoveredLanHost>, String> {
+    lan.scan_lan_hosts()
+}
+
+#[tauri::command]
+fn pair_with_home_computer(
+    input: lan_service::PairWithHomeInput,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<lan_service::PairedComputer, String> {
+    lan.pair_with_home(&input.invite_code)
+}
+
+#[tauri::command]
+fn connect_to_home_computer(
+    home_device_id: String,
+    endpoint_override: Option<String>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<lan_service::ActiveHomeConnection, String> {
+    lan.connect_to_home(&home_device_id, endpoint_override.as_deref())
+}
+
+#[tauri::command]
+fn disconnect_from_home_computer(
+    reason: Option<String>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<Option<lan_service::ActiveHomeConnection>, String> {
+    lan.disconnect_home(reason.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+fn return_to_local_workspace(
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<(), String> {
+    lan.return_to_local_workspace()
+}
+
+#[tauri::command]
+fn revoke_paired_computer(
+    device_id: String,
+    reason: Option<String>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<lan_service::PairedComputer, String> {
+    lan.revoke_paired_computer(&device_id, reason.as_deref())
+}
+
+#[tauri::command]
+fn get_remote_workspace_snapshot(
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<lan_service::RemoteWorkspaceSnapshot, String> {
+    lan.get_remote_workspace_snapshot()
+}
+
+#[tauri::command]
+fn get_remote_thread_messages(
+    thread_id: String,
+    limit: Option<usize>,
+    before_id: Option<String>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<MessagePage, String> {
+    lan.get_remote_thread_messages(&thread_id, limit, before_id.as_deref())
+}
+
+#[tauri::command]
+fn send_remote_thread_message(
+    thread_id: String,
+    client_message_id: String,
+    content: String,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<ChatMessage, String> {
+    lan.send_remote_thread_message(&thread_id, &client_message_id, &content)
+}
+
+#[tauri::command]
+fn get_remote_channel_messages(
+    channel_id: String,
+    limit: Option<usize>,
+    before_id: Option<String>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<ChannelMessagePage, String> {
+    lan.get_remote_channel_messages(&channel_id, limit, before_id.as_deref())
+}
+
+#[tauri::command]
+fn list_network_activity_log(
+    limit: Option<usize>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<lan_service::NetworkActivityEntry>, String> {
+    db.list_network_activity(limit.unwrap_or(50))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -3442,6 +3581,10 @@ pub fn run(started_at: Instant) {
             let secrets_arc = Arc::new(SecretStore::new(app_data_dir));
             let broker_arc = Arc::new(ApprovalBroker::new());
             let scheduler_arc = Arc::new(SchedulerRuntime::new());
+            let lan_arc = Arc::new(lan_service::LanRuntime::new(
+                Arc::clone(&db_arc),
+                Arc::clone(&secrets_arc),
+            ));
 
             let app_handle_approval = app.handle().clone();
             let app_handle_auto = app.handle().clone();
@@ -3469,6 +3612,7 @@ pub fn run(started_at: Instant) {
             app.manage(secrets_arc);
             app.manage(broker_arc);
             app.manage(scheduler_arc);
+            app.manage(lan_arc);
 
             Ok(())
         })
@@ -3650,13 +3794,31 @@ pub fn run(started_at: Instant) {
             save_crm_research_note,
             delete_crm_research_note,
             set_crm_deal_score_override,
-            get_crm_sales_report
+            get_crm_sales_report,
+            get_computers_overview,
+            update_local_computer_settings,
+            create_pairing_invite,
+            cancel_pairing_invite,
+            scan_lan_computers,
+            pair_with_home_computer,
+            connect_to_home_computer,
+            disconnect_from_home_computer,
+            return_to_local_workspace,
+            revoke_paired_computer,
+            get_remote_workspace_snapshot,
+            get_remote_thread_messages,
+            send_remote_thread_message,
+            get_remote_channel_messages,
+            list_network_activity_log
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if let Some(lan) = app_handle.try_state::<Arc<lan_service::LanRuntime>>() {
+                lan.shutdown();
+            }
             if let Some(scheduler) = app_handle.try_state::<Arc<SchedulerRuntime>>() {
                 scheduler.shutdown();
             }

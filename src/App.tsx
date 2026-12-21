@@ -26,6 +26,7 @@ import {
 } from './stores/chatStore';
 import { useMinionsStore } from './stores/minionsStore';
 import { useBotActivityStore } from './stores/botActivityStore';
+import { useComputersStore } from './stores/computersStore';
 import { useProvidersStore } from './stores/providersStore';
 import { useRolesStore } from './stores/rolesStore';
 import { useThemeStore } from './stores/themeStore';
@@ -82,6 +83,12 @@ const LibraryView = lazy(() =>
 );
 const UsageView = lazy(() =>
   import('./components/UsageView').then((m) => ({ default: m.UsageView })),
+);
+const ComputersView = lazy(() =>
+  import('./components/ComputersView').then((m) => ({ default: m.ComputersView })),
+);
+const RemoteWorkspaceView = lazy(() =>
+  import('./components/RemoteWorkspaceView').then((m) => ({ default: m.RemoteWorkspaceView })),
 );
 
 let ready: Promise<void> | undefined;
@@ -179,20 +186,49 @@ export function App() {
   const [rolesModalOpen, setRolesModalOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [providersModalInitialAccountId, setProvidersModalInitialAccountId] = useState<string | null>(null);
-  const [workspaceView, setWorkspaceView] = useState<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const remoteWorkspaceActive = useComputersStore((state) => state.remoteWorkspaceActive);
+  const remoteSnapshot = useComputersStore((state) => state.remoteSnapshot);
+  const [workspaceView, setWorkspaceView] = useState<
+    | 'briefing'
+    | 'calendar'
+    | 'automations'
+    | 'crm'
+    | 'library'
+    | 'apps'
+    | 'providers'
+    | 'computers'
+    | 'usage'
+    | null
+  >(null);
   const [libraryTargetItemId, setLibraryTargetItemId] = useState<string | null>(null);
   const [crmTarget, setCrmTarget] = useState<CrmInitialTarget | null>(null);
-  const calendarReturnView = useRef<'briefing' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const calendarReturnView = useRef<
+    'briefing' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'computers' | 'usage' | null
+  >(null);
   const calendarReturnFocusRef = useRef<HTMLElement | null>(null);
-  const crmReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'usage' | null>(null);
+  const crmReturnView = useRef<
+    'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'computers' | 'usage' | null
+  >(null);
   const crmReturnFocusRef = useRef<HTMLElement | null>(null);
-  const libraryReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'crm' | 'apps' | 'providers' | 'usage' | null>(null);
+  const libraryReturnView = useRef<
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'apps' | 'providers' | 'computers' | 'usage' | null
+  >(null);
   const libraryReturnFocusRef = useRef<HTMLElement | null>(null);
-  const appsReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'providers' | 'usage' | null>(null);
+  const appsReturnView = useRef<
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'providers' | 'computers' | 'usage' | null
+  >(null);
   const appsReturnFocusRef = useRef<HTMLElement | null>(null);
-  const providersReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'usage' | null>(null);
+  const providersReturnView = useRef<
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'computers' | 'usage' | null
+  >(null);
   const providersReturnFocusRef = useRef<HTMLElement | null>(null);
-  const usageReturnView = useRef<'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | null>(null);
+  const computersReturnView = useRef<
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null
+  >(null);
+  const computersReturnFocusRef = useRef<HTMLElement | null>(null);
+  const usageReturnView = useRef<
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'computers' | null
+  >(null);
   const usageReturnFocusRef = useRef<HTMLElement | null>(null);
   const usageReturnFromBriefingLinkRef = useRef(false);
   const [usageFocusSection, setUsageFocusSection] = useState<'budgets' | null>(null);
@@ -313,6 +349,23 @@ export function App() {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setWorkspaceView('apps');
   }, [workspaceView]);
+  const openComputersWorkspace = useCallback(() => {
+    if (workspaceView === 'computers') return;
+    computersReturnView.current = workspaceView;
+    computersReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeProfile();
+    setWorkspaceView('computers');
+  }, [closeProfile, workspaceView]);
+  const closeComputersWorkspace = useCallback(() => {
+    setWorkspaceView(computersReturnView.current);
+    requestAnimationFrame(() => {
+      const target = computersReturnFocusRef.current;
+      if (target && document.contains(target)) {
+        target.focus();
+      }
+    });
+  }, []);
   const closeAppsWorkspace = useCallback(() => {
     setWorkspaceView(appsReturnView.current);
     requestAnimationFrame(() => {
@@ -671,6 +724,7 @@ export function App() {
     <div className="flex h-full w-full overflow-hidden bg-canvas text-fg-primary">
       <Sidebar
         activeWorkspace={workspaceView}
+        remoteWorkspaceActive={workspaceView === null && remoteWorkspaceActive && Boolean(remoteSnapshot)}
         listCollapsed={listCollapsed}
         onToggleListCollapsed={() => setListCollapsed((prev) => !prev)}
         onOpenTeam={() => setWorkspaceView(null)}
@@ -697,6 +751,7 @@ export function App() {
         }}
         onOpenRoles={() => setRolesModalOpen(true)}
         onOpenProviders={openProvidersWorkspace}
+        onOpenComputers={openComputersWorkspace}
         onSelectMinion={handleSelectConversation}
         onSelectChannel={handleSelectConversation}
       />
@@ -777,6 +832,13 @@ export function App() {
             onOpenUsage={openUsageWorkspace}
           />
         </Suspense>
+      ) : workspaceView === 'computers' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <ComputersView
+            onClose={closeComputersWorkspace}
+            onOpenSharedWorkspace={() => setWorkspaceView(null)}
+          />
+        </Suspense>
       ) : workspaceView === 'usage' ? (
         <Suspense fallback={<div className="flex-1 bg-canvas" />}>
           <UsageView
@@ -784,6 +846,13 @@ export function App() {
             onOpenProviders={openProvidersWorkspace}
             focusSection={usageFocusSection}
             onHandledFocusSection={() => setUsageFocusSection(null)}
+          />
+        </Suspense>
+      ) : remoteWorkspaceActive && remoteSnapshot ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <RemoteWorkspaceView
+            onOpenComputers={openComputersWorkspace}
+            onReturnToLocal={() => setWorkspaceView(null)}
           />
         </Suspense>
       ) : selectedChannel ? (

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.16 Pair Computers on the Local Network review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:305px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:72px 1fr 72px;align-items:center;gap:8px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}.metrics{grid-template-columns:1fr}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="computers-home" data-note="Settings → Paired Computers in Home sharing mode: verified device fingerprint, Local network sharing enabled on demand, single-use 10-minute invite code scoped to Read &amp; chat, and connected Linux peer.">01 · Home sharing &amp; single-use invite</option>
+<option value="computers-paired" data-note="Join Home mode after scanning the local network (discovering Studio Linux with its verified fingerprint) and completing encrypted LAN pairing — ready to open the shared workspace.">02 · Discover &amp; pair with Studio Linux</option>
+<option value="computers-shared" data-note="Shared Home workspace opened on the paired Peer showing Home's exact bot (Bramble · Sales Executive), full conversation history, encrypted LAN header bar, and unsent draft in the composer.">03 · Shared bot &amp; conversation</option>
+<option value="computers-offline-draft" data-note="When the Home computer disconnects, the shared workspace switches cleanly to Home offline with a one-click Reconnect action while keeping the unsent local draft intact for reconciliation on reconnect.">04 · Disconnect with preserved draft</option>
+<option value="computers-revoked" data-note="After revoking ThinkPad Linux, access is immediately cut off with a visible Revoked status and a full Network activity log recording Access revoked, Reconnected, Disconnected, Connected, Device paired, and Unpaired blocked.">05 · Revoked device &amp; activity log</option>
+<option value="computers-empty" data-note="Default fresh state with zero AI providers: Local network sharing stays OFF by default (zero sockets bound at startup) with plain-English pairing guidance and zero technical jargon.">06 · Default local-only state (LAN off)</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="computers-home-dark-1100" width="1100" height="720" alt="Paired Computers in Home mode showing verified fingerprint, Local network sharing enabled, and single-use 10-minute pairing invite in dark theme at 1100 pixels" src="captures/computers-home-dark.png">
+<img hidden id="computers-home-dark-760" width="760" height="520" alt="Paired Computers in Home mode in dark theme at 760 pixels" src="captures/computers-home-dark-narrow.png">
+<img hidden id="computers-home-light-1100" width="1100" height="720" alt="Paired Computers in Home mode showing verified fingerprint, Local network sharing enabled, and single-use 10-minute pairing invite in light theme at 1100 pixels" src="captures/computers-home-light.png">
+<img hidden id="computers-home-light-760" width="760" height="520" alt="Paired Computers in Home mode in light theme at 760 pixels" src="captures/computers-home-light-narrow.png">
+<img hidden id="computers-paired-dark-1100" width="1100" height="720" alt="Paired Computers connected to Studio Linux over encrypted LAN with nearby LAN discovery card in dark theme at 1100 pixels" src="captures/computers-paired-dark.png">
+<img hidden id="computers-paired-dark-760" width="760" height="520" alt="Paired Computers connected to Studio Linux in dark theme at 760 pixels" src="captures/computers-paired-dark-narrow.png">
+<img hidden id="computers-paired-light-1100" width="1100" height="720" alt="Paired Computers connected to Studio Linux over encrypted LAN with nearby LAN discovery card in light theme at 1100 pixels" src="captures/computers-paired-light.png">
+<img hidden id="computers-paired-light-760" width="760" height="520" alt="Paired Computers connected to Studio Linux in light theme at 760 pixels" src="captures/computers-paired-light-narrow.png">
+<img hidden id="computers-shared-dark-1100" width="1100" height="720" alt="Shared Home workspace showing Bramble Sales Executive conversation from Studio Linux with encrypted LAN status bar in dark theme at 1100 pixels" src="captures/computers-shared-dark.png">
+<img hidden id="computers-shared-dark-760" width="760" height="520" alt="Shared Home workspace showing Bramble conversation in dark theme at 760 pixels" src="captures/computers-shared-dark-narrow.png">
+<img hidden id="computers-shared-light-1100" width="1100" height="720" alt="Shared Home workspace showing Bramble Sales Executive conversation from Studio Linux with encrypted LAN status bar in light theme at 1100 pixels" src="captures/computers-shared-light.png">
+<img hidden id="computers-shared-light-760" width="760" height="520" alt="Shared Home workspace showing Bramble conversation in light theme at 760 pixels" src="captures/computers-shared-light-narrow.png">
+<img hidden id="computers-offline-draft-dark-1100" width="1100" height="720" alt="Shared Home workspace showing Home offline status, Reconnect button, and preserved unsent draft in dark theme at 1100 pixels" src="captures/computers-offline-draft-dark.png">
+<img hidden id="computers-offline-draft-dark-760" width="760" height="520" alt="Shared Home workspace offline with preserved draft in dark theme at 760 pixels" src="captures/computers-offline-draft-dark-narrow.png">
+<img hidden id="computers-offline-draft-light-1100" width="1100" height="720" alt="Shared Home workspace showing Home offline status, Reconnect button, and preserved unsent draft in light theme at 1100 pixels" src="captures/computers-offline-draft-light.png">
+<img hidden id="computers-offline-draft-light-760" width="760" height="520" alt="Shared Home workspace offline with preserved draft in light theme at 760 pixels" src="captures/computers-offline-draft-light-narrow.png">
+<img hidden id="computers-revoked-dark-1100" width="1100" height="720" alt="Paired Computers showing revoked ThinkPad Linux device and Network activity log including Access revoked and Unpaired blocked events in dark theme at 1100 pixels" src="captures/computers-revoked-dark.png">
+<img hidden id="computers-revoked-dark-760" width="760" height="520" alt="Revoked peer and Network activity log in dark theme at 760 pixels" src="captures/computers-revoked-dark-narrow.png">
+<img hidden id="computers-revoked-light-1100" width="1100" height="720" alt="Paired Computers showing revoked ThinkPad Linux device and Network activity log including Access revoked and Unpaired blocked events in light theme at 1100 pixels" src="captures/computers-revoked-light.png">
+<img hidden id="computers-revoked-light-760" width="760" height="520" alt="Revoked peer and Network activity log in light theme at 760 pixels" src="captures/computers-revoked-light-narrow.png">
+<img hidden id="computers-empty-dark-1100" width="1100" height="720" alt="Default local-only Paired Computers state with Local network sharing turned off and zero paired devices in dark theme at 1100 pixels" src="captures/computers-empty-dark.png">
+<img hidden id="computers-empty-dark-760" width="760" height="520" alt="Default local-only Paired Computers state in dark theme at 760 pixels" src="captures/computers-empty-dark-narrow.png">
+<img hidden id="computers-empty-light-1100" width="1100" height="720" alt="Default local-only Paired Computers state with Local network sharing turned off and zero paired devices in light theme at 1100 pixels" src="captures/computers-empty-light.png">
+<img hidden id="computers-empty-light-760" width="760" height="520" alt="Default local-only Paired Computers state in light theme at 760 pixels" src="captures/computers-empty-light-narrow.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.15 vs B.16 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · paired / 5-run median</h3><div class="line"><span>B.15</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>973.5 ms</b></div><div class="line"><span>B.16</span><div class="track" aria-hidden="true"><span style="width:98.51%"></span></div><b>959 ms</b></div><div class="line"><span>LAN on</span><div class="track" aria-hidden="true"><span style="width:81.25%"></span></div><b>791 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.15</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>393.2 MiB</b></div><div class="line"><span>B.16</span><div class="track" aria-hidden="true"><span style="width:98.29%"></span></div><b>386.5 MiB</b></div><div class="line"><span>LAN on</span><div class="track" aria-hidden="true"><span style="width:98.58%"></span></div><b>387.7 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.15</span><div class="track" aria-hidden="true"><span style="width:99.40%"></span></div><b>33.3 ms</b></div><div class="line"><span>B.16</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.5 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.15</span><div class="track" aria-hidden="true"><span style="width:96.88%"></span></div><b>3.72 MiB</b></div><div class="line"><span>B.16</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.84 MiB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM, Balanced scheme on battery power) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Official scrubbed harness cold start: 883 ms median (budget &lt;= 2,000 ms). Same-session 10-pair alternating cold start: B.15 973.5 ms vs B.16 959 ms. Populated LAN Home (25 paired peers, 400 network activity log entries, deferred post-ready encrypted TCP server): 791 ms standalone cold start median, 24 s settled working set 387.65 MiB (mbots.exe 28.35 MiB vs 27.92 MiB with LAN off). Main JS gzip 117.41 kB with ComputersView (7.39 kB), RemoteWorkspaceView (3.65 kB), and computersApi (4.41 kB) strictly lazy and unrequested at Team startup.</p></details>
+<details><summary>About this walkthrough</summary><p>Offline Chromium captures of Bucket B.16 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom and reduced-motion checks). Turning on Local network sharing from its default OFF state, generating a single-use 10-minute invite, discovering Studio Linux on the LAN, pairing over an encrypted session, opening Home's exact bot and conversation, preserving an unsent local draft across disconnect, reconciling new messages on reconnect, revoking a paired peer with an audited Network activity log (including blocked unpaired access), and confirming zero startup Computers JS are verified offline without touching host data or vendor CLI files. Live encrypted X25519 + ChaCha20-HMAC-SHA256 TCP pairing, sync, disconnect, reconnect, instant revocation, and unpaired rejection are additionally verified natively in Rust integration tests on Windows 11.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

@@ -1678,9 +1678,9 @@ fn plural_files(count: i64) -> String {
     }
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crates).
+/// Pure-Rust FIPS 180-4 SHA-256 digest bytes (zero external crates).
 #[allow(clippy::chunks_exact_to_as_chunks)]
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1750,9 +1750,19 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crates).
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let bytes = sha256_bytes(data);
     let mut out = String::with_capacity(64);
-    for word in h {
-        out.push_str(&format!("{word:08x}"));
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
     }
     out
 }
