@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 19;
+pub const LATEST_SCHEMA_VERSION: u32 = 20;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -9898,6 +9898,81 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 19: {e}"))?;
     }
 
+    if version < 20 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start migration 20: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to read schema version: {e}"))?;
+        if current < 20 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS crm_research_notes (
+                     id TEXT PRIMARY KEY,
+                     deal_id TEXT REFERENCES crm_deals(id) ON DELETE CASCADE,
+                     company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+                     contact_id TEXT REFERENCES crm_contacts(id) ON DELETE SET NULL,
+                     category TEXT NOT NULL DEFAULT 'company_profile'
+                         CHECK (category IN ('company_profile', 'budget_signal', 'stakeholder', 'timeline', 'risk', 'competitor', 'custom')),
+                     fact_title TEXT NOT NULL,
+                     fact_summary TEXT NOT NULL DEFAULT '',
+                     confidence TEXT NOT NULL DEFAULT 'medium' CHECK (confidence IN ('high', 'medium', 'low')),
+                     source_kind TEXT NOT NULL DEFAULT 'owner_input'
+                         CHECK (source_kind IN ('crm_activity', 'library_file', 'conversation', 'connected_app', 'web_url', 'owner_input')),
+                     source_label TEXT NOT NULL DEFAULT '',
+                     source_ref TEXT,
+                     source_version_number INTEGER,
+                     author_kind TEXT NOT NULL DEFAULT 'owner' CHECK (author_kind IN ('bot', 'owner')),
+                     author_name TEXT NOT NULL DEFAULT 'Owner',
+                     minion_id TEXT REFERENCES minions(id) ON DELETE SET NULL,
+                     verified_by_owner INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS crm_lead_scores (
+                     deal_id TEXT PRIMARY KEY REFERENCES crm_deals(id) ON DELETE CASCADE,
+                     suggested_score INTEGER NOT NULL CHECK (suggested_score >= 0 AND suggested_score <= 100),
+                     score_band TEXT NOT NULL CHECK (score_band IN ('high', 'medium', 'low')),
+                     factors_json TEXT NOT NULL DEFAULT '[]',
+                     owner_override_score INTEGER CHECK (owner_override_score IS NULL OR (owner_override_score >= 0 AND owner_override_score <= 100)),
+                     owner_override_reason TEXT NOT NULL DEFAULT '',
+                     owner_override_at INTEGER,
+                     computed_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS crm_score_audit_events (
+                     id TEXT PRIMARY KEY,
+                     deal_id TEXT NOT NULL REFERENCES crm_deals(id) ON DELETE CASCADE,
+                     event_kind TEXT NOT NULL CHECK (event_kind IN ('research_added', 'research_corrected', 'score_computed', 'score_overridden', 'override_cleared')),
+                     previous_score INTEGER,
+                     new_score INTEGER,
+                     suggested_score INTEGER,
+                     note TEXT NOT NULL DEFAULT '',
+                     actor_name TEXT NOT NULL DEFAULT 'Owner',
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_crm_research_deal
+                     ON crm_research_notes(deal_id, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_research_company
+                     ON crm_research_notes(company_id, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_research_contact
+                     ON crm_research_notes(contact_id, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_research_source_ref
+                     ON crm_research_notes(deal_id, source_kind, source_ref)
+                     WHERE source_ref IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_crm_lead_scores_updated
+                     ON crm_lead_scores(updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_crm_score_audit_deal
+                     ON crm_score_audit_events(deal_id, created_at DESC);
+                 PRAGMA user_version = 20;",
+            )
+            .map_err(|e| format!("failed to apply migration 20 schema: {e}"))?;
+            version = 20;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 20: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -9914,7 +9989,16 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v20_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS crm_score_audit_events;
+             DROP TABLE IF EXISTS crm_lead_scores;
+             DROP TABLE IF EXISTS crm_research_notes;",
+        );
+    }
+
     fn drop_v19_tables(conn: &Connection) {
+        drop_v20_tables(conn);
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS crm_followup_deliveries;
              DROP TABLE IF EXISTS crm_followup_decisions;
@@ -12334,6 +12418,9 @@ mod tests {
                 "crm_followup_decisions",
                 "crm_followup_deliveries",
                 "crm_followups",
+                "crm_lead_scores",
+                "crm_research_notes",
+                "crm_score_audit_events",
                 "crm_stages",
             ]
         );
@@ -12344,7 +12431,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(idx_count, 27);
+        assert_eq!(idx_count, 33);
     }
 
     #[test]
@@ -12466,5 +12553,77 @@ mod tests {
                 .total,
             0
         );
+    }
+
+    #[test]
+    fn migration_19_to_20_creates_research_score_tables_and_preserves_followups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let co = db
+            .save_crm_company(&crate::crm::SaveCrmCompanyInput {
+                id: None,
+                name: "Northstar Studio".into(),
+                domain: Some("northstar.studio".into()),
+                industry: None,
+                website: None,
+                phone: None,
+                location: None,
+                summary: None,
+                owner_minion_id: None,
+                allow_duplicate: None,
+            })
+            .unwrap();
+        let ct = db
+            .save_crm_contact(&crate::crm::SaveCrmContactInput {
+                id: None,
+                company_id: Some(co.id.clone()),
+                full_name: "Sarah Chen".into(),
+                job_title: None,
+                email: Some("sarah@northstar.studio".into()),
+                phone: None,
+                preferred_channel: Some("email".into()),
+                consent_status: Some("opted_in".into()),
+                notes_summary: None,
+                owner_minion_id: None,
+            })
+            .unwrap();
+        let deal = db
+            .save_crm_deal(&crate::crm::SaveCrmDealInput {
+                id: None,
+                title: "Northstar 50-Seat".into(),
+                company_id: Some(co.id.clone()),
+                primary_contact_id: Some(ct.id.clone()),
+                stage_id: Some("stage-proposal".into()),
+                amount_minor: Some(3_650_000),
+                currency: Some("USD".into()),
+                manual_probability: Some(65),
+                clear_manual_probability: false,
+                expected_close_date: Some("2027-03-31".into()),
+                close_reason: None,
+                owner_minion_id: None,
+                next_step: Some("Finalize pricing".into()),
+                summary: None,
+            })
+            .unwrap();
+        drop(db);
+
+        // Downgrade to schema 19 (pre-B.15)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v20_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 19;").unwrap();
+        }
+
+        // Reopen -> Migration 19 -> 20 applies cleanly and preserves deals
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let intel = upgraded.get_crm_deal_intelligence(&deal.id).unwrap();
+        assert!(intel.lead_score.suggested_score > 0);
+        let report = upgraded
+            .get_crm_sales_report(&crate::crm_reports::CrmSalesReportQuery::default())
+            .unwrap();
+        assert_eq!(report.currencies.len(), 1);
+        assert_eq!(report.currencies[0].open_weighted_minor, 2_372_500);
     }
 }

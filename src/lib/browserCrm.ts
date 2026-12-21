@@ -7,13 +7,16 @@ import type {
   CheckCrmDuplicatesInput,
   CrmActivity,
   CrmActivityQuery,
+  CrmBotReportRow,
   CrmCompany,
   CrmCompanyDetail,
   CrmConsentStatus,
   CrmContact,
   CrmContactDetail,
+  CrmCurrencyReport,
   CrmDeal,
   CrmDealDetail,
+  CrmDealIntelligence,
   CrmDealQuery,
   CrmDuplicateCandidate,
   CrmFollowup,
@@ -24,12 +27,26 @@ import type {
   CrmFollowupDetail,
   CrmFollowupQuery,
   CrmFollowupStatus,
+  CrmLeadScore,
+  CrmLeadScoreFactor,
   CrmLinkableConversations,
   CrmListPage,
   CrmListQuery,
+  CrmPeriodForecastRow,
   CrmPreferredChannel,
+  CrmResearchCategory,
+  CrmResearchConfidence,
+  CrmResearchNote,
+  CrmResearchSourceKind,
+  CrmSalesReport,
+  CrmSalesReportGranularity,
+  CrmSalesReportQuery,
+  CrmScoreAuditEvent,
   CrmStage,
   CrmStageOutcome,
+  CrmStageReportRow,
+  CrmTraceableDeal,
+  CrmWonPeriodRow,
   DecideCrmFollowupInput,
   LinkCrmConversationInput,
   LinkCrmFileInput,
@@ -41,7 +58,9 @@ import type {
   SaveCrmContactInput,
   SaveCrmDealInput,
   SaveCrmFollowupInput,
+  SaveCrmResearchNoteInput,
   SaveCrmStageInput,
+  SetCrmLeadScoreOverrideInput,
   StoredFollowupAttachment,
 } from './crmApi';
 
@@ -152,6 +171,18 @@ interface StoredFollowup {
   updatedAt: number;
 }
 
+interface StoredLeadScore {
+  dealId: string;
+  suggestedScore: number;
+  scoreBand: 'high' | 'medium' | 'low';
+  factors: CrmLeadScoreFactor[];
+  ownerOverrideScore: number | null;
+  ownerOverrideReason: string;
+  ownerOverrideAt: number | null;
+  computedAt: number;
+  updatedAt: number;
+}
+
 interface StoredCrmState {
   companies: StoredCompany[];
   contacts: StoredContact[];
@@ -161,6 +192,9 @@ interface StoredCrmState {
   followups: StoredFollowup[];
   followupDecisions: CrmFollowupDecision[];
   followupDeliveries: CrmFollowupDelivery[];
+  researchNotes: CrmResearchNote[];
+  leadScores: Record<string, StoredLeadScore>;
+  scoreAuditEvents: CrmScoreAuditEvent[];
 }
 
 function defaultStagesSeed(now: number): StoredStage[] {
@@ -195,6 +229,9 @@ function readState(): StoredCrmState {
         followups: [],
         followupDecisions: [],
         followupDeliveries: [],
+        researchNotes: [],
+        leadScores: {},
+        scoreAuditEvents: [],
       };
     }
     const parsed = JSON.parse(raw) as Partial<StoredCrmState>;
@@ -211,6 +248,14 @@ function readState(): StoredCrmState {
       followups: Array.isArray(parsed.followups) ? parsed.followups : [],
       followupDecisions: Array.isArray(parsed.followupDecisions) ? parsed.followupDecisions : [],
       followupDeliveries: Array.isArray(parsed.followupDeliveries) ? parsed.followupDeliveries : [],
+      researchNotes: Array.isArray(parsed.researchNotes) ? parsed.researchNotes : [],
+      leadScores:
+        parsed.leadScores &&
+        typeof parsed.leadScores === 'object' &&
+        !Array.isArray(parsed.leadScores)
+          ? parsed.leadScores
+          : {},
+      scoreAuditEvents: Array.isArray(parsed.scoreAuditEvents) ? parsed.scoreAuditEvents : [],
     };
   } catch {
     return {
@@ -222,6 +267,9 @@ function readState(): StoredCrmState {
       followups: [],
       followupDecisions: [],
       followupDeliveries: [],
+      researchNotes: [],
+      leadScores: {},
+      scoreAuditEvents: [],
     };
   }
 }
@@ -937,6 +985,13 @@ export function browserMergeCrmContacts(sourceId: string, targetId: string): Crm
       f.updatedAt = now;
     }
   }
+  for (const n of state.researchNotes) {
+    if (n.contactId === sourceId) {
+      n.contactId = targetId;
+      n.companyId = target.companyId ?? n.companyId;
+      n.updatedAt = now;
+    }
+  }
   if (target.consentStatus === 'opted_out') {
     stopActiveFollowupsForContactInState(
       state,
@@ -994,6 +1049,12 @@ export function browserMergeCrmCompanies(sourceId: string, targetId: string): Cr
     if (f.companyId === sourceId) {
       f.companyId = targetId;
       f.updatedAt = now;
+    }
+  }
+  for (const n of state.researchNotes) {
+    if (n.companyId === sourceId) {
+      n.companyId = targetId;
+      n.updatedAt = now;
     }
   }
   state.companies = state.companies.filter((c) => c.id !== sourceId);
@@ -2840,6 +2901,999 @@ export function browserListCrmTestInbox(limit = 50): CrmFollowupDelivery[] {
     .filter((d) => d.channelKind === 'test_inbox')
     .sort((a, b) => b.deliveredAt - a.deliveredAt)
     .slice(0, Math.max(1, Math.min(200, limit)));
+}
+
+// ---- AI Research, Explainable Lead Scoring, Forecasts & Sales Reports (B.15) ----
+
+const MONTH_SHORTS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+function browserWeightedMinor(amountMinor: number, probPercent: number): number {
+  const p = Math.max(0, Math.min(100, Math.round(probPercent)));
+  if (amountMinor <= 0 || p === 0) return 0;
+  return Math.floor((amountMinor * p + 50) / 100);
+}
+
+function browserScoreBand(score: number): 'high' | 'medium' | 'low' {
+  if (score >= 70) return 'high';
+  if (score >= 40) return 'medium';
+  return 'low';
+}
+
+function todayIsoBrowser(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function periodFromIsoBrowser(
+  iso: string | null | undefined,
+  granularity: CrmSalesReportGranularity,
+): { key: string; label: string } {
+  const raw = (iso ?? '').trim();
+  if (raw.length < 7) return { key: 'unscheduled', label: 'Unscheduled (no close date)' };
+  const parts = raw.split('-');
+  const year = Number(parts[0]);
+  const month = Number(parts[1]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return { key: 'unscheduled', label: 'Unscheduled (no close date)' };
+  }
+  if (granularity === 'quarter') {
+    const q = Math.floor((month - 1) / 3) + 1;
+    return { key: `${String(year).padStart(4, '0')}-Q${q}`, label: `Q${q} ${year}` };
+  }
+  return {
+    key: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`,
+    label: `${MONTH_SHORTS[month - 1] ?? 'Month'} ${year}`,
+  };
+}
+
+function periodFromTimestampBrowser(
+  ts: number,
+  granularity: CrmSalesReportGranularity,
+): { key: string; label: string } {
+  const d = new Date(ts);
+  const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return periodFromIsoBrowser(iso, granularity);
+}
+
+function recordBrowserScoreAudit(
+  state: StoredCrmState,
+  dealId: string,
+  eventKind: CrmScoreAuditEvent['eventKind'],
+  previousScore: number | null,
+  newScore: number | null,
+  suggestedScore: number | null,
+  note: string,
+  actorName: string,
+  now: number,
+): void {
+  state.scoreAuditEvents.push({
+    id: createId('saud'),
+    dealId,
+    eventKind,
+    previousScore,
+    newScore,
+    suggestedScore,
+    note: note.slice(0, 600),
+    actorName: actorName.slice(0, 120),
+    createdAt: now,
+  });
+}
+
+function computeAndStoreBrowserLeadScore(
+  runtime: BrowserRuntime,
+  state: StoredCrmState,
+  dealId: string,
+  now: number,
+): CrmLeadScore {
+  const storedDeal = state.deals.find((d) => d.id === dealId);
+  if (!storedDeal) throw new Error('Deal not found.');
+  const deal = hydrateDeal(runtime, state, storedDeal);
+  const existing = state.leadScores[dealId];
+
+  // 1. Buyer & consent readiness (0..20)
+  const ct = deal.primaryContactId
+    ? state.contacts.find((c) => c.id === deal.primaryContactId) ?? null
+    : null;
+  let buyerPts = 0;
+  let buyerEv = 'No primary contact linked to this deal yet.';
+  if (ct) {
+    if (ct.consentStatus === 'opted_out') {
+      buyerPts = 0;
+      buyerEv = `${ct.fullName} opted out of outreach — hold outreach and confirm account status.`;
+    } else {
+      buyerPts = 8;
+      const bits = [`Primary contact ${ct.fullName} linked`];
+      if (ct.email && ct.email.trim()) {
+        buyerPts += 5;
+        bits.push('email verified');
+      } else {
+        bits.push('missing email');
+      }
+      if (ct.consentStatus === 'opted_in') {
+        buyerPts += 7;
+        bits.push('opted in');
+      } else {
+        buyerPts += 3;
+        bits.push('consent unknown');
+      }
+      buyerEv = bits.join(' · ');
+    }
+  }
+
+  // 2. Verified research & signals (0..25)
+  const notes = state.researchNotes.filter((n) => n.dealId === dealId);
+  let rawRes = 0;
+  let posCount = 0;
+  let verCount = 0;
+  let riskCount = 0;
+  for (const n of notes) {
+    if (n.category === 'risk') {
+      riskCount += 1;
+      rawRes -= n.confidence === 'high' ? 10 : n.confidence === 'medium' ? 6 : 3;
+    } else {
+      posCount += 1;
+      if (n.verifiedByOwner) verCount += 1;
+      if (n.confidence === 'high') rawRes += n.verifiedByOwner ? 10 : 8;
+      else if (n.confidence === 'medium') rawRes += n.verifiedByOwner ? 7 : 5;
+      else rawRes += n.verifiedByOwner ? 4 : 3;
+    }
+  }
+  const researchPts = Math.max(0, Math.min(25, rawRes));
+  let researchEv =
+    'No research inputs recorded yet. Refresh from CRM & Library or add a cited fact.';
+  if (notes.length > 0) {
+    const parts = [
+      `${posCount} positive signal${posCount === 1 ? '' : 's'} (${verCount} owner-verified)`,
+    ];
+    if (riskCount > 0) {
+      parts.push(`${riskCount} active risk${riskCount === 1 ? '' : 's'} reducing score`);
+    }
+    researchEv = parts.join(' · ');
+  }
+
+  // 3. Communication & evidence depth (0..20)
+  const relActs = state.activities.filter(
+    (a) => a.dealId === dealId || (deal.primaryContactId !== null && a.contactId === deal.primaryContactId),
+  );
+  const nonStage = relActs.filter((a) => a.kind !== 'stage_change').length;
+  const files = relActs.filter((a) => a.kind === 'file').length;
+  const msgsOrChats = relActs.filter(
+    (a) => a.kind === 'message' || a.kind === 'conversation' || a.kind === 'followup_delivery',
+  ).length;
+  let engPts = Math.min(12, nonStage * 4);
+  if (files > 0) engPts += 4;
+  if (msgsOrChats > 0) engPts += 4;
+  engPts = Math.max(0, Math.min(20, engPts));
+  const engEv =
+    nonStage === 0
+      ? 'No linked notes, files, messages, or conversations yet.'
+      : `${nonStage} history item${nonStage === 1 ? '' : 's'} (${files} Library file${files === 1 ? '' : 's'}, ${msgsOrChats} message/chat link${msgsOrChats === 1 ? '' : 's'})`;
+
+  // 4. Follow-up momentum (0..15)
+  const fups = state.followups.filter((f) => f.dealId === dealId);
+  const delFups = fups.filter((f) => f.status === 'delivered').length;
+  const actFups = fups.filter((f) =>
+    ['scheduled', 'pending_approval', 'approved'].includes(f.status),
+  ).length;
+  let fupPts = 0;
+  let fupEv = 'No customer follow-up scheduled yet.';
+  if (delFups > 0) {
+    fupPts = 15;
+    fupEv = `${delFups} confirmed follow-up delivery on record`;
+  } else if (actFups > 0) {
+    fupPts = 11;
+    fupEv = `${actFups} active follow-up scheduled or awaiting review`;
+  } else if (fups.length > 0) {
+    fupPts = 4;
+    fupEv = 'Prior follow-up was rejected or stopped; review next outreach step.';
+  }
+
+  // 5. Execution & close readiness (0..20)
+  const today = todayIsoBrowser();
+  let execPts = 0;
+  const execBits: string[] = [];
+  if (deal.amountMinor > 0) {
+    execPts += 5;
+    execBits.push(`value set (${deal.currency})`);
+  } else {
+    execBits.push('value $0');
+  }
+  if (deal.ownerMinionId && !deal.ownerMinionArchived) {
+    execPts += 5;
+    execBits.push(`assigned to ${deal.ownerMinionName ?? 'bot'}`);
+  } else {
+    execBits.push('no active bot owner');
+  }
+  if (deal.nextStep.trim()) {
+    execPts += 4;
+    execBits.push('next step defined');
+  }
+  if (deal.expectedCloseDate) {
+    if (deal.stageOutcome !== 'open' || deal.expectedCloseDate >= today) {
+      execPts += 6;
+      execBits.push(`close target ${deal.expectedCloseDate}`);
+    } else {
+      execPts += 1;
+      execBits.push(`close target ${deal.expectedCloseDate} overdue`);
+    }
+  } else {
+    execBits.push('no close date set');
+  }
+  execPts = Math.max(0, Math.min(20, execPts));
+
+  const suggestedScore = Math.max(
+    0,
+    Math.min(100, buyerPts + researchPts + engPts + fupPts + execPts),
+  );
+  const scoreBand = browserScoreBand(suggestedScore);
+  const factors: CrmLeadScoreFactor[] = [
+    {
+      key: 'buyer_consent',
+      label: 'Buyer & consent readiness',
+      points: buyerPts,
+      maxPoints: 20,
+      evidenceSummary: buyerEv,
+      sourceKind: 'crm_contact',
+      sourceRef: deal.primaryContactId,
+    },
+    {
+      key: 'research_signals',
+      label: 'Verified research & signals',
+      points: researchPts,
+      maxPoints: 25,
+      evidenceSummary: researchEv,
+      sourceKind: 'crm_research',
+      sourceRef: deal.id,
+    },
+    {
+      key: 'engagement_depth',
+      label: 'Communication & evidence depth',
+      points: engPts,
+      maxPoints: 20,
+      evidenceSummary: engEv,
+      sourceKind: 'crm_activity',
+      sourceRef: deal.id,
+    },
+    {
+      key: 'followup_momentum',
+      label: 'Follow-up momentum',
+      points: fupPts,
+      maxPoints: 15,
+      evidenceSummary: fupEv,
+      sourceKind: 'crm_followup',
+      sourceRef: deal.id,
+    },
+    {
+      key: 'execution_readiness',
+      label: 'Execution & close readiness',
+      points: execPts,
+      maxPoints: 20,
+      evidenceSummary: execBits.join(' · '),
+      sourceKind: 'crm_deal',
+      sourceRef: deal.id,
+    },
+  ];
+
+  const ownerOverrideScore = existing?.ownerOverrideScore ?? null;
+  const ownerOverrideReason = existing?.ownerOverrideReason ?? '';
+  const ownerOverrideAt = existing?.ownerOverrideAt ?? null;
+  state.leadScores[dealId] = {
+    dealId,
+    suggestedScore,
+    scoreBand,
+    factors,
+    ownerOverrideScore,
+    ownerOverrideReason,
+    ownerOverrideAt,
+    computedAt: now,
+    updatedAt: now,
+  };
+  if (!existing) {
+    recordBrowserScoreAudit(
+      state,
+      dealId,
+      'score_computed',
+      null,
+      suggestedScore,
+      suggestedScore,
+      'Initial explainable lead score computed from current CRM evidence.',
+      'System',
+      now,
+    );
+  }
+  return {
+    dealId,
+    suggestedScore,
+    scoreBand,
+    effectiveScore: ownerOverrideScore ?? suggestedScore,
+    isOverridden: ownerOverrideScore !== null,
+    factors,
+    ownerOverrideScore,
+    ownerOverrideReason,
+    ownerOverrideAt,
+    computedAt: now,
+    updatedAt: now,
+  };
+}
+
+function buildBrowserDealIntelligence(
+  runtime: BrowserRuntime,
+  state: StoredCrmState,
+  dealId: string,
+  now: number,
+): CrmDealIntelligence {
+  const leadScore = computeAndStoreBrowserLeadScore(runtime, state, dealId, now);
+  const researchNotes = state.researchNotes
+    .filter((n) => n.dealId === dealId)
+    .sort((a, b) => Number(b.verifiedByOwner) - Number(a.verifiedByOwner) || b.updatedAt - a.updatedAt);
+  const auditEvents = state.scoreAuditEvents
+    .filter((e) => e.dealId === dealId)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 40);
+  return { dealId, researchNotes, leadScore, auditEvents };
+}
+
+export function browserGetCrmDealIntelligence(
+  runtime: BrowserRuntime,
+  dealId: string,
+): CrmDealIntelligence {
+  const state = readState();
+  const intel = buildBrowserDealIntelligence(runtime, state, dealId, Date.now());
+  writeState(state);
+  return intel;
+}
+
+export function browserRefreshCrmDealResearch(
+  runtime: BrowserRuntime,
+  dealId: string,
+): CrmDealIntelligence {
+  const state = readState();
+  const storedDeal = state.deals.find((d) => d.id === dealId);
+  if (!storedDeal) throw new Error('Deal not found.');
+  const deal = hydrateDeal(runtime, state, storedDeal);
+  const now = Date.now();
+  const prevSugg = state.leadScores[dealId]?.suggestedScore ?? null;
+  let added = 0;
+
+  const upsertIfNew = (
+    category: CrmResearchCategory,
+    factTitle: string,
+    factSummary: string,
+    confidence: CrmResearchConfidence,
+    sourceKind: CrmResearchSourceKind,
+    sourceLabel: string,
+    sourceRef: string,
+    sourceVersionNumber: number | null,
+  ) => {
+    const exists = state.researchNotes.some(
+      (n) => n.dealId === dealId && n.sourceKind === sourceKind && n.sourceRef === sourceRef,
+    );
+    if (exists) return;
+    state.researchNotes.push({
+      id: createId('res'),
+      dealId,
+      companyId: deal.companyId,
+      contactId: deal.primaryContactId,
+      category,
+      factTitle: factTitle.slice(0, 160),
+      factSummary: factSummary.slice(0, 1200),
+      confidence,
+      sourceKind,
+      sourceLabel: sourceLabel.slice(0, 180),
+      sourceRef,
+      sourceVersionNumber,
+      authorKind: 'bot',
+      authorName: deal.ownerMinionName ?? 'CRM Research',
+      minionId: deal.ownerMinionId,
+      verifiedByOwner: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    added += 1;
+  };
+
+  if (deal.companyId) {
+    const co = state.companies.find((c) => c.id === deal.companyId);
+    if (co) {
+      const detail =
+        [co.industry, co.location, co.domain, co.summary.trim()].filter(Boolean).join(' · ') ||
+        `${co.name} is linked as the customer account.`;
+      upsertIfNew(
+        'company_profile',
+        `Account profile: ${co.name}`,
+        detail,
+        'high',
+        'crm_activity',
+        `CRM Company · ${co.name}`,
+        `company:${co.id}`,
+        null,
+      );
+    }
+  }
+
+  if (deal.primaryContactId) {
+    const ct = state.contacts.find((c) => c.id === deal.primaryContactId);
+    if (ct) {
+      const isOptOut = ct.consentStatus === 'opted_out';
+      upsertIfNew(
+        isOptOut ? 'risk' : 'stakeholder',
+        isOptOut
+          ? `Outreach opt-out risk: ${ct.fullName}`
+          : `Primary buyer: ${ct.fullName}${ct.jobTitle ? ` (${ct.jobTitle})` : ''}`,
+        `Contact ${ct.email ?? 'no email on file'} · consent: ${ct.consentStatus === 'opted_in' ? 'opted in' : isOptOut ? 'opted out' : 'unknown'}`,
+        'high',
+        'crm_activity',
+        `CRM Contact · ${ct.fullName}`,
+        `contact:${ct.id}`,
+        null,
+      );
+    }
+  }
+
+  const acts = state.activities
+    .filter(
+      (a) =>
+        (a.dealId === dealId || (deal.primaryContactId && a.contactId === deal.primaryContactId)) &&
+        ['file', 'note', 'call', 'meeting', 'message', 'conversation'].includes(a.kind),
+    )
+    .sort((a, b) => b.occurredAt - a.occurredAt)
+    .slice(0, 12);
+
+  for (const act of acts) {
+    if (act.kind === 'file' && act.libraryItemId) {
+      const ver = act.libraryVersionNumber ?? 1;
+      const title = act.libraryTitleSnapshot ?? act.title;
+      const lower = `${title} ${act.body}`.toLowerCase();
+      const cat: CrmResearchCategory =
+        /price|quote|proposal|budget/.test(lower) ? 'budget_signal' : 'company_profile';
+      upsertIfNew(
+        cat,
+        `Document evidence: ${title}`,
+        act.body.trim() || `Linked Library document "${title}" (v${ver}) attached to customer record.`,
+        'high',
+        'library_file',
+        `Library · ${title} (v${ver})`,
+        act.libraryItemId,
+        ver,
+      );
+    } else if (act.kind === 'conversation') {
+      const refId = act.threadId
+        ? `thread:${act.threadId}`
+        : act.channelId
+          ? `channel:${act.channelId}`
+          : `activity:${act.id}`;
+      upsertIfNew(
+        'timeline',
+        `Team discussion: ${act.title}`,
+        act.body.trim() || 'Linked team conversation providing deal context.',
+        'medium',
+        'conversation',
+        `Conversation · ${act.title}`,
+        refId,
+        null,
+      );
+    } else {
+      const lower = `${act.title} ${act.body}`.toLowerCase();
+      const cat: CrmResearchCategory = /risk|blocker|delay|concern/.test(lower)
+        ? 'risk'
+        : /budget|price|seat|quote/.test(lower)
+          ? 'budget_signal'
+          : /timeline|quarter|deadline|launch/.test(lower)
+            ? 'timeline'
+            : 'custom';
+      upsertIfNew(
+        cat,
+        act.title,
+        act.body.trim() || 'Recorded in CRM communication history.',
+        'medium',
+        'crm_activity',
+        `CRM ${act.kind} · ${act.title}`,
+        `activity:${act.id}`,
+        null,
+      );
+    }
+  }
+
+  if (deal.stageOutcome === 'open' && deal.expectedCloseDate && deal.expectedCloseDate < todayIsoBrowser()) {
+    upsertIfNew(
+      'risk',
+      `Expected close date (${deal.expectedCloseDate}) is overdue`,
+      'Update expected close date or confirm current buying timeline with the buyer.',
+      'medium',
+      'crm_activity',
+      `Deal timeline · ${deal.title}`,
+      `deal-overdue:${dealId}`,
+      null,
+    );
+  }
+
+  const intel = buildBrowserDealIntelligence(runtime, state, dealId, now);
+  if (added > 0) {
+    recordBrowserScoreAudit(
+      state,
+      dealId,
+      'research_added',
+      prevSugg,
+      intel.leadScore.suggestedScore,
+      intel.leadScore.suggestedScore,
+      `Synthesized ${added} source-backed research input${added === 1 ? '' : 's'} from CRM & Library.`,
+      'CRM Research',
+      now,
+    );
+  }
+  writeState(state);
+  return buildBrowserDealIntelligence(runtime, state, dealId, now);
+}
+
+export function browserSaveCrmResearchNote(
+  runtime: BrowserRuntime,
+  input: SaveCrmResearchNoteInput,
+): CrmDealIntelligence {
+  const dealId = input.dealId.trim();
+  if (!dealId) throw new Error('Deal ID is required for a research note.');
+  const factTitle = input.factTitle.trim().slice(0, 160);
+  if (!factTitle) throw new Error('Research fact title is required.');
+  const factSummary = (input.factSummary ?? '').trim().slice(0, 1600);
+  const category: CrmResearchCategory = input.category ?? 'company_profile';
+  const confidence: CrmResearchConfidence = input.confidence ?? 'medium';
+  const sourceKind: CrmResearchSourceKind = input.sourceKind ?? 'owner_input';
+  const sourceRef = optTrimmed(input.sourceRef, 500);
+  if (sourceKind === 'web_url') {
+    if (!sourceRef || !/^https?:\/\/\S+$/i.test(sourceRef)) {
+      throw new Error('External research URLs must start with https:// or http://.');
+    }
+  }
+  const sourceLabel =
+    optTrimmed(input.sourceLabel, 180) ??
+    (sourceKind === 'web_url'
+      ? sourceRef ?? 'Web source'
+      : sourceKind === 'library_file'
+        ? 'Library document'
+        : sourceKind === 'crm_activity'
+          ? 'CRM record'
+          : sourceKind === 'conversation'
+            ? 'Team conversation'
+            : sourceKind === 'connected_app'
+              ? 'Connected app'
+              : 'Owner verified input');
+
+  const state = readState();
+  const deal = state.deals.find((d) => d.id === dealId);
+  if (!deal) throw new Error('Deal not found.');
+  const now = Date.now();
+  const prevSugg = state.leadScores[dealId]?.suggestedScore ?? null;
+
+  let sourceVersionNumber = input.sourceVersionNumber ?? null;
+  if (sourceKind === 'library_file' && sourceRef) {
+    const lib = readPreviewLibrary();
+    const found = (lib.items ?? []).find((x) => x.id === sourceRef);
+    if (!found) throw new Error('Cited Library file no longer exists.');
+    sourceVersionNumber = found.currentVersion ?? 1;
+  }
+
+  if (input.id) {
+    const existing = state.researchNotes.find((n) => n.id === input.id && n.dealId === dealId);
+    if (!existing) throw new Error('Research note not found on this deal.');
+    existing.category = category;
+    existing.factTitle = factTitle;
+    existing.factSummary = factSummary;
+    existing.confidence = confidence;
+    existing.sourceKind = sourceKind;
+    existing.sourceLabel = sourceLabel;
+    existing.sourceRef = sourceRef;
+    existing.sourceVersionNumber = sourceVersionNumber;
+    existing.verifiedByOwner = input.verifiedByOwner ?? true;
+    existing.updatedAt = now;
+
+    const score = computeAndStoreBrowserLeadScore(runtime, state, dealId, now);
+    const noteText =
+      (input.correctionNote ?? '').trim() ||
+      `Corrected input: "${factTitle}" (${category}, ${confidence}).`;
+    recordBrowserScoreAudit(
+      state,
+      dealId,
+      'research_corrected',
+      prevSugg,
+      score.suggestedScore,
+      score.suggestedScore,
+      noteText,
+      'Owner',
+      now,
+    );
+    writeState(state);
+    return buildBrowserDealIntelligence(runtime, state, dealId, now);
+  }
+
+  state.researchNotes.push({
+    id: createId('res'),
+    dealId,
+    companyId: deal.companyId,
+    contactId: deal.primaryContactId,
+    category,
+    factTitle,
+    factSummary,
+    confidence,
+    sourceKind,
+    sourceLabel,
+    sourceRef,
+    sourceVersionNumber,
+    authorKind: 'owner',
+    authorName: 'Owner',
+    minionId: null,
+    verifiedByOwner: input.verifiedByOwner ?? true,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const score = computeAndStoreBrowserLeadScore(runtime, state, dealId, now);
+  recordBrowserScoreAudit(
+    state,
+    dealId,
+    'research_added',
+    prevSugg,
+    score.suggestedScore,
+    score.suggestedScore,
+    `Added research input: "${factTitle}" (${sourceLabel}).`,
+    'Owner',
+    now,
+  );
+  writeState(state);
+  return buildBrowserDealIntelligence(runtime, state, dealId, now);
+}
+
+export function browserDeleteCrmResearchNote(
+  runtime: BrowserRuntime,
+  noteId: string,
+): CrmDealIntelligence {
+  const state = readState();
+  const idx = state.researchNotes.findIndex((n) => n.id === noteId);
+  if (idx === -1) throw new Error('Research note not found.');
+  const removed = state.researchNotes[idx]!;
+  if (!removed.dealId) throw new Error('Research note not linked to a deal.');
+  const dealId = removed.dealId;
+  const now = Date.now();
+  const prevSugg = state.leadScores[dealId]?.suggestedScore ?? null;
+  state.researchNotes.splice(idx, 1);
+  const score = computeAndStoreBrowserLeadScore(runtime, state, dealId, now);
+  recordBrowserScoreAudit(
+    state,
+    dealId,
+    'research_corrected',
+    prevSugg,
+    score.suggestedScore,
+    score.suggestedScore,
+    `Removed research input: "${removed.factTitle}".`,
+    'Owner',
+    now,
+  );
+  writeState(state);
+  return buildBrowserDealIntelligence(runtime, state, dealId, now);
+}
+
+export function browserSetCrmDealScoreOverride(
+  runtime: BrowserRuntime,
+  input: SetCrmLeadScoreOverrideInput,
+): CrmDealIntelligence {
+  const dealId = input.dealId.trim();
+  if (!dealId) throw new Error('Deal ID is required.');
+  if (input.overrideScore !== null && (input.overrideScore < 0 || input.overrideScore > 100)) {
+    throw new Error('Lead score override must be between 0 and 100.');
+  }
+  const state = readState();
+  const now = Date.now();
+  const base = computeAndStoreBrowserLeadScore(runtime, state, dealId, now);
+  const prevEff = base.effectiveScore;
+  const entry = state.leadScores[dealId]!;
+  const reason = (input.reason ?? '').trim().slice(0, 500);
+
+  if (input.overrideScore !== null) {
+    const score = Math.round(input.overrideScore);
+    entry.ownerOverrideScore = score;
+    entry.ownerOverrideReason = reason;
+    entry.ownerOverrideAt = now;
+    entry.updatedAt = now;
+    recordBrowserScoreAudit(
+      state,
+      dealId,
+      'score_overridden',
+      prevEff,
+      score,
+      base.suggestedScore,
+      reason
+        ? `Overrode suggested score (${base.suggestedScore}) to ${score}: ${reason}`
+        : `Overrode suggested score (${base.suggestedScore}) to ${score}.`,
+      'Owner',
+      now,
+    );
+  } else {
+    entry.ownerOverrideScore = null;
+    entry.ownerOverrideReason = '';
+    entry.ownerOverrideAt = null;
+    entry.updatedAt = now;
+    recordBrowserScoreAudit(
+      state,
+      dealId,
+      'override_cleared',
+      prevEff,
+      base.suggestedScore,
+      base.suggestedScore,
+      'Cleared manual lead score override; using explainable suggested score.',
+      'Owner',
+      now,
+    );
+  }
+  writeState(state);
+  return buildBrowserDealIntelligence(runtime, state, dealId, now);
+}
+
+export function browserGetCrmSalesReport(
+  runtime: BrowserRuntime,
+  query: CrmSalesReportQuery = {},
+): CrmSalesReport {
+  const granularity: CrmSalesReportGranularity =
+    query.granularity === 'quarter' ? 'quarter' : 'month';
+  const currencyFilter = (query.currency ?? '').trim().toUpperCase() || null;
+  const ownerFilter = (query.ownerMinionId ?? '').trim() || null;
+  const state = readState();
+  const now = Date.now();
+
+  const stages = [...state.stages].sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
+  const availCurrencies = new Set<string>();
+  const traceableDeals: CrmTraceableDeal[] = [];
+  const byCurrency = new Map<string, CrmTraceableDeal[]>();
+
+  const activeDeals = state.deals
+    .filter((d) => !d.archived)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  for (const rawDeal of activeDeals) {
+    const d = hydrateDeal(runtime, state, rawDeal);
+    const cur = d.currency.toUpperCase();
+    availCurrencies.add(cur);
+    if (currencyFilter && cur !== currencyFilter) continue;
+    if (ownerFilter === '__unassigned__') {
+      if (d.ownerMinionId !== null) continue;
+    } else if (ownerFilter && d.ownerMinionId !== ownerFilter) {
+      continue;
+    }
+
+    const score = computeAndStoreBrowserLeadScore(runtime, state, d.id, now);
+    const effProb = d.effectiveProbability;
+    const wMinor =
+      d.stageOutcome === 'open'
+        ? browserWeightedMinor(d.amountMinor, effProb)
+        : d.stageOutcome === 'won'
+          ? d.amountMinor
+          : 0;
+    const closePeriod = periodFromIsoBrowser(d.expectedCloseDate, granularity);
+    const wonPeriodKey =
+      d.stageOutcome === 'won'
+        ? (d.closedAt
+            ? periodFromTimestampBrowser(d.closedAt, granularity)
+            : periodFromIsoBrowser(d.expectedCloseDate, granularity)
+          ).key
+        : null;
+
+    const td: CrmTraceableDeal = {
+      id: d.id,
+      title: d.title,
+      companyId: d.companyId,
+      companyName: d.companyName,
+      primaryContactId: d.primaryContactId,
+      primaryContactName: d.primaryContactName,
+      stageId: d.stageId,
+      stageName: d.stageName,
+      stageOutcome: d.stageOutcome,
+      stageDefaultProbability: d.stageDefaultProbability,
+      manualProbability: d.manualProbability,
+      effectiveStageProbability: effProb,
+      amountMinor: d.amountMinor,
+      weightedMinor: wMinor,
+      currency: cur,
+      expectedCloseDate: d.expectedCloseDate,
+      closePeriodKey: closePeriod.key,
+      closedAt: d.closedAt,
+      wonPeriodKey,
+      closeReason: d.closeReason,
+      ownerMinionId: d.ownerMinionId,
+      ownerName: d.ownerMinionName ?? 'Unassigned',
+      ownerArchived: d.ownerMinionArchived,
+      suggestedScore: score.suggestedScore,
+      effectiveLeadScore: score.effectiveScore,
+      isScoreOverridden: score.isOverridden,
+    };
+    traceableDeals.push(td);
+    const arr = byCurrency.get(cur) ?? [];
+    arr.push(td);
+    byCurrency.set(cur, arr);
+  }
+
+  writeState(state);
+
+  const currencies: CrmCurrencyReport[] = [];
+  for (const cur of Array.from(byCurrency.keys()).sort()) {
+    const list = byCurrency.get(cur) ?? [];
+    let openDealCount = 0;
+    let openGrossMinor = 0;
+    let openWeightedMinor = 0;
+    let wonDealCount = 0;
+    let wonTotalMinor = 0;
+    let lostDealCount = 0;
+    let lostTotalMinor = 0;
+    const wonDealIds: string[] = [];
+    const lostDealIds: string[] = [];
+
+    const stageMap = new Map<string, { count: number; gross: number; weighted: number; ids: string[] }>();
+    const periodMap = new Map<string, CrmPeriodForecastRow>();
+    const wonPeriodMap = new Map<string, CrmWonPeriodRow>();
+    const botMap = new Map<string, CrmBotReportRow>();
+
+    for (const d of list) {
+      const ownerKey = d.ownerMinionId
+        ? `minion:${d.ownerMinionId}`
+        : d.ownerArchived
+          ? `archived:${d.ownerName.toLowerCase()}`
+          : 'unassigned';
+      let bot = botMap.get(ownerKey);
+      if (!bot) {
+        bot = {
+          ownerKey,
+          ownerMinionId: d.ownerMinionId,
+          ownerName: d.ownerName,
+          ownerRoleName: null,
+          ownerArchived: d.ownerArchived,
+          openCount: 0,
+          openGrossMinor: 0,
+          openWeightedMinor: 0,
+          wonCount: 0,
+          wonMinor: 0,
+          lostCount: 0,
+          lostMinor: 0,
+          openDealIds: [],
+          wonDealIds: [],
+        };
+        botMap.set(ownerKey, bot);
+      }
+
+      if (d.stageOutcome === 'open') {
+        openDealCount += 1;
+        openGrossMinor += d.amountMinor;
+        openWeightedMinor += d.weightedMinor;
+
+        const sb = stageMap.get(d.stageId) ?? { count: 0, gross: 0, weighted: 0, ids: [] };
+        sb.count += 1;
+        sb.gross += d.amountMinor;
+        sb.weighted += d.weightedMinor;
+        sb.ids.push(d.id);
+        stageMap.set(d.stageId, sb);
+
+        const cp = periodFromIsoBrowser(d.expectedCloseDate, granularity);
+        let pb = periodMap.get(cp.key);
+        if (!pb) {
+          pb = {
+            periodKey: cp.key,
+            periodLabel: cp.label,
+            dealCount: 0,
+            grossMinor: 0,
+            weightedMinor: 0,
+            dealIds: [],
+          };
+          periodMap.set(cp.key, pb);
+        }
+        pb.dealCount += 1;
+        pb.grossMinor += d.amountMinor;
+        pb.weightedMinor += d.weightedMinor;
+        pb.dealIds.push(d.id);
+
+        bot.openCount += 1;
+        bot.openGrossMinor += d.amountMinor;
+        bot.openWeightedMinor += d.weightedMinor;
+        bot.openDealIds.push(d.id);
+      } else if (d.stageOutcome === 'won') {
+        wonDealCount += 1;
+        wonTotalMinor += d.amountMinor;
+        wonDealIds.push(d.id);
+
+        const wp = d.closedAt
+          ? periodFromTimestampBrowser(d.closedAt, granularity)
+          : periodFromIsoBrowser(d.expectedCloseDate, granularity);
+        let wb = wonPeriodMap.get(wp.key);
+        if (!wb) {
+          wb = {
+            periodKey: wp.key,
+            periodLabel: wp.label,
+            dealCount: 0,
+            wonMinor: 0,
+            dealIds: [],
+          };
+          wonPeriodMap.set(wp.key, wb);
+        }
+        wb.dealCount += 1;
+        wb.wonMinor += d.amountMinor;
+        wb.dealIds.push(d.id);
+
+        bot.wonCount += 1;
+        bot.wonMinor += d.amountMinor;
+        bot.wonDealIds.push(d.id);
+      } else {
+        lostDealCount += 1;
+        lostTotalMinor += d.amountMinor;
+        lostDealIds.push(d.id);
+
+        bot.lostCount += 1;
+        bot.lostMinor += d.amountMinor;
+      }
+    }
+
+    const stageRows: CrmStageReportRow[] = stages
+      .filter((s) => s.outcome === 'open')
+      .map((s) => {
+        const sb = stageMap.get(s.id);
+        return {
+          stageId: s.id,
+          stageName: s.name,
+          defaultProbability: s.defaultProbability,
+          dealCount: sb?.count ?? 0,
+          grossMinor: sb?.gross ?? 0,
+          weightedMinor: sb?.weighted ?? 0,
+          dealIds: sb?.ids ?? [],
+        };
+      });
+
+    const closePeriods = Array.from(periodMap.values()).sort((a, b) => {
+      if (a.periodKey === 'unscheduled') return 1;
+      if (b.periodKey === 'unscheduled') return -1;
+      return a.periodKey.localeCompare(b.periodKey);
+    });
+    const wonPeriods = Array.from(wonPeriodMap.values()).sort((a, b) =>
+      a.periodKey.localeCompare(b.periodKey),
+    );
+    const bots = Array.from(botMap.values()).sort(
+      (a, b) =>
+        b.openWeightedMinor - a.openWeightedMinor ||
+        b.wonMinor - a.wonMinor ||
+        a.ownerName.localeCompare(b.ownerName),
+    );
+    const closedTotal = wonDealCount + lostDealCount;
+    const winRatePercent =
+      closedTotal > 0 ? Math.floor((wonDealCount * 100 + Math.floor(closedTotal / 2)) / closedTotal) : null;
+
+    currencies.push({
+      currency: cur,
+      openDealCount,
+      openGrossMinor,
+      openWeightedMinor,
+      wonDealCount,
+      wonTotalMinor,
+      lostDealCount,
+      lostTotalMinor,
+      winRatePercent,
+      stages: stageRows,
+      closePeriods,
+      wonPeriods,
+      wonDealIds,
+      lostDealIds,
+      bots,
+    });
+  }
+
+  currencies.sort(
+    (a, b) =>
+      b.openGrossMinor + b.wonTotalMinor - (a.openGrossMinor + a.wonTotalMinor) ||
+      b.openDealCount + b.wonDealCount - (a.openDealCount + a.wonDealCount) ||
+      a.currency.localeCompare(b.currency),
+  );
+
+  return {
+    granularity,
+    generatedAt: now,
+    availableCurrencies: Array.from(availCurrencies).sort(),
+    currencies,
+    deals: traceableDeals,
+  };
 }
 
 function touchTargets(

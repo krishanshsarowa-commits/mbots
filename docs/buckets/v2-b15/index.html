@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.15 AI Research, Lead Scoring, Forecasts and Sales Reports review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:290px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:72px 1fr 72px;align-items:center;gap:8px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}.metrics{grid-template-columns:1fr}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="reports-research" data-note="Deal Inspector after refreshing source-backed research from CRM and Library (Northstar Price Sheet v1 + call + contact) and inspecting provenance on the unverified budget-delay risk before correcting it.">01 · Inspect sources &amp; risk input</option>
+<option value="reports-override" data-note="After correcting the risk note to a verified CFO budget signal (recalculating suggested score upward to 77) and overriding the lead score to 92 — surviving full reload while manual Stage Probability stays untouched at 65% ($23,725 weighted).">02 · Corrected input &amp; separate score override</option>
+<option value="reports-overview" data-note="CRM Reports tab showing USD primary pipeline ($46,500 gross, $24,725 weighted using stage probability only — never the 92 lead score), Actual Won ($12,000, strictly separate), 50% win rate, stage bars, and quarterly close periods (EUR tracked separately below).">03 · Multi-currency forecast &amp; separate wins</option>
+<option value="reports-trace" data-note="Clicking Proposal stage (or any close period, won card, or bot row) opens the inline Underlying Deals trace showing exact arithmetic ($36,500 × 65% = $23,725), separate Lead score 92/100 (overridden), sum footer, and one-click Inspect deal.">04 · Trace totals to underlying deals</option>
+<option value="reports-empty" data-note="With zero deals and no AI providers configured, CRM Reports renders a calm plain-English empty state inside the strictly lazy CRM bundle with zero technical jargon.">05 · Empty Reports state (no providers)</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100">1100 × 720</button><button data-size="760">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="reports-research-dark-1100" width="1100" height="720" alt="Deal Inspector showing refreshed CRM and Library research sources with inspected risk provenance in dark theme at 1100 pixels" src="captures/reports-research-dark.png">
+<img hidden id="reports-research-dark-760" width="760" height="520" alt="Deal Inspector showing research sources in dark theme at 760 pixels" src="captures/reports-research-dark-narrow.png">
+<img hidden id="reports-research-light-1100" width="1100" height="720" alt="Deal Inspector showing refreshed CRM and Library research sources with inspected risk provenance in light theme at 1100 pixels" src="captures/reports-research-light.png">
+<img hidden id="reports-research-light-760" width="760" height="520" alt="Deal Inspector showing research sources in light theme at 760 pixels" src="captures/reports-research-light-narrow.png">
+<img hidden id="reports-override-dark-1100" width="1100" height="720" alt="Deal Inspector showing Lead Score 92 overridden separately from Stage Probability 65 percent manual and 5-factor breakdown in dark theme at 1100 pixels" src="captures/reports-override-dark.png">
+<img hidden id="reports-override-dark-760" width="760" height="520" alt="Deal Inspector showing Lead Score override separately from Stage Probability in dark theme at 760 pixels" src="captures/reports-override-dark-narrow.png">
+<img hidden id="reports-override-light-1100" width="1100" height="720" alt="Deal Inspector showing Lead Score 92 overridden separately from Stage Probability 65 percent manual and 5-factor breakdown in light theme at 1100 pixels" src="captures/reports-override-light.png">
+<img hidden id="reports-override-light-760" width="760" height="520" alt="Deal Inspector showing Lead Score override separately from Stage Probability in light theme at 760 pixels" src="captures/reports-override-light-narrow.png">
+<img hidden id="reports-overview-dark-1100" width="1100" height="720" alt="CRM Reports showing USD pipeline forecast, stage bars, quarterly close periods, and separate Actual Won revenue in dark theme at 1100 pixels" src="captures/reports-overview-dark.png">
+<img hidden id="reports-overview-dark-760" width="760" height="520" alt="CRM Reports overview in dark theme at 760 pixels" src="captures/reports-overview-dark-narrow.png">
+<img hidden id="reports-overview-light-1100" width="1100" height="720" alt="CRM Reports showing USD pipeline forecast, stage bars, quarterly close periods, and separate Actual Won revenue in light theme at 1100 pixels" src="captures/reports-overview-light.png">
+<img hidden id="reports-overview-light-760" width="760" height="520" alt="CRM Reports overview in light theme at 760 pixels" src="captures/reports-overview-light-narrow.png">
+<img hidden id="reports-trace-dark-1100" width="1100" height="720" alt="CRM Reports inline Underlying Deals trace panel showing $36,500 times 65 percent equals $23,725 and separate Lead score 92 in dark theme at 1100 pixels" src="captures/reports-trace-dark.png">
+<img hidden id="reports-trace-dark-760" width="760" height="520" alt="CRM Reports inline Underlying Deals trace panel in dark theme at 760 pixels" src="captures/reports-trace-dark-narrow.png">
+<img hidden id="reports-trace-light-1100" width="1100" height="720" alt="CRM Reports inline Underlying Deals trace panel showing $36,500 times 65 percent equals $23,725 and separate Lead score 92 in light theme at 1100 pixels" src="captures/reports-trace-light.png">
+<img hidden id="reports-trace-light-760" width="760" height="520" alt="CRM Reports inline Underlying Deals trace panel in light theme at 760 pixels" src="captures/reports-trace-light-narrow.png">
+<img hidden id="reports-empty-dark-1100" width="1100" height="720" alt="Empty CRM Reports workspace state with zero providers in dark theme at 1100 pixels" src="captures/reports-empty-dark.png">
+<img hidden id="reports-empty-dark-760" width="760" height="520" alt="Empty CRM Reports workspace state in dark theme at 760 pixels" src="captures/reports-empty-dark-narrow.png">
+<img hidden id="reports-empty-light-1100" width="1100" height="720" alt="Empty CRM Reports workspace state with zero providers in light theme at 1100 pixels" src="captures/reports-empty-light.png">
+<img hidden id="reports-empty-light-760" width="760" height="520" alt="Empty CRM Reports workspace state in light theme at 760 pixels" src="captures/reports-empty-light-narrow.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.14 vs B.15 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · 10-pair median</h3><div class="line"><span>B.14</span><div class="track" aria-hidden="true"><span style="width:95.02%"></span></div><b>477 ms</b></div><div class="line"><span>B.15</span><div class="track" aria-hidden="true"><span style="width:96.41%"></span></div><b>484 ms</b></div><div class="line"><span>Populated</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>502 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.14</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>394.6 MiB</b></div><div class="line"><span>B.15</span><div class="track" aria-hidden="true"><span style="width:98.91%"></span></div><b>390.3 MiB</b></div><div class="line"><span>Populated</span><div class="track" aria-hidden="true"><span style="width:98.13%"></span></div><b>387.2 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.14</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.3 ms</b></div><div class="line"><span>B.15</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.3 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.14</span><div class="track" aria-hidden="true"><span style="width:98.12%"></span></div><b>3.65 MiB</b></div><div class="line"><span>B.15</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.72 MiB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Official scrubbed harness cold start: 478 ms median (budget &lt;= 2,000 ms). Same-session 10-pair alternating cold start: B.14 477 ms vs B.15 484 ms. Populated CRM + Reports (100 companies, 250 contacts, 150 deals, 120 follow-ups, 300 research notes, 150 lead scores, 600 activities) cold start: 502 ms median, 24 s settled working set 387.22 MiB (mbots.exe 29.69 MiB). Main JS gzip 115.76 kB with CrmView (43.34 kB), CalendarView (12.93 kB), LibraryView (10.06 kB), and UsageView (14.16 kB) strictly lazy and unrequested at Team startup.</p></details>
+<details><summary>About this walkthrough</summary><p>Offline Chromium captures of Bucket B.15 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom and reduced-motion checks). Refreshing source-backed research from CRM and Library, inspecting source provenance, correcting an inaccurate risk note so the explainable 5-factor score recalculates upward, overriding the suggested lead score without changing manual stage probability, verifying persistence across full reload, reviewing separate per-currency forecasts (USD &amp; EUR) and separate Actual Won revenue, tracing every stage/period/won total back to exact underlying deals, and confirming zero startup CRM/Reports JS are verified offline without touching host data or vendor CLI files.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760':'1100'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

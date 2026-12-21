@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  BarChart3,
   Building2,
   CalendarClock,
   Columns3,
@@ -84,9 +85,10 @@ import {
   TestInboxModal,
   type FollowupPresetContext,
 } from './CrmFollowupsSection';
+import { CrmReportsSection } from './CrmReportsSection';
 
 export interface CrmInitialTarget {
-  tab?: 'deals' | 'followups' | 'contacts' | 'companies';
+  tab?: 'deals' | 'followups' | 'reports' | 'contacts' | 'companies';
   dealId?: string;
   contactId?: string;
   followupId?: string;
@@ -714,7 +716,11 @@ export function CrmView({
               <span>New company</span>
             </Button>
             <Button
-              variant={tab === 'deals' || tab === 'followups' ? 'secondary' : 'action'}
+              variant={
+                tab === 'deals' || tab === 'followups' || tab === 'reports'
+                  ? 'secondary'
+                  : 'action'
+              }
               size="sm"
               onClick={() => openCreateContact(targetCompanyId ?? '')}
             >
@@ -722,7 +728,7 @@ export function CrmView({
               <span>New contact</span>
             </Button>
             <Button
-              variant={tab === 'deals' ? 'action' : 'secondary'}
+              variant={tab === 'deals' || tab === 'reports' ? 'action' : 'secondary'}
               size="sm"
               onClick={() =>
                 openCreateDeal({
@@ -749,7 +755,7 @@ export function CrmView({
               aria-pressed={tab === 'deals'}
               onClick={() => void setTab('deals')}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-full px-3 h-7 text-xs font-semibold transition-colors duration-fast',
+                'inline-flex items-center gap-1 rounded-full px-2.5 h-7 text-xs font-semibold transition-colors duration-fast',
                 tab === 'deals'
                   ? 'bg-accent text-accent-fg shadow-xs'
                   : 'text-fg-secondary hover:text-fg-primary',
@@ -763,7 +769,7 @@ export function CrmView({
               aria-pressed={tab === 'followups'}
               onClick={() => void setTab('followups')}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-full px-3 h-7 text-xs font-semibold transition-colors duration-fast',
+                'inline-flex items-center gap-1 rounded-full px-2.5 h-7 text-xs font-semibold transition-colors duration-fast',
                 tab === 'followups'
                   ? 'bg-accent text-accent-fg shadow-xs'
                   : 'text-fg-secondary hover:text-fg-primary',
@@ -774,10 +780,25 @@ export function CrmView({
             </button>
             <button
               type="button"
+              data-testid="crm-tab-reports"
+              aria-pressed={tab === 'reports'}
+              onClick={() => void setTab('reports')}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full px-2.5 h-7 text-xs font-semibold transition-colors duration-fast',
+                tab === 'reports'
+                  ? 'bg-accent text-accent-fg shadow-xs'
+                  : 'text-fg-secondary hover:text-fg-primary',
+              )}
+            >
+              <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Reports</span>
+            </button>
+            <button
+              type="button"
               aria-pressed={tab === 'contacts'}
               onClick={() => void setTab('contacts')}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-full px-3 h-7 text-xs font-semibold transition-colors duration-fast',
+                'inline-flex items-center gap-1 rounded-full px-2.5 h-7 text-xs font-semibold transition-colors duration-fast',
                 tab === 'contacts'
                   ? 'bg-accent text-accent-fg shadow-xs'
                   : 'text-fg-secondary hover:text-fg-primary',
@@ -791,7 +812,7 @@ export function CrmView({
               aria-pressed={tab === 'companies'}
               onClick={() => void setTab('companies')}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-full px-3 h-7 text-xs font-semibold transition-colors duration-fast',
+                'inline-flex items-center gap-1 rounded-full px-2.5 h-7 text-xs font-semibold transition-colors duration-fast',
                 tab === 'companies'
                   ? 'bg-accent text-accent-fg shadow-xs'
                   : 'text-fg-secondary hover:text-fg-primary',
@@ -802,55 +823,57 @@ export function CrmView({
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-[200px]">
-            <div className="relative flex-1 max-w-xs min-w-[160px]">
-              <Search
-                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-fg-muted"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                aria-label="Search deals, contacts and companies"
-                value={search}
-                onChange={(e) => handleSearchChange(e.target.value)}
-                placeholder={
-                  tab === 'deals'
-                    ? 'Search deals, companies, bots…'
-                    : 'Search people, companies, domains…'
-                }
-                className="w-full h-8 rounded-full border border-border-subtle bg-canvas pl-8 pr-3 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
-              />
-            </div>
+          {tab !== 'reports' ? (
+            <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-[200px]">
+              <div className="relative flex-1 max-w-xs min-w-[160px]">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-fg-muted"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  aria-label="Search deals, contacts and companies"
+                  value={search}
+                  onChange={(e) => handleSearchChange(e.target.value)}
+                  placeholder={
+                    tab === 'deals'
+                      ? 'Search deals, companies, bots…'
+                      : 'Search people, companies, domains…'
+                  }
+                  className="w-full h-8 rounded-full border border-border-subtle bg-canvas pl-8 pr-3 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
+                />
+              </div>
 
-            {tab === 'contacts' ? (
-              <>
-                <select
-                  aria-label="Filter contacts by company"
-                  value={companyFilterId}
-                  onChange={(e) => void setCompanyFilterId(e.target.value)}
-                  className="h-8 max-w-[155px] rounded-full border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
-                >
-                  <option value="">All companies</option>
-                  {companies.map((co) => (
-                    <option key={co.id} value={co.id}>
-                      {co.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="Filter contacts by consent"
-                  value={consentFilter}
-                  onChange={(e) => void setConsentFilter(e.target.value)}
-                  className="h-8 rounded-full border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
-                >
-                  <option value="">All consent</option>
-                  <option value="opted_in">Opted in</option>
-                  <option value="opted_out">Opted out</option>
-                  <option value="unknown">Unknown</option>
-                </select>
-              </>
-            ) : null}
-          </div>
+              {tab === 'contacts' ? (
+                <>
+                  <select
+                    aria-label="Filter contacts by company"
+                    value={companyFilterId}
+                    onChange={(e) => void setCompanyFilterId(e.target.value)}
+                    className="h-8 max-w-[155px] rounded-full border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                  >
+                    <option value="">All companies</option>
+                    {companies.map((co) => (
+                      <option key={co.id} value={co.id}>
+                        {co.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Filter contacts by consent"
+                    value={consentFilter}
+                    onChange={(e) => void setConsentFilter(e.target.value)}
+                    className="h-8 rounded-full border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
+                  >
+                    <option value="">All consent</option>
+                    <option value="opted_in">Opted in</option>
+                    <option value="opted_out">Opted out</option>
+                    <option value="unknown">Unknown</option>
+                  </select>
+                </>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </header>
 
@@ -878,6 +901,12 @@ export function CrmView({
             onOpenContact={(ctId) => void selectContact(ctId)}
             onOpenDeal={(dId) => void selectDeal(dId)}
             onOpenCalendar={onOpenCalendar}
+            onOpenLibraryItem={onOpenLibraryItem}
+          />
+        ) : tab === 'reports' ? (
+          <CrmReportsSection
+            onOpenDeal={(dId) => void selectDeal(dId)}
+            onOpenNewDeal={() => openCreateDeal()}
             onOpenLibraryItem={onOpenLibraryItem}
           />
         ) : (

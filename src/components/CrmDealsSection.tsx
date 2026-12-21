@@ -68,6 +68,7 @@ import { useMinionsStore } from '../stores/minionsStore';
 import { useRolesStore } from '../stores/rolesStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, IconButton, Modal, cn } from '../ui';
+import { CrmDealIntelligencePanel } from './CrmReportsSection';
 
 export interface DealPresetContext {
   companyId?: string;
@@ -970,6 +971,8 @@ function DealInspectorPane({
 }: DealInspectorPaneProps) {
   const companies = useCrmStore((s) => s.companies);
   const contacts = useCrmStore((s) => s.contacts);
+  const dealIntelligence = useCrmStore((s) => s.dealIntelligence);
+  const setDealIntelligence = useCrmStore((s) => s.setDealIntelligence);
   const selectDeal = useCrmStore((s) => s.selectDeal);
   const moveDealToStage = useCrmStore((s) => s.moveDealToStage);
   const loadPipeline = useCrmStore((s) => s.loadPipeline);
@@ -1668,6 +1671,18 @@ function DealInspectorPane({
               </Button>
             </div>
           </div>
+
+          {/* Lead Score, Explainable Factors & Source-Backed Research (B.15) */}
+          <CrmDealIntelligencePanel
+            deal={deal}
+            intelligence={
+              dealIntelligence && dealIntelligence.dealId === deal.id ? dealIntelligence : null
+            }
+            onIntelligenceChanged={setDealIntelligence}
+            onOpenLibraryItem={onOpenLibraryItem}
+            onOpenCompany={onOpenCompany}
+            onOpenContact={onOpenContact}
+          />
 
           {/* Deal History & Quick Linking */}
           <div className="rounded-xl border border-border-subtle bg-canvas p-3 space-y-3">

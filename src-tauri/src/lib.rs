@@ -5,6 +5,7 @@ mod cdp;
 mod cli;
 mod crm;
 mod crm_followups;
+mod crm_reports;
 mod db;
 mod library;
 mod mcp_gateway;
@@ -3333,6 +3334,54 @@ fn list_crm_test_inbox(
     db.list_crm_test_inbox(limit.unwrap_or(50))
 }
 
+#[tauri::command]
+fn get_crm_deal_intelligence(
+    deal_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_reports::CrmDealIntelligence, String> {
+    db.get_crm_deal_intelligence(&deal_id)
+}
+
+#[tauri::command]
+fn refresh_crm_deal_research(
+    deal_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_reports::CrmDealIntelligence, String> {
+    db.refresh_crm_deal_research(&deal_id)
+}
+
+#[tauri::command]
+fn save_crm_research_note(
+    input: crm_reports::SaveCrmResearchNoteInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_reports::CrmDealIntelligence, String> {
+    db.save_crm_research_note(&input)
+}
+
+#[tauri::command]
+fn delete_crm_research_note(
+    note_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_reports::CrmDealIntelligence, String> {
+    db.delete_crm_research_note(&note_id)
+}
+
+#[tauri::command]
+fn set_crm_deal_score_override(
+    input: crm_reports::SetCrmLeadScoreOverrideInput,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_reports::CrmDealIntelligence, String> {
+    db.set_crm_deal_score_override(&input)
+}
+
+#[tauri::command]
+fn get_crm_sales_report(
+    query: Option<crm_reports::CrmSalesReportQuery>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<crm_reports::CrmSalesReport, String> {
+    db.get_crm_sales_report(&query.unwrap_or_default())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -3595,7 +3644,13 @@ pub fn run(started_at: Instant) {
             reschedule_crm_followup,
             decide_crm_followup,
             stop_crm_followup,
-            list_crm_test_inbox
+            list_crm_test_inbox,
+            get_crm_deal_intelligence,
+            refresh_crm_deal_research,
+            save_crm_research_note,
+            delete_crm_research_note,
+            set_crm_deal_score_override,
+            get_crm_sales_report
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

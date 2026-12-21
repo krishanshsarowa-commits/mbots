@@ -3,7 +3,9 @@ import {
   getCrmCompanyDetail,
   getCrmContactDetail,
   getCrmDealDetail,
+  getCrmDealIntelligence,
   getCrmFollowupDetail,
+  getCrmSalesReport,
   getSavedCrmDealsViewMode,
   listCrmCompanies,
   listCrmContacts,
@@ -20,17 +22,20 @@ import {
   type CrmContactDetail,
   type CrmDeal,
   type CrmDealDetail,
+  type CrmDealIntelligence,
   type CrmDealSortBy,
   type CrmDealsViewMode,
   type CrmFollowup,
   type CrmFollowupDelivery,
   type CrmFollowupDetail,
   type CrmFollowupStatus,
+  type CrmSalesReport,
+  type CrmSalesReportGranularity,
   type CrmStage,
   type CrmStageOutcome,
 } from '../lib/crmApi';
 
-export type CrmTab = 'contacts' | 'companies' | 'deals' | 'followups';
+export type CrmTab = 'contacts' | 'companies' | 'deals' | 'followups' | 'reports';
 export type CrmSelectedEntity =
   | { kind: 'contact'; id: string }
   | { kind: 'company'; id: string }
@@ -81,6 +86,13 @@ interface CrmStoreState {
   companyDetail: CrmCompanyDetail | null;
   contactDetail: CrmContactDetail | null;
   dealDetail: CrmDealDetail | null;
+  dealIntelligence: CrmDealIntelligence | null;
+
+  reportGranularity: CrmSalesReportGranularity;
+  reportCurrencyFilter: string;
+  reportOwnerFilter: string;
+  salesReport: CrmSalesReport | null;
+  loadingReport: boolean;
 
   loadingList: boolean;
   loadingDetail: boolean;
@@ -101,11 +113,16 @@ interface CrmStoreState {
   setDealCurrencyFilter: (currency: string) => Promise<void>;
   setDealSort: (sortBy: CrmDealSortBy, sortDir?: 'asc' | 'desc') => Promise<void>;
   setFollowupStatusFilter: (status: CrmFollowupStatus | '') => Promise<void>;
+  setReportGranularity: (granularity: CrmSalesReportGranularity) => Promise<void>;
+  setReportCurrencyFilter: (currency: string) => Promise<void>;
+  setReportOwnerFilter: (owner: string) => Promise<void>;
 
   loadDirectory: (append?: boolean) => Promise<void>;
   loadPipeline: (append?: boolean) => Promise<void>;
   loadFollowups: (append?: boolean) => Promise<void>;
   loadTestInbox: () => Promise<void>;
+  loadSalesReport: () => Promise<void>;
+  setDealIntelligence: (intel: CrmDealIntelligence | null) => void;
   selectCompany: (companyId: string) => Promise<void>;
   selectContact: (contactId: string) => Promise<void>;
   selectDeal: (dealId: string) => Promise<void>;
@@ -127,6 +144,7 @@ const FOLLOWUPS_PAGE_SIZE = 80;
 let listRequestSeq = 0;
 let pipelineRequestSeq = 0;
 let followupsRequestSeq = 0;
+let reportRequestSeq = 0;
 let detailRequestSeq = 0;
 
 export const useCrmStore = create<CrmStoreState>((set, get) => ({
@@ -171,6 +189,13 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
   companyDetail: null,
   contactDetail: null,
   dealDetail: null,
+  dealIntelligence: null,
+
+  reportGranularity: 'month',
+  reportCurrencyFilter: '',
+  reportOwnerFilter: '',
+  salesReport: null,
+  loadingReport: false,
 
   loadingList: false,
   loadingDetail: false,
@@ -194,6 +219,8 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         get().loadDirectory(false),
         get().loadPipeline(false),
       ]);
+    } else if (tab === 'reports') {
+      await Promise.all([get().loadSalesReport(), get().loadDirectory(false)]);
     } else {
       await get().loadDirectory(false);
     }
@@ -262,6 +289,23 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
     set({ followupStatusFilter });
     await get().loadFollowups(false);
   },
+
+  setReportGranularity: async (reportGranularity) => {
+    set({ reportGranularity });
+    await get().loadSalesReport();
+  },
+
+  setReportCurrencyFilter: async (reportCurrencyFilter) => {
+    set({ reportCurrencyFilter });
+    await get().loadSalesReport();
+  },
+
+  setReportOwnerFilter: async (reportOwnerFilter) => {
+    set({ reportOwnerFilter });
+    await get().loadSalesReport();
+  },
+
+  setDealIntelligence: (dealIntelligence) => set({ dealIntelligence }),
 
   loadDirectory: async (append = false) => {
     const seq = ++listRequestSeq;
@@ -396,10 +440,34 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
     }
   },
 
+  loadSalesReport: async () => {
+    const seq = ++reportRequestSeq;
+    const { reportGranularity, reportCurrencyFilter, reportOwnerFilter } = get();
+    set({ loadingReport: true, error: null });
+    try {
+      const report = await getCrmSalesReport({
+        granularity: reportGranularity,
+        currency: reportCurrencyFilter || undefined,
+        ownerMinionId: reportOwnerFilter || undefined,
+      });
+      if (seq !== reportRequestSeq) return;
+      set({ salesReport: report, loadingReport: false });
+    } catch (err) {
+      if (seq !== reportRequestSeq) return;
+      set({
+        loadingReport: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
   selectCompany: async (companyId) => {
     const seq = ++detailRequestSeq;
     set((state) => ({
-      tab: state.tab === 'deals' || state.tab === 'followups' ? 'companies' : state.tab,
+      tab:
+        state.tab === 'deals' || state.tab === 'followups' || state.tab === 'reports'
+          ? 'companies'
+          : state.tab,
       selected: { kind: 'company', id: companyId },
       companyTimelineContactFilter: 'all',
       activityKindFilter: 'all',
@@ -413,6 +481,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         companyDetail: detail,
         contactDetail: null,
         dealDetail: null,
+        dealIntelligence: null,
         followupDetail: null,
         loadingDetail: false,
       });
@@ -428,7 +497,10 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
   selectContact: async (contactId) => {
     const seq = ++detailRequestSeq;
     set((state) => ({
-      tab: state.tab === 'deals' || state.tab === 'followups' ? 'contacts' : state.tab,
+      tab:
+        state.tab === 'deals' || state.tab === 'followups' || state.tab === 'reports'
+          ? 'contacts'
+          : state.tab,
       selected: { kind: 'contact', id: contactId },
       activityKindFilter: 'all',
       loadingDetail: true,
@@ -441,6 +513,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         contactDetail: detail,
         companyDetail: null,
         dealDetail: null,
+        dealIntelligence: null,
         followupDetail: null,
         loadingDetail: false,
       });
@@ -463,10 +536,14 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       error: null,
     });
     try {
-      const detail = await getCrmDealDetail(dealId);
+      const [detail, intel] = await Promise.all([
+        getCrmDealDetail(dealId),
+        getCrmDealIntelligence(dealId),
+      ]);
       if (seq !== detailRequestSeq) return;
       set({
         dealDetail: detail,
+        dealIntelligence: intel,
         companyDetail: null,
         contactDetail: null,
         followupDetail: null,
@@ -497,6 +574,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
         companyDetail: null,
         contactDetail: null,
         dealDetail: null,
+        dealIntelligence: null,
         loadingDetail: false,
       });
     } catch (err) {
@@ -515,7 +593,11 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       targetPosition,
       closeReason,
     });
-    await Promise.all([get().loadPipeline(false), get().loadFollowups(false)]);
+    await Promise.all([
+      get().loadPipeline(false),
+      get().loadFollowups(false),
+      get().tab === 'reports' ? get().loadSalesReport() : Promise.resolve(),
+    ]);
     const sel = get().selected;
     if (sel?.kind === 'deal' && sel.id === dealId) {
       await get().selectDeal(dealId);
@@ -529,6 +611,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       companyDetail: null,
       contactDetail: null,
       dealDetail: null,
+      dealIntelligence: null,
       followupDetail: null,
     }),
 
@@ -538,6 +621,7 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       get().loadPipeline(false),
       get().loadFollowups(false),
       get().loadTestInbox(),
+      get().tab === 'reports' ? get().loadSalesReport() : Promise.resolve(),
     ]);
     const sel = get().selected;
     if (sel?.kind === 'company') {
@@ -587,6 +671,12 @@ export const useCrmStore = create<CrmStoreState>((set, get) => ({
       companyDetail: null,
       contactDetail: null,
       dealDetail: null,
+      dealIntelligence: null,
+      reportGranularity: 'month',
+      reportCurrencyFilter: '',
+      reportOwnerFilter: '',
+      salesReport: null,
+      loadingReport: false,
       loadingList: false,
       loadingDetail: false,
       error: null,

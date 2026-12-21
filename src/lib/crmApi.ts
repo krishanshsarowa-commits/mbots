@@ -9,11 +9,14 @@ import {
   browserCheckCrmDuplicates,
   browserDecideCrmFollowup,
   browserDeleteCrmActivity,
+  browserDeleteCrmResearchNote,
   browserDeleteCrmStage,
   browserGetCrmCompanyDetail,
   browserGetCrmContactDetail,
   browserGetCrmDealDetail,
+  browserGetCrmDealIntelligence,
   browserGetCrmFollowupDetail,
+  browserGetCrmSalesReport,
   browserLinkCrmConversation,
   browserLinkCrmFile,
   browserLinkCrmPermittedMessage,
@@ -29,13 +32,16 @@ import {
   browserMergeCrmCompanies,
   browserMergeCrmContacts,
   browserMoveCrmDealStage,
+  browserRefreshCrmDealResearch,
   browserReorderCrmStages,
   browserRescheduleCrmFollowup,
   browserSaveCrmCompany,
   browserSaveCrmContact,
   browserSaveCrmDeal,
   browserSaveCrmFollowup,
+  browserSaveCrmResearchNote,
   browserSaveCrmStage,
+  browserSetCrmDealScoreOverride,
   browserStopCrmFollowup,
 } from './browserCrm';
 
@@ -909,4 +915,321 @@ export function fromDatetimeLocalValue(raw: string): number | null {
   const parsed = new Date(raw);
   const ms = parsed.getTime();
   return Number.isFinite(ms) ? ms : null;
+}
+
+// ---- AI Research, Explainable Lead Scoring, Forecasts & Sales Reports (B.15) ----
+
+export type CrmResearchCategory =
+  | 'company_profile'
+  | 'budget_signal'
+  | 'stakeholder'
+  | 'timeline'
+  | 'risk'
+  | 'competitor'
+  | 'custom';
+
+export type CrmResearchConfidence = 'high' | 'medium' | 'low';
+
+export type CrmResearchSourceKind =
+  | 'crm_activity'
+  | 'library_file'
+  | 'conversation'
+  | 'connected_app'
+  | 'web_url'
+  | 'owner_input';
+
+export type CrmSalesReportGranularity = 'month' | 'quarter';
+
+export interface CrmResearchNote {
+  id: string;
+  dealId: string | null;
+  companyId: string | null;
+  contactId: string | null;
+  category: CrmResearchCategory;
+  factTitle: string;
+  factSummary: string;
+  confidence: CrmResearchConfidence;
+  sourceKind: CrmResearchSourceKind;
+  sourceLabel: string;
+  sourceRef: string | null;
+  sourceVersionNumber: number | null;
+  authorKind: 'bot' | 'owner';
+  authorName: string;
+  minionId: string | null;
+  verifiedByOwner: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CrmLeadScoreFactor {
+  key: string;
+  label: string;
+  points: number;
+  maxPoints: number;
+  evidenceSummary: string;
+  sourceKind: string;
+  sourceRef: string | null;
+}
+
+export interface CrmLeadScore {
+  dealId: string;
+  suggestedScore: number;
+  scoreBand: 'high' | 'medium' | 'low';
+  effectiveScore: number;
+  isOverridden: boolean;
+  factors: CrmLeadScoreFactor[];
+  ownerOverrideScore: number | null;
+  ownerOverrideReason: string;
+  ownerOverrideAt: number | null;
+  computedAt: number;
+  updatedAt: number;
+}
+
+export interface CrmScoreAuditEvent {
+  id: string;
+  dealId: string;
+  eventKind:
+    | 'research_added'
+    | 'research_corrected'
+    | 'score_computed'
+    | 'score_overridden'
+    | 'override_cleared';
+  previousScore: number | null;
+  newScore: number | null;
+  suggestedScore: number | null;
+  note: string;
+  actorName: string;
+  createdAt: number;
+}
+
+export interface CrmDealIntelligence {
+  dealId: string;
+  researchNotes: CrmResearchNote[];
+  leadScore: CrmLeadScore;
+  auditEvents: CrmScoreAuditEvent[];
+}
+
+export interface SaveCrmResearchNoteInput {
+  id?: string | null;
+  dealId: string;
+  category?: CrmResearchCategory | null;
+  factTitle: string;
+  factSummary?: string | null;
+  confidence?: CrmResearchConfidence | null;
+  sourceKind?: CrmResearchSourceKind | null;
+  sourceLabel?: string | null;
+  sourceRef?: string | null;
+  sourceVersionNumber?: number | null;
+  verifiedByOwner?: boolean | null;
+  correctionNote?: string | null;
+}
+
+export interface SetCrmLeadScoreOverrideInput {
+  dealId: string;
+  overrideScore: number | null;
+  reason?: string | null;
+}
+
+export interface CrmSalesReportQuery {
+  granularity?: CrmSalesReportGranularity;
+  currency?: string | null;
+  ownerMinionId?: string | null;
+}
+
+export interface CrmStageReportRow {
+  stageId: string;
+  stageName: string;
+  defaultProbability: number;
+  dealCount: number;
+  grossMinor: number;
+  weightedMinor: number;
+  dealIds: string[];
+}
+
+export interface CrmPeriodForecastRow {
+  periodKey: string;
+  periodLabel: string;
+  dealCount: number;
+  grossMinor: number;
+  weightedMinor: number;
+  dealIds: string[];
+}
+
+export interface CrmWonPeriodRow {
+  periodKey: string;
+  periodLabel: string;
+  dealCount: number;
+  wonMinor: number;
+  dealIds: string[];
+}
+
+export interface CrmBotReportRow {
+  ownerKey: string;
+  ownerMinionId: string | null;
+  ownerName: string;
+  ownerRoleName: string | null;
+  ownerArchived: boolean;
+  openCount: number;
+  openGrossMinor: number;
+  openWeightedMinor: number;
+  wonCount: number;
+  wonMinor: number;
+  lostCount: number;
+  lostMinor: number;
+  openDealIds: string[];
+  wonDealIds: string[];
+}
+
+export interface CrmCurrencyReport {
+  currency: string;
+  openDealCount: number;
+  openGrossMinor: number;
+  openWeightedMinor: number;
+  wonDealCount: number;
+  wonTotalMinor: number;
+  lostDealCount: number;
+  lostTotalMinor: number;
+  winRatePercent: number | null;
+  stages: CrmStageReportRow[];
+  closePeriods: CrmPeriodForecastRow[];
+  wonPeriods: CrmWonPeriodRow[];
+  wonDealIds: string[];
+  lostDealIds: string[];
+  bots: CrmBotReportRow[];
+}
+
+export interface CrmTraceableDeal {
+  id: string;
+  title: string;
+  companyId: string | null;
+  companyName: string | null;
+  primaryContactId: string | null;
+  primaryContactName: string | null;
+  stageId: string;
+  stageName: string;
+  stageOutcome: CrmStageOutcome;
+  stageDefaultProbability: number;
+  manualProbability: number | null;
+  effectiveStageProbability: number;
+  amountMinor: number;
+  weightedMinor: number;
+  currency: string;
+  expectedCloseDate: string | null;
+  closePeriodKey: string;
+  closedAt: number | null;
+  wonPeriodKey: string | null;
+  closeReason: string;
+  ownerMinionId: string | null;
+  ownerName: string;
+  ownerArchived: boolean;
+  suggestedScore: number;
+  effectiveLeadScore: number;
+  isScoreOverridden: boolean;
+}
+
+export interface CrmSalesReport {
+  granularity: CrmSalesReportGranularity;
+  generatedAt: number;
+  availableCurrencies: string[];
+  currencies: CrmCurrencyReport[];
+  deals: CrmTraceableDeal[];
+}
+
+export function computeWeightedMinor(amountMinor: number, probabilityPercent: number): number {
+  const prob = Math.max(0, Math.min(100, Math.round(probabilityPercent)));
+  if (amountMinor <= 0 || prob === 0) return 0;
+  return Math.floor((amountMinor * prob + 50) / 100);
+}
+
+export function buildSalesReportMarkdown(report: CrmSalesReport): string {
+  const lines: string[] = [
+    `# Sales Forecast & Pipeline Report (${report.granularity === 'quarter' ? 'Quarterly' : 'Monthly'})`,
+    '',
+    `Generated: ${new Date(report.generatedAt).toLocaleString()}`,
+    'Weighted pipeline uses deal value × stage probability (manual override when set, otherwise stage default). Lead scores stay strictly separate and never overwrite stage probabilities. Actual wins are reported separately per currency.',
+    '',
+  ];
+  for (const cur of report.currencies) {
+    lines.push(`## ${cur.currency} Summary`);
+    lines.push(
+      `- **Open Pipeline (Gross):** ${formatMoneyMinor(cur.openGrossMinor, cur.currency)} (${cur.openDealCount} deals)`,
+    );
+    lines.push(
+      `- **Weighted Forecast:** ${formatMoneyMinor(cur.openWeightedMinor, cur.currency)}`,
+    );
+    lines.push(
+      `- **Actual Won Revenue (Separate):** ${formatMoneyMinor(cur.wonTotalMinor, cur.currency)} (${cur.wonDealCount} won)`,
+    );
+    lines.push(
+      `- **Closed Lost:** ${formatMoneyMinor(cur.lostTotalMinor, cur.currency)} (${cur.lostDealCount} lost${cur.winRatePercent !== null ? ` · Win rate ${cur.winRatePercent}%` : ''})`,
+    );
+    lines.push('');
+    lines.push('### Stage Totals');
+    lines.push('| Stage | Default % | Deals | Gross | Weighted |');
+    lines.push('|---|---:|---:|---:|---:|');
+    for (const s of cur.stages) {
+      lines.push(
+        `| ${s.stageName} | ${s.defaultProbability}% | ${s.dealCount} | ${formatMoneyMinor(s.grossMinor, cur.currency)} | ${formatMoneyMinor(s.weightedMinor, cur.currency)} |`,
+      );
+    }
+    lines.push('');
+    lines.push('### Expected Close Periods');
+    lines.push('| Period | Deals | Gross | Weighted |');
+    lines.push('|---|---:|---:|---:|');
+    for (const p of cur.closePeriods) {
+      lines.push(
+        `| ${p.periodLabel} | ${p.dealCount} | ${formatMoneyMinor(p.grossMinor, cur.currency)} | ${formatMoneyMinor(p.weightedMinor, cur.currency)} |`,
+      );
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+export async function getCrmDealIntelligence(dealId: string): Promise<CrmDealIntelligence> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmDealIntelligence>('get_crm_deal_intelligence', { dealId });
+  }
+  return browserGetCrmDealIntelligence(browserRuntime, dealId);
+}
+
+export async function refreshCrmDealResearch(dealId: string): Promise<CrmDealIntelligence> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmDealIntelligence>('refresh_crm_deal_research', { dealId });
+  }
+  return browserRefreshCrmDealResearch(browserRuntime, dealId);
+}
+
+export async function saveCrmResearchNote(
+  input: SaveCrmResearchNoteInput,
+): Promise<CrmDealIntelligence> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmDealIntelligence>('save_crm_research_note', { input });
+  }
+  return browserSaveCrmResearchNote(browserRuntime, input);
+}
+
+export async function deleteCrmResearchNote(noteId: string): Promise<CrmDealIntelligence> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmDealIntelligence>('delete_crm_research_note', { noteId });
+  }
+  return browserDeleteCrmResearchNote(browserRuntime, noteId);
+}
+
+export async function setCrmDealScoreOverride(
+  input: SetCrmLeadScoreOverrideInput,
+): Promise<CrmDealIntelligence> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmDealIntelligence>('set_crm_deal_score_override', { input });
+  }
+  return browserSetCrmDealScoreOverride(browserRuntime, input);
+}
+
+export async function getCrmSalesReport(
+  query: CrmSalesReportQuery = {},
+): Promise<CrmSalesReport> {
+  if (isTauriEnvironment()) {
+    return invoke<CrmSalesReport>('get_crm_sales_report', { query });
+  }
+  return browserGetCrmSalesReport(browserRuntime, query);
 }

@@ -857,6 +857,10 @@ fn get_deal_with_conn(conn: &Connection, id: &str) -> Result<CrmDeal, String> {
         .ok_or_else(|| "Deal not found.".to_string())
 }
 
+pub(crate) fn get_deal_with_conn_for_reports(conn: &Connection, id: &str) -> Result<CrmDeal, String> {
+    get_deal_with_conn(conn, id)
+}
+
 fn get_activity_with_conn(conn: &Connection, id: &str) -> Result<CrmActivity, String> {
     let sql = format!("{ACTIVITY_SELECT_SQL} WHERE a.id = ?1");
     conn.query_row(&sql, params![id], map_activity_row)
@@ -1806,6 +1810,16 @@ impl Database {
         )
         .map_err(|e| format!("Failed to move contact follow-ups during merge: {e}"))?;
 
+        tx.execute(
+            "UPDATE crm_research_notes
+             SET contact_id = ?1,
+                 company_id = COALESCE(?2, company_id),
+                 updated_at = ?3
+             WHERE contact_id = ?4",
+            params![target_id, merged_company, now, source_id],
+        )
+        .map_err(|e| format!("Failed to move contact research notes during merge: {e}"))?;
+
         tx.execute("DELETE FROM crm_contacts WHERE id = ?1", params![source_id])
             .map_err(|e| format!("Failed to remove merged duplicate contact: {e}"))?;
 
@@ -1908,6 +1922,12 @@ impl Database {
             params![target_id, now, source_id],
         )
         .map_err(|e| format!("Failed to move company follow-ups during merge: {e}"))?;
+
+        tx.execute(
+            "UPDATE crm_research_notes SET company_id = ?1, updated_at = ?2 WHERE company_id = ?3",
+            params![target_id, now, source_id],
+        )
+        .map_err(|e| format!("Failed to move company research notes during merge: {e}"))?;
 
         tx.execute("DELETE FROM crm_companies WHERE id = ?1", params![source_id])
             .map_err(|e| format!("Failed to remove merged duplicate company: {e}"))?;
