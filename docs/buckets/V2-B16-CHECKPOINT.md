@@ -1,7 +1,7 @@
 # Bucket B.16 Owner Checkpoint — Pair Computers on the Local Network
 
-- **Branch:** `b-v2-16-lan-pairing` (branched from `fbb545d` on `b-v2-15-crm-reports`)
-- **Status:** **Ready for owner review · 21 December 2026**
+- **Branch:** `b-v2-16-lan-pairing` (commit `d9d643a`, branched from `fbb545d` on `b-v2-15-crm-reports`)
+- **Status:** **Approved by product owner · 21 December 2026**
 - **Builder:** Gemini 4 Neon (operating independently per explicit owner authorization while the owner's ChatGPT subscription is paused)
 - **Independent GPT-6.3 Astra Review:** **Deferred** — `codex` provider unavailable while owner's ChatGPT subscription is paused; no substitute model was used. Full adversarial self-audit completed below.
 - **Archived Windows Reference Binary:** `mbots-b16.exe` (schema 21, `10,562,560` bytes / `10.07 MiB`, SHA-256 `260784acefac4a73578962ba63f3962ddc9f34a8fefc8632880d92c9fbeb25ce`) archived alongside `mbots-b15.exe` (`4601fa4a…`) and `mbots-b7.exe` (`bb233167…`).
@@ -93,4 +93,4 @@
 ---
 
 ## 4. Next Step
-Stopped at the **Bucket B.16 Owner Checkpoint** awaiting explicit product owner review and acceptance before planning **Bucket B.17 (Assign a bot to a computer and run remotely)**. Do not plan B.17, merge to `main`, bump version, or publish a release without explicit approval.
+**Bucket B.16 approved by product owner on 21 December 2026.** Proposed **Bucket B.17 (Assign a bot to a computer and run remotely)** plan saved at [V2-B17-PLAN.md](V2-B17-PLAN.md) and awaiting explicit owner approval before branching `b-v2-17-remote-execution` or starting implementation. Do not merge to `main`, bump version, or publish a release without explicit approval.
