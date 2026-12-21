@@ -1,7 +1,7 @@
 # Bucket B.15 Owner Checkpoint — AI Research, Lead Scoring, Forecasts and Sales Reports
 
-- **Branch:** `b-v2-15-crm-reports` (branched from `0dd7df0` on `b-v2-14-follow-ups`)
-- **Status:** **Ready for owner review · 21 December 2026**
+- **Branch:** `b-v2-15-crm-reports` (commit `8bd3ec6`, branched from `0dd7df0` on `b-v2-14-follow-ups`)
+- **Status:** **Approved by product owner · 21 December 2026**
 - **Builder:** Gemini 4 Neon (operating independently per explicit owner authorization while the owner's ChatGPT subscription is paused)
 - **Independent GPT-6.3 Astra Review:** **Deferred** — `codex` provider unavailable while owner's ChatGPT subscription is paused; no substitute model was used. Full adversarial self-audit completed below.
 - **Archived Windows Reference Binary:** `mbots-b15.exe` (schema 20, `10,163,200` bytes, SHA-256 `4601fa4a82ebbd75bc6d81d0b5df3557effda7534ba681ada91999665fbd5e55`) archived alongside `mbots-b14.exe`, `mbots-b13.exe`, `mbots-b12.exe`, `mbots-b11.exe`, `mbots-b10.exe`, `mbots-b09.exe`, `mbots-b08.exe`, and `mbots-b7.exe`.
@@ -82,4 +82,4 @@
 ---
 
 ## 4. Next Step
-**Stopped at the Bucket B.15 Owner Checkpoint.** Awaiting explicit product owner approval of B.15 (or requested adjustments) before planning **Bucket B.16 (Pair computers on the local network)**. Do not merge to `main`, bump version, or publish a release without explicit approval.
+**Bucket B.15 approved by product owner on 21 December 2026.** Proposed **Bucket B.16 (Pair computers on the local network)** plan saved at [V2-B16-PLAN.md](V2-B16-PLAN.md) and awaiting explicit owner approval before branching `b-v2-16-lan-pairing` or starting implementation. Do not merge to `main`, bump version, or publish a release without explicit approval.
