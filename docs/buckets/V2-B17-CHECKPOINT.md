@@ -1,7 +1,7 @@
 # Bucket B.17 Checkpoint — Assign a Bot to a Computer and Run Remotely
 
-- **Status:** Ready for owner review (pending explicit acceptance before planning B.18)
-- **Branch:** `b-v2-17-remote-execution`
+- **Status:** Approved by product owner (22 December 2026) — approved schema-22 reference binary `mbots-b17.exe` archived (`10,826,752` bytes, SHA-256 `ba34be7d77c6a28a5283588541b877ff225490c9a1c15650e46a352efd125e31`).
+- **Branch:** `b-v2-17-remote-execution` (`b59df1c`)
 - **Plan:** [V2-B17-PLAN.md](V2-B17-PLAN.md)
 - **Review Gallery:** [v2-b17/index.html](v2-b17/index.html) (`6` scenes × light/dark × `1100 × 720` & `760 × 520`, plus `880 × 576` reduced motion and `--no-provider` default-off state)
 - **Performance Record:** [v2-b17/performance.json](v2-b17/performance.json)
