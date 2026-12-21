@@ -8,6 +8,7 @@ import {
   Copy,
   KeyRound,
   Laptop,
+  Layers,
   Link2,
   Loader2,
   Power,
@@ -16,6 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
+  Square,
   Wifi,
   WifiOff,
   X,
@@ -29,6 +31,7 @@ import {
   type PairedComputer,
   type PairingScope,
   type RouteKind,
+  type WorkloadItemStatus,
 } from '../lib/computersApi';
 import { useComputersStore } from '../stores/computersStore';
 import { useToastStore } from '../stores/toastStore';
@@ -99,9 +102,43 @@ function activityEventLabel(kind: string): string {
       return 'Remote runs on';
     case 'remote_runs_disabled':
       return 'Remote runs off';
+    case 'workload_auto_enabled':
+      return 'Auto-distribute on';
+    case 'workload_auto_disabled':
+      return 'Auto-distribute off';
     default:
       return 'Network event';
   }
+}
+
+function workloadStatusLabel(status: WorkloadItemStatus): string {
+  switch (status) {
+    case 'running':
+    case 'assigned':
+      return 'Running';
+    case 'queued':
+      return 'Queued';
+    case 'completed':
+      return 'Completed';
+    case 'paused_offline':
+      return 'Paused · pinned offline';
+    case 'blocked':
+      return 'Blocked';
+    case 'needs_review':
+      return 'Needs review — will not repeat';
+    case 'stopped':
+      return 'Stopped';
+  }
+}
+
+function workloadStatusTone(status: WorkloadItemStatus): string {
+  if (status === 'needs_review' || status === 'blocked' || status === 'paused_offline') {
+    return 'border-danger-border bg-danger-subtle text-danger-ink';
+  }
+  if (status === 'completed' || status === 'running' || status === 'assigned') {
+    return 'border-fg-primary bg-fg-primary text-canvas';
+  }
+  return 'border-border-subtle bg-surface text-fg-secondary';
 }
 
 function outcomeTone(outcome: NetworkActivityEntry['outcome']): string {
@@ -129,8 +166,15 @@ export function ComputersView({
   const remoteJobs = useComputersStore((s) => s.remoteJobs);
   const routeChecks = useComputersStore((s) => s.routeChecks);
   const checkingRoute = useComputersStore((s) => s.checkingRoute);
+  const workloadOverview = useComputersStore((s) => s.workloadOverview);
 
   const loadOverview = useComputersStore((s) => s.loadOverview);
+  const loadWorkloadOverview = useComputersStore((s) => s.loadWorkloadOverview);
+  const setAutoDistribute = useComputersStore((s) => s.setAutoDistribute);
+  const updateWorkloadPolicy = useComputersStore((s) => s.updateWorkloadPolicy);
+  const completeWorkloadItem = useComputersStore((s) => s.completeWorkloadItem);
+  const markComputerOffline = useComputersStore((s) => s.markComputerOffline);
+  const resolveWorkloadReview = useComputersStore((s) => s.resolveWorkloadReview);
   const loadRemoteAccounts = useComputersStore((s) => s.loadRemoteAccounts);
   const loadRemoteJobs = useComputersStore((s) => s.loadRemoteJobs);
   const checkRoutePrerequisites = useComputersStore((s) => s.checkRoutePrerequisites);
@@ -173,6 +217,8 @@ export function ComputersView({
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<'all' | 'allowed' | 'blocked'>('all');
   const [activityRouteFilter, setActivityRouteFilter] = useState<'all' | RouteKind>('all');
+  const [workloadFilter, setWorkloadFilter] = useState<'all' | 'active' | 'attention' | 'done'>('all');
+  const [workloadBusy, setWorkloadBusy] = useState<string | null>(null);
 
   const nameInputId = useId();
   const portInputId = useId();
@@ -187,7 +233,8 @@ export function ComputersView({
     void loadOverview();
     void loadRemoteAccounts(null);
     void loadRemoteJobs(null, null);
-  }, [loadOverview, loadRemoteAccounts, loadRemoteJobs]);
+    void loadWorkloadOverview();
+  }, [loadOverview, loadRemoteAccounts, loadRemoteJobs, loadWorkloadOverview]);
 
   useEffect(() => {
     if (!overview?.identity) return;
@@ -1768,6 +1815,521 @@ export function ComputersView({
                 })}
               </div>
             )}
+          </section>
+
+          {/* B.19 Automatic Workload Distribution */}
+          <section
+            aria-label="Automatic workload distribution"
+            data-testid="computers-workload-section"
+            className="rounded-2xl border border-border-subtle bg-surface/95 p-4 space-y-3.5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Layers className="h-4 w-4 text-fg-primary shrink-0" aria-hidden="true" />
+                  <h2 className="text-sm font-semibold text-fg-primary">
+                    Automatic workload distribution
+                  </h2>
+                  <span
+                    data-testid="workload-auto-badge"
+                    className={cn(
+                      'rounded-full border px-2 py-px font-mono text-[10px] font-semibold uppercase',
+                      workloadOverview?.autoDistributeEnabled
+                        ? 'border-fg-primary bg-fg-primary text-canvas'
+                        : 'border-border-subtle bg-canvas text-fg-secondary',
+                    )}
+                  >
+                    {workloadOverview?.autoDistributeEnabled ? 'On' : 'Off (opt-in)'}
+                  </span>
+                </div>
+                <p className="text-xs text-fg-secondary max-w-2xl leading-relaxed">
+                  Spread independent tasks from Auto-assigned bots across online eligible computers.
+                  Pinned bots, host-bound browser or Connected App permissions, usage budgets,
+                  protected-knowledge isolation, and uncertain actions are never overridden.
+                </p>
+              </div>
+
+              <Button
+                variant={workloadOverview?.autoDistributeEnabled ? 'secondary' : 'action'}
+                size="sm"
+                data-testid="workload-auto-toggle"
+                aria-pressed={Boolean(workloadOverview?.autoDistributeEnabled)}
+                disabled={workloadBusy === 'toggle-auto'}
+                onClick={async () => {
+                  const next = !workloadOverview?.autoDistributeEnabled;
+                  setWorkloadBusy('toggle-auto');
+                  try {
+                    await setAutoDistribute(next);
+                    showToast(
+                      next
+                        ? 'Automatic workload distribution turned on.'
+                        : 'Automatic workload distribution turned off.',
+                    );
+                  } catch (err) {
+                    showToast(formatApiError(err));
+                  } finally {
+                    setWorkloadBusy(null);
+                  }
+                }}
+              >
+                <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {workloadOverview?.autoDistributeEnabled
+                    ? 'Turn off auto-distribute'
+                    : 'Turn on auto-distribute'}
+                </span>
+              </Button>
+            </div>
+
+            {/* Per-computer eligibility, load, budget & quota capacity */}
+            {workloadOverview && workloadOverview.computers.length > 0 ? (
+              <div
+                data-testid="workload-machines-grid"
+                className="grid grid-cols-1 md:grid-cols-2 gap-2.5"
+              >
+                {workloadOverview.computers.map((cap) => {
+                  const isRevoked = cap.status === 'revoked';
+                  const hasLimitWarning = cap.budgetBlocked || cap.quotaExhausted;
+                  return (
+                    <div
+                      key={cap.computerId}
+                      data-workload-computer={cap.computerId}
+                      className={cn(
+                        'rounded-xl border bg-canvas p-3 space-y-2',
+                        hasLimitWarning
+                          ? 'border-danger-border'
+                          : cap.online && !isRevoked
+                            ? 'border-border-strong'
+                            : 'border-border-subtle opacity-80',
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-semibold text-fg-primary truncate">
+                            {cap.displayName}
+                          </span>
+                          <span className="rounded-full border border-border-subtle bg-surface px-1.5 py-px font-mono text-[9.5px] text-fg-secondary">
+                            {cap.isLocal ? 'Home' : routeDisplayLabel(cap.routeKind)}
+                          </span>
+                          <span
+                            className={cn(
+                              'rounded-full border px-1.5 py-px font-mono text-[9.5px] font-semibold',
+                              isRevoked
+                                ? 'border-danger-border bg-danger-subtle text-danger-ink'
+                                : cap.online
+                                  ? 'border-fg-primary bg-fg-primary text-canvas'
+                                  : 'border-border-subtle bg-surface text-fg-secondary',
+                            )}
+                          >
+                            {isRevoked ? 'Revoked' : cap.online ? 'Online' : 'Offline'}
+                          </span>
+                        </div>
+                        <span
+                          data-testid={`workload-load-${cap.computerId}`}
+                          className="font-mono text-[10.5px] font-semibold text-fg-primary"
+                        >
+                          {cap.activeJobs} / {cap.maxConcurrentJobs} active
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-fg-secondary">
+                        <span>{platformLabel(cap.platform)}</span>
+                        <span>·</span>
+                        <span>
+                          {cap.readyAccounts} ready {cap.readyAccounts === 1 ? 'account' : 'accounts'}
+                        </span>
+                        {cap.isolatedReadyAccounts > 0 ? (
+                          <>
+                            <span>·</span>
+                            <span>{cap.isolatedReadyAccounts} isolated</span>
+                          </>
+                        ) : null}
+                      </div>
+
+                      {cap.budgetBlocked && cap.budgetReason ? (
+                        <p className="rounded-lg border border-danger-border bg-danger-subtle px-2 py-1 text-[11px] text-danger-ink">
+                          {cap.budgetReason}
+                        </p>
+                      ) : null}
+                      {cap.quotaExhausted && cap.quotaReason ? (
+                        <p className="rounded-lg border border-danger-border bg-danger-subtle px-2 py-1 text-[11px] text-danger-ink">
+                          {cap.quotaReason}
+                        </p>
+                      ) : null}
+
+                      {!isRevoked ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border-subtle">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {!cap.isLocal ? (
+                              <button
+                                type="button"
+                                data-testid={`workload-eligible-${cap.computerId}`}
+                                aria-pressed={cap.autoEligible}
+                                disabled={workloadBusy === `elig-${cap.computerId}`}
+                                onClick={async () => {
+                                  setWorkloadBusy(`elig-${cap.computerId}`);
+                                  try {
+                                    await updateWorkloadPolicy({
+                                      computerId: cap.computerId,
+                                      autoEligible: !cap.autoEligible,
+                                    });
+                                  } catch (err) {
+                                    showToast(formatApiError(err));
+                                  } finally {
+                                    setWorkloadBusy(null);
+                                  }
+                                }}
+                                className={cn(
+                                  'rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors duration-fast',
+                                  cap.autoEligible
+                                    ? 'border-fg-primary bg-surface-2 text-fg-primary'
+                                    : 'border-border-subtle bg-surface text-fg-secondary',
+                                )}
+                              >
+                                {cap.autoEligible ? 'Eligible for Auto' : 'Manual pin only'}
+                              </button>
+                            ) : (
+                              <span className="font-mono text-[10px] text-fg-secondary">
+                                Eligible for Auto
+                              </span>
+                            )}
+
+                            <label className="inline-flex items-center gap-1 text-[10.5px] text-fg-secondary">
+                              <span>Max</span>
+                              <select
+                                aria-label={`Max concurrent jobs for ${cap.displayName}`}
+                                data-testid={`workload-cap-${cap.computerId}`}
+                                value={cap.maxConcurrentJobs}
+                                disabled={workloadBusy === `cap-${cap.computerId}`}
+                                onChange={async (e) => {
+                                  const nextCap = Number(e.target.value);
+                                  setWorkloadBusy(`cap-${cap.computerId}`);
+                                  try {
+                                    await updateWorkloadPolicy({
+                                      computerId: cap.computerId,
+                                      maxConcurrentJobs: nextCap,
+                                    });
+                                  } catch (err) {
+                                    showToast(formatApiError(err));
+                                  } finally {
+                                    setWorkloadBusy(null);
+                                  }
+                                }}
+                                className="h-6 rounded border border-border-subtle bg-surface px-1.5 font-mono text-[10.5px] text-fg-primary focus:border-accent focus:outline-none"
+                              >
+                                {[1, 2, 3, 4].map((n) => (
+                                  <option key={n} value={n}>
+                                    {n}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+
+                          {!cap.isLocal && cap.online ? (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              data-testid={`workload-mark-offline-${cap.computerId}`}
+                              disabled={workloadBusy === `off-${cap.computerId}`}
+                              onClick={async () => {
+                                setWorkloadBusy(`off-${cap.computerId}`);
+                                try {
+                                  const res = await markComputerOffline(cap.computerId);
+                                  const parts: string[] = [];
+                                  if (res.reassignedItems.length > 0) {
+                                    parts.push(`${res.reassignedItems.length} moved to online computer`);
+                                  }
+                                  if (res.needsReviewItems.length > 0) {
+                                    parts.push(`${res.needsReviewItems.length} needs review (not repeated)`);
+                                  }
+                                  if (res.pausedPinnedItems.length > 0) {
+                                    parts.push(`${res.pausedPinnedItems.length} pinned paused`);
+                                  }
+                                  showToast(
+                                    parts.length > 0
+                                      ? `${cap.displayName} offline: ${parts.join(', ')}.`
+                                      : `${cap.displayName} marked offline.`,
+                                  );
+                                } catch (err) {
+                                  showToast(formatApiError(err));
+                                } finally {
+                                  setWorkloadBusy(null);
+                                }
+                              }}
+                            >
+                              <WifiOff className="h-3 w-3" aria-hidden="true" />
+                              <span>Take offline</span>
+                            </Button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {/* Distributed Workload Queue & Placement Audit */}
+            {(() => {
+              const allItems = workloadOverview?.items ?? [];
+              const filteredItems = allItems.filter((it) => {
+                if (workloadFilter === 'active') {
+                  return it.status === 'running' || it.status === 'assigned' || it.status === 'queued';
+                }
+                if (workloadFilter === 'attention') {
+                  return (
+                    it.status === 'needs_review' ||
+                    it.status === 'blocked' ||
+                    it.status === 'paused_offline'
+                  );
+                }
+                if (workloadFilter === 'done') {
+                  return it.status === 'completed' || it.status === 'stopped';
+                }
+                return true;
+              });
+              return (
+                <div
+                  data-testid="workload-queue-panel"
+                  className="pt-2.5 border-t border-border-subtle space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-fg-secondary">
+                      Workload placement log ({filteredItems.length})
+                    </h3>
+                    <div
+                      role="group"
+                      aria-label="Filter workload queue"
+                      className="inline-flex items-center rounded-full border border-border-strong bg-surface-2 p-0.5"
+                    >
+                      {(
+                        [
+                          ['all', 'All'],
+                          ['active', 'Active'],
+                          ['attention', 'Needs attention'],
+                          ['done', 'Finished'],
+                        ] as const
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          aria-pressed={workloadFilter === val}
+                          onClick={() => setWorkloadFilter(val)}
+                          className={cn(
+                            'rounded-full px-2 h-6 text-[10.5px] font-semibold transition-colors duration-fast',
+                            workloadFilter === val
+                              ? 'bg-accent text-accent-fg shadow-xs'
+                              : 'text-fg-secondary hover:text-fg-primary',
+                          )}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {filteredItems.length === 0 ? (
+                    <p className="rounded-xl border border-dashed border-border-subtle bg-canvas px-3 py-4 text-center text-xs text-fg-secondary">
+                      No distributed tasks yet. Set a bot to Auto in Bot Profile and turn on
+                      auto-distribute to balance independent work across eligible computers.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {filteredItems.slice(0, 15).map((item) => {
+                        const needsReview = item.status === 'needs_review';
+                        const isActive =
+                          item.status === 'running' || item.status === 'assigned';
+                        return (
+                          <div
+                            key={item.id}
+                            data-workload-item={item.id}
+                            data-workload-status={item.status}
+                            className={cn(
+                              'rounded-xl border bg-canvas p-3 space-y-2 text-xs',
+                              needsReview || item.status === 'blocked' || item.status === 'paused_offline'
+                                ? 'border-danger-border'
+                                : 'border-border-subtle',
+                            )}
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-semibold text-fg-primary">
+                                    {item.minionName}
+                                  </span>
+                                  <span className="rounded-full border border-border-subtle bg-surface px-1.5 py-px font-mono text-[9.5px] uppercase text-fg-secondary">
+                                    {item.placementMode === 'auto' ? 'Auto' : 'Pinned'}
+                                  </span>
+                                  <span className="font-mono text-[10.5px] text-fg-primary">
+                                    → {item.selectedComputerName || 'Waiting'}
+                                  </span>
+                                  {item.selectedProviderId ? (
+                                    <span className="rounded-full border border-border-subtle bg-surface px-1.5 py-px font-mono text-[9.5px] text-fg-secondary">
+                                      {item.selectedProviderId}
+                                      {item.selectedModelId ? ` · ${item.selectedModelId}` : ''}
+                                    </span>
+                                  ) : null}
+                                  <span
+                                    className={cn(
+                                      'rounded-full border px-2 py-px font-mono text-[9.5px] font-semibold uppercase',
+                                      workloadStatusTone(item.status),
+                                    )}
+                                  >
+                                    {workloadStatusLabel(item.status)}
+                                  </span>
+                                  {item.reassignedFromComputerId ? (
+                                    <span className="rounded-full border border-border-strong bg-surface-2 px-1.5 py-px font-mono text-[9.5px] text-fg-primary">
+                                      Reassigned after offline
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <p className="text-fg-primary font-medium">{item.promptText}</p>
+                                <p className="text-[11px] text-fg-secondary leading-relaxed">
+                                  {item.decisionReason}
+                                </p>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                {isActive ? (
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={workloadBusy === `stop-${item.id}`}
+                                    onClick={async () => {
+                                      setWorkloadBusy(`stop-${item.id}`);
+                                      try {
+                                        await completeWorkloadItem(
+                                          item.id,
+                                          'stopped',
+                                          'Stopped by owner.',
+                                        );
+                                        showToast(`Stopped task for ${item.minionName}.`);
+                                      } catch (err) {
+                                        showToast(formatApiError(err));
+                                      } finally {
+                                        setWorkloadBusy(null);
+                                      }
+                                    }}
+                                  >
+                                    <Square className="h-3 w-3" aria-hidden="true" />
+                                    <span>Stop</span>
+                                  </Button>
+                                ) : null}
+                                {onOpenMinionChat ? (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => onOpenMinionChat(item.minionId)}
+                                  >
+                                    <span>Open chat</span>
+                                  </Button>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            {needsReview ? (
+                              <div
+                                data-testid={`workload-review-actions-${item.id}`}
+                                className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-danger-border/50"
+                              >
+                                <span className="text-[11px] font-medium text-danger-ink mr-1">
+                                  Verify outcome before retrying:
+                                </span>
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={workloadBusy === `rev-${item.id}`}
+                                  onClick={async () => {
+                                    setWorkloadBusy(`rev-${item.id}`);
+                                    try {
+                                      await resolveWorkloadReview({
+                                        itemId: item.id,
+                                        outcome: 'completed',
+                                        note: 'Owner confirmed external action already completed.',
+                                      });
+                                      showToast('Marked completed without repeating.');
+                                    } catch (err) {
+                                      showToast(formatApiError(err));
+                                    } finally {
+                                      setWorkloadBusy(null);
+                                    }
+                                  }}
+                                >
+                                  Confirm completed
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={workloadBusy === `rev-${item.id}`}
+                                  onClick={async () => {
+                                    setWorkloadBusy(`rev-${item.id}`);
+                                    try {
+                                      await resolveWorkloadReview({
+                                        itemId: item.id,
+                                        outcome: 'stopped',
+                                        note: 'Owner closed uncertain task without retrying.',
+                                      });
+                                      showToast('Closed without retrying.');
+                                    } catch (err) {
+                                      showToast(formatApiError(err));
+                                    } finally {
+                                      setWorkloadBusy(null);
+                                    }
+                                  }}
+                                >
+                                  Close without retry
+                                </Button>
+                                <Button
+                                  variant="action"
+                                  size="sm"
+                                  disabled={workloadBusy === `rev-${item.id}`}
+                                  onClick={async () => {
+                                    setWorkloadBusy(`rev-${item.id}`);
+                                    try {
+                                      await resolveWorkloadReview({
+                                        itemId: item.id,
+                                        outcome: 'verified_not_started_requeue',
+                                        note: 'Owner verified action did not run and requested placement on an online computer.',
+                                      });
+                                      showToast('Re-placed on an eligible online computer.');
+                                    } catch (err) {
+                                      showToast(formatApiError(err));
+                                    } finally {
+                                      setWorkloadBusy(null);
+                                    }
+                                  }}
+                                >
+                                  Verified not started · re-run
+                                </Button>
+                              </div>
+                            ) : null}
+
+                            {item.excludedCandidates.length > 0 ? (
+                              <details className="pt-1 border-t border-border-subtle text-[11px] text-fg-secondary">
+                                <summary className="cursor-pointer font-medium hover:text-fg-primary select-none">
+                                  Excluded computers ({item.excludedCandidates.length})
+                                </summary>
+                                <ul className="mt-1.5 space-y-1 pl-3 list-disc">
+                                  {item.excludedCandidates.map((ex) => (
+                                    <li key={`${item.id}-${ex.computerId}`}>
+                                      <span className="font-semibold text-fg-primary">
+                                        {ex.computerName}:
+                                      </span>{' '}
+                                      {ex.reason}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </details>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </section>
 
           {/* Recent Remote Bot Runs */}

@@ -20,6 +20,9 @@ import type {
   CreatePairingInviteInput,
   DiscoveredLanHost,
   DispatchRemoteJobInput,
+  EnqueueWorkloadTaskInput,
+  ExcludedCandidate,
+  HandleComputerOfflineOutcome,
   LocalDeviceIdentity,
   NetworkActivityEntry,
   PairedComputer,
@@ -31,12 +34,17 @@ import type {
   RemoteJobEvent,
   RemoteRouteConfig,
   RemoteWorkspaceSnapshot,
+  ResolveWorkloadOutcomeInput,
   RouteKind,
   RoutePrerequisiteCheck,
   RoutePrerequisiteStatus,
+  UpdateComputerWorkloadPolicyInput,
   UpdateLocalComputerInput,
   UpdateRemoteRouteInput,
   WorkerApprovalOutcomeReport,
+  WorkloadComputerCapacity,
+  WorkloadOverview,
+  WorkloadQueueItem,
 } from './computersApi';
 
 export const BROWSER_COMPUTERS_STORAGE_KEY = 'mbots-v2-computers-preview-v1';
@@ -97,6 +105,8 @@ interface StoredComputersState {
   remoteJobs: RemoteJob[];
   remoteJobEvents: Record<string, RemoteJobEvent[]>;
   pendingDisconnectOutcomes: Record<string, PendingWorkerDisconnectOutcome>;
+  workloadItems: WorkloadQueueItem[];
+  simulatedBudgetBlockedComputers: Record<string, string>;
 }
 
 const activeRemoteJobTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
@@ -153,6 +163,8 @@ function defaultLocalIdentity(now: number): LocalDeviceIdentity {
     lanPort: 48160,
     discoveryEnabled: false,
     allowRemoteRuns: false,
+    autoDistributeEnabled: false,
+    maxConcurrentJobs: 2,
     createdAt: now,
     updatedAt: now,
   };
@@ -244,6 +256,8 @@ function readState(): StoredComputersState {
         remoteJobs: [],
         remoteJobEvents: {},
         pendingDisconnectOutcomes: {},
+        workloadItems: [],
+        simulatedBudgetBlockedComputers: {},
       };
     }
     const parsed = JSON.parse(raw) as Partial<StoredComputersState>;
@@ -251,6 +265,8 @@ function readState(): StoredComputersState {
       ...defaultLocalIdentity(now),
       ...(parsed.identity ?? {}),
       allowRemoteRuns: Boolean(parsed.identity?.allowRemoteRuns),
+      autoDistributeEnabled: Boolean(parsed.identity?.autoDistributeEnabled),
+      maxConcurrentJobs: Math.max(1, Math.min(8, Number(parsed.identity?.maxConcurrentJobs ?? 2))),
     };
     return {
       identity,
@@ -279,6 +295,12 @@ function readState(): StoredComputersState {
         parsed.pendingDisconnectOutcomes && typeof parsed.pendingDisconnectOutcomes === 'object'
           ? parsed.pendingDisconnectOutcomes
           : {},
+      workloadItems: Array.isArray(parsed.workloadItems) ? parsed.workloadItems : [],
+      simulatedBudgetBlockedComputers:
+        parsed.simulatedBudgetBlockedComputers &&
+        typeof parsed.simulatedBudgetBlockedComputers === 'object'
+          ? parsed.simulatedBudgetBlockedComputers
+          : {},
     };
   } catch {
     return {
@@ -296,6 +318,8 @@ function readState(): StoredComputersState {
       remoteJobs: [],
       remoteJobEvents: {},
       pendingDisconnectOutcomes: {},
+      workloadItems: [],
+      simulatedBudgetBlockedComputers: {},
     };
   }
 }
@@ -2231,4 +2255,615 @@ export async function browserReconcileRemoteComputerJobs(
 
   emitRemoteJobsChanged();
   return reconciled;
+}
+
+// -----------------------------------------------------------------------------
+// B.19 Automatic Workload Distribution (Browser Preview & Offline Test Parity)
+// -----------------------------------------------------------------------------
+
+interface BrowserAccountCandidate {
+  accountId: string;
+  providerId: 'codex' | 'claude' | 'opencode' | 'antigravity';
+  name: string;
+  defaultModel: string | null;
+  supportsIsolation: boolean;
+}
+
+interface BrowserMachineCandidate {
+  computerId: string;
+  displayName: string;
+  platform: ComputerPlatform;
+  routeKind: string;
+  isLocal: boolean;
+  online: boolean;
+  status: string;
+  autoEligible: boolean;
+  maxConcurrentJobs: number;
+  activeJobs: number;
+  accounts: BrowserAccountCandidate[];
+  budgetReason: string | null;
+}
+
+function browserProviderSupportsIsolation(pid: string): boolean {
+  return pid === 'claude' || pid === 'opencode';
+}
+
+function buildBrowserMachineCandidates(state: StoredComputersState): BrowserMachineCandidate[] {
+  const activeCounts = new Map<string, number>();
+  for (const item of state.workloadItems) {
+    if (item.selectedComputerId && (item.status === 'running' || item.status === 'assigned')) {
+      activeCounts.set(item.selectedComputerId, (activeCounts.get(item.selectedComputerId) ?? 0) + 1);
+    }
+  }
+  for (const job of state.remoteJobs) {
+    if (job.status === 'queued' || job.status === 'running' || job.status === 'awaiting_approval') {
+      activeCounts.set(job.assignedComputerId, (activeCounts.get(job.assignedComputerId) ?? 0) + 1);
+    }
+  }
+
+  const localRemoteSynced = state.remoteAccounts.filter(
+    (a) => a.computerId === 'local' && a.state === 'ready' && a.autoEligible,
+  );
+  const localAccounts: BrowserAccountCandidate[] =
+    localRemoteSynced.length > 0
+      ? localRemoteSynced.map((a) => ({
+          accountId: a.accountId,
+          providerId: a.providerId,
+          name: a.name,
+          defaultModel: a.defaultModel,
+          supportsIsolation: a.supportsIsolation && browserProviderSupportsIsolation(a.providerId),
+        }))
+      : [
+          {
+            accountId: 'sys-claude',
+            providerId: 'claude',
+            name: `Claude · ${state.identity.displayName}`,
+            defaultModel: 'sonnet',
+            supportsIsolation: true,
+          },
+        ];
+
+  const machines: BrowserMachineCandidate[] = [
+    {
+      computerId: 'local',
+      displayName: state.identity.displayName,
+      platform: state.identity.platform,
+      routeKind: 'local',
+      isLocal: true,
+      online: true,
+      status: 'local',
+      autoEligible: true,
+      maxConcurrentJobs: Math.max(1, Math.min(8, state.identity.maxConcurrentJobs ?? 2)),
+      activeJobs: activeCounts.get('local') ?? 0,
+      accounts: localAccounts,
+      budgetReason: state.simulatedBudgetBlockedComputers.local ?? null,
+    },
+  ];
+
+  for (const pc of state.pairedComputers) {
+    const accounts = state.remoteAccounts
+      .filter((a) => a.computerId === pc.deviceId && a.state === 'ready' && a.autoEligible)
+      .map((a) => ({
+        accountId: a.accountId,
+        providerId: a.providerId,
+        name: a.name,
+        defaultModel: a.defaultModel,
+        supportsIsolation: a.supportsIsolation && browserProviderSupportsIsolation(a.providerId),
+      }));
+    const isPaired = pc.status === 'paired';
+    machines.push({
+      computerId: pc.deviceId,
+      displayName: pc.displayName,
+      platform: pc.platform,
+      routeKind: pc.routeKind,
+      isLocal: false,
+      online: isPaired && pc.online,
+      status: pc.status,
+      autoEligible: isPaired && (pc.autoEligible ?? true),
+      maxConcurrentJobs: Math.max(1, Math.min(8, pc.maxConcurrentJobs ?? 2)),
+      activeJobs: activeCounts.get(pc.deviceId) ?? 0,
+      accounts,
+      budgetReason: state.simulatedBudgetBlockedComputers[pc.deviceId] ?? null,
+    });
+  }
+
+  return machines;
+}
+
+function evaluateBrowserMachine(
+  m: BrowserMachineCandidate,
+  opts: {
+    requiresBrowser: boolean;
+    requiresConnectedAppId: string | null;
+    requiresProtectedKnowledge: boolean;
+    preferredAccountId: string | null;
+    isAutoMode: boolean;
+  },
+): { ok: true; account: BrowserAccountCandidate; hasFreeSlot: boolean } | { ok: false; reason: string } {
+  if (m.status === 'revoked') return { ok: false, reason: 'Access was revoked for this computer.' };
+  if (!m.online) return { ok: false, reason: `${m.displayName} is currently offline.` };
+  if (opts.isAutoMode && !m.autoEligible) {
+    return {
+      ok: false,
+      reason: `${m.displayName} is opted out of automatic workload distribution.`,
+    };
+  }
+  if (opts.requiresBrowser && !m.isLocal) {
+    return {
+      ok: false,
+      reason: 'Browser automation stays strictly on its host computer (This computer).',
+    };
+  }
+  if (opts.requiresConnectedAppId && !m.isLocal) {
+    return {
+      ok: false,
+      reason: 'Connected App credentials and approval gates stay strictly on their host computer.',
+    };
+  }
+  if (m.budgetReason) return { ok: false, reason: m.budgetReason };
+  if (m.accounts.length === 0) return { ok: false, reason: `${m.displayName} has no ready AI accounts.` };
+
+  let pool = opts.preferredAccountId
+    ? m.accounts.filter((a) => a.accountId === opts.preferredAccountId)
+    : m.accounts;
+  if (pool.length === 0) {
+    return { ok: false, reason: `Assigned account is not ready on ${m.displayName}.` };
+  }
+  if (opts.requiresProtectedKnowledge) {
+    pool = pool.filter((a) => a.supportsIsolation);
+    if (pool.length === 0) {
+      return {
+        ok: false,
+        reason: 'Protected Library knowledge requires an isolated Claude Code or OpenCode account.',
+      };
+    }
+  }
+  return { ok: true, account: pool[0]!, hasFreeSlot: m.activeJobs < m.maxConcurrentJobs };
+}
+
+/** Test & preview helper: configure a simulated budget block on a computer. */
+export function setSimulatedComputerBudgetBlock(
+  computerId: string,
+  reason: string | null,
+): void {
+  const state = readState();
+  if (!reason) delete state.simulatedBudgetBlockedComputers[computerId];
+  else state.simulatedBudgetBlockedComputers[computerId] = reason;
+  writeState(state);
+}
+
+/** Test & preview helper: toggle whether a paired computer is currently online. */
+export function setPairedComputerOnline(deviceId: string, online: boolean): void {
+  const state = readState();
+  const pc = state.pairedComputers.find((c) => c.deviceId === deviceId);
+  if (pc) {
+    pc.online = online;
+    writeState(state);
+  }
+}
+
+export function browserGetWorkloadOverview(): WorkloadOverview {
+  const state = readState();
+  const candidates = buildBrowserMachineCandidates(state);
+  const computers: WorkloadComputerCapacity[] = candidates.map((c) => ({
+    computerId: c.computerId,
+    displayName: c.displayName,
+    platform: c.platform,
+    routeKind: c.routeKind,
+    isLocal: c.isLocal,
+    online: c.online,
+    status: c.status,
+    autoEligible: c.autoEligible,
+    maxConcurrentJobs: c.maxConcurrentJobs,
+    activeJobs: c.activeJobs,
+    readyAccounts: c.accounts.length,
+    isolatedReadyAccounts: c.accounts.filter((a) => a.supportsIsolation).length,
+    budgetBlocked: Boolean(c.budgetReason),
+    budgetReason: c.budgetReason,
+    quotaExhausted: false,
+    quotaReason: null,
+  }));
+  return {
+    autoDistributeEnabled: Boolean(state.identity.autoDistributeEnabled),
+    computers,
+    items: [...state.workloadItems].sort((a, b) => b.createdAt - a.createdAt),
+  };
+}
+
+export function browserSetAutoDistributeEnabled(enabled: boolean): WorkloadOverview {
+  const state = readState();
+  state.identity.autoDistributeEnabled = enabled;
+  state.identity.updatedAt = Date.now();
+  pushActivity(state, {
+    eventKind: enabled ? 'workload_auto_enabled' : 'workload_auto_disabled',
+    deviceId: state.identity.deviceId,
+    deviceName: state.identity.displayName,
+    routeKind: 'lan',
+    remoteAddr: 'local',
+    outcome: enabled ? 'allowed' : 'recorded',
+    detail: enabled
+      ? 'Automatic workload distribution turned on for Auto-assigned bots.'
+      : 'Automatic workload distribution turned off.',
+  });
+  writeState(state);
+  return browserGetWorkloadOverview();
+}
+
+export function browserUpdateComputerWorkloadPolicy(
+  input: UpdateComputerWorkloadPolicyInput,
+): WorkloadOverview {
+  const state = readState();
+  const cleanId = input.computerId.trim();
+  if (cleanId === 'local') {
+    if (input.maxConcurrentJobs != null) {
+      state.identity.maxConcurrentJobs = Math.max(1, Math.min(8, input.maxConcurrentJobs));
+    }
+    state.identity.updatedAt = Date.now();
+  } else {
+    const pc = state.pairedComputers.find((c) => c.deviceId === cleanId);
+    if (!pc) throw new Error('Paired computer was not found.');
+    if (input.autoEligible != null) pc.autoEligible = input.autoEligible;
+    if (input.maxConcurrentJobs != null) {
+      pc.maxConcurrentJobs = Math.max(1, Math.min(8, input.maxConcurrentJobs));
+    }
+  }
+  writeState(state);
+  return browserGetWorkloadOverview();
+}
+
+export function browserEnqueueWorkloadTask(input: EnqueueWorkloadTaskInput): WorkloadQueueItem {
+  const state = readState();
+  const cleanPrompt = input.promptText.trim();
+  if (!cleanPrompt) throw new Error('Task prompt cannot be empty.');
+  const cleanIdem = input.idempotencyKey?.trim() || null;
+  if (cleanIdem) {
+    const existing = state.workloadItems.find((i) => i.idempotencyKey === cleanIdem);
+    if (existing) return { ...existing };
+  }
+
+  const db = browserRuntime.readBrowserDb();
+  const minion = db.minions.find((m) => m.id === input.minionId);
+  if (!minion) throw new Error('Bot not found.');
+
+  const requiresProtected =
+    input.requiresProtectedKnowledge ?? hasProtectedLibraryKnowledgeInBrowser();
+  const placementMode: 'pinned' | 'auto' =
+    minion.computerAssignmentMode === 'auto' ? 'auto' : 'pinned';
+  const pinnedTarget =
+    placementMode === 'pinned' ? minion.assignedComputerId || 'local' : null;
+  const now = Date.now();
+
+  const onlineOverride = input.onlineComputerIds
+    ? new Set(input.onlineComputerIds)
+    : null;
+  const candidates = buildBrowserMachineCandidates(state).map((c) =>
+    !c.isLocal && onlineOverride ? { ...c, online: c.status === 'paired' && onlineOverride.has(c.computerId) } : c,
+  );
+
+  const excluded: ExcludedCandidate[] = [];
+  const eligible: Array<{
+    m: BrowserMachineCandidate;
+    account: BrowserAccountCandidate;
+    hasFreeSlot: boolean;
+  }> = [];
+
+  if (placementMode === 'pinned') {
+    for (const c of candidates) {
+      if (c.computerId !== pinnedTarget) {
+        excluded.push({
+          computerId: c.computerId,
+          computerName: c.displayName,
+          reason: `${minion.name} is pinned to a specific computer and never moves automatically.`,
+        });
+        continue;
+      }
+      const ev = evaluateBrowserMachine(c, {
+        requiresBrowser: Boolean(input.requiresBrowser),
+        requiresConnectedAppId: input.requiresConnectedAppId ?? null,
+        requiresProtectedKnowledge: requiresProtected,
+        preferredAccountId: minion.remoteAccountId ?? null,
+        isAutoMode: false,
+      });
+      if (ev.ok) eligible.push({ m: c, account: ev.account, hasFreeSlot: ev.hasFreeSlot });
+      else excluded.push({ computerId: c.computerId, computerName: c.displayName, reason: ev.reason });
+    }
+  } else if (!state.identity.autoDistributeEnabled) {
+    for (const c of candidates) {
+      if (!c.isLocal) {
+        excluded.push({
+          computerId: c.computerId,
+          computerName: c.displayName,
+          reason: 'Automatic workload distribution is turned off.',
+        });
+        continue;
+      }
+      const ev = evaluateBrowserMachine(c, {
+        requiresBrowser: Boolean(input.requiresBrowser),
+        requiresConnectedAppId: input.requiresConnectedAppId ?? null,
+        requiresProtectedKnowledge: requiresProtected,
+        preferredAccountId: null,
+        isAutoMode: false,
+      });
+      if (ev.ok) eligible.push({ m: c, account: ev.account, hasFreeSlot: ev.hasFreeSlot });
+      else excluded.push({ computerId: c.computerId, computerName: c.displayName, reason: ev.reason });
+    }
+  } else {
+    for (const c of candidates) {
+      const ev = evaluateBrowserMachine(c, {
+        requiresBrowser: Boolean(input.requiresBrowser),
+        requiresConnectedAppId: input.requiresConnectedAppId ?? null,
+        requiresProtectedKnowledge: requiresProtected,
+        preferredAccountId: null,
+        isAutoMode: true,
+      });
+      if (ev.ok) eligible.push({ m: c, account: ev.account, hasFreeSlot: ev.hasFreeSlot });
+      else excluded.push({ computerId: c.computerId, computerName: c.displayName, reason: ev.reason });
+    }
+  }
+
+  eligible.sort((a, b) => {
+    if (a.hasFreeSlot !== b.hasFreeSlot) return a.hasFreeSlot ? -1 : 1;
+    if (a.m.activeJobs !== b.m.activeJobs) return a.m.activeJobs - b.m.activeJobs;
+    const ra = a.m.activeJobs / Math.max(1, a.m.maxConcurrentJobs);
+    const rb = b.m.activeJobs / Math.max(1, b.m.maxConcurrentJobs);
+    if (ra !== rb) return ra - rb;
+    if (a.m.isLocal !== b.m.isLocal) return a.m.isLocal ? -1 : 1;
+    return a.m.computerId.localeCompare(b.m.computerId);
+  });
+
+  const best = eligible[0] ?? null;
+  let item: WorkloadQueueItem;
+  if (best) {
+    const running = best.hasFreeSlot;
+    item = {
+      id: makeId('wl'),
+      idempotencyKey: cleanIdem,
+      minionId: minion.id,
+      minionName: minion.name,
+      threadId: input.threadId ?? null,
+      promptText: cleanPrompt,
+      hasSideEffectRisk: Boolean(input.hasSideEffectRisk),
+      requiresBrowser: Boolean(input.requiresBrowser),
+      requiresConnectedAppId: input.requiresConnectedAppId ?? null,
+      requiresProtectedKnowledge: requiresProtected,
+      placementMode,
+      pinnedComputerId: pinnedTarget,
+      selectedComputerId: best.m.computerId,
+      selectedComputerName: best.m.displayName,
+      selectedAccountId: best.account.accountId,
+      selectedProviderId: best.account.providerId,
+      selectedModelId: best.account.defaultModel,
+      remoteJobId: null,
+      status: running ? 'running' : 'queued',
+      decisionReason: running
+        ? placementMode === 'pinned'
+          ? `Pinned to ${best.m.displayName} (${best.m.activeJobs + 1}/${best.m.maxConcurrentJobs} active · ${best.account.name}).`
+          : `Auto-balanced to ${best.m.displayName} (${best.m.activeJobs + 1}/${best.m.maxConcurrentJobs} active · ${best.account.name}, within budget).`
+        : `Queued for ${best.m.displayName} (${best.m.activeJobs}/${best.m.maxConcurrentJobs} slots busy).`,
+      excludedCandidates: excluded,
+      singleExecutorLeaseId: running ? makeId('lease') : null,
+      attemptCount: 1,
+      reassignedFromComputerId: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    };
+  } else {
+    const pinnedEx = pinnedTarget ? excluded.find((e) => e.computerId === pinnedTarget) : null;
+    const pinnedOffline = Boolean(
+      placementMode === 'pinned' && pinnedEx && /offline/i.test(pinnedEx.reason),
+    );
+    item = {
+      id: makeId('wl'),
+      idempotencyKey: cleanIdem,
+      minionId: minion.id,
+      minionName: minion.name,
+      threadId: input.threadId ?? null,
+      promptText: cleanPrompt,
+      hasSideEffectRisk: Boolean(input.hasSideEffectRisk),
+      requiresBrowser: Boolean(input.requiresBrowser),
+      requiresConnectedAppId: input.requiresConnectedAppId ?? null,
+      requiresProtectedKnowledge: requiresProtected,
+      placementMode,
+      pinnedComputerId: pinnedTarget,
+      selectedComputerId: null,
+      selectedComputerName: '',
+      selectedAccountId: null,
+      selectedProviderId: null,
+      selectedModelId: null,
+      remoteJobId: null,
+      status: pinnedOffline ? 'paused_offline' : 'blocked',
+      decisionReason: pinnedOffline
+        ? `Pinned to ${pinnedEx?.computerName ?? 'paired computer'}, which is offline — pinned bots never move to another computer.`
+        : `No eligible computer available: ${excluded[0]?.reason ?? 'check computer availability and budgets.'}`,
+      excludedCandidates: excluded,
+      singleExecutorLeaseId: null,
+      attemptCount: 1,
+      reassignedFromComputerId: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    };
+  }
+
+  state.workloadItems.unshift(item);
+  writeState(state);
+  return { ...item };
+}
+
+export function browserCompleteWorkloadItem(
+  itemId: string,
+  status: 'completed' | 'stopped',
+  note?: string | null,
+): WorkloadQueueItem {
+  const state = readState();
+  const item = state.workloadItems.find((i) => i.id === itemId);
+  if (!item) throw new Error('Workload item was not found.');
+  const now = Date.now();
+  item.status = status;
+  if (note?.trim()) item.decisionReason = note.trim();
+  item.updatedAt = now;
+  item.completedAt = now;
+  writeState(state);
+  return { ...item };
+}
+
+export function browserHandleComputerOffline(
+  computerId: string,
+): HandleComputerOfflineOutcome {
+  const state = readState();
+  const pc = state.pairedComputers.find((c) => c.deviceId === computerId);
+  if (pc) pc.online = false;
+
+  const now = Date.now();
+  const affected = state.workloadItems.filter(
+    (i) =>
+      i.selectedComputerId === computerId &&
+      (i.status === 'queued' || i.status === 'assigned' || i.status === 'running'),
+  );
+  const reassignedItems: WorkloadQueueItem[] = [];
+  const pausedPinnedItems: WorkloadQueueItem[] = [];
+  const needsReviewItems: WorkloadQueueItem[] = [];
+
+  for (const item of affected) {
+    const inFlight = item.status === 'assigned' || item.status === 'running';
+    if (inFlight && item.hasSideEffectRisk) {
+      item.status = 'needs_review';
+      item.decisionReason = `${item.selectedComputerName} went offline while a side-effecting task was in flight. Outcome is uncertain — M Bots will not repeat or move this action automatically. Verify outcome when ${item.selectedComputerName} returns.`;
+      item.updatedAt = now;
+      needsReviewItems.push({ ...item });
+      continue;
+    }
+    if (item.placementMode === 'pinned') {
+      item.status = 'paused_offline';
+      item.decisionReason = `Pinned to ${item.selectedComputerName}, which went offline — waiting for ${item.selectedComputerName} to return instead of moving to another computer.`;
+      item.updatedAt = now;
+      pausedPinnedItems.push({ ...item });
+      continue;
+    }
+
+    const candidates = buildBrowserMachineCandidates(state);
+    const excluded: ExcludedCandidate[] = [];
+    const eligible: Array<{
+      m: BrowserMachineCandidate;
+      account: BrowserAccountCandidate;
+      hasFreeSlot: boolean;
+    }> = [];
+    for (const c of candidates) {
+      if (c.computerId === computerId) {
+        excluded.push({
+          computerId: c.computerId,
+          computerName: c.displayName,
+          reason: `${c.displayName} went offline.`,
+        });
+        continue;
+      }
+      const ev = evaluateBrowserMachine(c, {
+        requiresBrowser: item.requiresBrowser,
+        requiresConnectedAppId: item.requiresConnectedAppId,
+        requiresProtectedKnowledge: item.requiresProtectedKnowledge,
+        preferredAccountId: null,
+        isAutoMode: Boolean(state.identity.autoDistributeEnabled),
+      });
+      if (ev.ok) eligible.push({ m: c, account: ev.account, hasFreeSlot: ev.hasFreeSlot });
+      else excluded.push({ computerId: c.computerId, computerName: c.displayName, reason: ev.reason });
+    }
+    eligible.sort((a, b) => {
+      if (a.hasFreeSlot !== b.hasFreeSlot) return a.hasFreeSlot ? -1 : 1;
+      if (a.m.activeJobs !== b.m.activeJobs) return a.m.activeJobs - b.m.activeJobs;
+      if (a.m.isLocal !== b.m.isLocal) return a.m.isLocal ? -1 : 1;
+      return a.m.computerId.localeCompare(b.m.computerId);
+    });
+    const best = eligible[0] ?? null;
+    if (best) {
+      const prevName = item.selectedComputerName;
+      item.reassignedFromComputerId = computerId;
+      item.selectedComputerId = best.m.computerId;
+      item.selectedComputerName = best.m.displayName;
+      item.selectedAccountId = best.account.accountId;
+      item.selectedProviderId = best.account.providerId;
+      item.selectedModelId = best.account.defaultModel;
+      item.status = best.hasFreeSlot ? 'running' : 'queued';
+      item.singleExecutorLeaseId = best.hasFreeSlot ? makeId('lease') : null;
+      item.attemptCount += 1;
+      item.excludedCandidates = excluded;
+      item.decisionReason = `Moved from offline ${prevName} to ${best.m.displayName} (${best.m.activeJobs + (best.hasFreeSlot ? 1 : 0)}/${best.m.maxConcurrentJobs} active · ${best.account.name}, read-only/pre-start safe).`;
+      item.updatedAt = now;
+      reassignedItems.push({ ...item });
+    } else {
+      item.status = 'paused_offline';
+      item.singleExecutorLeaseId = null;
+      item.excludedCandidates = excluded;
+      item.decisionReason = `${item.selectedComputerName} went offline and no other eligible computer is available right now.`;
+      item.updatedAt = now;
+      pausedPinnedItems.push({ ...item });
+    }
+  }
+
+  writeState(state);
+  return { computerId, reassignedItems, pausedPinnedItems, needsReviewItems };
+}
+
+export function browserResolveWorkloadNeedsReview(
+  input: ResolveWorkloadOutcomeInput,
+): WorkloadQueueItem {
+  const state = readState();
+  const item = state.workloadItems.find((i) => i.id === input.itemId);
+  if (!item) throw new Error('Workload item was not found.');
+  if (item.status !== 'needs_review') {
+    throw new Error('Only items marked Needs review can be resolved here.');
+  }
+  const now = Date.now();
+  if (input.outcome === 'completed') {
+    item.status = 'completed';
+    item.decisionReason =
+      input.note?.trim() ||
+      'Owner verified the action already completed on the original computer — closed without repeating.';
+    item.completedAt = now;
+  } else if (input.outcome === 'stopped') {
+    item.status = 'stopped';
+    item.decisionReason =
+      input.note?.trim() || 'Owner stopped uncertain task to avoid repeating an action.';
+    item.completedAt = now;
+  } else {
+    const candidates = buildBrowserMachineCandidates(state);
+    const eligible = candidates
+      .filter(
+        (c) =>
+          item.placementMode !== 'pinned' || c.computerId === item.pinnedComputerId,
+      )
+      .map((c) => ({
+        c,
+        ev: evaluateBrowserMachine(c, {
+          requiresBrowser: item.requiresBrowser,
+          requiresConnectedAppId: item.requiresConnectedAppId,
+          requiresProtectedKnowledge: item.requiresProtectedKnowledge,
+          preferredAccountId: null,
+          isAutoMode: item.placementMode === 'auto' && Boolean(state.identity.autoDistributeEnabled),
+        }),
+      }))
+      .filter(
+        (x): x is { c: BrowserMachineCandidate; ev: { ok: true; account: BrowserAccountCandidate; hasFreeSlot: boolean } } =>
+          x.ev.ok,
+      );
+    if (eligible.length === 0) {
+      throw new Error('No eligible online computer is available right now.');
+    }
+    const chosen = eligible[0]!;
+    item.reassignedFromComputerId = item.selectedComputerId;
+    item.selectedComputerId = chosen.c.computerId;
+    item.selectedComputerName = chosen.c.displayName;
+    item.selectedAccountId = chosen.ev.account.accountId;
+    item.selectedProviderId = chosen.ev.account.providerId;
+    item.selectedModelId = chosen.ev.account.defaultModel;
+    item.status = 'running';
+    item.singleExecutorLeaseId = makeId('lease');
+    item.attemptCount += 1;
+    item.decisionReason =
+      input.note?.trim() ||
+      `Verified original computer never executed action; dispatched once to ${chosen.c.displayName}.`;
+  }
+  item.updatedAt = now;
+  writeState(state);
+  return { ...item };
 }

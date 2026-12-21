@@ -891,6 +891,7 @@ mod tests {
                 lan_port: Some(0),
                 discovery_enabled: Some(false),
                 allow_remote_runs: Some(false),
+                ..Default::default()
             })
             .unwrap();
         home.stop_host();

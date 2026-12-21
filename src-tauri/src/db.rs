@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 23;
+pub const LATEST_SCHEMA_VERSION: u32 = 24;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -389,6 +389,10 @@ pub struct BotChoice {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
+fn default_computer_assignment_mode() -> String {
+    "pinned".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Minion {
@@ -409,6 +413,8 @@ pub struct Minion {
     pub backup_provider_account_id: Option<String>,
     pub backup_model_id: Option<String>,
     pub permission_level: String,
+    #[serde(default = "default_computer_assignment_mode")]
+    pub computer_assignment_mode: String,
     #[serde(default)]
     pub assigned_computer_id: Option<String>,
     #[serde(default)]
@@ -1315,7 +1321,8 @@ impl HireTransaction<'_> {
                         manager_id, provider_id, provider_account_id, model_id,
                         backup_provider_id, backup_provider_account_id, backup_model_id,
                         permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                        reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id
+                        reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id,
+                        computer_assignment_mode
                  FROM minions
                  ORDER BY COALESCE(last_message_at, created_at) DESC, created_at DESC, rowid DESC",
             )
@@ -1491,6 +1498,7 @@ impl HireTransaction<'_> {
             backup_provider_account_id: None,
             backup_model_id: None,
             permission_level: clean_permission,
+            computer_assignment_mode: "pinned".to_string(),
             assigned_computer_id: None,
             remote_account_id: None,
             last_message_preview: None,
@@ -2634,6 +2642,7 @@ impl Database {
             backup_provider_account_id: existing.backup_provider_account_id,
             backup_model_id: existing.backup_model_id,
             permission_level: existing.permission_level,
+            computer_assignment_mode: existing.computer_assignment_mode,
             assigned_computer_id: existing.assigned_computer_id,
             remote_account_id: existing.remote_account_id,
             last_message_preview: existing.last_message_preview,
@@ -2843,44 +2852,54 @@ impl Database {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let existing = get_minion_with_conn(&tx, id)?;
 
-        let clean_computer = computer_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != LOCAL_COMPUTER_ID)
-            .map(str::to_string);
-
-        let clean_remote_account = if let Some(ref cid) = clean_computer {
-            let status: Option<String> = tx
-                .query_row(
-                    "SELECT status FROM paired_computers WHERE device_id = ?1 AND revoked_at IS NULL",
-                    params![cid],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| format!("Failed to verify paired computer: {e}"))?;
-            if status.as_deref() != Some("paired") {
-                return Err(
-                    "That computer is not paired or its access was revoked. Pair it first in Paired Computers."
-                        .to_string(),
-                );
-            }
-            remote_account_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.chars().take(128).collect::<String>())
-        } else {
-            None
-        };
+        let trimmed_computer = computer_id.map(str::trim).unwrap_or("");
+        let (assignment_mode, clean_computer, clean_remote_account) =
+            if trimmed_computer.eq_ignore_ascii_case("auto") {
+                ("auto".to_string(), None, None)
+            } else {
+                let target_comp = if trimmed_computer.is_empty()
+                    || trimmed_computer == LOCAL_COMPUTER_ID
+                {
+                    None
+                } else {
+                    Some(trimmed_computer.to_string())
+                };
+                let target_remote_acct = if let Some(ref cid) = target_comp {
+                    let status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM paired_computers WHERE device_id = ?1 AND revoked_at IS NULL",
+                            params![cid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| format!("Failed to verify paired computer: {e}"))?;
+                    if status.as_deref() != Some("paired") {
+                        return Err(
+                            "That computer is not paired or its access was revoked. Pair it first in Paired Computers."
+                                .to_string(),
+                        );
+                    }
+                    remote_account_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(128).collect::<String>())
+                } else {
+                    None
+                };
+                ("pinned".to_string(), target_comp, target_remote_acct)
+            };
 
         let now = now_unix_ms();
         tx.execute(
             "UPDATE minions
-             SET assigned_computer_id = ?1, remote_account_id = ?2, updated_at = ?3
-             WHERE id = ?4",
-            params![clean_computer, clean_remote_account, now, id],
+             SET computer_assignment_mode = ?1, assigned_computer_id = ?2, remote_account_id = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![assignment_mode, clean_computer, clean_remote_account, now, id],
         )
         .map_err(|e| format!("Failed to assign bot computer: {e}"))?;
 
-        if existing.assigned_computer_id != clean_computer
+        if existing.computer_assignment_mode != assignment_mode
+            || existing.assigned_computer_id != clean_computer
             || existing.remote_account_id != clean_remote_account
         {
             tx.execute(
@@ -2893,6 +2912,7 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())?;
 
         Ok(Minion {
+            computer_assignment_mode: assignment_mode,
             assigned_computer_id: clean_computer,
             remote_account_id: clean_remote_account,
             updated_at: now,
@@ -2920,7 +2940,8 @@ impl Database {
                         manager_id, provider_id, provider_account_id, model_id,
                         backup_provider_id, backup_provider_account_id, backup_model_id,
                         permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                        reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id
+                        reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id,
+                        computer_assignment_mode
                  FROM minions
                  WHERE manager_id = ?1
                  ORDER BY created_at DESC, rowid DESC",
@@ -8397,6 +8418,12 @@ fn map_minion_row(row: &rusqlite::Row<'_>) -> Result<Minion, rusqlite::Error> {
         backup_provider_account_id: row.get(12)?,
         backup_model_id: row.get(13)?,
         permission_level: row.get(14)?,
+        computer_assignment_mode: row
+            .get::<_, Option<String>>(23)
+            .ok()
+            .flatten()
+            .filter(|s| s == "auto" || s == "pinned")
+            .unwrap_or_else(|| "pinned".to_string()),
         assigned_computer_id: row.get(21)?,
         remote_account_id: row.get(22)?,
         last_message_preview: row.get(15)?,
@@ -8542,7 +8569,8 @@ fn get_minion_with_conn(conn: &Connection, id: &str) -> Result<Minion, String> {
                 manager_id, provider_id, provider_account_id, model_id,
                 backup_provider_id, backup_provider_account_id, backup_model_id,
                 permission_level, last_message_preview, last_message_at, created_at, updated_at,
-                reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id
+                reasoning_effort, model_selection_mode, assigned_computer_id, remote_account_id,
+                computer_assignment_mode
          FROM minions
          WHERE id = ?1",
         params![id],
@@ -10459,6 +10487,103 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 23: {e}"))?;
     }
 
+    if version < 24 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 24: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to check schema version before migration 24: {e}"))?;
+        if current < 24 {
+            let ensure_col = |table: &str, col: &str, def: &str| -> Result<(), String> {
+                let mut stmt = tx
+                    .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+                    .map_err(|e| format!("failed to inspect {table} columns: {e}"))?;
+                let cols: HashSet<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| format!("failed to read {table} columns: {e}"))?
+                    .filter_map(Result::ok)
+                    .collect();
+                if !cols.contains(col) {
+                    tx.execute_batch(&format!("ALTER TABLE \"{table}\" ADD COLUMN {col} {def};"))
+                        .map_err(|e| format!("failed to add {table}.{col} in migration 24: {e}"))?;
+                }
+                Ok(())
+            };
+            ensure_col(
+                "minions",
+                "computer_assignment_mode",
+                "TEXT NOT NULL DEFAULT 'pinned' CHECK (computer_assignment_mode IN ('pinned', 'auto'))",
+            )?;
+            ensure_col(
+                "local_device_identity",
+                "auto_distribute_enabled",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_col(
+                "local_device_identity",
+                "max_concurrent_jobs",
+                "INTEGER NOT NULL DEFAULT 2",
+            )?;
+            ensure_col(
+                "paired_computers",
+                "auto_eligible",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            ensure_col(
+                "paired_computers",
+                "max_concurrent_jobs",
+                "INTEGER NOT NULL DEFAULT 2",
+            )?;
+
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS workload_queue_items (
+                     id TEXT PRIMARY KEY,
+                     idempotency_key TEXT,
+                     minion_id TEXT NOT NULL REFERENCES minions(id) ON DELETE CASCADE,
+                     minion_name_snapshot TEXT NOT NULL DEFAULT '',
+                     thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                     prompt_text TEXT NOT NULL DEFAULT '',
+                     has_side_effect_risk INTEGER NOT NULL DEFAULT 0,
+                     requires_browser INTEGER NOT NULL DEFAULT 0,
+                     requires_connected_app_id TEXT,
+                     requires_protected_knowledge INTEGER NOT NULL DEFAULT 0,
+                     placement_mode TEXT NOT NULL DEFAULT 'pinned'
+                         CHECK (placement_mode IN ('pinned', 'auto')),
+                     pinned_computer_id TEXT,
+                     selected_computer_id TEXT,
+                     selected_computer_name TEXT NOT NULL DEFAULT '',
+                     selected_account_id TEXT,
+                     selected_provider_id TEXT,
+                     selected_model_id TEXT,
+                     remote_job_id TEXT,
+                     status TEXT NOT NULL DEFAULT 'queued'
+                         CHECK (status IN ('queued', 'assigned', 'running', 'completed', 'paused_offline', 'blocked', 'needs_review', 'stopped')),
+                     decision_reason TEXT NOT NULL DEFAULT '',
+                     excluded_candidates_json TEXT NOT NULL DEFAULT '[]',
+                     single_executor_lease_id TEXT,
+                     attempt_count INTEGER NOT NULL DEFAULT 1,
+                     reassigned_from_computer_id TEXT,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     completed_at INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_workload_queue_status
+                     ON workload_queue_items(status, created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_workload_queue_computer
+                     ON workload_queue_items(selected_computer_id, status);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_workload_queue_idempotency
+                     ON workload_queue_items(idempotency_key)
+                     WHERE idempotency_key IS NOT NULL;
+                 PRAGMA user_version = 24;",
+            )
+            .map_err(|e| format!("failed to apply migration 24 schema: {e}"))?;
+            version = 24;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 24: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -10475,7 +10600,22 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v24_tables_and_columns(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_workload_queue_status;
+             DROP INDEX IF EXISTS idx_workload_queue_computer;
+             DROP INDEX IF EXISTS idx_workload_queue_idempotency;
+             DROP TABLE IF EXISTS workload_queue_items;",
+        );
+        let _ = conn.execute("ALTER TABLE minions DROP COLUMN computer_assignment_mode", []);
+        let _ = conn.execute("ALTER TABLE local_device_identity DROP COLUMN auto_distribute_enabled", []);
+        let _ = conn.execute("ALTER TABLE local_device_identity DROP COLUMN max_concurrent_jobs", []);
+        let _ = conn.execute("ALTER TABLE paired_computers DROP COLUMN auto_eligible", []);
+        let _ = conn.execute("ALTER TABLE paired_computers DROP COLUMN max_concurrent_jobs", []);
+    }
+
     fn drop_v23_tables_and_columns(conn: &Connection) {
+        drop_v24_tables_and_columns(conn);
         let _ = conn.execute_batch(
             "DROP INDEX IF EXISTS idx_pairing_invites_route;
              DROP INDEX IF EXISTS idx_network_activity_route;
@@ -13407,5 +13547,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(route_indexes, 2);
+    }
+
+    #[test]
+    fn migration_23_to_24_adds_workload_distribution_and_preserves_b18_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let secrets = crate::secrets::SecretStore::new(dir.path().to_path_buf());
+        let _id = db.ensure_local_device_identity(&secrets).unwrap();
+        let _routes = db.ensure_remote_route_configs().unwrap();
+        let now = now_unix_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, created_at, updated_at)
+                 VALUES ('bot-b19', 'Bramble', 'sales', 'bramble', 'sky', 'bramble', 'ask', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paired_computers
+                 (device_id, relation, display_name, platform, fingerprint, scope, route_kind,
+                  last_endpoint, auth_token_hash, status, paired_at, last_seen_at, revoked_at, revoked_reason)
+                 VALUES ('dev-ts-b19', 'peer_client', 'Studio Linux', 'linux', 'E7C4-88A1-3F20-9B55',
+                         'workspace_read_write', 'tailscale', '100.64.0.10:48162', 'hash-b19', 'paired', ?1, ?1, NULL, '')",
+                params![now],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Downgrade cleanly to schema 23 (pre-B.19)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v24_tables_and_columns(&conn);
+            conn.execute_batch("PRAGMA user_version = 23;").unwrap();
+        }
+
+        // Reopen -> Migration 23 -> 24 applies cleanly and keeps existing bots pinned + auto-distribute OFF
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let bots = upgraded.list_minions().unwrap();
+        assert_eq!(bots[0].computer_assignment_mode, "pinned");
+        let id_after = upgraded.ensure_local_device_identity(&secrets).unwrap();
+        assert!(!id_after.auto_distribute_enabled);
+        assert_eq!(id_after.max_concurrent_jobs, 2);
+        let peers = upgraded.list_paired_computers_raw().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].auto_eligible);
+        assert_eq!(peers[0].max_concurrent_jobs, 2);
+        let conn = upgraded.lock_conn().unwrap();
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN ('idx_workload_queue_status', 'idx_workload_queue_computer', 'idx_workload_queue_idempotency')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 3);
     }
 }

@@ -104,6 +104,14 @@ fn new_uuid_like_id(prefix: &str) -> Result<String, String> {
 
 // ---- Public Serializable Views ----
 
+fn default_max_concurrent_jobs() -> i64 {
+    2
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalDeviceIdentity {
@@ -117,11 +125,15 @@ pub struct LocalDeviceIdentity {
     pub discovery_enabled: bool,
     #[serde(default)]
     pub allow_remote_runs: bool,
+    #[serde(default)]
+    pub auto_distribute_enabled: bool,
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateLocalComputerInput {
     pub display_name: Option<String>,
@@ -130,6 +142,10 @@ pub struct UpdateLocalComputerInput {
     pub discovery_enabled: Option<bool>,
     #[serde(default)]
     pub allow_remote_runs: Option<bool>,
+    #[serde(default)]
+    pub auto_distribute_enabled: Option<bool>,
+    #[serde(default)]
+    pub max_concurrent_jobs: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +197,10 @@ pub struct PairedComputer {
     pub revoked_at: Option<i64>,
     pub revoked_reason: String,
     pub online: bool,
+    #[serde(default = "default_true")]
+    pub auto_eligible: bool,
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -398,6 +418,7 @@ impl Database {
             .query_row(
                 "SELECT device_id, display_name, platform, fingerprint, role,
                         lan_enabled, lan_port, discovery_enabled, allow_remote_runs,
+                        auto_distribute_enabled, max_concurrent_jobs,
                         created_at, updated_at
                  FROM local_device_identity WHERE id = 1",
                 [],
@@ -412,8 +433,10 @@ impl Database {
                         lan_port: r.get::<_, i64>(6)? as u16,
                         discovery_enabled: r.get::<_, i64>(7)? != 0,
                         allow_remote_runs: r.get::<_, i64>(8)? != 0,
-                        created_at: r.get(9)?,
-                        updated_at: r.get(10)?,
+                        auto_distribute_enabled: r.get::<_, i64>(9)? != 0,
+                        max_concurrent_jobs: r.get::<_, i64>(10)?.clamp(1, 8),
+                        created_at: r.get(11)?,
+                        updated_at: r.get(12)?,
                     })
                 },
             )
@@ -441,8 +464,9 @@ impl Database {
         conn.execute(
             "INSERT INTO local_device_identity
              (id, device_id, display_name, platform, fingerprint, role, lan_enabled, lan_port,
-              discovery_enabled, allow_remote_runs, created_at, updated_at)
-             VALUES (1, ?1, ?2, ?3, ?4, 'standalone', 0, ?5, 0, 0, ?6, ?6)",
+              discovery_enabled, allow_remote_runs, auto_distribute_enabled, max_concurrent_jobs,
+              created_at, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, 'standalone', 0, ?5, 0, 0, 0, 2, ?6, ?6)",
             params![device_id, display_name, platform, fingerprint, DEFAULT_LAN_PORT as i64, now],
         )
         .map_err(|e| format!("Failed to save local device identity: {e}"))?;
@@ -457,6 +481,8 @@ impl Database {
             lan_port: DEFAULT_LAN_PORT,
             discovery_enabled: false,
             allow_remote_runs: false,
+            auto_distribute_enabled: false,
+            max_concurrent_jobs: 2,
             created_at: now,
             updated_at: now,
         })
@@ -496,6 +522,15 @@ impl Database {
         if let Some(allow_runs) = input.allow_remote_runs {
             current.allow_remote_runs = allow_runs;
         }
+        if let Some(auto_dist) = input.auto_distribute_enabled {
+            current.auto_distribute_enabled = auto_dist;
+        }
+        if let Some(cap) = input.max_concurrent_jobs {
+            if !(1..=8).contains(&cap) {
+                return Err("Choose a concurrency cap between 1 and 8.".into());
+            }
+            current.max_concurrent_jobs = cap;
+        }
         if current.lan_enabled {
             current.role = "home".to_string();
         } else if current.role == "home" {
@@ -507,7 +542,8 @@ impl Database {
         conn.execute(
             "UPDATE local_device_identity
              SET display_name = ?1, role = ?2, lan_enabled = ?3, lan_port = ?4,
-                 discovery_enabled = ?5, allow_remote_runs = ?6, updated_at = ?7
+                 discovery_enabled = ?5, allow_remote_runs = ?6,
+                 auto_distribute_enabled = ?7, max_concurrent_jobs = ?8, updated_at = ?9
              WHERE id = 1",
             params![
                 current.display_name,
@@ -516,6 +552,8 @@ impl Database {
                 current.lan_port as i64,
                 if current.discovery_enabled { 1 } else { 0 },
                 if current.allow_remote_runs { 1 } else { 0 },
+                if current.auto_distribute_enabled { 1 } else { 0 },
+                current.max_concurrent_jobs,
                 now,
             ],
         )
@@ -645,7 +683,7 @@ impl Database {
             .prepare(
                 "SELECT device_id, relation, display_name, platform, fingerprint, scope,
                         route_kind, last_endpoint, status, paired_at, last_seen_at,
-                        revoked_at, revoked_reason
+                        revoked_at, revoked_reason, auto_eligible, max_concurrent_jobs
                  FROM paired_computers
                  ORDER BY CASE WHEN status = 'paired' THEN 0 ELSE 1 END, paired_at DESC",
             )
@@ -667,6 +705,8 @@ impl Database {
                     revoked_at: r.get(11)?,
                     revoked_reason: r.get(12)?,
                     online: false,
+                    auto_eligible: r.get::<_, i64>(13)? != 0,
+                    max_concurrent_jobs: r.get::<_, i64>(14)?.clamp(1, 8),
                 })
             })
             .map_err(|e| format!("Failed to read paired computers: {e}"))?;
@@ -682,7 +722,7 @@ impl Database {
         conn.query_row(
             "SELECT device_id, relation, display_name, platform, fingerprint, scope,
                     route_kind, last_endpoint, status, paired_at, last_seen_at,
-                    revoked_at, revoked_reason, auth_token_hash
+                    revoked_at, revoked_reason, auth_token_hash, auto_eligible, max_concurrent_jobs
              FROM paired_computers WHERE device_id = ?1",
             params![device_id],
             |r| {
@@ -702,6 +742,8 @@ impl Database {
                         revoked_at: r.get(11)?,
                         revoked_reason: r.get(12)?,
                         online: false,
+                        auto_eligible: r.get::<_, i64>(14)? != 0,
+                        max_concurrent_jobs: r.get::<_, i64>(15)?.clamp(1, 8),
                     },
                     r.get::<_, String>(13)?,
                 ))
@@ -1070,6 +1112,27 @@ impl LanRuntime {
     pub fn shutdown(&self) {
         self.stop_all_hosts();
         let _ = self.disconnect_home("Application shutting down");
+    }
+
+    pub fn online_device_ids(&self) -> std::collections::HashSet<String> {
+        let mut set = std::collections::HashSet::new();
+        if let Ok(guard) = self.hosts.lock() {
+            for host in guard.values() {
+                if let Ok(map) = host.active_peers.lock() {
+                    for id in map.keys() {
+                        set.insert(id.clone());
+                    }
+                }
+            }
+        }
+        if let Ok(guard) = self.peer.lock() {
+            if let Some(ref ah) = *guard {
+                if ah.status == "connected" {
+                    set.insert(ah.home_device_id.clone());
+                }
+            }
+        }
+        set
     }
 
     pub fn get_overview(&self) -> Result<ComputersOverview, String> {
@@ -1478,6 +1541,7 @@ impl LanRuntime {
                             lan_port: None,
                             discovery_enabled: None,
                             allow_remote_runs: None,
+                            ..Default::default()
                         },
                     )?;
                 }
@@ -1916,6 +1980,8 @@ impl LanRuntime {
             revoked_at: None,
             revoked_reason: String::new(),
             online: false,
+            auto_eligible: true,
+            max_concurrent_jobs: 2,
         })
     }
 
@@ -3447,6 +3513,7 @@ mod tests {
                     lan_port: Some(0),
                     discovery_enabled: Some(false),
                     allow_remote_runs: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3500,6 +3567,7 @@ mod tests {
                     lan_port: None,
                     discovery_enabled: Some(false),
                     allow_remote_runs: None,
+                    ..Default::default()
                 },
             )
             .unwrap();

@@ -6,16 +6,22 @@ import type {
   CreatePairingInviteInput,
   DiscoveredLanHost,
   DispatchRemoteJobInput,
+  EnqueueWorkloadTaskInput,
+  HandleComputerOfflineOutcome,
   PairedComputer,
   PairingInviteView,
   RemoteComputerAccount,
   RemoteJob,
   RemoteWorkspaceSnapshot,
+  ResolveWorkloadOutcomeInput,
   RouteKind,
   RoutePrerequisiteCheck,
+  UpdateComputerWorkloadPolicyInput,
   UpdateLocalComputerInput,
   UpdateRemoteRouteInput,
   WorkerApprovalOutcomeReport,
+  WorkloadOverview,
+  WorkloadQueueItem,
 } from '../lib/computersApi';
 
 // Strictly lazy: computersApi & browserComputers are dynamically imported only when a user
@@ -47,7 +53,22 @@ export interface ComputersStoreState {
   routeChecks: Partial<Record<RouteKind, RoutePrerequisiteCheck>>;
   checkingRoute: RouteKind | null;
 
+  // B.19 Automatic workload distribution
+  workloadOverview: WorkloadOverview | null;
+  loadingWorkload: boolean;
+
   loadOverview: () => Promise<ComputersOverview | null>;
+  loadWorkloadOverview: () => Promise<WorkloadOverview | null>;
+  setAutoDistribute: (enabled: boolean) => Promise<WorkloadOverview>;
+  updateWorkloadPolicy: (input: UpdateComputerWorkloadPolicyInput) => Promise<WorkloadOverview>;
+  enqueueWorkloadTask: (input: EnqueueWorkloadTaskInput) => Promise<WorkloadQueueItem>;
+  completeWorkloadItem: (
+    itemId: string,
+    status: 'completed' | 'stopped',
+    note?: string | null,
+  ) => Promise<WorkloadQueueItem>;
+  markComputerOffline: (computerId: string) => Promise<HandleComputerOfflineOutcome>;
+  resolveWorkloadReview: (input: ResolveWorkloadOutcomeInput) => Promise<WorkloadQueueItem>;
   checkRoutePrerequisites: (routeKind: RouteKind) => Promise<RoutePrerequisiteCheck>;
   updateRouteConfig: (input: UpdateRemoteRouteInput) => Promise<ComputersOverview>;
   loadRemoteAccounts: (computerId?: string | null) => Promise<RemoteComputerAccount[]>;
@@ -113,6 +134,9 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
   routeChecks: {},
   checkingRoute: null,
 
+  workloadOverview: null,
+  loadingWorkload: false,
+
   loadOverview: async () => {
     set({ loading: true, error: null });
     try {
@@ -155,6 +179,68 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
       set({ overview, error: formatApiError(err) });
       throw err;
     }
+  },
+
+  loadWorkloadOverview: async () => {
+    set({ loadingWorkload: true });
+    try {
+      const api = await import('../lib/computersApi');
+      const workloadOverview = await api.getWorkloadOverview();
+      set({ workloadOverview, loadingWorkload: false });
+      return workloadOverview;
+    } catch (err) {
+      set({ error: formatApiError(err), loadingWorkload: false });
+      return null;
+    }
+  },
+
+  setAutoDistribute: async (enabled) => {
+    const api = await import('../lib/computersApi');
+    const workloadOverview = await api.setAutoDistributeEnabled(enabled);
+    const overview = await api.getComputersOverview().catch(() => get().overview);
+    set({ workloadOverview, overview, error: null });
+    return workloadOverview;
+  },
+
+  updateWorkloadPolicy: async (input) => {
+    const api = await import('../lib/computersApi');
+    const workloadOverview = await api.updateComputerWorkloadPolicy(input);
+    const overview = await api.getComputersOverview().catch(() => get().overview);
+    set({ workloadOverview, overview, error: null });
+    return workloadOverview;
+  },
+
+  enqueueWorkloadTask: async (input) => {
+    const api = await import('../lib/computersApi');
+    const item = await api.enqueueWorkloadTask(input);
+    const workloadOverview = await api.getWorkloadOverview().catch(() => get().workloadOverview);
+    set({ workloadOverview, error: null });
+    return item;
+  },
+
+  completeWorkloadItem: async (itemId, status, note = null) => {
+    const api = await import('../lib/computersApi');
+    const item = await api.completeWorkloadItem(itemId, status, note);
+    const workloadOverview = await api.getWorkloadOverview().catch(() => get().workloadOverview);
+    set({ workloadOverview, error: null });
+    return item;
+  },
+
+  markComputerOffline: async (computerId) => {
+    const api = await import('../lib/computersApi');
+    const outcome = await api.handleComputerOffline(computerId);
+    const workloadOverview = await api.getWorkloadOverview().catch(() => get().workloadOverview);
+    const overview = await api.getComputersOverview().catch(() => get().overview);
+    set({ workloadOverview, overview, error: null });
+    return outcome;
+  },
+
+  resolveWorkloadReview: async (input) => {
+    const api = await import('../lib/computersApi');
+    const item = await api.resolveWorkloadNeedsReview(input);
+    const workloadOverview = await api.getWorkloadOverview().catch(() => get().workloadOverview);
+    set({ workloadOverview, error: null });
+    return item;
   },
 
   loadRemoteAccounts: async (computerId = null) => {
@@ -502,5 +588,7 @@ export const useComputersStore = create<ComputersStoreState>((set, get) => ({
       loadingRemoteJobs: false,
       routeChecks: {},
       checkingRoute: null,
+      workloadOverview: null,
+      loadingWorkload: false,
     }),
 }));

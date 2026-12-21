@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots · B.19 Automatic Workload Distribution review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:340px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:72px 1fr 72px;align-items:center;gap:8px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}.metrics{grid-template-columns:1fr}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="b19-01-profile-auto" data-note="Bot Profile lets the owner keep a bot pinned to This computer or a specific paired computer, or opt into Auto (eligible computers) while respecting budgets, isolation, and host-bound browser or Connected App permissions.">01 · Bot Profile · Auto vs Pinned computer</option>
+<option value="b19-02-workload-distributed" data-note="Automatic workload distribution turned ON in Settings → Paired Computers: independent Auto tasks balance across Founder Laptop and Studio Linux while Archive Node is visibly excluded after reaching 100% of its monthly account budget.">02 · Balanced distribution across eligible machines</option>
+<option value="b19-03-offline-safety" data-note="After taking Studio Linux offline: the read-only Auto task moves cleanly to Founder Laptop (Reassigned after offline), the in-flight side-effecting invoice task moves to Needs review — will not repeat (zero duplicate dispatch), and Clover's Pinned task pauses instead of moving.">03 · Offline failover · Pinned pause · No duplicate action</option>
+<option value="b19-04-reconciled" data-note="Explicit owner reconciliation closes the uncertain side-effecting invoice task (Confirm completed) without repeating it, leaving a clean placement audit trail and Network activity entry.">04 · Owner reconciliation · Closed without repeating</option>
+<option value="b19-05-no-provider-default-off" data-note="Fresh no-provider workspace keeps Automatic workload distribution OFF (opt-in) with zero background sockets, zero startup Computers JS, and clear onboarding guidance.">05 · No-provider install · Default OFF (opt-in)</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100x720">1100 × 720</button><button data-size="760x520">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="b19-01-profile-auto-dark-1100x720" width="1100" height="720" alt="Bot Profile showing Assigned computer set to Auto eligible computers in dark theme at 1100 pixels" src="captures/b19-01-profile-auto-dark-1100x720.png">
+<img hidden id="b19-01-profile-auto-dark-760x520" width="760" height="520" alt="Bot Profile showing Assigned computer set to Auto in dark theme at 760 pixels" src="captures/b19-01-profile-auto-dark-760x520.png">
+<img hidden id="b19-01-profile-auto-light-1100x720" width="1100" height="720" alt="Bot Profile showing Assigned computer set to Auto eligible computers in light theme at 1100 pixels" src="captures/b19-01-profile-auto-light-1100x720.png">
+<img hidden id="b19-01-profile-auto-light-760x520" width="760" height="520" alt="Bot Profile showing Assigned computer set to Auto in light theme at 760 pixels" src="captures/b19-01-profile-auto-light-760x520.png">
+<img hidden id="b19-02-workload-distributed-dark-1100x720" width="1100" height="720" alt="Automatic workload distribution panel showing balanced active tasks across Founder Laptop and Studio Linux with Archive Node excluded for budget in dark theme at 1100 pixels" src="captures/b19-02-workload-distributed-dark-1100x720.png">
+<img hidden id="b19-02-workload-distributed-dark-760x520" width="760" height="520" alt="Automatic workload distribution panel in dark theme at 760 pixels" src="captures/b19-02-workload-distributed-dark-760x520.png">
+<img hidden id="b19-02-workload-distributed-light-1100x720" width="1100" height="720" alt="Automatic workload distribution panel showing balanced active tasks across Founder Laptop and Studio Linux with Archive Node excluded for budget in light theme at 1100 pixels" src="captures/b19-02-workload-distributed-light-1100x720.png">
+<img hidden id="b19-02-workload-distributed-light-760x520" width="760" height="520" alt="Automatic workload distribution panel in light theme at 760 pixels" src="captures/b19-02-workload-distributed-light-760x520.png">
+<img hidden id="b19-03-offline-safety-dark-1100x720" width="1100" height="720" alt="Offline safety outcomes showing Pinned task paused offline, read-only Auto task reassigned to Founder Laptop, and in-flight side-effecting task in Needs review will not repeat in dark theme at 1100 pixels" src="captures/b19-03-offline-safety-dark-1100x720.png">
+<img hidden id="b19-03-offline-safety-dark-760x520" width="760" height="520" alt="Offline safety outcomes in dark theme at 760 pixels" src="captures/b19-03-offline-safety-dark-760x520.png">
+<img hidden id="b19-03-offline-safety-light-1100x720" width="1100" height="720" alt="Offline safety outcomes showing Pinned task paused offline, read-only Auto task reassigned to Founder Laptop, and in-flight side-effecting task in Needs review will not repeat in light theme at 1100 pixels" src="captures/b19-03-offline-safety-light-1100x720.png">
+<img hidden id="b19-03-offline-safety-light-760x520" width="760" height="520" alt="Offline safety outcomes in light theme at 760 pixels" src="captures/b19-03-offline-safety-light-760x520.png">
+<img hidden id="b19-04-reconciled-dark-1100x720" width="1100" height="720" alt="Uncertain side-effecting task resolved cleanly to Completed without repeating in dark theme at 1100 pixels" src="captures/b19-04-reconciled-dark-1100x720.png">
+<img hidden id="b19-04-reconciled-dark-760x520" width="760" height="520" alt="Uncertain task resolved cleanly in dark theme at 760 pixels" src="captures/b19-04-reconciled-dark-760x520.png">
+<img hidden id="b19-04-reconciled-light-1100x720" width="1100" height="720" alt="Uncertain side-effecting task resolved cleanly to Completed without repeating in light theme at 1100 pixels" src="captures/b19-04-reconciled-light-1100x720.png">
+<img hidden id="b19-04-reconciled-light-760x520" width="760" height="520" alt="Uncertain task resolved cleanly in light theme at 760 pixels" src="captures/b19-04-reconciled-light-760x520.png">
+<img hidden id="b19-05-no-provider-default-off-dark-1100x720" width="1100" height="720" alt="Fresh no-provider install showing Automatic workload distribution Off opt-in in dark theme at 1100 pixels" src="captures/b19-05-no-provider-default-off-dark-1100x720.png">
+<img hidden id="b19-05-no-provider-default-off-dark-760x520" width="760" height="520" alt="Fresh no-provider install showing Automatic workload distribution Off opt-in in dark theme at 760 pixels" src="captures/b19-05-no-provider-default-off-dark-760x520.png">
+<img hidden id="b19-05-no-provider-default-off-light-1100x720" width="1100" height="720" alt="Fresh no-provider install showing Automatic workload distribution Off opt-in in light theme at 1100 pixels" src="captures/b19-05-no-provider-default-off-light-1100x720.png">
+<img hidden id="b19-05-no-provider-default-off-light-760x520" width="760" height="520" alt="Fresh no-provider install showing Automatic workload distribution Off opt-in in light theme at 760 pixels" src="captures/b19-05-no-provider-default-off-light-760x520.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (B.18 vs B.19 · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · 10-pair / 5-run median</h3><div class="line"><span>B.18</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>501.0 ms</b></div><div class="line"><span>B.19</span><div class="track" aria-hidden="true"><span style="width:99.40%"></span></div><b>498.0 ms</b></div><div class="line"><span>Populated</span><div class="track" aria-hidden="true"><span style="width:99.80%"></span></div><b>500 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>B.18</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>397.9 MiB</b></div><div class="line"><span>B.19</span><div class="track" aria-hidden="true"><span style="width:99.02%"></span></div><b>394.0 MiB</b></div><div class="line"><span>Populated</span><div class="track" aria-hidden="true"><span style="width:98.11%"></span></div><b>390.4 MiB</b></div></div><div><h3>Switch bots · median</h3><div class="line"><span>B.18</span><div class="track" aria-hidden="true"><span style="width:99.70%"></span></div><b>33.1 ms</b></div><div class="line"><span>B.19</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>33.2 ms</b></div></div><div><h3>NSIS installer · x64</h3><div class="line"><span>B.18</span><div class="track" aria-hidden="true"><span style="width:99.00%"></span></div><b>3.95 MB</b></div><div class="line"><span>B.19</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.99 MB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Official scrubbed harness cold start: 508 ms median (budget &lt;= 2,000 ms). Same-session 10-pair alternating cold start: B.18 501.0 ms vs B.19 498.0 ms. Populated B.19 workload workspace (50 bots, 25 Auto-assigned, auto_distribute_enabled=1, 6 paired computers, 300 workload_queue_items): 500 ms standalone cold start median, 24 s settled working set 390.39 MiB (mbots.exe 29.96 MiB vs 29.86 MiB default-off). Main JS gzip 116.5 KiB with ComputersView (12.5 KiB) and computersApi (15.3 KiB) strictly lazy and unrequested at Team startup.</p></details>
+<details><summary>About this walkthrough</summary><p>Offline Chromium captures of Bucket B.19 across ceramic light and graphite dark themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom + reduced motion and --no-provider default-off checks). Default-off automatic workload distribution, Auto vs Pinned bot assignment, balanced multi-machine scheduling, offline handling (reassignment of read-only tasks, Needs review non-repetition of in-flight side-effecting tasks, Pinned pausing), host-bound browser and Connected App constraints, B.10 protected-knowledge isolation, budget/quota exclusions, and explicit owner reconciliation are verified in Rust SQLite + unit/integration tests and frontend Vitest + Chromium tests on Windows 11. Physical two-machine Windows ↔ Linux multi-computer runs remain deferred to Bucket B.20 release acceptance.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760x520':'1100x720'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>

@@ -1715,6 +1715,7 @@ mod tests {
                     lan_port: Some(0),
                     discovery_enabled: Some(false),
                     allow_remote_runs: Some(false),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1741,6 +1742,7 @@ mod tests {
                     lan_port: None,
                     discovery_enabled: Some(false),
                     allow_remote_runs: Some(true),
+                    ..Default::default()
                 },
             )
             .unwrap();

@@ -81,6 +81,7 @@ export interface Minion {
   backupProviderAccountId?: string | null;
   backupModelId: string | null;
   permissionLevel: PermissionLevel;
+  computerAssignmentMode?: 'pinned' | 'auto';
   assignedComputerId?: string | null;
   remoteAccountId?: string | null;
   lastMessagePreview: string | null;
@@ -2034,10 +2035,13 @@ export async function setMinionAssignedComputer(
   const db = readBrowserDb();
   const existing = db.minions.find((m) => m.id === id);
   if (!existing) throw new Error('Minion was not found.');
-  const cleanComp = computerId && computerId.trim() && computerId !== 'local' ? computerId.trim() : null;
+  const rawComp = computerId?.trim() ?? '';
+  const isAuto = rawComp.toLowerCase() === 'auto';
+  const cleanComp = !isAuto && rawComp && rawComp !== 'local' ? rawComp : null;
   const cleanAcct = cleanComp && remoteAccountId?.trim() ? remoteAccountId.trim() : null;
   const updated: Minion = {
     ...existing,
+    computerAssignmentMode: isAuto ? 'auto' : 'pinned',
     assignedComputerId: cleanComp,
     remoteAccountId: cleanAcct,
     updatedAt: Date.now(),

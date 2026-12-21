@@ -11,6 +11,7 @@ mod lan_crypto;
 mod lan_service;
 mod remote_jobs;
 mod remote_routes;
+mod workload;
 mod library;
 mod mcp_gateway;
 mod roles;
@@ -3559,6 +3560,83 @@ fn set_minion_assigned_computer(
 }
 
 #[tauri::command]
+fn get_workload_overview(
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<secrets::SecretStore>>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<workload::WorkloadOverview, String> {
+    let online = lan.online_device_ids();
+    db.get_workload_overview(&secrets, &online, usage::now_ms())
+}
+
+#[tauri::command]
+fn set_auto_distribute_enabled(
+    enabled: bool,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<secrets::SecretStore>>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<workload::WorkloadOverview, String> {
+    let _ = db.set_auto_distribute_enabled(&secrets, enabled)?;
+    let online = lan.online_device_ids();
+    db.get_workload_overview(&secrets, &online, usage::now_ms())
+}
+
+#[tauri::command]
+fn update_computer_workload_policy(
+    input: workload::UpdateComputerWorkloadPolicyInput,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<secrets::SecretStore>>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<workload::WorkloadOverview, String> {
+    db.update_computer_workload_policy(&secrets, &input)?;
+    let online = lan.online_device_ids();
+    db.get_workload_overview(&secrets, &online, usage::now_ms())
+}
+
+#[tauri::command]
+fn enqueue_workload_task(
+    input: workload::EnqueueWorkloadTaskInput,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<secrets::SecretStore>>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<workload::WorkloadQueueItem, String> {
+    let online = lan.online_device_ids();
+    db.enqueue_and_place_workload_task(&secrets, &input, &online, usage::now_ms())
+}
+
+#[tauri::command]
+fn complete_workload_item(
+    item_id: String,
+    status: String,
+    note: Option<String>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<workload::WorkloadQueueItem, String> {
+    db.complete_workload_item(&item_id, &status, note.as_deref())
+}
+
+#[tauri::command]
+fn handle_computer_offline(
+    computer_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<secrets::SecretStore>>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<workload::HandleComputerOfflineOutcome, String> {
+    let online = lan.online_device_ids();
+    db.handle_computer_offline(&secrets, &computer_id, &online, usage::now_ms())
+}
+
+#[tauri::command]
+fn resolve_workload_needs_review(
+    input: workload::ResolveWorkloadOutcomeInput,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<secrets::SecretStore>>,
+    lan: tauri::State<'_, Arc<lan_service::LanRuntime>>,
+) -> Result<workload::WorkloadQueueItem, String> {
+    let online = lan.online_device_ids();
+    db.resolve_workload_needs_review(&secrets, &input, &online, usage::now_ms())
+}
+
+#[tauri::command]
 fn list_remote_computer_accounts(
     computer_id: Option<String>,
     db: tauri::State<'_, Arc<Database>>,
@@ -3961,7 +4039,14 @@ pub fn run(started_at: Instant) {
             stop_remote_job,
             decide_remote_job_approval,
             resolve_remote_job_review,
-            reconcile_remote_computer_jobs
+            reconcile_remote_computer_jobs,
+            get_workload_overview,
+            set_auto_distribute_enabled,
+            update_computer_workload_policy,
+            enqueue_workload_task,
+            complete_workload_item,
+            handle_computer_offline,
+            resolve_workload_needs_review
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

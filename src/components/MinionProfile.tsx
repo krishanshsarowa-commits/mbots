@@ -230,8 +230,9 @@ export function MinionProfile({
     () => (computersOverview?.pairedComputers ?? []).filter((c) => c.status === 'paired'),
     [computersOverview?.pairedComputers],
   );
+  const isAutoComputer = minion.computerAssignmentMode === 'auto';
   const assignedComputerId =
-    minion.assignedComputerId && minion.assignedComputerId !== 'local'
+    !isAutoComputer && minion.assignedComputerId && minion.assignedComputerId !== 'local'
       ? minion.assignedComputerId
       : null;
   const assignedComputerObj = useMemo(
@@ -254,13 +255,17 @@ export function MinionProfile({
     if (savingComputer) return;
     setSavingComputer(true);
     const normalized = nextComputerId || null;
+    const isNextAuto = normalized === 'auto';
     try {
-      const firstReady = normalized
-        ? remoteAccounts.find((a) => a.computerId === normalized && a.state === 'ready')?.accountId ??
-          null
-        : null;
+      const firstReady =
+        normalized && !isNextAuto
+          ? remoteAccounts.find((a) => a.computerId === normalized && a.state === 'ready')
+              ?.accountId ?? null
+          : null;
       await setAssignedComputer(minion.id, normalized, firstReady);
-      if (!normalized) {
+      if (isNextAuto) {
+        showToast(`${minion.name} set to Auto computer placement`);
+      } else if (!normalized) {
         showToast(`${minion.name} now runs on This computer`);
       } else {
         const target = pairedComputers.find((p) => p.deviceId === normalized);
@@ -742,14 +747,15 @@ export function MinionProfile({
                   id={computerSelectId}
                   data-testid="profile-assigned-computer"
                   disabled={savingComputer || isBotStreaming}
-                  value={assignedComputerId ?? ''}
+                  value={isAutoComputer ? 'auto' : (assignedComputerId ?? '')}
                   onChange={(e) => void handleAssignedComputerChange(e.target.value)}
                   className="w-full h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-fg-primary focus:border-accent focus:outline-none"
                 >
-                  <option value="">This computer</option>
+                  <option value="">This computer (Pinned)</option>
+                  <option value="auto">Auto (eligible computers)</option>
                   {pairedComputers.map((pc) => (
                     <option key={pc.deviceId} value={pc.deviceId}>
-                      {pc.displayName} ({pc.platform === 'windows' ? 'Windows' : pc.platform === 'macos' ? 'macOS' : 'Linux'})
+                      {pc.displayName} ({pc.platform === 'windows' ? 'Windows' : pc.platform === 'macos' ? 'macOS' : 'Linux'}) · Pinned
                     </option>
                   ))}
                   {assignedComputerId &&
@@ -793,11 +799,13 @@ export function MinionProfile({
               ) : null}
 
               <p className="text-2xs leading-snug text-fg-secondary sm:col-span-2 lg:col-span-1">
-                {assignedComputerId
-                  ? `Runs on ${assignedComputerObj?.displayName ?? 'this paired computer'} using its own AI accounts. Credentials stay strictly on that computer.`
-                  : pairedComputers.length > 0
-                    ? 'Runs locally on This computer. Choose a paired computer to dispatch this bot remotely.'
-                    : 'Runs locally on This computer. Pair another computer in Settings → Computers to run bots remotely.'}
+                {isAutoComputer
+                  ? 'Auto placement distributes independent tasks across eligible online computers while respecting budgets, isolation, and host-bound browser or Connected App permissions.'
+                  : assignedComputerId
+                    ? `Pinned to ${assignedComputerObj?.displayName ?? 'this paired computer'} using its own AI accounts. Pinned bots never move automatically.`
+                    : pairedComputers.length > 0
+                      ? 'Pinned to This computer. Choose Auto to distribute work across eligible computers, or pin to a specific paired computer.'
+                      : 'Pinned to This computer. Pair another computer in Settings → Computers to distribute or run bots remotely.'}
               </p>
             </div>
           </div>
