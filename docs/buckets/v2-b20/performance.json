@@ -1,0 +1,85 @@
+{
+  "bucket": "B.20",
+  "title": "Full 2.0 acceptance and release review",
+  "captured_at": "2026-12-22T09:03:57.453Z",
+  "platform": "win32",
+  "arch": "x64",
+  "host": "Windows 11 Home Single Language 10.0.26300 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM)",
+  "isolation": "Scrubbed allowlisted env, PATH excluding real CLI binaries, MBOTS_CLI_CODEX/CLAUDE/OPENCODE/ANTIGRAVITY/TAILSCALE/CLOUDFLARED pointed to nonexistent mock paths, disposable WebView2 and data directories",
+  "schema_version": 24,
+  "tables_count": 47,
+  "verified_indexes_count": 83,
+  "new_dependencies": {
+    "npm": 0,
+    "cargo": 0
+  },
+  "artifacts": {
+    "binary_name": "mbots.exe",
+    "binary_bytes": 11054080,
+    "binary_mib": 10.54,
+    "binary_sha256": "5411cdfa745157b0dfc138b7b96621ff64c21e6389e44049004237d9c8bf7eac",
+    "nsis_installer_name": "M Bots_0.1.0_x64-setup.exe",
+    "nsis_installer_bytes": 4187483,
+    "nsis_installer_mb": 3.99,
+    "nsis_installer_sha256": "10ea214664a9cd2bc84d749c4c8bdaaa692c553690e9965232faed7bd1315190",
+    "installer_budget_mb": 100,
+    "installer_budget_pass": true,
+    "signed": false
+  },
+  "five_minute_walkthrough": {
+    "automated_chromium_elapsed_ms": 2684,
+    "checks_passed": 25,
+    "no_provider_checks_passed": 4,
+    "console_or_page_errors": 0
+  },
+  "official_scrubbed_harness": {
+    "seeded_minions": 50,
+    "startup_runs_ms": [487, 527, 458, 507, 501],
+    "startup_median_ms": 501,
+    "startup_budget_ms": 2000,
+    "startup_budget_pass": true,
+    "idle_ram_total_mb": 429.96,
+    "idle_ram_process_count": 7,
+    "mbots_exe_rss_mb": 30.07
+  },
+  "executable_isolated_stress_comparison": {
+    "clean_50_bots": {
+      "sha256": "5411cdfa745157b0dfc138b7b96621ff64c21e6389e44049004237d9c8bf7eac",
+      "binary_bytes": 11054080,
+      "startup_runs_ms": [505, 464, 512, 486, 448],
+      "startup_median_ms": 486,
+      "idle_8s_total_mib": 417.73,
+      "idle_24s_total_mib": 407.21,
+      "idle_24s_mbots_mib": 29.88,
+      "process_count": 7
+    },
+    "populated_full_20_stress": {
+      "description": "Combined 2.0 stress workspace: 50 bots (25 Auto / 25 Pinned) + 120 versioned/shared Library items + 950 CRM records (companies/contacts/deals/activities/follow-ups/research/scores) + 60 schedules/200 runs + 6 paired computers (incl. 1 unavailable/revoked peer) + 300 workload_queue_items + 400 network_activity_log rows",
+      "startup_runs_ms": [437, 463, 500, 505, 466],
+      "startup_median_ms": 466,
+      "idle_8s_total_mib": 420.31,
+      "idle_24s_total_mib": 407.92,
+      "idle_24s_mbots_mib": 30.43,
+      "process_count": 7
+    }
+  },
+  "b7_linux_reference": {
+    "source": "perf-results/linux.json",
+    "startup_median_ms": 1573,
+    "idle_ram_pss_mb": 215.57
+  },
+  "warm_bot_switch_50_bots": {
+    "switches": 20,
+    "median_ms": 33.2,
+    "p95_ms": 34.2
+  },
+  "vite_chunks_gzip_bytes": {
+    "index": 119329,
+    "CrmView": 43344,
+    "UsageView": 14118,
+    "CalendarView": 12891,
+    "ComputersView": 12817,
+    "LibraryView": 10044,
+    "startup_lazy_feature_bytes": 0
+  }
+}

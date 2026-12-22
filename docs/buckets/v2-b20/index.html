@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M Bots 2.0 · B.20 Full Acceptance &amp; Release Review</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;padding:0;background:transparent}
+body{font:13px/1.46 var(--font-sans,system-ui);color:var(--foreground,CanvasText);color-scheme:light dark}
+main{max-width:1100px;margin-inline:auto}
+button,select,summary{color:inherit;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+nav,.tools,.switch,.controls,.note,.label{display:flex;align-items:center;gap:6px}
+nav,.tools,.note{justify-content:space-between}
+nav,.tools{flex-wrap:wrap}
+nav{gap:8px;margin:0 0 10px}
+button,select,.switch{border:1px solid var(--border,GrayText);border-radius:var(--radius,9px);background:transparent}
+button,select{min-height:32px;font-weight:500;padding:4px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--secondary,ButtonFace)}
+option{color:var(--foreground,CanvasText);background:var(--popover,Canvas)}
+.switch{gap:1px;padding:2px}
+.switch button{border:0;min-height:26px;font-variant-numeric:tabular-nums;border-radius:calc(var(--radius,9px) - 3px);padding:3px 9px}
+button[aria-pressed="true"]{background:var(--foreground,CanvasText);color:var(--background,Canvas)}
+:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+.controls button{width:32px;padding:2px;display:grid;place-items:center}
+#scene{width:350px}
+svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
+#stage{position:relative;overflow:auto;border-radius:var(--radius,10px);scrollbar-width:thin;outline:1px solid var(--border,GrayText);outline-offset:-1px}
+#stage img{display:block;margin:auto;width:100%;max-width:100%;height:auto}
+#stage img[hidden]{display:none}
+#stage.zoom img{width:auto;max-width:none}
+#stage.zoom{max-height:488px}
+.note{align-items:baseline;gap:10px;margin-top:11px}
+#count{font:11px var(--font-mono,monospace);white-space:nowrap}
+p{margin:0;color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55}
+#caption{flex:1;min-width:110px}
+#zoom{min-width:90px}
+details{border-top:1px solid var(--border,GrayText);margin-top:13px;padding:10px 0 0}
+summary{font-weight:550}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;padding:10px 0}
+h3{font-size:12px;font-weight:550;margin:0 0 6px}
+.line{display:grid;grid-template-columns:82px 1fr 76px;align-items:center;gap:8px;font:11px/1.8 var(--font-mono,monospace)}
+.line b{text-align:right;font-weight:500;white-space:nowrap}
+.track{background:var(--secondary,ButtonFace);height:7px;border-radius:6px;overflow:hidden}
+.track span{display:block;height:7px;background:var(--foreground,CanvasText);opacity:.42;border-radius:6px}
+.line:last-child .track span{opacity:1}
+@media(max-width:655px){.controls{flex:1}#scene{flex:1;width:0;min-width:132px}.tools{width:100%}.switch button{font-size:11px;padding:3px 7px}#stage.zoom{max-height:356px}.note{gap:7px;flex-wrap:wrap}#zoom{min-width:73px;font-size:11px;padding:3px 6px}.metrics{grid-template-columns:1fr}}
+@media(max-width:365px){.switch button{padding:3px 4px}.tools{gap:3px}#count{display:none}}
+</style></head>
+<body><main>
+<nav aria-label="Review controls">
+<div class="controls">
+<button id="prev" aria-label="Previous scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<select aria-label="Scene" id="scene">
+<option value="b20-01-walkthrough-crm-lead" data-note="Five-minute walkthrough · Step 1: Starting from an empty pipeline, add Northstar Studio (company, Sarah Chen contact, and $36,500 50-Seat Plan deal) assigned to Sales bot Bramble.">01 · Walkthrough Step 1 · Empty pipeline to Northstar Studio deal</option>
+<option value="b20-02-walkthrough-library-chat" data-note="Five-minute walkthrough · Step 2: Bramble (Sales) uses the shared Northstar Price Sheet (v1) from Library on an isolated provider and cites the exact source version inline in Chat.">02 · Walkthrough Step 2 · Library price sheet (v1) cited in Chat</option>
+<option value="b20-03-walkthrough-review-delivery" data-note="Five-minute walkthrough · Step 3: Decline draft v1 with a note, revise to v2, and approve exactly 1 delivery to the built-in Local Test Inbox — Decisions (2) and Confirmed Deliveries (1) stay strictly separate.">03 · Walkthrough Step 3 · Decline v1, revise v2, 1 Test Inbox delivery</option>
+<option value="b20-04-walkthrough-calendar-recovery" data-note="Five-minute walkthrough · Step 4: Linked Thursday reminder appears on both the Northstar Studio deal and Calendar as one canonical occurrence and survives a full app reload cleanly.">04 · Walkthrough Step 4 · Thursday reminder &amp; restart recovery</option>
+<option value="b20-05-walkthrough-usage" data-note="Five-minute walkthrough · Step 5: Usage attributes the turn to Bramble, model, account, and This computer while keeping Estimated USD (Unknown when unpriced) strictly separate from Reported USD ($0.00).">05 · Walkthrough Step 5 · Usage attribution (measured vs estimated)</option>
+<option value="b20-06-no-provider-fresh" data-note="Separate fresh install check (--no-provider): With zero AI providers ready, the owner can still hire a bot, explore all 8 destinations, and see clear install/sign-in next steps with honest isolation badges.">06 · Fresh install (--no-provider) · Clear setup next steps</option>
+</select>
+<button id="next" aria-label="Next scene"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Theme"><button data-theme="light">Light</button><button data-theme="dark">Dark</button></div>
+<div class="switch" role="group" aria-label="Window size"><button data-size="1100x720">1100 × 720</button><button data-size="760x520">760 × 520</button></div>
+</div></nav>
+<div id="stage" role="region" tabindex="0" aria-label="Desktop screenshot">
+<img id="b20-01-walkthrough-crm-lead-dark-1100x720" width="1100" height="720" alt="CRM deals board and inspector with Northstar Studio 50-Seat Plan in dark theme at 1100 pixels" src="captures/b20-01-walkthrough-crm-lead-dark-1100x720.png">
+<img hidden id="b20-01-walkthrough-crm-lead-dark-760x520" width="760" height="520" alt="CRM deal inspector for Northstar Studio in dark theme at 760 pixels" src="captures/b20-01-walkthrough-crm-lead-dark-760x520.png">
+<img hidden id="b20-01-walkthrough-crm-lead-light-1100x720" width="1100" height="720" alt="CRM deals board and inspector with Northstar Studio 50-Seat Plan in light theme at 1100 pixels" src="captures/b20-01-walkthrough-crm-lead-light-1100x720.png">
+<img hidden id="b20-01-walkthrough-crm-lead-light-760x520" width="760" height="520" alt="CRM deal inspector for Northstar Studio in light theme at 760 pixels" src="captures/b20-01-walkthrough-crm-lead-light-760x520.png">
+<img hidden id="b20-02-walkthrough-library-chat-dark-1100x720" width="1100" height="720" alt="Team chat where Bramble cites Northstar Price Sheet v1 from Library in dark theme at 1100 pixels" src="captures/b20-02-walkthrough-library-chat-dark-1100x720.png">
+<img hidden id="b20-02-walkthrough-library-chat-dark-760x520" width="760" height="520" alt="Team chat with Northstar Price Sheet citation in dark theme at 760 pixels" src="captures/b20-02-walkthrough-library-chat-dark-760x520.png">
+<img hidden id="b20-02-walkthrough-library-chat-light-1100x720" width="1100" height="720" alt="Team chat where Bramble cites Northstar Price Sheet v1 from Library in light theme at 1100 pixels" src="captures/b20-02-walkthrough-library-chat-light-1100x720.png">
+<img hidden id="b20-02-walkthrough-library-chat-light-760x520" width="760" height="520" alt="Team chat with Northstar Price Sheet citation in light theme at 760 pixels" src="captures/b20-02-walkthrough-library-chat-light-760x520.png">
+<img hidden id="b20-03-walkthrough-review-delivery-dark-1100x720" width="1100" height="720" alt="CRM Follow-ups showing Decisions 2 (Rejected v1, Approved v2) and Confirmed Deliveries 1 to Local Test Inbox in dark theme at 1100 pixels" src="captures/b20-03-walkthrough-review-delivery-dark-1100x720.png">
+<img hidden id="b20-03-walkthrough-review-delivery-dark-760x520" width="760" height="520" alt="CRM Follow-ups review and single Test Inbox delivery in dark theme at 760 pixels" src="captures/b20-03-walkthrough-review-delivery-dark-760x520.png">
+<img hidden id="b20-03-walkthrough-review-delivery-light-1100x720" width="1100" height="720" alt="CRM Follow-ups showing Decisions 2 and Confirmed Deliveries 1 to Local Test Inbox in light theme at 1100 pixels" src="captures/b20-03-walkthrough-review-delivery-light-1100x720.png">
+<img hidden id="b20-03-walkthrough-review-delivery-light-760x520" width="760" height="520" alt="CRM Follow-ups review and single Test Inbox delivery in light theme at 760 pixels" src="captures/b20-03-walkthrough-review-delivery-light-760x520.png">
+<img hidden id="b20-04-walkthrough-calendar-recovery-dark-1100x720" width="1100" height="720" alt="Calendar month view showing recovered Thursday reminder synced with CRM after reload in dark theme at 1100 pixels" src="captures/b20-04-walkthrough-calendar-recovery-dark-1100x720.png">
+<img hidden id="b20-04-walkthrough-calendar-recovery-dark-760x520" width="760" height="520" alt="Calendar recovered Thursday reminder in dark theme at 760 pixels" src="captures/b20-04-walkthrough-calendar-recovery-dark-760x520.png">
+<img hidden id="b20-04-walkthrough-calendar-recovery-light-1100x720" width="1100" height="720" alt="Calendar month view showing recovered Thursday reminder synced with CRM after reload in light theme at 1100 pixels" src="captures/b20-04-walkthrough-calendar-recovery-light-1100x720.png">
+<img hidden id="b20-04-walkthrough-calendar-recovery-light-760x520" width="760" height="520" alt="Calendar recovered Thursday reminder in light theme at 760 pixels" src="captures/b20-04-walkthrough-calendar-recovery-light-760x520.png">
+<img hidden id="b20-05-walkthrough-usage-dark-1100x720" width="1100" height="720" alt="Usage dashboard attributing the walkthrough turn to Bramble with Estimated USD separate from Reported USD in dark theme at 1100 pixels" src="captures/b20-05-walkthrough-usage-dark-1100x720.png">
+<img hidden id="b20-05-walkthrough-usage-dark-760x520" width="760" height="520" alt="Usage dashboard walkthrough attribution in dark theme at 760 pixels" src="captures/b20-05-walkthrough-usage-dark-760x520.png">
+<img hidden id="b20-05-walkthrough-usage-light-1100x720" width="1100" height="720" alt="Usage dashboard attributing the walkthrough turn to Bramble with Estimated USD separate from Reported USD in light theme at 1100 pixels" src="captures/b20-05-walkthrough-usage-light-1100x720.png">
+<img hidden id="b20-05-walkthrough-usage-light-760x520" width="760" height="520" alt="Usage dashboard walkthrough attribution in light theme at 760 pixels" src="captures/b20-05-walkthrough-usage-light-760x520.png">
+<img hidden id="b20-06-no-provider-fresh-dark-1100x720" width="1100" height="720" alt="Fresh no-provider install showing AI Providers setup guidance and isolation badges in dark theme at 1100 pixels" src="captures/b20-06-no-provider-fresh-dark-1100x720.png">
+<img hidden id="b20-06-no-provider-fresh-dark-760x520" width="760" height="520" alt="Fresh no-provider install showing AI Providers setup guidance in dark theme at 760 pixels" src="captures/b20-06-no-provider-fresh-dark-760x520.png">
+<img hidden id="b20-06-no-provider-fresh-light-1100x720" width="1100" height="720" alt="Fresh no-provider install showing AI Providers setup guidance and isolation badges in light theme at 1100 pixels" src="captures/b20-06-no-provider-fresh-light-1100x720.png">
+<img hidden id="b20-06-no-provider-fresh-light-760x520" width="760" height="520" alt="Fresh no-provider install showing AI Providers setup guidance in light theme at 760 pixels" src="captures/b20-06-no-provider-fresh-light-760x520.png">
+</div>
+<div class="note"><span id="count"></span><p id="caption" aria-live="polite"></p><button id="zoom">Actual size</button></div>
+<details open><summary>Windows 11 · 50 bots (Clean 2.0 RC vs Full Combined 2.0 Stress · executable-isolated)</summary><div class="metrics"><div><h3>Cold start · 5-run median (budget &lt;= 2000 ms)</h3><div class="line"><span>Official</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>501 ms</b></div><div class="line"><span>Clean 50</span><div class="track" aria-hidden="true"><span style="width:97.01%"></span></div><b>486 ms</b></div><div class="line"><span>Full stress</span><div class="track" aria-hidden="true"><span style="width:93.01%"></span></div><b>466 ms</b></div></div><div><h3>Settled RAM · 24 s (7 proc)</h3><div class="line"><span>Clean 50</span><div class="track" aria-hidden="true"><span style="width:99.83%"></span></div><b>407.2 MiB</b></div><div class="line"><span>Full stress</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>407.9 MiB</b></div></div><div><h3>Switch bots · 50-bot warm median</h3><div class="line"><span>Median</span><div class="track" aria-hidden="true"><span style="width:97.08%"></span></div><b>33.2 ms</b></div><div class="line"><span>P95</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>34.2 ms</b></div></div><div><h3>NSIS installer · x64 (budget &lt; 100 MB)</h3><div class="line"><span>B7 ref</span><div class="track" aria-hidden="true"><span style="width:72.18%"></span></div><b>2.88 MB</b></div><div class="line"><span>2.0 RC</span><div class="track" aria-hidden="true"><span style="width:100.00%"></span></div><b>3.99 MB</b></div></div></div><p>Measured natively on Windows 11 (Intel Core 7 240H, 16 logical CPUs, 15.7 GiB RAM) with scrubbed PATH and nonexistent MBOTS_CLI_* overrides excluding all real CLI binaries. Combined Full 2.0 Stress Workspace (50 bots, 120 versioned/shared Library items, 950 CRM records, 60 schedules / 200 runs, 6 paired computers including 1 unavailable peer, 300 workload queue items, 400 network log rows) cold-started in 466 ms median with 407.92 MiB 24 s settled working set (mbots.exe 30.43 MiB vs 29.88 MiB clean). Main JS entry gzip 116.5 KiB with 0 bytes of CRM, Library, Calendar, Usage, or Computers JS requested on startup. Reference B7 Linux baseline (perf-results/linux.json): 1,573 ms cold start, 215.57 MB idle PSS.</p></details>
+<details><summary>About this release acceptance walkthrough</summary><p>Automated timed five-minute walkthrough completed in 2.68 s across dark and light themes at 1100 × 720 and 760 × 520 (plus 880 × 576 125% zoom + reduced motion and separate --no-provider fresh install check), paired with 142 Rust tests (plus 20 × 3 3-timezone tests), 43 Vitest files (194 tests), 15 passing Chromium acceptance suites (421 checks, 0 errors), and real packaged Windows B7 (schema 8) to 2.0 RC (schema 24) upgrade/rollback and B.19 continuity checks. Native Linux packaging/upgrade, physical two-machine Windows ↔ Linux hardware tests, live 4-CLI vendor tests, and deferred independent GPT-6.3 Astra audit (B.08–B.20) are documented explicitly in V2-B20-RELEASE-READINESS.md.</p></details>
+</main><script>
+const el=id=>document.getElementById(id);
+const scene=el('scene'),stage=el('stage');
+const current={theme:'dark',size:innerWidth<640||!document.querySelector('[data-size]')?'760x520':'1100x720'};
+const switches=document.querySelectorAll('.switch button');
+function show(){
+ const key=[scene.value,current.theme,current.size].join('-');
+ for(const img of stage.querySelectorAll('img'))img.hidden=img.id!==key;
+ stage.scrollTop=stage.scrollLeft=0;
+ for(const item of switches)item.setAttribute('aria-pressed',String(Object.keys(current).some(k=>item.dataset[k]===current[k])));
+ el('count').textContent=String(scene.selectedIndex+1).padStart(2,'0')+' / '+scene.options.length;
+ el('caption').textContent=scene.selectedOptions[0].dataset.note;
+}
+function move(by){scene.selectedIndex=(scene.selectedIndex+by+scene.options.length)%scene.options.length;show()}
+el('prev').onclick=()=>move(-1);
+el('next').onclick=()=>move(1);
+scene.onchange=show;
+el('zoom').onclick=()=>{
+ el('zoom').textContent=stage.classList.toggle('zoom')?'Fit to width':'Actual size';
+ stage.scrollLeft=stage.scrollTop=0;
+};
+for(const item of switches)item.onclick=()=>{Object.assign(current,item.dataset);show()};
+stage.onkeydown=e=>{if(!stage.classList.contains('zoom')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();move(e.key==='ArrowLeft'?-1:1)}};
+show();
+</script></body></html>
