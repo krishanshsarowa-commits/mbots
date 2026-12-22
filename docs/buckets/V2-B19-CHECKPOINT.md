@@ -1,6 +1,6 @@
 # Bucket B.19 Owner Checkpoint — Automatic Workload Distribution
 
-- **Status:** Ready for owner review (awaiting explicit owner acceptance before planning B.20)
+- **Status:** Approved by product owner (archived Windows schema-24 reference binary `mbots-b19.exe`, SHA-256 `204e50d82a2c1c8f13e44d88569268a29e26226673dc9dd3a5b68d9760b3ae73`)
 - **Branch:** `b-v2-19-workload-distribution`
 - **Approved Plan:** [V2-B19-PLAN.md](V2-B19-PLAN.md)
 - **Interactive Gallery:** [v2-b19/index.html](v2-b19/index.html) (`5` scenes × dark/light × `1100×720` and `760×520`)
