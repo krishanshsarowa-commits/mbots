@@ -1,6 +1,6 @@
 # Bucket B.20 Owner Checkpoint — Full 2.0 Acceptance and Release Review
 
-- **Status:** Ready for owner review (awaiting explicit owner acceptance)
+- **Status:** Approved by product owner (archived Windows 2.0 RC binary `mbots-b20-rc.exe`, SHA-256 `5411cdfa745157b0dfc138b7b96621ff64c21e6389e44049004237d9c8bf7eac`; NSIS installer `M Bots_0.1.0_x64-setup.exe`, `3.99 MB`, SHA-256 `10ea214664a9cd2bc84d749c4c8bdaaa692c553690e9965232faed7bd1315190`)
 - **Branch:** `b-v2-20-release-acceptance`
 - **Approved Plan:** [V2-B20-PLAN.md](V2-B20-PLAN.md)
 - **Release Readiness & Unresolved Issues Register:** [V2-B20-RELEASE-READINESS.md](V2-B20-RELEASE-READINESS.md)
