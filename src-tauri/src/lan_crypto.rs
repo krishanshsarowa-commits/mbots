@@ -333,6 +333,7 @@ pub enum SessionRole {
 
 #[derive(Debug, Clone)]
 pub struct SessionCipher {
+    domain_tag: &'static [u8],
     session_id: [u8; 16],
     send_enc_key: [u8; 32],
     send_mac_key: [u8; 32],
@@ -352,8 +353,24 @@ impl SessionCipher {
         shared_secret: &[u8; 32],
         transcript_hash: &[u8; 32],
     ) -> Self {
+        Self::derive_with_domain(
+            role,
+            shared_secret,
+            transcript_hash,
+            b"mbots-lan-v1-session-keys",
+            FRAME_DOMAIN_TAG,
+        )
+    }
+
+    pub fn derive_with_domain(
+        role: SessionRole,
+        shared_secret: &[u8; 32],
+        transcript_hash: &[u8; 32],
+        hkdf_info: &[u8],
+        domain_tag: &'static [u8],
+    ) -> Self {
         let prk = hkdf_extract(transcript_hash, shared_secret);
-        let key_material = hkdf_expand(&prk, b"mbots-lan-v1-session-keys", 168);
+        let key_material = hkdf_expand(&prk, hkdf_info, 168);
         let mut session_id = [0u8; 16];
         let mut c2s_enc = [0u8; 32];
         let mut c2s_mac = [0u8; 32];
@@ -372,6 +389,7 @@ impl SessionCipher {
 
         match role {
             SessionRole::Client => Self {
+                domain_tag,
                 session_id,
                 send_enc_key: c2s_enc,
                 send_mac_key: c2s_mac,
@@ -385,6 +403,7 @@ impl SessionCipher {
                 recv_seq: 0,
             },
             SessionRole::Server => Self {
+                domain_tag,
                 session_id,
                 send_enc_key: s2c_enc,
                 send_mac_key: s2c_mac,
@@ -410,14 +429,15 @@ impl SessionCipher {
     }
 
     fn compute_tag(
+        domain_tag: &[u8],
         mac_key: &[u8; 32],
         session_id: &[u8; 16],
         dir: u8,
         seq: u64,
         ciphertext: &[u8],
     ) -> [u8; 32] {
-        let mut auth = Vec::with_capacity(FRAME_DOMAIN_TAG.len() + 16 + 1 + 8 + 4 + ciphertext.len());
-        auth.extend_from_slice(FRAME_DOMAIN_TAG);
+        let mut auth = Vec::with_capacity(domain_tag.len() + 16 + 1 + 8 + 4 + ciphertext.len());
+        auth.extend_from_slice(domain_tag);
         auth.extend_from_slice(session_id);
         auth.push(dir);
         auth.extend_from_slice(&seq.to_be_bytes());
@@ -426,7 +446,9 @@ impl SessionCipher {
         hmac_sha256(mac_key, &auth)
     }
 
-    pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    /// Encrypts plaintext into an authenticated frame body (`[8B seq][ciphertext][32B HMAC]`)
+    /// without a leading 4-byte length prefix — ideal for message-framed transports like WebSocket.
+    pub fn encrypt_frame_body(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         if plaintext.len() > MAX_FRAME_PLAINTEXT_BYTES {
             return Err("Encrypted frame exceeds 4 MiB limit.".into());
         }
@@ -438,38 +460,47 @@ impl SessionCipher {
         let nonce = Self::frame_nonce(&self.send_nonce_base, seq);
         let ciphertext = chacha20_xor(&self.send_enc_key, 1, &nonce, plaintext);
         let tag = Self::compute_tag(
+            self.domain_tag,
             &self.send_mac_key,
             &self.session_id,
             self.send_dir,
             seq,
             &ciphertext,
         );
-        let payload_len = (FRAME_HEADER_OVERHEAD + ciphertext.len()) as u32;
-        let mut frame = Vec::with_capacity(4 + payload_len as usize);
+        let mut body = Vec::with_capacity(FRAME_HEADER_OVERHEAD + ciphertext.len());
+        body.extend_from_slice(&seq.to_be_bytes());
+        body.extend_from_slice(&ciphertext);
+        body.extend_from_slice(&tag);
+        Ok(body)
+    }
+
+    pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let body = self.encrypt_frame_body(plaintext)?;
+        let payload_len = body.len() as u32;
+        let mut frame = Vec::with_capacity(4 + body.len());
         frame.extend_from_slice(&payload_len.to_be_bytes());
-        frame.extend_from_slice(&seq.to_be_bytes());
-        frame.extend_from_slice(&ciphertext);
-        frame.extend_from_slice(&tag);
+        frame.extend_from_slice(&body);
         Ok(frame)
     }
 
     pub fn decrypt_frame_body(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
         if body.len() < FRAME_HEADER_OVERHEAD {
-            return Err("Truncated encrypted LAN frame.".into());
+            return Err("Truncated encrypted frame.".into());
         }
         let ct_len = body.len() - FRAME_HEADER_OVERHEAD;
         if ct_len > MAX_FRAME_PLAINTEXT_BYTES {
-            return Err("Encrypted LAN frame exceeds size cap.".into());
+            return Err("Encrypted frame exceeds size cap.".into());
         }
         let seq = u64::from_be_bytes([
             body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
         ]);
         if seq != self.recv_seq {
-            return Err("Encrypted LAN frame sequence mismatch (possible replay or reorder).".into());
+            return Err("Encrypted frame sequence mismatch (possible replay or reorder).".into());
         }
         let ciphertext = &body[8..8 + ct_len];
         let tag = &body[8 + ct_len..];
         let expected_tag = Self::compute_tag(
+            self.domain_tag,
             &self.recv_mac_key,
             &self.session_id,
             self.recv_dir,
@@ -477,7 +508,7 @@ impl SessionCipher {
             ciphertext,
         );
         if !constant_time_eq(tag, &expected_tag) {
-            return Err("Encrypted LAN frame failed authentication.".into());
+            return Err("Encrypted frame failed authentication.".into());
         }
         self.recv_seq = self
             .recv_seq

@@ -9,6 +9,7 @@ mod crm_reports;
 mod db;
 mod lan_crypto;
 mod lan_service;
+mod mobile_gateway;
 mod remote_jobs;
 mod remote_routes;
 mod workload;
@@ -3738,6 +3739,56 @@ fn reconcile_remote_computer_jobs(
     db.reconcile_worker_jobs(&worker_device_id, &reports)
 }
 
+#[tauri::command]
+fn get_mobile_gateway_overview(
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
+) -> Result<mobile_gateway::MobileGatewayOverview, String> {
+    mobile.get_overview()
+}
+
+#[tauri::command]
+fn update_mobile_gateway_config(
+    input: mobile_gateway::UpdateMobileGatewayConfigInput,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
+) -> Result<mobile_gateway::MobileGatewayOverview, String> {
+    mobile.update_config(input)
+}
+
+#[tauri::command]
+fn create_mobile_pairing_invite(
+    route_kind: Option<String>,
+    scope: Option<String>,
+    label: Option<String>,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
+) -> Result<mobile_gateway::MobilePairingInviteView, String> {
+    mobile.create_pairing_invite(route_kind, scope, label)
+}
+
+#[tauri::command]
+fn cancel_mobile_pairing_invite(
+    invite_id: String,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
+) -> Result<(), String> {
+    mobile.cancel_pairing_invite(&invite_id)
+}
+
+#[tauri::command]
+fn revoke_paired_phone(
+    phone_id: String,
+    reason: Option<String>,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
+) -> Result<mobile_gateway::MobileGatewayOverview, String> {
+    mobile.revoke_paired_phone(&phone_id, reason)
+}
+
+#[tauri::command]
+fn list_mobile_activity_log(
+    limit: Option<usize>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<mobile_gateway::MobileActivityEntry>, String> {
+    db.list_mobile_activity_log(limit.unwrap_or(50))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -3802,6 +3853,16 @@ pub fn run(started_at: Instant) {
                 Arc::clone(&db_arc),
                 Arc::clone(&secrets_arc),
             ));
+            let mobile_arc = Arc::new(mobile_gateway::MobileGatewayRuntime::new(
+                Arc::clone(&db_arc),
+                Arc::clone(&secrets_arc),
+            ));
+            let app_handle_mobile = app.handle().clone();
+            mobile_arc.set_change_listener(Arc::new(move || {
+                let _ = app_handle_mobile.emit(mobile_gateway::MOBILE_EVENT_NAME, true);
+            }));
+            // Strictly binds zero sockets when Phone Access is OFF (the default).
+            let _ = mobile_arc.start_if_enabled();
 
             let app_handle_approval = app.handle().clone();
             let app_handle_auto = app.handle().clone();
@@ -3830,6 +3891,7 @@ pub fn run(started_at: Instant) {
             app.manage(broker_arc);
             app.manage(scheduler_arc);
             app.manage(lan_arc);
+            app.manage(mobile_arc);
 
             Ok(())
         })
@@ -4046,13 +4108,22 @@ pub fn run(started_at: Instant) {
             enqueue_workload_task,
             complete_workload_item,
             handle_computer_offline,
-            resolve_workload_needs_review
+            resolve_workload_needs_review,
+            get_mobile_gateway_overview,
+            update_mobile_gateway_config,
+            create_mobile_pairing_invite,
+            cancel_mobile_pairing_invite,
+            revoke_paired_phone,
+            list_mobile_activity_log
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if let Some(mobile) = app_handle.try_state::<Arc<mobile_gateway::MobileGatewayRuntime>>() {
+                mobile.shutdown();
+            }
             if let Some(lan) = app_handle.try_state::<Arc<lan_service::LanRuntime>>() {
                 lan.shutdown();
             }

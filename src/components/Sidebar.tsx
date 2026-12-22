@@ -55,6 +55,7 @@ export interface SidebarProps {
     | 'apps'
     | 'providers'
     | 'computers'
+    | 'phone'
     | 'usage'
     | null;
   remoteWorkspaceActive?: boolean;
@@ -76,6 +77,7 @@ export interface SidebarProps {
   onOpenRoles: () => void;
   onOpenProviders: () => void;
   onOpenComputers?: () => void;
+  onOpenPhoneAccess?: () => void;
   onSelectMinion?: (id: string) => void;
   onSelectChannel?: (id: string) => void;
 }
@@ -282,6 +284,7 @@ export function Sidebar({
   onOpenRoles,
   onOpenProviders,
   onOpenComputers,
+  onOpenPhoneAccess,
   onSelectMinion,
   onSelectChannel,
 }: SidebarProps) {
@@ -750,6 +753,7 @@ export function Sidebar({
           onOpenRoles={onOpenRoles}
           onOpenProviders={onOpenProviders}
           onOpenComputers={onOpenComputers}
+          onOpenPhoneAccess={onOpenPhoneAccess}
           providerAttention={providersLoaded && !hasReadyProvider}
         />
       </nav>
@@ -763,6 +767,7 @@ export function Sidebar({
       activeWorkspace !== 'apps' &&
       activeWorkspace !== 'providers' &&
       activeWorkspace !== 'computers' &&
+      activeWorkspace !== 'phone' &&
       activeWorkspace !== 'usage' ? (
         <div
           aria-label="Team list panel"

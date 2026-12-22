@@ -1,0 +1,295 @@
+/**
+ * Shared Wire Protocol Contract for Bucket B9 — M Bots Mobile (`mbots-mobile-v1`).
+ *
+ * Single source of truth used by:
+ * - M Bots Desktop (`src/` + mirrored exact wire structs in `src-tauri/src/mobile_gateway.rs`)
+ * - M Bots Mobile (`mobile/` in M.02+)
+ * - Zero-Knowledge E2EE Relay (`relay/` in M.07)
+ *
+ * Security invariants (D-M2 & D-M5):
+ * - Pairing codes are NEVER transmitted in plaintext during the WebSocket handshake; the phone
+ *   proves possession via HMAC-SHA256 bound to the ephemeral X25519 key and nonce.
+ * - Long-lived device tokens are issued ONLY inside the established X25519 + ChaCha20-HMAC-SHA256
+ *   encrypted channel (`pair.complete`) and stored as SHA-256 hashes on desktop.
+ * - AI provider credentials, Connected App OAuth secrets, and browser cookies are NEVER exposed
+ *   on any mobile protocol response.
+ */
+
+export const MOBILE_PROTOCOL_VERSION = 'mbots-mobile-v1' as const;
+export const MOBILE_PAIRING_URI_SCHEME = 'mbots-mobile://' as const;
+export const DEFAULT_MOBILE_GATEWAY_PORT = 48164;
+export const MOBILE_WS_PATH = '/ws/mobile' as const;
+export const MOBILE_HEALTH_PATH = '/health' as const;
+
+export type MobileRouteKind = 'lan' | 'tailscale' | 'cloudflare' | 'relay';
+export type MobilePlatform = 'android' | 'ios';
+export type MobilePairingScope = 'read_only' | 'full_control';
+export type PairedPhoneStatus = 'paired' | 'revoked';
+export type MobileActivityOutcome =
+  | 'allowed'
+  | 'denied'
+  | 'revoked'
+  | 'disconnected'
+  | 'reconnected'
+  | 'recorded';
+
+export interface MobilePairingUriPayload {
+  version: 1;
+  hostDeviceId: string;
+  hostFingerprintPrefix: string;
+  pairingCode: string;
+  routeKind: MobileRouteKind;
+  wsUrl: string;
+  hostDisplayName: string;
+}
+
+export interface MobileHealthResponse {
+  protocol: typeof MOBILE_PROTOCOL_VERSION;
+  status: 'ok';
+  hostDeviceId: string;
+  hostDisplayName: string;
+  fingerprintPrefix: string;
+  routeKind: MobileRouteKind;
+}
+
+// ---- Handshake Frames (JSON WebSocket text frames prior to E2EE channel activation) ----
+
+export interface MobileClientHello {
+  type: 'client_hello';
+  protocol: typeof MOBILE_PROTOCOL_VERSION;
+  mode: 'pair' | 'session';
+  clientEphemeralPub: string; // base64url(32 bytes)
+  clientNonce: string; // base64url(16 bytes)
+  phoneId: string;
+  displayName: string;
+  platform: MobilePlatform;
+  osVersion: string;
+  appVersion: string;
+  routeKind: MobileRouteKind;
+  /** Optional pairing invite ID when known from QR URI (may be omitted for manual code entry). */
+  inviteId?: string;
+  /**
+   * Hex-encoded HMAC-SHA256:
+   * - mode="pair":    HMAC(normalizedPairingCode, "pair|" + clientEphemeralPub + "|" + clientNonce + "|" + phoneId + "|" + routeKind)
+   * - mode="session": HMAC(deviceToken, "session|" + clientEphemeralPub + "|" + clientNonce + "|" + phoneId)
+   */
+  authProof: string;
+}
+
+export interface MobileServerHello {
+  type: 'server_hello';
+  protocol: typeof MOBILE_PROTOCOL_VERSION;
+  hostDeviceId: string;
+  hostDisplayName: string;
+  hostFingerprint: string;
+  serverEphemeralPub: string; // base64url(32 bytes)
+  serverNonce: string; // base64url(16 bytes)
+  /** Hex-encoded HMAC-SHA256 over transcript binding host identity + shared secret. */
+  serverProof: string;
+  scope: MobilePairingScope;
+  routeKind: MobileRouteKind;
+}
+
+export interface MobileHandshakeError {
+  type: 'handshake_error';
+  code:
+    | 'invalid_request'
+    | 'unsupported_protocol'
+    | 'invalid_code'
+    | 'invite_expired'
+    | 'invite_locked'
+    | 'route_mismatch'
+    | 'unpaired'
+    | 'revoked'
+    | 'auth_failed'
+    | 'gateway_disabled';
+  message: string;
+}
+
+// ---- Encrypted Envelope Messages (carried inside ChaCha20-HMAC-SHA256 WS binary frames) ----
+
+export interface MobileRpcRequest<TParams = Record<string, unknown>> {
+  kind: 'rpc_request';
+  id: string;
+  method: MobileRpcMethod;
+  params: TParams;
+}
+
+export interface MobileRpcResponse<TResult = unknown> {
+  kind: 'rpc_response';
+  id: string;
+  ok: boolean;
+  result?: TResult;
+  error?: {
+    code: string;
+    message: string;
+  };
+}
+
+export interface MobileServerEvent<TPayload = unknown> {
+  kind: 'event';
+  event: MobileEventName;
+  payload: TPayload;
+}
+
+export type MobileEncryptedEnvelope =
+  | MobileRpcRequest
+  | MobileRpcResponse
+  | MobileServerEvent;
+
+export type MobileRpcMethod =
+  | 'pair.complete'
+  | 'ping'
+  | 'host.identity'
+  | 'workspace.summary';
+
+export type MobileEventName = 'session.revoked' | 'host.status_changed';
+
+export interface PairCompleteResult {
+  phoneId: string;
+  deviceToken: string;
+  scope: MobilePairingScope;
+  hostDeviceId: string;
+  hostDisplayName: string;
+  hostFingerprint: string;
+  pairedAt: number;
+}
+
+export interface MobilePingResult {
+  serverTimeMs: number;
+  hostDeviceId: string;
+  routeKind: MobileRouteKind;
+  protocol: typeof MOBILE_PROTOCOL_VERSION;
+}
+
+export interface MobileHostIdentityResult {
+  hostDeviceId: string;
+  hostDisplayName: string;
+  hostPlatform: string;
+  hostFingerprint: string;
+  role: string;
+  activeRouteKind: MobileRouteKind;
+  availableRoutes: Array<{
+    routeKind: MobileRouteKind;
+    enabled: boolean;
+    endpoint: string;
+  }>;
+  pairedComputersCount: number;
+}
+
+export interface MobileMinionSummary {
+  id: string;
+  name: string;
+  roleId: string;
+  characterId: string;
+  paletteId: string;
+  pinned: boolean;
+  permissionLevel: string;
+  assignedComputerId: string | null;
+  computerAssignmentMode: string;
+}
+
+export interface MobileWorkspaceSummaryResult {
+  hostDeviceId: string;
+  hostDisplayName: string;
+  generatedAt: number;
+  minions: MobileMinionSummary[];
+  channelsCount: number;
+  pendingApprovalsCount: number;
+  pairedComputersCount: number;
+}
+
+// ---- Pairing Code & URI Utilities ----
+
+const PAIRING_ALPHABET_RE = /[^A-Z0-9]/g;
+
+/** Normalizes user-typed or QR pairing codes (strips dashes/spaces, uppercases). */
+export function normalizePairingCode(raw: string): string {
+  return raw.toUpperCase().replace(PAIRING_ALPHABET_RE, '');
+}
+
+/** Formats an 8-character code as `XXXX-XXXX` for easy manual entry. */
+export function formatPairingCode(raw: string): string {
+  const clean = normalizePairingCode(raw);
+  if (clean.length <= 4) return clean;
+  return `${clean.slice(0, 4)}-${clean.slice(4, 8)}`;
+}
+
+function encodeBase64UrlUtf8(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function decodeBase64UrlUtf8(input: string): string | null {
+  try {
+    const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    const binary = atob(normalized + pad);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function buildMobilePairingUri(payload: Omit<MobilePairingUriPayload, 'version'>): string {
+  const params = new URLSearchParams();
+  params.set('h', payload.hostDeviceId);
+  params.set('f', payload.hostFingerprintPrefix);
+  params.set('c', formatPairingCode(payload.pairingCode));
+  params.set('r', payload.routeKind);
+  params.set('u', encodeBase64UrlUtf8(payload.wsUrl));
+  if (payload.hostDisplayName.trim()) {
+    params.set('n', payload.hostDisplayName.trim().slice(0, 48));
+  }
+  return `${MOBILE_PAIRING_URI_SCHEME}1?${params.toString()}`;
+}
+
+export function parseMobilePairingUri(raw: string): MobilePairingUriPayload | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(`${MOBILE_PAIRING_URI_SCHEME}1?`)) {
+    return null;
+  }
+  const queryStr = trimmed.slice(`${MOBILE_PAIRING_URI_SCHEME}1?`.length);
+  const params = new URLSearchParams(queryStr);
+  const hostDeviceId = params.get('h')?.trim() ?? '';
+  const hostFingerprintPrefix = params.get('f')?.trim() ?? '';
+  const pairingCode = normalizePairingCode(params.get('c') ?? '');
+  const routeRaw = params.get('r')?.trim() ?? '';
+  const encodedUrl = params.get('u')?.trim() ?? '';
+  const hostDisplayName = params.get('n')?.trim() ?? '';
+
+  if (
+    !hostDeviceId ||
+    !hostFingerprintPrefix ||
+    pairingCode.length < 8 ||
+    !encodedUrl ||
+    !isMobileRouteKind(routeRaw)
+  ) {
+    return null;
+  }
+  const wsUrl = decodeBase64UrlUtf8(encodedUrl);
+  if (!wsUrl || (!wsUrl.startsWith('ws://') && !wsUrl.startsWith('wss://'))) {
+    return null;
+  }
+  return {
+    version: 1,
+    hostDeviceId,
+    hostFingerprintPrefix,
+    pairingCode,
+    routeKind: routeRaw,
+    wsUrl,
+    hostDisplayName,
+  };
+}
+
+export function isMobileRouteKind(value: string): value is MobileRouteKind {
+  return value === 'lan' || value === 'tailscale' || value === 'cloudflare' || value === 'relay';
+}

@@ -9,11 +9,13 @@ import {
   Monitor,
   Moon,
   Plug,
+  Smartphone,
   Sparkles,
   Sun,
 } from 'lucide-react';
 import { useAppsStore } from '../stores/appsStore';
 import { useComputersStore } from '../stores/computersStore';
+import { useMobileGatewayStore } from '../stores/mobileGatewayStore';
 import { useScheduleCounts } from '../stores/scheduleCounts';
 import { useProvidersStore } from '../stores/providersStore';
 import {
@@ -60,6 +62,7 @@ export function ProfileMenuItems({
   onOpenRoles,
   onOpenProviders,
   onOpenComputers,
+  onOpenPhoneAccess,
 }: ProfileMenuProps & { close: () => void }) {
   const preference = useThemeStore((state) => state.preference);
   const setTheme = useThemeStore((state) => state.setTheme);
@@ -93,6 +96,14 @@ export function ProfileMenuItems({
           : computersOverview?.lanServerRunning
             ? 'Home'
             : null;
+  const mobileOverview = useMobileGatewayStore((state) => state.overview);
+  const mobileOnlineCount =
+    mobileOverview?.pairedPhones.filter((p) => p.status === 'paired' && p.online).length ?? 0;
+  const mobileBadge = mobileOnlineCount > 0
+    ? `${mobileOnlineCount} live`
+    : mobileOverview?.running
+      ? 'On'
+      : null;
 
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -270,6 +281,27 @@ export function ProfileMenuItems({
               )}
             >
               {computersBadge}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
+      {onOpenPhoneAccess ? (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            close();
+            onOpenPhoneAccess();
+          }}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        >
+          <span className="flex items-center gap-2">
+            <Smartphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Phone Access</span>
+          </span>
+          {mobileBadge ? (
+            <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-fg-primary">
+              {mobileBadge}
             </span>
           ) : null}
         </button>

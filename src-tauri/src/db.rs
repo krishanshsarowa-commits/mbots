@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 24;
+pub const LATEST_SCHEMA_VERSION: u32 = 25;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -10584,6 +10584,90 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 24: {e}"))?;
     }
 
+    if version < 25 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 25: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to check schema version before migration 25: {e}"))?;
+        if current < 25 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS mobile_gateway_config (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     enabled INTEGER NOT NULL DEFAULT 0,
+                     port INTEGER NOT NULL DEFAULT 48164 CHECK (port >= 0 AND port <= 65535),
+                     active_route_kind TEXT NOT NULL DEFAULT 'lan'
+                         CHECK (active_route_kind IN ('lan', 'tailscale', 'cloudflare', 'relay')),
+                     relay_url TEXT NOT NULL DEFAULT '',
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS mobile_pairing_invites (
+                     id TEXT PRIMARY KEY,
+                     code_hash TEXT NOT NULL UNIQUE,
+                     code_hint TEXT NOT NULL DEFAULT '',
+                     route_kind TEXT NOT NULL DEFAULT 'lan'
+                         CHECK (route_kind IN ('lan', 'tailscale', 'cloudflare', 'relay')),
+                     scope TEXT NOT NULL DEFAULT 'full_control'
+                         CHECK (scope IN ('read_only', 'full_control')),
+                     label TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL,
+                     expires_at INTEGER NOT NULL,
+                     consumed_at INTEGER,
+                     consumed_by_phone_id TEXT,
+                     revoked_at INTEGER,
+                     failed_attempts INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS paired_phones (
+                     phone_id TEXT PRIMARY KEY,
+                     display_name TEXT NOT NULL,
+                     platform TEXT NOT NULL CHECK (platform IN ('android', 'ios')),
+                     os_version TEXT NOT NULL DEFAULT '',
+                     app_version TEXT NOT NULL DEFAULT '',
+                     device_fingerprint TEXT NOT NULL,
+                     scope TEXT NOT NULL DEFAULT 'full_control'
+                         CHECK (scope IN ('read_only', 'full_control')),
+                     last_route_kind TEXT NOT NULL DEFAULT 'lan'
+                         CHECK (last_route_kind IN ('lan', 'tailscale', 'cloudflare', 'relay')),
+                     last_endpoint TEXT NOT NULL DEFAULT '',
+                     auth_token_hash TEXT NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'paired'
+                         CHECK (status IN ('paired', 'revoked')),
+                     paired_at INTEGER NOT NULL,
+                     last_seen_at INTEGER,
+                     revoked_at INTEGER,
+                     revoked_reason TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE IF NOT EXISTS mobile_activity_log (
+                     id TEXT PRIMARY KEY,
+                     event_kind TEXT NOT NULL,
+                     phone_id TEXT,
+                     phone_name TEXT NOT NULL DEFAULT '',
+                     route_kind TEXT NOT NULL DEFAULT 'lan',
+                     remote_addr TEXT NOT NULL DEFAULT '',
+                     outcome TEXT NOT NULL
+                         CHECK (outcome IN ('allowed', 'denied', 'revoked', 'disconnected', 'reconnected', 'recorded')),
+                     detail TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_mobile_invites_expires
+                     ON mobile_pairing_invites(expires_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_mobile_paired_status
+                     ON paired_phones(status, last_seen_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_mobile_activity_created
+                     ON mobile_activity_log(created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_mobile_activity_phone
+                     ON mobile_activity_log(phone_id, created_at DESC)
+                     WHERE phone_id IS NOT NULL;
+                 PRAGMA user_version = 25;",
+            )
+            .map_err(|e| format!("failed to apply migration 25 schema: {e}"))?;
+            version = 25;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 25: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -10600,7 +10684,21 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v25_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_mobile_invites_expires;
+             DROP INDEX IF EXISTS idx_mobile_paired_status;
+             DROP INDEX IF EXISTS idx_mobile_activity_created;
+             DROP INDEX IF EXISTS idx_mobile_activity_phone;
+             DROP TABLE IF EXISTS mobile_activity_log;
+             DROP TABLE IF EXISTS paired_phones;
+             DROP TABLE IF EXISTS mobile_pairing_invites;
+             DROP TABLE IF EXISTS mobile_gateway_config;",
+        );
+    }
+
     fn drop_v24_tables_and_columns(conn: &Connection) {
+        drop_v25_tables(conn);
         let _ = conn.execute_batch(
             "DROP INDEX IF EXISTS idx_workload_queue_status;
              DROP INDEX IF EXISTS idx_workload_queue_computer;
@@ -13608,5 +13706,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx_count, 3);
+    }
+
+    #[test]
+    fn migration_24_to_25_adds_mobile_gateway_and_preserves_b19_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let secrets = crate::secrets::SecretStore::new(dir.path().to_path_buf());
+        let _id = db.ensure_local_device_identity(&secrets).unwrap();
+        let now = now_unix_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, created_at, updated_at)
+                 VALUES ('bot-m01', 'Bramble', 'sales', 'bramble', 'sky', 'bramble', 'ask', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Downgrade cleanly to schema 24 (pre-B9 M.01)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v25_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 24;").unwrap();
+        }
+
+        // Reopen -> Migration 24 -> 25 applies cleanly, preserves bots, and adds all 4 mobile tables & 4 indexes.
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let bots = upgraded.list_minions().unwrap();
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].id, "bot-m01");
+
+        let conn = upgraded.lock_conn().unwrap();
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('mobile_gateway_config', 'mobile_pairing_invites', 'paired_phones', 'mobile_activity_log')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 4);
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN ('idx_mobile_invites_expires', 'idx_mobile_paired_status', 'idx_mobile_activity_created', 'idx_mobile_activity_phone')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 4);
     }
 }

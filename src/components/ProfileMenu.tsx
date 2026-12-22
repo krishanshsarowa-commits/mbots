@@ -15,6 +15,7 @@ export interface ProfileMenuProps {
   onOpenRoles: () => void;
   onOpenProviders: () => void;
   onOpenComputers?: () => void;
+  onOpenPhoneAccess?: () => void;
   providerAttention?: boolean;
 }
 

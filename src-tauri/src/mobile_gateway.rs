@@ -1,0 +1,2954 @@
+//! Bucket B9 M.01: Pure-Rust E2EE WebSocket + HTTP Phone Access Gateway (`mbots-mobile-v1`).
+//!
+//! Security & startup invariants (D-M2, D-M5, D-M7):
+//! - Phone Access starts strictly OFF (`enabled = 0`) and binds ZERO sockets at startup unless
+//!   explicitly enabled by the owner.
+//! - Reuses M Bots' existing RFC-verified X25519 + HKDF-SHA256 + ChaCha20-HMAC-SHA256
+//!   (`lan_crypto.rs`) with explicit domain separation (`mbots-mobile-v1`).
+//! - Pairing codes never cross the wire in plaintext (HMAC-SHA256 proof bound to ephemeral key
+//!   + nonce + route), expire in 10 minutes, are single-use, and lock out after 5 failed tries.
+//! - Long-lived device tokens are minted strictly inside the established E2EE channel
+//!   (`pair.complete`) and deleted immediately upon revocation.
+//! - AI provider credentials, Connected App OAuth secrets, and browser cookies NEVER leave the
+//!   desktop host and are never serialized on any mobile endpoint.
+
+use crate::db::Database;
+use crate::lan_crypto::{
+    base64url_decode, base64url_encode, format_device_fingerprint, hex_encode, hmac_sha256,
+    x25519_keypair, x25519_shared_secret, SessionCipher, SessionRole, MAX_FRAME_PLAINTEXT_BYTES,
+};
+use crate::lan_service::{current_platform_str, detect_lan_ipv4};
+use crate::secrets::{constant_time_eq, fill_os_random, generate_random_token, SecretStore};
+use crate::usage::{now_ms, sha256_bytes, sha256_hex};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as JsonValue};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+pub const MOBILE_PROTOCOL_VERSION: &str = "mbots-mobile-v1";
+pub const MOBILE_EVENT_NAME: &str = "mobile-gateway:changed";
+pub const DEFAULT_MOBILE_GATEWAY_PORT: u16 = 48164;
+const MOBILE_HKDF_INFO: &[u8] = b"mbots-mobile-v1-session-keys";
+const MOBILE_FRAME_DOMAIN: &[u8] = b"mbots-mobile-v1";
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_WS_PAYLOAD_BYTES: usize = MAX_FRAME_PLAINTEXT_BYTES + 256;
+const MAX_CONCURRENT_PHONES: usize = 16;
+const MAX_INVITE_FAILED_ATTEMPTS: i64 = 5;
+const INVITE_TTL_MS: i64 = 10 * 60 * 1000;
+const MAX_MOBILE_ACTIVITY_ROWS: i64 = 2000;
+const SOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn invite_secret_key(invite_id: &str) -> String {
+    format!("mobile_invite_code:{invite_id}")
+}
+
+fn phone_token_secret_key(phone_id: &str) -> String {
+    format!("mobile_phone_token:{phone_id}")
+}
+
+pub fn is_valid_mobile_route(route: &str) -> bool {
+    matches!(route, "lan" | "tailscale" | "cloudflare" | "relay")
+}
+
+pub fn is_valid_mobile_scope(scope: &str) -> bool {
+    matches!(scope, "read_only" | "full_control")
+}
+
+pub fn is_valid_mobile_platform(platform: &str) -> bool {
+    matches!(platform, "android" | "ios")
+}
+
+pub fn normalize_pairing_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+pub fn format_pairing_code(raw: &str) -> String {
+    let clean = normalize_pairing_code(raw);
+    if clean.len() <= 4 {
+        clean
+    } else {
+        format!("{}-{}", &clean[..4], &clean[4..clean.len().min(8)])
+    }
+}
+
+fn generate_human_pairing_code() -> Result<String, String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut rnd = [0u8; 8];
+    fill_os_random(&mut rnd)?;
+    let mut out = String::with_capacity(8);
+    for b in rnd {
+        out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+    }
+    Ok(out)
+}
+
+fn new_id(prefix: &str) -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    fill_os_random(&mut bytes)?;
+    Ok(format!("{prefix}-{}", hex_encode(&bytes)))
+}
+
+fn url_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+pub fn build_mobile_pairing_uri(
+    host_device_id: &str,
+    host_fingerprint_prefix: &str,
+    pairing_code: &str,
+    route_kind: &str,
+    ws_url: &str,
+    host_display_name: &str,
+) -> String {
+    let formatted_code = format_pairing_code(pairing_code);
+    let encoded_url = base64url_encode(ws_url.as_bytes());
+    let mut uri = format!(
+        "mbots-mobile://1?h={}&f={}&c={}&r={}&u={}",
+        url_encode_component(host_device_id),
+        url_encode_component(host_fingerprint_prefix),
+        url_encode_component(&formatted_code),
+        url_encode_component(route_kind),
+        url_encode_component(&encoded_url),
+    );
+    let trimmed_name = host_display_name.trim();
+    if !trimmed_name.is_empty() {
+        let short_name: String = trimmed_name.chars().take(48).collect();
+        uri.push_str("&n=");
+        uri.push_str(&url_encode_component(&short_name));
+    }
+    uri
+}
+
+// ---- Public Serializable Views ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileGatewayConfigView {
+    pub enabled: bool,
+    pub port: u16,
+    pub active_route_kind: String,
+    pub relay_url: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMobileGatewayConfigInput {
+    pub enabled: Option<bool>,
+    pub port: Option<u16>,
+    pub active_route_kind: Option<String>,
+    pub relay_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileRouteEndpointInfo {
+    pub route_kind: String,
+    pub ready: bool,
+    pub ws_url: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePairingInviteView {
+    pub id: String,
+    pub code_hint: String,
+    pub route_kind: String,
+    pub scope: String,
+    pub label: String,
+    pub pairing_code: Option<String>,
+    pub pairing_uri: Option<String>,
+    pub ws_url: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub consumed_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub failed_attempts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedPhoneView {
+    pub phone_id: String,
+    pub display_name: String,
+    pub platform: String,
+    pub os_version: String,
+    pub app_version: String,
+    pub device_fingerprint: String,
+    pub scope: String,
+    pub last_route_kind: String,
+    pub last_endpoint: String,
+    pub status: String,
+    pub online: bool,
+    pub paired_at: i64,
+    pub last_seen_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub revoked_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileActivityEntry {
+    pub id: String,
+    pub event_kind: String,
+    pub phone_id: Option<String>,
+    pub phone_name: String,
+    pub route_kind: String,
+    pub remote_addr: String,
+    pub outcome: String,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileGatewayOverview {
+    pub protocol_version: String,
+    pub config: MobileGatewayConfigView,
+    pub running: bool,
+    pub bound_port: Option<u16>,
+    pub host_device_id: String,
+    pub host_display_name: String,
+    pub host_fingerprint: String,
+    pub local_lan_ip: String,
+    pub routes: Vec<MobileRouteEndpointInfo>,
+    pub active_invites: Vec<MobilePairingInviteView>,
+    pub paired_phones: Vec<PairedPhoneView>,
+    pub recent_activity: Vec<MobileActivityEntry>,
+}
+
+// ---- Wire Handshake & Envelope Structs (`mbots-mobile-v1`) ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileClientHello {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub protocol: String,
+    pub mode: String, // "pair" | "session"
+    pub client_ephemeral_pub: String,
+    pub client_nonce: String,
+    pub phone_id: String,
+    pub display_name: String,
+    pub platform: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub app_version: String,
+    pub route_kind: String,
+    #[serde(default)]
+    pub invite_id: Option<String>,
+    pub auth_proof: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileServerHello {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub protocol: String,
+    pub host_device_id: String,
+    pub host_display_name: String,
+    pub host_fingerprint: String,
+    pub server_ephemeral_pub: String,
+    pub server_nonce: String,
+    pub server_proof: String,
+    pub scope: String,
+    pub route_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileHandshakeError {
+    #[serde(rename = "type")]
+    msg_type: String,
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileRpcRequest {
+    kind: String,
+    id: String,
+    method: String,
+    #[serde(default)]
+    params: JsonValue,
+}
+
+// ---- Database Helpers for Schema 25 Mobile Tables ----
+
+impl Database {
+    pub fn ensure_mobile_gateway_config(&self) -> Result<MobileGatewayConfigView, String> {
+        let now = now_ms();
+        let conn = self.lock_conn()?;
+        if let Some(cfg) = conn
+            .query_row(
+                "SELECT enabled, port, active_route_kind, relay_url, updated_at
+                 FROM mobile_gateway_config WHERE id = 1",
+                [],
+                |row| {
+                    Ok(MobileGatewayConfigView {
+                        enabled: row.get::<_, i64>(0)? != 0,
+                        port: row.get::<_, i64>(1)? as u16,
+                        active_route_kind: row.get(2)?,
+                        relay_url: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read mobile gateway config: {e}"))?
+        {
+            return Ok(cfg);
+        }
+
+        conn.execute(
+            "INSERT INTO mobile_gateway_config (id, enabled, port, active_route_kind, relay_url, updated_at)
+             VALUES (1, 0, ?1, 'lan', '', ?2)",
+            params![DEFAULT_MOBILE_GATEWAY_PORT as i64, now],
+        )
+        .map_err(|e| format!("Failed to initialize mobile gateway config: {e}"))?;
+
+        Ok(MobileGatewayConfigView {
+            enabled: false,
+            port: DEFAULT_MOBILE_GATEWAY_PORT,
+            active_route_kind: "lan".into(),
+            relay_url: String::new(),
+            updated_at: now,
+        })
+    }
+
+    pub fn update_mobile_gateway_config(
+        &self,
+        input: UpdateMobileGatewayConfigInput,
+    ) -> Result<MobileGatewayConfigView, String> {
+        let mut cfg = self.ensure_mobile_gateway_config()?;
+        if let Some(enabled) = input.enabled {
+            cfg.enabled = enabled;
+        }
+        if let Some(port) = input.port {
+            if port > 0 && port < 1024 {
+                return Err("Choose port 0 (auto) or a port between 1024 and 65535.".into());
+            }
+            cfg.port = port;
+        }
+        if let Some(route) = input.active_route_kind {
+            let trimmed = route.trim().to_ascii_lowercase();
+            if !is_valid_mobile_route(&trimmed) {
+                return Err("Invalid phone access route. Use lan, tailscale, cloudflare, or relay.".into());
+            }
+            cfg.active_route_kind = trimmed;
+        }
+        if let Some(relay) = input.relay_url {
+            let trimmed = relay.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("wss://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err("Relay URL must start with https:// or wss://.".into());
+            }
+            cfg.relay_url = trimmed.chars().take(256).collect();
+        }
+        cfg.updated_at = now_ms();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE mobile_gateway_config
+             SET enabled = ?1, port = ?2, active_route_kind = ?3, relay_url = ?4, updated_at = ?5
+             WHERE id = 1",
+            params![
+                if cfg.enabled { 1i64 } else { 0i64 },
+                cfg.port as i64,
+                cfg.active_route_kind,
+                cfg.relay_url,
+                cfg.updated_at,
+            ],
+        )
+        .map_err(|e| format!("Failed to save mobile gateway config: {e}"))?;
+        Ok(cfg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_mobile_activity(
+        &self,
+        event_kind: &str,
+        phone_id: Option<&str>,
+        phone_name: &str,
+        route_kind: &str,
+        remote_addr: &str,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let id = new_id("mact")?;
+        let now = now_ms();
+        let safe_route = if is_valid_mobile_route(route_kind) {
+            route_kind
+        } else {
+            "lan"
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO mobile_activity_log
+             (id, event_kind, phone_id, phone_name, route_kind, remote_addr, outcome, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                event_kind,
+                phone_id,
+                phone_name.chars().take(64).collect::<String>(),
+                safe_route,
+                remote_addr.chars().take(128).collect::<String>(),
+                outcome,
+                detail.chars().take(320).collect::<String>(),
+                now,
+            ],
+        )
+        .map_err(|e| format!("Failed to record mobile activity: {e}"))?;
+
+        let _ = conn.execute(
+            "DELETE FROM mobile_activity_log
+             WHERE id NOT IN (
+                 SELECT id FROM mobile_activity_log ORDER BY created_at DESC LIMIT ?1
+             )",
+            params![MAX_MOBILE_ACTIVITY_ROWS],
+        );
+        Ok(())
+    }
+
+    pub fn list_mobile_activity_log(&self, limit: usize) -> Result<Vec<MobileActivityEntry>, String> {
+        let capped = limit.clamp(1, 500) as i64;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, event_kind, phone_id, phone_name, route_kind, remote_addr, outcome, detail, created_at
+                 FROM mobile_activity_log
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("Failed to prepare mobile activity query: {e}"))?;
+        let rows = stmt
+            .query_map(params![capped], |row| {
+                Ok(MobileActivityEntry {
+                    id: row.get(0)?,
+                    event_kind: row.get(1)?,
+                    phone_id: row.get(2)?,
+                    phone_name: row.get(3)?,
+                    route_kind: row.get(4)?,
+                    remote_addr: row.get(5)?,
+                    outcome: row.get(6)?,
+                    detail: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("Failed to read mobile activity log: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Failed to map mobile activity row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_active_mobile_invites(&self) -> Result<Vec<MobilePairingInviteView>, String> {
+        let now = now_ms();
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, code_hint, route_kind, scope, label, created_at, expires_at,
+                        consumed_at, revoked_at, failed_attempts
+                 FROM mobile_pairing_invites
+                 WHERE consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?1
+                   AND failed_attempts < ?2
+                 ORDER BY created_at DESC
+                 LIMIT 20",
+            )
+            .map_err(|e| format!("Failed to query mobile invites: {e}"))?;
+        let rows = stmt
+            .query_map(params![now, MAX_INVITE_FAILED_ATTEMPTS], |row| {
+                Ok(MobilePairingInviteView {
+                    id: row.get(0)?,
+                    code_hint: row.get(1)?,
+                    route_kind: row.get(2)?,
+                    scope: row.get(3)?,
+                    label: row.get(4)?,
+                    pairing_code: None,
+                    pairing_uri: None,
+                    ws_url: None,
+                    created_at: row.get(5)?,
+                    expires_at: row.get(6)?,
+                    consumed_at: row.get(7)?,
+                    revoked_at: row.get(8)?,
+                    failed_attempts: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("Failed to read mobile invites: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Failed to map mobile invite: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_paired_phones_raw(&self) -> Result<Vec<PairedPhoneView>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT phone_id, display_name, platform, os_version, app_version,
+                        device_fingerprint, scope, last_route_kind, last_endpoint,
+                        status, paired_at, last_seen_at, revoked_at, revoked_reason
+                 FROM paired_phones
+                 ORDER BY CASE WHEN status = 'paired' THEN 0 ELSE 1 END,
+                          COALESCE(last_seen_at, paired_at) DESC",
+            )
+            .map_err(|e| format!("Failed to query paired phones: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PairedPhoneView {
+                    phone_id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    platform: row.get(2)?,
+                    os_version: row.get(3)?,
+                    app_version: row.get(4)?,
+                    device_fingerprint: row.get(5)?,
+                    scope: row.get(6)?,
+                    last_route_kind: row.get(7)?,
+                    last_endpoint: row.get(8)?,
+                    status: row.get(9)?,
+                    online: false,
+                    paired_at: row.get(10)?,
+                    last_seen_at: row.get(11)?,
+                    revoked_at: row.get(12)?,
+                    revoked_reason: row.get(13)?,
+                })
+            })
+            .map_err(|e| format!("Failed to read paired phones: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Failed to map paired phone: {e}"))?);
+        }
+        Ok(out)
+    }
+}
+
+// ---- Active Live Session Registry ----
+
+struct ActivePhoneSession {
+    session_id: String,
+    writer: Arc<Mutex<TcpStream>>,
+    cipher: Arc<Mutex<SessionCipher>>,
+    revoked: Arc<AtomicBool>,
+}
+
+struct ServerHandle {
+    stop_flag: Arc<AtomicBool>,
+    bound_addr: SocketAddr,
+    thread_handle: Option<thread::JoinHandle<()>>,
+}
+
+pub struct MobileGatewayRuntime {
+    db: Arc<Database>,
+    secrets: Arc<SecretStore>,
+    server: Mutex<Option<ServerHandle>>,
+    active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
+    active_connections: Arc<AtomicUsize>,
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Optional bind host override for isolated loopback tests (`127.0.0.1` vs `0.0.0.0`).
+    bind_host_override: Option<String>,
+}
+
+impl MobileGatewayRuntime {
+    pub fn new(db: Arc<Database>, secrets: Arc<SecretStore>) -> Self {
+        Self {
+            db,
+            secrets,
+            server: Mutex::new(None),
+            active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            on_change: Mutex::new(None),
+            bind_host_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_loopback_for_test(db: Arc<Database>, secrets: Arc<SecretStore>) -> Self {
+        Self {
+            db,
+            secrets,
+            server: Mutex::new(None),
+            active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            on_change: Mutex::new(None),
+            bind_host_override: Some("127.0.0.1".into()),
+        }
+    }
+
+    pub fn set_change_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.on_change.lock() {
+            *guard = Some(listener);
+        }
+    }
+
+    fn notify_changed(&self) {
+        if let Ok(guard) = self.on_change.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
+    }
+
+    /// Starts the gateway ONLY if the owner previously enabled Phone Access (`enabled = 1`).
+    /// When OFF (default), does nothing and binds zero sockets.
+    pub fn start_if_enabled(&self) -> Result<(), String> {
+        let cfg = self.db.ensure_mobile_gateway_config()?;
+        if cfg.enabled {
+            self.start_listener(cfg.port)?;
+        }
+        Ok(())
+    }
+
+    pub fn bound_port(&self) -> Option<u16> {
+        self.server
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h.bound_addr.port()))
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.server
+            .lock()
+            .ok()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn start_listener(&self, port: u16) -> Result<u16, String> {
+        let mut guard = self
+            .server
+            .lock()
+            .map_err(|_| "Mobile gateway lock poisoned.")?;
+        if let Some(existing) = guard.as_ref() {
+            if port == 0 || existing.bound_addr.port() == port {
+                return Ok(existing.bound_addr.port());
+            }
+            // Port changed: stop existing listener cleanly first.
+            if let Some(mut old) = guard.take() {
+                old.stop_flag.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], old.bound_addr.port())),
+                    Duration::from_millis(80),
+                );
+                if let Some(handle) = old.thread_handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let bind_host = self
+            .bind_host_override
+            .as_deref()
+            .unwrap_or("0.0.0.0");
+        let listener = TcpListener::bind((bind_host, port))
+            .map_err(|e| format!("Could not start Phone Access listener on port {port}: {e}"))?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read Phone Access listener address: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Failed to configure Phone Access listener: {e}"))?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let t_stop = Arc::clone(&stop_flag);
+        let t_db = Arc::clone(&self.db);
+        let t_secrets = Arc::clone(&self.secrets);
+        let t_sessions = Arc::clone(&self.active_sessions);
+        let t_conn_count = Arc::clone(&self.active_connections);
+        let t_on_change = self
+            .on_change
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
+        let handle = thread::Builder::new()
+            .name("mbots-mobile-gateway".into())
+            .spawn(move || {
+                while !t_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, peer_addr)) => {
+                            if t_stop.load(Ordering::Acquire) {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                break;
+                            }
+                            if t_conn_count.load(Ordering::Acquire) >= MAX_CONCURRENT_PHONES {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                continue;
+                            }
+                            let c_db = Arc::clone(&t_db);
+                            let c_secrets = Arc::clone(&t_secrets);
+                            let c_sessions = Arc::clone(&t_sessions);
+                            let c_count = Arc::clone(&t_conn_count);
+                            let c_stop = Arc::clone(&t_stop);
+                            let c_cb = t_on_change.clone();
+                            c_count.fetch_add(1, Ordering::AcqRel);
+                            let _ = thread::Builder::new()
+                                .name("mbots-mobile-conn".into())
+                                .spawn(move || {
+                                    handle_connection(
+                                        stream,
+                                        peer_addr,
+                                        c_db,
+                                        c_secrets,
+                                        c_sessions,
+                                        c_stop,
+                                        c_cb,
+                                    );
+                                    c_count.fetch_sub(1, Ordering::AcqRel);
+                                });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(35));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn Phone Access listener thread: {e}"))?;
+
+        *guard = Some(ServerHandle {
+            stop_flag,
+            bound_addr,
+            thread_handle: Some(handle),
+        });
+        Ok(bound_addr.port())
+    }
+
+    fn stop_listener(&self) {
+        // Close all active phone WebSockets first.
+        if let Ok(mut map) = self.active_sessions.lock() {
+            for (_, sess) in map.drain() {
+                sess.revoked.store(true, Ordering::Release);
+                if let Ok(mut w) = sess.writer.lock() {
+                    let _ = write_ws_close_frame(&mut w, 1001, "Gateway turned off");
+                    let _ = w.shutdown(Shutdown::Both);
+                }
+            }
+        }
+        if let Ok(mut guard) = self.server.lock() {
+            if let Some(mut handle) = guard.take() {
+                handle.stop_flag.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], handle.bound_addr.port())),
+                    Duration::from_millis(80),
+                );
+                if let Some(jh) = handle.thread_handle.take() {
+                    let _ = jh.join();
+                }
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.stop_listener();
+    }
+
+    fn resolve_routes(&self, port: u16, cfg: &MobileGatewayConfigView) -> Vec<MobileRouteEndpointInfo> {
+        let lan_ip = detect_lan_ipv4();
+        let effective_port = self.bound_port().unwrap_or(if port == 0 {
+            DEFAULT_MOBILE_GATEWAY_PORT
+        } else {
+            port
+        });
+
+        let remote_cfgs = self.db.ensure_remote_route_configs().unwrap_or_default();
+        let ts_cfg = remote_cfgs.iter().find(|r| r.route_kind == "tailscale");
+        let cf_cfg = remote_cfgs.iter().find(|r| r.route_kind == "cloudflare");
+
+        let lan_info = MobileRouteEndpointInfo {
+            route_kind: "lan".into(),
+            ready: true,
+            ws_url: format!("ws://{lan_ip}:{effective_port}/ws/mobile"),
+            detail: format!("Same Wi-Fi / local network ({lan_ip}:{effective_port})"),
+        };
+
+        let ts_info = if let Some(ts) = ts_cfg.filter(|r| !r.endpoint_host.trim().is_empty()) {
+            MobileRouteEndpointInfo {
+                route_kind: "tailscale".into(),
+                ready: ts.enabled,
+                ws_url: format!("ws://{}:{effective_port}/ws/mobile", ts.endpoint_host.trim()),
+                detail: if ts.enabled {
+                    format!("Tailscale tailnet ({})", ts.endpoint_host.trim())
+                } else {
+                    "Configured in Paired Computers — enable Tailscale there to pair over Tailscale."
+                        .into()
+                },
+            }
+        } else {
+            MobileRouteEndpointInfo {
+                route_kind: "tailscale".into(),
+                ready: false,
+                ws_url: String::new(),
+                detail: "Configure Tailscale in Settings -> Paired Computers to pair over your tailnet."
+                    .into(),
+            }
+        };
+
+        let cf_info = if let Some(cf) = cf_cfg.filter(|r| !r.endpoint_host.trim().is_empty()) {
+            MobileRouteEndpointInfo {
+                route_kind: "cloudflare".into(),
+                ready: cf.enabled && cf.access_policy_confirmed,
+                ws_url: format!("wss://{}/ws/mobile", cf.endpoint_host.trim()),
+                detail: if cf.enabled && cf.access_policy_confirmed {
+                    format!("Cloudflare Tunnel (https://{})", cf.endpoint_host.trim())
+                } else {
+                    "Enable Cloudflare Tunnel + Access in Paired Computers to pair remotely.".into()
+                },
+            }
+        } else {
+            MobileRouteEndpointInfo {
+                route_kind: "cloudflare".into(),
+                ready: false,
+                ws_url: String::new(),
+                detail:
+                    "Configure Cloudflare Tunnel + Access in Paired Computers for HTTPS remote access."
+                        .into(),
+            }
+        };
+
+        let relay_info = MobileRouteEndpointInfo {
+            route_kind: "relay".into(),
+            ready: false,
+            ws_url: cfg.relay_url.clone(),
+            detail: "Zero-knowledge self-hostable E2EE Relay arrives in Bucket M.07 (slot reserved)."
+                .into(),
+        };
+
+        vec![lan_info, ts_info, cf_info, relay_info]
+    }
+
+    pub fn get_overview(&self) -> Result<MobileGatewayOverview, String> {
+        let local = self.db.ensure_local_device_identity(&self.secrets)?;
+        let cfg = self.db.ensure_mobile_gateway_config()?;
+        let running = self.is_running();
+        let bound_port = self.bound_port();
+        let lan_ip = detect_lan_ipv4();
+        let routes = self.resolve_routes(cfg.port, &cfg);
+        let active_invites = self.db.list_active_mobile_invites()?;
+        let mut phones = self.db.list_paired_phones_raw()?;
+        if let Ok(map) = self.active_sessions.lock() {
+            for p in &mut phones {
+                p.online = p.status == "paired" && map.contains_key(&p.phone_id);
+            }
+        }
+        let recent_activity = self.db.list_mobile_activity_log(50)?;
+
+        Ok(MobileGatewayOverview {
+            protocol_version: MOBILE_PROTOCOL_VERSION.into(),
+            config: cfg,
+            running,
+            bound_port,
+            host_device_id: local.device_id,
+            host_display_name: local.display_name,
+            host_fingerprint: local.fingerprint,
+            local_lan_ip: lan_ip,
+            routes,
+            active_invites,
+            paired_phones: phones,
+            recent_activity,
+        })
+    }
+
+    pub fn update_config(
+        &self,
+        input: UpdateMobileGatewayConfigInput,
+    ) -> Result<MobileGatewayOverview, String> {
+        let prev = self.db.ensure_mobile_gateway_config()?;
+        let next = self.db.update_mobile_gateway_config(input)?;
+
+        if next.enabled {
+            let bound = self.start_listener(next.port)?;
+            if !prev.enabled {
+                let _ = self.db.log_mobile_activity(
+                    "gateway_enabled",
+                    None,
+                    "",
+                    &next.active_route_kind,
+                    &format!("port:{bound}"),
+                    "recorded",
+                    "Phone Access turned on.",
+                );
+            }
+        } else {
+            self.stop_listener();
+            if prev.enabled {
+                let _ = self.db.log_mobile_activity(
+                    "gateway_disabled",
+                    None,
+                    "",
+                    &next.active_route_kind,
+                    "",
+                    "recorded",
+                    "Phone Access turned off and active phone sessions disconnected.",
+                );
+            }
+        }
+
+        self.notify_changed();
+        self.get_overview()
+    }
+
+    pub fn create_pairing_invite(
+        &self,
+        route_kind: Option<String>,
+        scope: Option<String>,
+        label: Option<String>,
+    ) -> Result<MobilePairingInviteView, String> {
+        let mut cfg = self.db.ensure_mobile_gateway_config()?;
+        let route = route_kind
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| cfg.active_route_kind.clone());
+        if !is_valid_mobile_route(&route) {
+            return Err("Invalid phone access route.".into());
+        }
+        if route == "relay" {
+            return Err(
+                "Zero-knowledge E2EE Relay pairing will be unlocked in Bucket M.07. Use LAN, Tailscale, or Cloudflare Tunnel for now."
+                    .into(),
+            );
+        }
+        let scope_val = scope
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "full_control".into());
+        if !is_valid_mobile_scope(&scope_val) {
+            return Err("Invalid phone access scope. Use full_control or read_only.".into());
+        }
+
+        if !cfg.enabled {
+            cfg = self.db.update_mobile_gateway_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: None,
+                active_route_kind: Some(route.clone()),
+                relay_url: None,
+            })?;
+        }
+        let bound_port = self.start_listener(cfg.port)?;
+
+        let routes = self.resolve_routes(bound_port, &cfg);
+        let target_route = routes
+            .iter()
+            .find(|r| r.route_kind == route)
+            .ok_or_else(|| "Unknown mobile route.".to_string())?;
+        if !target_route.ready || target_route.ws_url.is_empty() {
+            return Err(target_route.detail.clone());
+        }
+
+        let local = self.db.ensure_local_device_identity(&self.secrets)?;
+        let raw_code = generate_human_pairing_code()?;
+        let code_hash = sha256_hex(raw_code.as_bytes());
+        let code_hint = format!("{}••••", &raw_code[..4]);
+        let invite_id = new_id("minv")?;
+        let now = now_ms();
+        let expires_at = now + INVITE_TTL_MS;
+        let clean_label: String = label.unwrap_or_default().trim().chars().take(64).collect();
+
+        // Store the active invite secret strictly in OS-encrypted SecretStore (deleted on use/cancel).
+        self.secrets.set(&invite_secret_key(&invite_id), &raw_code)?;
+
+        {
+            let conn = self.db.lock_conn()?;
+            conn.execute(
+                "INSERT INTO mobile_pairing_invites
+                 (id, code_hash, code_hint, route_kind, scope, label, created_at, expires_at, failed_attempts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+                params![
+                    invite_id,
+                    code_hash,
+                    code_hint,
+                    route,
+                    scope_val,
+                    clean_label,
+                    now,
+                    expires_at,
+                ],
+            )
+            .map_err(|e| format!("Failed to save mobile pairing invite: {e}"))?;
+        }
+
+        let fp_prefix: String = local.fingerprint.chars().take(9).collect();
+        let formatted_code = format_pairing_code(&raw_code);
+        let pairing_uri = build_mobile_pairing_uri(
+            &local.device_id,
+            &fp_prefix,
+            &raw_code,
+            &route,
+            &target_route.ws_url,
+            &local.display_name,
+        );
+
+        let _ = self.db.log_mobile_activity(
+            "invite_created",
+            None,
+            "",
+            &route,
+            &target_route.ws_url,
+            "recorded",
+            "Created 10-minute single-use phone pairing code.",
+        );
+        self.notify_changed();
+
+        Ok(MobilePairingInviteView {
+            id: invite_id,
+            code_hint,
+            route_kind: route,
+            scope: scope_val,
+            label: clean_label,
+            pairing_code: Some(formatted_code),
+            pairing_uri: Some(pairing_uri),
+            ws_url: Some(target_route.ws_url.clone()),
+            created_at: now,
+            expires_at,
+            consumed_at: None,
+            revoked_at: None,
+            failed_attempts: 0,
+        })
+    }
+
+    pub fn cancel_pairing_invite(&self, invite_id: &str) -> Result<(), String> {
+        let now = now_ms();
+        let _ = self.secrets.delete(&invite_secret_key(invite_id));
+        let conn = self.db.lock_conn()?;
+        conn.execute(
+            "UPDATE mobile_pairing_invites SET revoked_at = ?1 WHERE id = ?2 AND consumed_at IS NULL",
+            params![now, invite_id],
+        )
+        .map_err(|e| format!("Failed to cancel mobile pairing invite: {e}"))?;
+        drop(conn);
+        let _ = self.db.log_mobile_activity(
+            "invite_cancelled",
+            None,
+            "",
+            "lan",
+            "",
+            "recorded",
+            "Cancelled unused phone pairing code.",
+        );
+        self.notify_changed();
+        Ok(())
+    }
+
+    pub fn revoke_paired_phone(
+        &self,
+        phone_id: &str,
+        reason: Option<String>,
+    ) -> Result<MobileGatewayOverview, String> {
+        let now = now_ms();
+        let clean_reason: String = reason
+            .unwrap_or_else(|| "Revoked by owner from desktop".into())
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
+
+        // 1. Delete stored device token from OS-encrypted SecretStore immediately.
+        let _ = self.secrets.delete(&phone_token_secret_key(phone_id));
+
+        // 2. Mark revoked in SQLite.
+        let (phone_name, route_kind): (String, String) = {
+            let conn = self.db.lock_conn()?;
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT display_name, last_route_kind FROM paired_phones WHERE phone_id = ?1",
+                    params![phone_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to find paired phone: {e}"))?;
+            let Some((name, rk)) = row else {
+                return Err("Paired phone not found.".into());
+            };
+            conn.execute(
+                "UPDATE paired_phones
+                 SET status = 'revoked', revoked_at = ?1, revoked_reason = ?2, auth_token_hash = ''
+                 WHERE phone_id = ?3",
+                params![now, clean_reason, phone_id],
+            )
+            .map_err(|e| format!("Failed to revoke paired phone: {e}"))?;
+            (name, rk)
+        };
+
+        // 3. Push encrypted `session.revoked` event and drop active WebSocket immediately.
+        if let Ok(mut map) = self.active_sessions.lock() {
+            if let Some(sess) = map.remove(phone_id) {
+                sess.revoked.store(true, Ordering::Release);
+                let event_payload = json!({
+                    "kind": "event",
+                    "event": "session.revoked",
+                    "payload": {
+                        "phoneId": phone_id,
+                        "reason": clean_reason,
+                        "revokedAt": now,
+                    }
+                });
+                if let Ok(bytes) = serde_json::to_vec(&event_payload) {
+                    if let (Ok(mut cipher), Ok(mut writer)) =
+                        (sess.cipher.lock(), sess.writer.lock())
+                    {
+                        if let Ok(enc_body) = cipher.encrypt_frame_body(&bytes) {
+                            let _ = write_ws_frame(&mut writer, 0x2, &enc_body, false);
+                        }
+                        let _ = write_ws_close_frame(&mut writer, 1008, "Access revoked");
+                        let _ = writer.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
+
+        let _ = self.db.log_mobile_activity(
+            "phone_revoked",
+            Some(phone_id),
+            &phone_name,
+            &route_kind,
+            "",
+            "revoked",
+            &clean_reason,
+        );
+        self.notify_changed();
+        self.get_overview()
+    }
+}
+
+// ---- Connection Handling, E2EE Handshake & Encrypted RPC Dispatch ----
+
+fn compute_client_pair_proof(
+    normalized_code: &str,
+    client_eph_pub: &str,
+    client_nonce: &str,
+    phone_id: &str,
+    route_kind: &str,
+) -> String {
+    let msg = format!("pair|{client_eph_pub}|{client_nonce}|{phone_id}|{route_kind}");
+    hex_encode(&hmac_sha256(normalized_code.as_bytes(), msg.as_bytes()))
+}
+
+fn compute_client_session_proof(
+    device_token: &str,
+    client_eph_pub: &str,
+    client_nonce: &str,
+    phone_id: &str,
+) -> String {
+    let msg = format!("session|{client_eph_pub}|{client_nonce}|{phone_id}");
+    hex_encode(&hmac_sha256(device_token.as_bytes(), msg.as_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_handshake_transcript_hash(
+    mode: &str,
+    phone_id: &str,
+    route_kind: &str,
+    client_eph_pub: &str,
+    client_nonce: &str,
+    host_device_id: &str,
+    host_fingerprint: &str,
+    server_eph_pub: &str,
+    server_nonce: &str,
+) -> [u8; 32] {
+    let transcript = format!(
+        "{MOBILE_PROTOCOL_VERSION}|{mode}|{phone_id}|{route_kind}|{client_eph_pub}|{client_nonce}|{host_device_id}|{host_fingerprint}|{server_eph_pub}|{server_nonce}"
+    );
+    sha256_bytes(transcript.as_bytes())
+}
+
+fn compute_server_proof(auth_secret: &str, transcript_hash: &[u8; 32]) -> String {
+    let mut msg = Vec::with_capacity(7 + 32);
+    msg.extend_from_slice(b"server|");
+    msg.extend_from_slice(transcript_hash);
+    hex_encode(&hmac_sha256(auth_secret.as_bytes(), &msg))
+}
+
+struct VerifiedHandshakeAuth {
+    mode: String,
+    scope: String,
+    auth_secret: String,
+    invite_id: Option<String>,
+}
+
+fn verify_client_hello_auth(
+    db: &Database,
+    secrets: &SecretStore,
+    hello: &MobileClientHello,
+    remote_addr: &str,
+) -> Result<VerifiedHandshakeAuth, (String, String)> {
+    let now = now_ms();
+
+    if hello.mode == "pair" {
+        let conn = db
+            .lock_conn()
+            .map_err(|e| ("invalid_request".into(), e))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, code_hash, route_kind, scope, expires_at, consumed_at, revoked_at, failed_attempts
+                 FROM mobile_pairing_invites
+                 ORDER BY created_at DESC
+                 LIMIT 25",
+            )
+            .map_err(|e| ("invalid_request".into(), format!("DB error: {e}")))?;
+
+        struct InviteRow {
+            id: String,
+            code_hash: String,
+            route_kind: String,
+            scope: String,
+            expires_at: i64,
+            consumed_at: Option<i64>,
+            revoked_at: Option<i64>,
+            failed_attempts: i64,
+        }
+        let rows: Vec<InviteRow> = stmt
+            .query_map([], |r| {
+                Ok(InviteRow {
+                    id: r.get(0)?,
+                    code_hash: r.get(1)?,
+                    route_kind: r.get(2)?,
+                    scope: r.get(3)?,
+                    expires_at: r.get(4)?,
+                    consumed_at: r.get(5)?,
+                    revoked_at: r.get(6)?,
+                    failed_attempts: r.get(7)?,
+                })
+            })
+            .map_err(|e| ("invalid_request".into(), format!("DB query error: {e}")))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        drop(conn);
+
+        let candidates: Vec<&InviteRow> = if let Some(req_id) = hello.invite_id.as_deref() {
+            rows.iter().filter(|r| r.id == req_id).collect()
+        } else {
+            rows.iter()
+                .filter(|r| r.consumed_at.is_none() && r.revoked_at.is_none())
+                .collect()
+        };
+
+        if candidates.is_empty() {
+            let _ = db.log_mobile_activity(
+                "pairing_denied",
+                Some(&hello.phone_id),
+                &hello.display_name,
+                &hello.route_kind,
+                remote_addr,
+                "denied",
+                "No active phone pairing code found.",
+            );
+            return Err((
+                "invalid_code".into(),
+                "No active pairing code was found. Generate a fresh code on desktop.".into(),
+            ));
+        }
+
+        let mut saw_expired = false;
+        let mut saw_locked = false;
+        let mut saw_route_mismatch = false;
+
+        for inv in &candidates {
+            if inv.consumed_at.is_some() || inv.revoked_at.is_some() {
+                continue;
+            }
+            if inv.failed_attempts >= MAX_INVITE_FAILED_ATTEMPTS {
+                saw_locked = true;
+                continue;
+            }
+            if now > inv.expires_at {
+                saw_expired = true;
+                let _ = secrets.delete(&invite_secret_key(&inv.id));
+                continue;
+            }
+
+            let Some(raw_code) = secrets
+                .get(&invite_secret_key(&inv.id))
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            if !constant_time_eq(sha256_hex(raw_code.as_bytes()).as_bytes(), inv.code_hash.as_bytes()) {
+                continue;
+            }
+
+            // First check proof under the invite's own route to detect cross-route replay explicitly.
+            let expected_same_route = compute_client_pair_proof(
+                &raw_code,
+                &hello.client_ephemeral_pub,
+                &hello.client_nonce,
+                &hello.phone_id,
+                &hello.route_kind,
+            );
+            if constant_time_eq(
+                hello.auth_proof.to_ascii_lowercase().as_bytes(),
+                expected_same_route.as_bytes(),
+            ) {
+                if inv.route_kind != hello.route_kind {
+                    saw_route_mismatch = true;
+                    let _ = db.log_mobile_activity(
+                        "pairing_denied",
+                        Some(&hello.phone_id),
+                        &hello.display_name,
+                        &hello.route_kind,
+                        remote_addr,
+                        "denied",
+                        &format!(
+                            "Pairing code was created for {} route, not {}.",
+                            inv.route_kind, hello.route_kind
+                        ),
+                    );
+                    continue;
+                }
+
+                // Atomically consume the single-use invite and delete its secret!
+                let conn = db
+                    .lock_conn()
+                    .map_err(|e| ("invalid_request".into(), e))?;
+                let updated = conn
+                    .execute(
+                        "UPDATE mobile_pairing_invites
+                         SET consumed_at = ?1, consumed_by_phone_id = ?2
+                         WHERE id = ?3 AND consumed_at IS NULL AND revoked_at IS NULL
+                           AND expires_at >= ?1 AND failed_attempts < ?4",
+                        params![now, hello.phone_id, inv.id, MAX_INVITE_FAILED_ATTEMPTS],
+                    )
+                    .map_err(|e| ("invalid_request".into(), format!("DB update error: {e}")))?;
+                drop(conn);
+                let _ = secrets.delete(&invite_secret_key(&inv.id));
+                if updated == 0 {
+                    return Err((
+                        "invite_expired".into(),
+                        "That pairing code was already used or expired.".into(),
+                    ));
+                }
+
+                return Ok(VerifiedHandshakeAuth {
+                    mode: "pair".into(),
+                    scope: inv.scope.clone(),
+                    auth_secret: raw_code,
+                    invite_id: Some(inv.id.clone()),
+                });
+            }
+        }
+
+        if saw_route_mismatch {
+            return Err((
+                "route_mismatch".into(),
+                "This pairing code was generated for a different connection route.".into(),
+            ));
+        }
+        if saw_locked {
+            let _ = db.log_mobile_activity(
+                "pairing_denied",
+                Some(&hello.phone_id),
+                &hello.display_name,
+                &hello.route_kind,
+                remote_addr,
+                "denied",
+                "Pairing code locked after 5 failed attempts.",
+            );
+            return Err((
+                "invite_locked".into(),
+                "Pairing code locked after too many incorrect attempts. Generate a new code on desktop."
+                    .into(),
+            ));
+        }
+        if saw_expired {
+            let _ = db.log_mobile_activity(
+                "pairing_denied",
+                Some(&hello.phone_id),
+                &hello.display_name,
+                &hello.route_kind,
+                remote_addr,
+                "denied",
+                "Rejected expired phone pairing code.",
+            );
+            return Err((
+                "invite_expired".into(),
+                "That pairing code expired. Generate a fresh code on desktop.".into(),
+            ));
+        }
+
+        // Increment failed_attempts on all currently active unconsumed invites.
+        {
+            let conn = db
+                .lock_conn()
+                .map_err(|e| ("invalid_request".into(), e))?;
+            for inv in &candidates {
+                if inv.consumed_at.is_none()
+                    && inv.revoked_at.is_none()
+                    && now <= inv.expires_at
+                    && inv.failed_attempts < MAX_INVITE_FAILED_ATTEMPTS
+                {
+                    let new_attempts = inv.failed_attempts + 1;
+                    let _ = conn.execute(
+                        "UPDATE mobile_pairing_invites SET failed_attempts = ?1 WHERE id = ?2",
+                        params![new_attempts, inv.id],
+                    );
+                    if new_attempts >= MAX_INVITE_FAILED_ATTEMPTS {
+                        let _ = secrets.delete(&invite_secret_key(&inv.id));
+                    }
+                }
+            }
+        }
+        let _ = db.log_mobile_activity(
+            "pairing_denied",
+            Some(&hello.phone_id),
+            &hello.display_name,
+            &hello.route_kind,
+            remote_addr,
+            "denied",
+            "Rejected invalid phone pairing code.",
+        );
+        return Err((
+            "invalid_code".into(),
+            "Invalid pairing code. Check the code shown on desktop and try again.".into(),
+        ));
+    }
+
+    if hello.mode == "session" {
+        let row: Option<(String, String, String, String)> = {
+            let conn = db
+                .lock_conn()
+                .map_err(|e| ("invalid_request".into(), e))?;
+            conn.query_row(
+                "SELECT display_name, status, scope, auth_token_hash
+                 FROM paired_phones WHERE phone_id = ?1",
+                params![hello.phone_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| ("invalid_request".into(), format!("DB read error: {e}")))?
+        };
+
+        let Some((stored_name, status, scope, stored_hash)) = row else {
+            let _ = db.log_mobile_activity(
+                "unpaired_denied",
+                Some(&hello.phone_id),
+                &hello.display_name,
+                &hello.route_kind,
+                remote_addr,
+                "denied",
+                "Blocked connection attempt from an unpaired phone.",
+            );
+            return Err((
+                "unpaired".into(),
+                "This phone is not paired with this computer.".into(),
+            ));
+        };
+
+        if status != "paired" {
+            let _ = db.log_mobile_activity(
+                "revoked_denied",
+                Some(&hello.phone_id),
+                &stored_name,
+                &hello.route_kind,
+                remote_addr,
+                "denied",
+                "Blocked reconnect attempt from a revoked phone.",
+            );
+            return Err((
+                "revoked".into(),
+                "Access for this phone was revoked. Pair again with a new code from desktop."
+                    .into(),
+            ));
+        }
+
+        let Some(token) = secrets
+            .get(&phone_token_secret_key(&hello.phone_id))
+            .ok()
+            .flatten()
+        else {
+            return Err((
+                "auth_failed".into(),
+                "Stored device session credential is unavailable. Pair this phone again.".into(),
+            ));
+        };
+
+        if !constant_time_eq(sha256_hex(token.as_bytes()).as_bytes(), stored_hash.as_bytes()) {
+            return Err(("auth_failed".into(), "Device session token mismatch.".into()));
+        }
+
+        let expected_proof = compute_client_session_proof(
+            &token,
+            &hello.client_ephemeral_pub,
+            &hello.client_nonce,
+            &hello.phone_id,
+        );
+        if !constant_time_eq(
+            hello.auth_proof.to_ascii_lowercase().as_bytes(),
+            expected_proof.as_bytes(),
+        ) {
+            let _ = db.log_mobile_activity(
+                "auth_denied",
+                Some(&hello.phone_id),
+                &stored_name,
+                &hello.route_kind,
+                remote_addr,
+                "denied",
+                "Rejected invalid device authentication proof.",
+            );
+            return Err(("auth_failed".into(), "Phone authentication failed.".into()));
+        }
+
+        return Ok(VerifiedHandshakeAuth {
+            mode: "session".into(),
+            scope,
+            auth_secret: token,
+            invite_id: None,
+        });
+    }
+
+    Err((
+        "invalid_request".into(),
+        "Unsupported handshake mode. Expected 'pair' or 'session'.".into(),
+    ))
+}
+
+fn handle_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    db: Arc<Database>,
+    secrets: Arc<SecretStore>,
+    active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
+    stop_flag: Arc<AtomicBool>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let remote_addr = peer_addr.to_string();
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(SOCKET_HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
+
+    let Ok(mut write_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+
+    // 1. Parse HTTP/1.1 request line + headers.
+    let Ok((method, path, headers)) = read_http_request(&mut reader) else {
+        let _ = write_http_response(&mut write_stream, "400 Bad Request", "application/json", r#"{"error":"Malformed request"}"#);
+        return;
+    };
+
+    if method != "GET" {
+        let _ = write_http_response(&mut write_stream, "405 Method Not Allowed", "application/json", r#"{"error":"Method not allowed"}"#);
+        return;
+    }
+
+    // 2. Unauthenticated `/health` endpoint — returns ONLY safe identity metadata, ZERO user data.
+    if path == "/health" || path.starts_with("/health?") {
+        let body = match (
+            db.ensure_local_device_identity(&secrets),
+            db.ensure_mobile_gateway_config(),
+        ) {
+            (Ok(local), Ok(cfg)) => {
+                let fp_prefix: String = local.fingerprint.chars().take(9).collect();
+                json!({
+                    "protocol": MOBILE_PROTOCOL_VERSION,
+                    "status": "ok",
+                    "hostDeviceId": local.device_id,
+                    "hostDisplayName": local.display_name,
+                    "fingerprintPrefix": fp_prefix,
+                    "routeKind": cfg.active_route_kind,
+                })
+                .to_string()
+            }
+            _ => r#"{"protocol":"mbots-mobile-v1","status":"error"}"#.to_string(),
+        };
+        let _ = write_http_response(&mut write_stream, "200 OK", "application/json", &body);
+        return;
+    }
+
+    if path != "/ws/mobile" && !path.starts_with("/ws/mobile?") {
+        let _ = write_http_response(&mut write_stream, "404 Not Found", "application/json", r#"{"error":"Not found"}"#);
+        return;
+    }
+
+    // 3. Validate RFC 6455 WebSocket upgrade headers.
+    let upgrade_ok = headers
+        .get("upgrade")
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let conn_ok = headers.get("connection").is_some_and(|v| {
+        v.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    let version_ok = headers.get("sec-websocket-version").map(|s| s.as_str()) == Some("13");
+    let Some(ws_key) = headers.get("sec-websocket-key").filter(|k| !k.is_empty()) else {
+        let _ = write_http_response(&mut write_stream, "400 Bad Request", "application/json", r#"{"error":"Missing Sec-WebSocket-Key"}"#);
+        return;
+    };
+    if !upgrade_ok || !conn_ok || !version_ok {
+        let _ = write_http_response(&mut write_stream, "400 Bad Request", "application/json", r#"{"error":"Invalid WebSocket upgrade headers"}"#);
+        return;
+    }
+
+    let accept_val = compute_ws_accept(ws_key);
+    let upgrade_resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
+    );
+    if write_stream.write_all(upgrade_resp.as_bytes()).is_err() || write_stream.flush().is_err() {
+        return;
+    }
+
+    // 4. Read ClientHello (JSON text frame).
+    let Ok(Some((opcode, hello_bytes))) = read_ws_frame(&mut reader, true) else {
+        return;
+    };
+    if opcode != 0x1 {
+        send_handshake_error(&mut write_stream, "invalid_request", "Expected ClientHello text frame.");
+        return;
+    }
+    let Ok(hello) = serde_json::from_slice::<MobileClientHello>(&hello_bytes) else {
+        send_handshake_error(&mut write_stream, "invalid_request", "Invalid ClientHello JSON payload.");
+        return;
+    };
+    if hello.msg_type != "client_hello" {
+        send_handshake_error(&mut write_stream, "invalid_request", "Expected client_hello message.");
+        return;
+    }
+    if hello.protocol != MOBILE_PROTOCOL_VERSION {
+        send_handshake_error(
+            &mut write_stream,
+            "unsupported_protocol",
+            "Incompatible mobile protocol version. Update M Bots Desktop or Mobile.",
+        );
+        return;
+    }
+    if hello.phone_id.trim().is_empty()
+        || hello.phone_id.len() > 96
+        || !is_valid_mobile_platform(&hello.platform)
+        || !is_valid_mobile_route(&hello.route_kind)
+    {
+        send_handshake_error(&mut write_stream, "invalid_request", "Invalid phone metadata.");
+        return;
+    }
+
+    let Ok(client_pub_vec) = base64url_decode(&hello.client_ephemeral_pub) else {
+        send_handshake_error(&mut write_stream, "invalid_request", "Invalid client ephemeral public key.");
+        return;
+    };
+    let Ok(client_nonce_vec) = base64url_decode(&hello.client_nonce) else {
+        send_handshake_error(&mut write_stream, "invalid_request", "Invalid client nonce.");
+        return;
+    };
+    if client_pub_vec.len() != 32 || client_nonce_vec.len() != 16 {
+        send_handshake_error(&mut write_stream, "invalid_request", "Invalid ephemeral key or nonce length.");
+        return;
+    }
+    let mut client_pub = [0u8; 32];
+    client_pub.copy_from_slice(&client_pub_vec);
+
+    // 5. Authenticate pairing code or stored session token.
+    let auth = match verify_client_hello_auth(&db, &secrets, &hello, &remote_addr) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            send_handshake_error(&mut write_stream, &code, &msg);
+            if let Some(cb) = on_change.as_ref() {
+                cb();
+            }
+            return;
+        }
+    };
+
+    // 6. Compute ephemeral X25519 shared secret + transcript-bound ServerHello + SessionCipher.
+    let Ok(local) = db.ensure_local_device_identity(&secrets) else {
+        send_handshake_error(&mut write_stream, "invalid_request", "Host identity unavailable.");
+        return;
+    };
+    let Ok((server_priv, server_pub)) = x25519_keypair() else {
+        send_handshake_error(&mut write_stream, "invalid_request", "Key generation failed.");
+        return;
+    };
+    let Ok(shared_secret) = x25519_shared_secret(&server_priv, &client_pub) else {
+        send_handshake_error(&mut write_stream, "invalid_request", "Rejected invalid peer key.");
+        return;
+    };
+    let mut server_nonce_bytes = [0u8; 16];
+    if fill_os_random(&mut server_nonce_bytes).is_err() {
+        return;
+    }
+    let server_pub_b64 = base64url_encode(&server_pub);
+    let server_nonce_b64 = base64url_encode(&server_nonce_bytes);
+    let transcript_hash = compute_handshake_transcript_hash(
+        &auth.mode,
+        &hello.phone_id,
+        &hello.route_kind,
+        &hello.client_ephemeral_pub,
+        &hello.client_nonce,
+        &local.device_id,
+        &local.fingerprint,
+        &server_pub_b64,
+        &server_nonce_b64,
+    );
+    let server_proof = compute_server_proof(&auth.auth_secret, &transcript_hash);
+
+    let server_hello = MobileServerHello {
+        msg_type: "server_hello".into(),
+        protocol: MOBILE_PROTOCOL_VERSION.into(),
+        host_device_id: local.device_id.clone(),
+        host_display_name: local.display_name.clone(),
+        host_fingerprint: local.fingerprint.clone(),
+        server_ephemeral_pub: server_pub_b64,
+        server_nonce: server_nonce_b64,
+        server_proof,
+        scope: auth.scope.clone(),
+        route_kind: hello.route_kind.clone(),
+    };
+    let Ok(sh_bytes) = serde_json::to_vec(&server_hello) else {
+        return;
+    };
+    if write_ws_frame(&mut write_stream, 0x1, &sh_bytes, false).is_err() {
+        return;
+    }
+
+    let cipher = Arc::new(Mutex::new(SessionCipher::derive_with_domain(
+        SessionRole::Server,
+        &shared_secret,
+        &transcript_hash,
+        MOBILE_HKDF_INFO,
+        MOBILE_FRAME_DOMAIN,
+    )));
+    let writer_arc = Arc::new(Mutex::new(write_stream));
+    let revoked_flag = Arc::new(AtomicBool::new(false));
+    let session_id = new_id("msess").unwrap_or_else(|_| format!("msess-{}", now_ms()));
+
+    // Register active session (replacing any older live socket for this phone_id).
+    if let Ok(mut map) = active_sessions.lock() {
+        if let Some(prev) = map.insert(
+            hello.phone_id.clone(),
+            ActivePhoneSession {
+                session_id: session_id.clone(),
+                writer: Arc::clone(&writer_arc),
+                cipher: Arc::clone(&cipher),
+                revoked: Arc::clone(&revoked_flag),
+            },
+        ) {
+            prev.revoked.store(true, Ordering::Release);
+            if let Ok(mut w) = prev.writer.lock() {
+                let _ = write_ws_close_frame(&mut w, 1000, "Replaced by newer connection");
+                let _ = w.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    // Update last_seen_at for reconnected sessions.
+    if auth.mode == "session" {
+        let now = now_ms();
+        if let Ok(conn) = db.lock_conn() {
+            let _ = conn.execute(
+                "UPDATE paired_phones
+                 SET last_seen_at = ?1, last_route_kind = ?2, last_endpoint = ?3,
+                     os_version = CASE WHEN ?4 <> '' THEN ?4 ELSE os_version END,
+                     app_version = CASE WHEN ?5 <> '' THEN ?5 ELSE app_version END
+                 WHERE phone_id = ?6 AND status = 'paired'",
+                params![
+                    now,
+                    hello.route_kind,
+                    remote_addr,
+                    hello.os_version,
+                    hello.app_version,
+                    hello.phone_id,
+                ],
+            );
+        }
+        let _ = db.log_mobile_activity(
+            "session_reconnected",
+            Some(&hello.phone_id),
+            &hello.display_name,
+            &hello.route_kind,
+            &remote_addr,
+            "reconnected",
+            "Paired phone reconnected over E2EE WebSocket.",
+        );
+    }
+
+    if let Some(cb) = on_change.as_ref() {
+        cb();
+    }
+
+    // 7. Encrypted RPC Loop (switch socket to short poll timeout for clean shutdown).
+    let _ = reader.get_ref().set_read_timeout(Some(SOCKET_POLL_TIMEOUT));
+    let mut pair_completed = auth.mode == "session";
+
+    while !stop_flag.load(Ordering::Acquire) && !revoked_flag.load(Ordering::Acquire) {
+        match read_ws_frame(&mut reader, true) {
+            Ok(Some((0x2, enc_body))) => {
+                let plaintext = {
+                    let Ok(mut c) = cipher.lock() else {
+                        break;
+                    };
+                    match c.decrypt_frame_body(&enc_body) {
+                        Ok(pt) => pt,
+                        Err(err) => {
+                            let _ = db.log_mobile_activity(
+                                "frame_rejected",
+                                Some(&hello.phone_id),
+                                &hello.display_name,
+                                &hello.route_kind,
+                                &remote_addr,
+                                "denied",
+                                &err,
+                            );
+                            if let Ok(mut w) = writer_arc.lock() {
+                                let _ = write_ws_close_frame(&mut w, 1002, "Encrypted frame error");
+                            }
+                            break;
+                        }
+                    }
+                };
+
+                let response_json = match serde_json::from_slice::<MobileRpcRequest>(&plaintext) {
+                    Ok(req) if req.kind == "rpc_request" => dispatch_encrypted_rpc(
+                        &req,
+                        &hello,
+                        &auth,
+                        &mut pair_completed,
+                        &remote_addr,
+                        &db,
+                        &secrets,
+                        on_change.as_ref(),
+                    ),
+                    _ => json!({
+                        "kind": "rpc_response",
+                        "id": "",
+                        "ok": false,
+                        "error": { "code": "invalid_request", "message": "Malformed encrypted RPC envelope." }
+                    }),
+                };
+
+                if let Ok(resp_bytes) = serde_json::to_vec(&response_json) {
+                    let enc_resp = {
+                        let Ok(mut c) = cipher.lock() else {
+                            break;
+                        };
+                        match c.encrypt_frame_body(&resp_bytes) {
+                            Ok(b) => b,
+                            Err(_) => break,
+                        }
+                    };
+                    let Ok(mut w) = writer_arc.lock() else {
+                        break;
+                    };
+                    if write_ws_frame(&mut w, 0x2, &enc_resp, false).is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(Some((0x9, ping_payload))) => {
+                // RFC 6455 Ping -> Pong
+                if let Ok(mut w) = writer_arc.lock() {
+                    let _ = write_ws_frame(&mut w, 0xA, &ping_payload, false);
+                }
+            }
+            Ok(Some((0xA, _))) => {
+                // Pong ignored
+            }
+            Ok(Some((0x8, _))) => {
+                // Clean WebSocket close
+                if let Ok(mut w) = writer_arc.lock() {
+                    let _ = write_ws_close_frame(&mut w, 1000, "Closed");
+                }
+                break;
+            }
+            Ok(Some((0x1, _))) => {
+                // Reject unencrypted text frames once E2EE session is active!
+                let _ = db.log_mobile_activity(
+                    "plaintext_rejected",
+                    Some(&hello.phone_id),
+                    &hello.display_name,
+                    &hello.route_kind,
+                    &remote_addr,
+                    "denied",
+                    "Rejected unencrypted text frame on active E2EE session.",
+                );
+                if let Ok(mut w) = writer_arc.lock() {
+                    let _ = write_ws_close_frame(&mut w, 1002, "E2EE binary frames required");
+                }
+                break;
+            }
+            Ok(None) => {
+                // Poll timeout: re-check stop/revoked flags.
+                continue;
+            }
+            Ok(Some(_)) | Err(_) => {
+                break;
+            }
+        }
+    }
+
+    // Remove session from registry only if it is still THIS session_id.
+    let was_revoked = revoked_flag.load(Ordering::Acquire);
+    if let Ok(mut map) = active_sessions.lock() {
+        if map
+            .get(&hello.phone_id)
+            .is_some_and(|s| s.session_id == session_id)
+        {
+            map.remove(&hello.phone_id);
+        }
+    }
+    if !was_revoked && pair_completed {
+        let _ = db.log_mobile_activity(
+            "session_disconnected",
+            Some(&hello.phone_id),
+            &hello.display_name,
+            &hello.route_kind,
+            &remote_addr,
+            "disconnected",
+            "Phone disconnected cleanly.",
+        );
+    }
+    if let Some(cb) = on_change.as_ref() {
+        cb();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_encrypted_rpc(
+    req: &MobileRpcRequest,
+    hello: &MobileClientHello,
+    auth: &VerifiedHandshakeAuth,
+    pair_completed: &mut bool,
+    remote_addr: &str,
+    db: &Database,
+    secrets: &SecretStore,
+    on_change: Option<&Arc<dyn Fn() + Send + Sync>>,
+) -> JsonValue {
+    let ok = |result: JsonValue| {
+        json!({
+            "kind": "rpc_response",
+            "id": req.id,
+            "ok": true,
+            "result": result,
+        })
+    };
+    let err = |code: &str, msg: &str| {
+        json!({
+            "kind": "rpc_response",
+            "id": req.id,
+            "ok": false,
+            "error": { "code": code, "message": msg },
+        })
+    };
+
+    // Enforce that pairing sessions MUST call `pair.complete` before other RPCs.
+    if !*pair_completed && req.method != "pair.complete" {
+        return err(
+            "pairing_incomplete",
+            "Complete pairing via pair.complete before calling workspace RPCs.",
+        );
+    }
+
+    match req.method.as_str() {
+        "pair.complete" => {
+            if auth.mode != "pair" {
+                return err("invalid_state", "pair.complete is only valid during initial pairing.");
+            }
+            if *pair_completed {
+                return err("already_paired", "Pairing has already completed for this session.");
+            }
+            let Ok(local) = db.ensure_local_device_identity(secrets) else {
+                return err("internal_error", "Host identity unavailable.");
+            };
+            let Ok(device_token) = generate_random_token() else {
+                return err("internal_error", "Failed to generate device token.");
+            };
+            let token_hash = sha256_hex(device_token.as_bytes());
+            let device_fp = format_device_fingerprint(&sha256_bytes(
+                format!("mbots-phone|{}|{}", hello.phone_id, hello.platform).as_bytes(),
+            ));
+            let now = now_ms();
+            let clean_name: String = if hello.display_name.trim().is_empty() {
+                if hello.platform == "ios" {
+                    "iPhone".into()
+                } else {
+                    "Android Phone".into()
+                }
+            } else {
+                hello.display_name.trim().chars().take(64).collect()
+            };
+
+            if let Err(e) = secrets.set(&phone_token_secret_key(&hello.phone_id), &device_token) {
+                return err("internal_error", &e);
+            }
+            {
+                let Ok(conn) = db.lock_conn() else {
+                    return err("internal_error", "Database lock failed.");
+                };
+                if let Err(e) = conn.execute(
+                    "INSERT INTO paired_phones
+                     (phone_id, display_name, platform, os_version, app_version,
+                      device_fingerprint, scope, last_route_kind, last_endpoint,
+                      auth_token_hash, status, paired_at, last_seen_at, revoked_at, revoked_reason)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'paired', ?11, ?11, NULL, '')
+                     ON CONFLICT(phone_id) DO UPDATE SET
+                      display_name = excluded.display_name,
+                      platform = excluded.platform,
+                      os_version = excluded.os_version,
+                      app_version = excluded.app_version,
+                      device_fingerprint = excluded.device_fingerprint,
+                      scope = excluded.scope,
+                      last_route_kind = excluded.last_route_kind,
+                      last_endpoint = excluded.last_endpoint,
+                      auth_token_hash = excluded.auth_token_hash,
+                      status = 'paired',
+                      paired_at = excluded.paired_at,
+                      last_seen_at = excluded.last_seen_at,
+                      revoked_at = NULL,
+                      revoked_reason = ''",
+                    params![
+                        hello.phone_id,
+                        clean_name,
+                        hello.platform,
+                        hello.os_version.chars().take(48).collect::<String>(),
+                        hello.app_version.chars().take(32).collect::<String>(),
+                        device_fp,
+                        auth.scope,
+                        hello.route_kind,
+                        remote_addr,
+                        token_hash,
+                        now,
+                    ],
+                ) {
+                    let _ = secrets.delete(&phone_token_secret_key(&hello.phone_id));
+                    return err("internal_error", &format!("Failed to persist paired phone: {e}"));
+                }
+            }
+
+            *pair_completed = true;
+            let _ = db.log_mobile_activity(
+                "phone_paired",
+                Some(&hello.phone_id),
+                &clean_name,
+                &hello.route_kind,
+                remote_addr,
+                "allowed",
+                &format!(
+                    "Paired {} via {} (invite {}).",
+                    hello.platform,
+                    hello.route_kind,
+                    auth.invite_id.as_deref().unwrap_or("-")
+                ),
+            );
+            if let Some(cb) = on_change {
+                cb();
+            }
+
+            ok(json!({
+                "phoneId": hello.phone_id,
+                "deviceToken": device_token,
+                "scope": auth.scope,
+                "hostDeviceId": local.device_id,
+                "hostDisplayName": local.display_name,
+                "hostFingerprint": local.fingerprint,
+                "pairedAt": now,
+            }))
+        }
+
+        "ping" => {
+            let host_id = db
+                .ensure_local_device_identity(secrets)
+                .map(|l| l.device_id)
+                .unwrap_or_default();
+            ok(json!({
+                "serverTimeMs": now_ms(),
+                "hostDeviceId": host_id,
+                "routeKind": hello.route_kind,
+                "protocol": MOBILE_PROTOCOL_VERSION,
+            }))
+        }
+
+        "host.identity" => {
+            let Ok(local) = db.ensure_local_device_identity(secrets) else {
+                return err("internal_error", "Host identity unavailable.");
+            };
+            let cfg = db.ensure_mobile_gateway_config().unwrap_or(MobileGatewayConfigView {
+                enabled: true,
+                port: DEFAULT_MOBILE_GATEWAY_PORT,
+                active_route_kind: "lan".into(),
+                relay_url: String::new(),
+                updated_at: now_ms(),
+            });
+            let remote_cfgs = db.ensure_remote_route_configs().unwrap_or_default();
+            let paired_computers_count = db
+                .list_paired_computers_raw()
+                .map(|list| list.iter().filter(|c| c.status == "paired").count())
+                .unwrap_or(0);
+            let lan_ip = detect_lan_ipv4();
+            let mut available_routes = vec![json!({
+                "routeKind": "lan",
+                "enabled": true,
+                "endpoint": format!("ws://{lan_ip}:{}/ws/mobile", cfg.port),
+            })];
+            for r in &remote_cfgs {
+                if r.route_kind == "tailscale" {
+                    available_routes.push(json!({
+                        "routeKind": "tailscale",
+                        "enabled": r.enabled && !r.endpoint_host.trim().is_empty(),
+                        "endpoint": if r.endpoint_host.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("ws://{}:{}/ws/mobile", r.endpoint_host.trim(), cfg.port)
+                        },
+                    }));
+                } else if r.route_kind == "cloudflare" {
+                    available_routes.push(json!({
+                        "routeKind": "cloudflare",
+                        "enabled": r.enabled && r.access_policy_confirmed && !r.endpoint_host.trim().is_empty(),
+                        "endpoint": if r.endpoint_host.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("wss://{}/ws/mobile", r.endpoint_host.trim())
+                        },
+                    }));
+                }
+            }
+            available_routes.push(json!({
+                "routeKind": "relay",
+                "enabled": false,
+                "endpoint": cfg.relay_url,
+            }));
+
+            ok(json!({
+                "hostDeviceId": local.device_id,
+                "hostDisplayName": local.display_name,
+                "hostPlatform": current_platform_str(),
+                "hostFingerprint": local.fingerprint,
+                "role": local.role,
+                "activeRouteKind": cfg.active_route_kind,
+                "availableRoutes": available_routes,
+                "pairedComputersCount": paired_computers_count,
+            }))
+        }
+
+        "workspace.summary" => {
+            // Strictly safe summary: ZERO provider API keys, ZERO OAuth secrets, ZERO browser cookies!
+            let Ok(local) = db.ensure_local_device_identity(secrets) else {
+                return err("internal_error", "Host identity unavailable.");
+            };
+            let minions = db.list_minions().unwrap_or_default();
+            let channels_count = db.list_channels().map(|c| c.len()).unwrap_or(0);
+            let pending_approvals_count = db.list_pending_approvals().map(|a| a.len()).unwrap_or(0);
+            let paired_computers_count = db
+                .list_paired_computers_raw()
+                .map(|list| list.iter().filter(|c| c.status == "paired").count())
+                .unwrap_or(0);
+
+            let safe_minions: Vec<JsonValue> = minions
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "name": m.name,
+                        "roleId": m.role_id,
+                        "characterId": m.character_id,
+                        "paletteId": m.palette_id,
+                        "pinned": m.pinned_at.is_some(),
+                        "permissionLevel": m.permission_level,
+                        "assignedComputerId": m.assigned_computer_id,
+                        "computerAssignmentMode": m.computer_assignment_mode,
+                    })
+                })
+                .collect();
+
+            ok(json!({
+                "hostDeviceId": local.device_id,
+                "hostDisplayName": local.display_name,
+                "generatedAt": now_ms(),
+                "minions": safe_minions,
+                "channelsCount": channels_count,
+                "pendingApprovalsCount": pending_approvals_count,
+                "pairedComputersCount": paired_computers_count,
+            }))
+        }
+
+        _ => {
+            let _ = &req.params;
+            err(
+                "method_not_found",
+                &format!("Unknown or unsupported mobile RPC method: {}", req.method),
+            )
+        }
+    }
+}
+
+fn send_handshake_error(stream: &mut TcpStream, code: &str, message: &str) {
+    let payload = MobileHandshakeError {
+        msg_type: "handshake_error".into(),
+        code: code.into(),
+        message: message.into(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = write_ws_frame(stream, 0x1, &bytes, false);
+    }
+    let _ = write_ws_close_frame(stream, 1008, message);
+}
+
+// ---- Minimal Zero-Dependency HTTP/1.1 & RFC 6455 WebSocket Framing ----
+
+fn read_http_request(
+    reader: &mut BufReader<TcpStream>,
+) -> Result<(String, String, HashMap<String, String>), String> {
+    let mut raw = Vec::new();
+    while !raw.ends_with(b"\r\n\r\n") {
+        if raw.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err("HTTP header exceeded limit.".into());
+        }
+        let chunk = reader
+            .fill_buf()
+            .map_err(|e| format!("Failed reading HTTP request: {e}"))?;
+        if chunk.is_empty() {
+            return Err("Client closed connection before HTTP request completed.".into());
+        }
+        raw.push(chunk[0]);
+        reader.consume(1);
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| "Invalid UTF-8 HTTP request.")?;
+    let mut lines = text.split("\r\n");
+    let req_line = lines.next().ok_or("Empty HTTP request.")?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().ok_or("Missing HTTP method.")?.to_string();
+    let path = parts.next().ok_or("Missing HTTP path.")?.to_string();
+    let _version = parts.next().ok_or("Missing HTTP version.")?;
+
+    let mut headers = HashMap::new();
+    for line in lines.take_while(|l| !l.is_empty()) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    Ok((method, path, headers))
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> Result<(), String> {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("Failed to write HTTP response: {e}"))
+}
+
+fn read_ws_frame(
+    reader: &mut BufReader<TcpStream>,
+    require_masked: bool,
+) -> Result<Option<(u8, Vec<u8>)>, String> {
+    let mut assembled = Vec::new();
+    let mut initial_opcode: Option<u8> = None;
+
+    loop {
+        let mut hdr = [0u8; 2];
+        // Read first byte carefully so poll timeouts return Ok(None) cleanly at frame boundaries.
+        loop {
+            match reader.read(&mut hdr[..1]) {
+                Ok(0) => return Err("WebSocket closed.".into()),
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock)
+                        && initial_opcode.is_none() =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("WebSocket read error: {e}")),
+            }
+        }
+        reader
+            .read_exact(&mut hdr[1..])
+            .map_err(|e| format!("WebSocket header read error: {e}"))?;
+
+        let fin = (hdr[0] & 0x80) != 0;
+        let rsv = hdr[0] & 0x70;
+        let opcode = hdr[0] & 0x0f;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = (hdr[1] & 0x7f) as u64;
+
+        if rsv != 0 {
+            return Err("Unsupported WebSocket reserved bits.".into());
+        }
+        if require_masked && !masked {
+            return Err("Client WebSocket frames must be masked per RFC 6455.".into());
+        }
+
+        let payload_len: usize = if len_code <= 125 {
+            len_code as usize
+        } else if len_code == 126 {
+            let mut ext = [0u8; 2];
+            reader
+                .read_exact(&mut ext)
+                .map_err(|e| format!("Failed reading 16-bit frame length: {e}"))?;
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            reader
+                .read_exact(&mut ext)
+                .map_err(|e| format!("Failed reading 64-bit frame length: {e}"))?;
+            let v = u64::from_be_bytes(ext);
+            if v > MAX_WS_PAYLOAD_BYTES as u64 {
+                return Err("WebSocket frame exceeds maximum size.".into());
+            }
+            v as usize
+        };
+
+        if assembled.len().saturating_add(payload_len) > MAX_WS_PAYLOAD_BYTES {
+            return Err("Assembled WebSocket message exceeds maximum size.".into());
+        }
+
+        let mask_key = if masked {
+            let mut mk = [0u8; 4];
+            reader
+                .read_exact(&mut mk)
+                .map_err(|e| format!("Failed reading WebSocket mask key: {e}"))?;
+            Some(mk)
+        } else {
+            None
+        };
+
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            reader
+                .read_exact(&mut payload)
+                .map_err(|e| format!("Failed reading WebSocket payload: {e}"))?;
+            if let Some(mk) = mask_key {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mk[i & 3];
+                }
+            }
+        }
+
+        // Control frames (Close/Ping/Pong) cannot be fragmented and return immediately.
+        if opcode >= 0x8 {
+            return Ok(Some((opcode, payload)));
+        }
+
+        if opcode != 0 {
+            if initial_opcode.is_some() {
+                return Err("Unexpected non-continuation WebSocket frame.".into());
+            }
+            initial_opcode = Some(opcode);
+        } else if initial_opcode.is_none() {
+            return Err("Unexpected WebSocket continuation frame.".into());
+        }
+
+        assembled.extend_from_slice(&payload);
+        if fin {
+            return Ok(Some((initial_opcode.unwrap_or(0x2), assembled)));
+        }
+    }
+}
+
+fn write_ws_frame(
+    stream: &mut TcpStream,
+    opcode: u8,
+    payload: &[u8],
+    mask: bool,
+) -> Result<(), String> {
+    let mut frame = Vec::with_capacity(14 + payload.len());
+    frame.push(0x80 | (opcode & 0x0f));
+    let mask_bit = if mask { 0x80u8 } else { 0x00u8 };
+    if payload.len() <= 125 {
+        frame.push(mask_bit | (payload.len() as u8));
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(mask_bit | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(mask_bit | 127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    if mask {
+        let mut mk = [0u8; 4];
+        fill_os_random(&mut mk)?;
+        frame.extend_from_slice(&mk);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mk[i & 3]);
+        }
+    } else {
+        frame.extend_from_slice(payload);
+    }
+    stream
+        .write_all(&frame)
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("Failed writing WebSocket frame: {e}"))
+}
+
+fn write_ws_close_frame(stream: &mut TcpStream, code: u16, reason: &str) -> Result<(), String> {
+    let mut payload = Vec::with_capacity(2 + reason.len().min(120));
+    payload.extend_from_slice(&code.to_be_bytes());
+    payload.extend_from_slice(reason.as_bytes().iter().take(120).copied().collect::<Vec<_>>().as_slice());
+    write_ws_frame(stream, 0x8, &payload, false)
+}
+
+fn compute_ws_accept(ws_key: &str) -> String {
+    let mut input = Vec::with_capacity(ws_key.len() + WS_GUID.len());
+    input.extend_from_slice(ws_key.as_bytes());
+    input.extend_from_slice(WS_GUID.as_bytes());
+    base64_std_encode(&sha1_bytes(&input))
+}
+
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn sha1_bytes(input: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            let off = i * 4;
+            *slot = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn base64_std_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+// ---- Live E2EE WebSocket Integration & Security Tests ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestWsClient {
+        reader: BufReader<TcpStream>,
+        writer: TcpStream,
+        cipher: SessionCipher,
+        server_hello: MobileServerHello,
+    }
+
+    fn ws_connect_and_handshake(
+        port: u16,
+        mode: &str,
+        phone_id: &str,
+        route_kind: &str,
+        secret: &str,
+        invite_id: Option<&str>,
+    ) -> Result<TestWsClient, MobileHandshakeError> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback gateway");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let req = format!(
+            "GET /ws/mobile HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        writer.write_all(req.as_bytes()).unwrap();
+        writer.flush().unwrap();
+
+        let mut resp_hdr = Vec::new();
+        while !resp_hdr.ends_with(b"\r\n\r\n") {
+            let mut b = [0u8; 1];
+            reader.read_exact(&mut b).unwrap();
+            resp_hdr.push(b[0]);
+        }
+        let resp_str = std::str::from_utf8(&resp_hdr).unwrap();
+        assert!(resp_str.starts_with("HTTP/1.1 101 "));
+        assert!(resp_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        let (c_priv, c_pub) = x25519_keypair().unwrap();
+        let mut c_nonce = [0u8; 16];
+        fill_os_random(&mut c_nonce).unwrap();
+        let c_pub_b64 = base64url_encode(&c_pub);
+        let c_nonce_b64 = base64url_encode(&c_nonce);
+        let auth_proof = if mode == "pair" {
+            compute_client_pair_proof(secret, &c_pub_b64, &c_nonce_b64, phone_id, route_kind)
+        } else {
+            compute_client_session_proof(secret, &c_pub_b64, &c_nonce_b64, phone_id)
+        };
+
+        let hello = MobileClientHello {
+            msg_type: "client_hello".into(),
+            protocol: MOBILE_PROTOCOL_VERSION.into(),
+            mode: mode.into(),
+            client_ephemeral_pub: c_pub_b64.clone(),
+            client_nonce: c_nonce_b64.clone(),
+            phone_id: phone_id.into(),
+            display_name: "Pixel 9 Pro".into(),
+            platform: "android".into(),
+            os_version: "Android 16".into(),
+            app_version: "0.1.0".into(),
+            route_kind: route_kind.into(),
+            invite_id: invite_id.map(str::to_string),
+            auth_proof,
+        };
+        write_ws_frame(&mut writer, 0x1, &serde_json::to_vec(&hello).unwrap(), true).unwrap();
+
+        let (op, frame) = read_ws_frame(&mut reader, false)
+            .expect("read server response")
+            .expect("expected frame");
+        assert_eq!(op, 0x1);
+        let val: JsonValue = serde_json::from_slice(&frame).unwrap();
+        if val["type"] == "handshake_error" {
+            return Err(serde_json::from_value(val).unwrap());
+        }
+        let sh: MobileServerHello = serde_json::from_value(val).unwrap();
+        let s_pub_vec = base64url_decode(&sh.server_ephemeral_pub).unwrap();
+        let mut s_pub = [0u8; 32];
+        s_pub.copy_from_slice(&s_pub_vec);
+        let shared = x25519_shared_secret(&c_priv, &s_pub).unwrap();
+        let transcript_hash = compute_handshake_transcript_hash(
+            mode,
+            phone_id,
+            route_kind,
+            &c_pub_b64,
+            &c_nonce_b64,
+            &sh.host_device_id,
+            &sh.host_fingerprint,
+            &sh.server_ephemeral_pub,
+            &sh.server_nonce,
+        );
+        let expected_server_proof = compute_server_proof(secret, &transcript_hash);
+        assert_eq!(sh.server_proof, expected_server_proof, "MITM-proof server proof verified");
+
+        let cipher = SessionCipher::derive_with_domain(
+            SessionRole::Client,
+            &shared,
+            &transcript_hash,
+            MOBILE_HKDF_INFO,
+            MOBILE_FRAME_DOMAIN,
+        );
+
+        Ok(TestWsClient {
+            reader,
+            writer,
+            cipher,
+            server_hello: sh,
+        })
+    }
+
+    impl TestWsClient {
+        fn rpc(&mut self, id: &str, method: &str, params: JsonValue) -> JsonValue {
+            let req = json!({
+                "kind": "rpc_request",
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            let enc = self
+                .cipher
+                .encrypt_frame_body(&serde_json::to_vec(&req).unwrap())
+                .unwrap();
+            write_ws_frame(&mut self.writer, 0x2, &enc, true).unwrap();
+            let (op, enc_resp) = read_ws_frame(&mut self.reader, false)
+                .expect("read encrypted rpc response")
+                .expect("expected binary frame");
+            assert_eq!(op, 0x2);
+            let pt = self.cipher.decrypt_frame_body(&enc_resp).unwrap();
+            serde_json::from_slice(&pt).unwrap()
+        }
+    }
+
+    #[test]
+    fn rfc6455_websocket_accept_vector() {
+        assert_eq!(
+            compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn gateway_is_off_by_default_and_binds_zero_sockets_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+        let rt = MobileGatewayRuntime::new_loopback_for_test(db, secrets);
+        rt.start_if_enabled().unwrap();
+        assert!(!rt.is_running());
+        assert!(rt.bound_port().is_none());
+        let ov = rt.get_overview().unwrap();
+        assert!(!ov.config.enabled);
+        assert_eq!(ov.config.port, DEFAULT_MOBILE_GATEWAY_PORT);
+        assert_eq!(ov.protocol_version, MOBILE_PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn live_e2ee_pairing_rpc_reconnect_revocation_and_zero_secret_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+
+        // Seed sensitive desktop secrets & a minion so we can prove zero secrets ever leak!
+        let canary_secret = "sk-SUPER-SECRET-COMPOSIO-CANARY-998877";
+        secrets.set("composio_api_key", canary_secret).unwrap();
+        secrets.set("app_env:stripe", canary_secret).unwrap();
+        {
+            let now = now_ms();
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, pinned_at, created_at, updated_at)
+                 VALUES ('bot-sales', 'Bramble', 'sales', 'bramble', 'sky', 'bramble', 'ask', ?1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+
+        let rt = MobileGatewayRuntime::new_loopback_for_test(Arc::clone(&db), Arc::clone(&secrets));
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0), // ephemeral loopback port
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        assert!(ov.running);
+        let port = ov.bound_port.expect("bound ephemeral port");
+
+        // 1. Verify unauthenticated `/health` exposes ONLY safe host identity (zero workspace/secrets).
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+            let mut body = String::new();
+            s.read_to_string(&mut body).unwrap();
+            assert!(body.contains("200 OK"));
+            assert!(body.contains(MOBILE_PROTOCOL_VERSION));
+            assert!(!body.contains("Bramble"));
+            assert!(!body.contains(canary_secret));
+        }
+
+        // 2. Create 10-minute pairing invite & test cross-route rejection BEFORE valid pair.
+        let invite = rt
+            .create_pairing_invite(Some("lan".into()), Some("full_control".into()), Some("My Pixel".into()))
+            .unwrap();
+        let raw_code = normalize_pairing_code(invite.pairing_code.as_deref().unwrap());
+        assert_eq!(raw_code.len(), 8);
+        assert!(invite.pairing_uri.as_deref().unwrap().starts_with("mbots-mobile://1?"));
+
+        let cross_route_err = ws_connect_and_handshake(
+            port,
+            "pair",
+            "phone-pixel-1",
+            "tailscale", // wrong route!
+            &raw_code,
+            Some(&invite.id),
+        )
+        .err()
+        .expect("cross-route invite must fail");
+        assert_eq!(cross_route_err.code, "route_mismatch");
+
+        // 3. Complete valid E2EE pairing over LAN WebSocket.
+        let mut client = ws_connect_and_handshake(
+            port,
+            "pair",
+            "phone-pixel-1",
+            "lan",
+            &raw_code,
+            Some(&invite.id),
+        )
+        .expect("valid E2EE pairing handshake");
+        assert_eq!(client.server_hello.host_device_id, ov.host_device_id);
+        assert_eq!(client.server_hello.host_fingerprint, ov.host_fingerprint);
+
+        // Calling ping before pair.complete is refused.
+        let pre_ping = client.rpc("r0", "ping", json!({}));
+        assert_eq!(pre_ping["ok"], false);
+        assert_eq!(pre_ping["error"]["code"], "pairing_incomplete");
+
+        // Complete pairing inside E2EE tunnel -> receives freshly minted deviceToken.
+        let paired = client.rpc("r1", "pair.complete", json!({}));
+        assert_eq!(paired["ok"], true);
+        let device_token = paired["result"]["deviceToken"]
+            .as_str()
+            .expect("minted deviceToken")
+            .to_string();
+        assert!(device_token.len() >= 32);
+
+        // Single-use invite cannot be reused after consumption.
+        let reuse_err = ws_connect_and_handshake(
+            port,
+            "pair",
+            "phone-evil",
+            "lan",
+            &raw_code,
+            Some(&invite.id),
+        )
+        .err()
+        .expect("reused invite must fail");
+        assert_eq!(reuse_err.code, "invalid_code");
+
+        // 4. Encrypted `ping`, `host.identity`, and `workspace.summary` RPCs + zero-secret check.
+        let ping_resp = client.rpc("r2", "ping", json!({}));
+        assert_eq!(ping_resp["ok"], true);
+        assert_eq!(ping_resp["result"]["protocol"], MOBILE_PROTOCOL_VERSION);
+
+        let id_resp = client.rpc("r3", "host.identity", json!({}));
+        assert_eq!(id_resp["ok"], true);
+        assert_eq!(id_resp["result"]["hostFingerprint"], ov.host_fingerprint);
+
+        let ws_resp = client.rpc("r4", "workspace.summary", json!({}));
+        assert_eq!(ws_resp["ok"], true);
+        assert_eq!(ws_resp["result"]["minions"][0]["name"], "Bramble");
+        let serialized_all = format!("{paired}{id_resp}{ws_resp}");
+        assert!(!serialized_all.contains(canary_secret), "Desktop secrets MUST never leak!");
+
+        // Phone shows online in overview.
+        let ov_online = rt.get_overview().unwrap();
+        assert_eq!(ov_online.paired_phones.len(), 1);
+        assert!(ov_online.paired_phones[0].online);
+
+        // 5. Disconnect cleanly & reconnect using stored `deviceToken`.
+        let _ = write_ws_close_frame(&mut client.writer, 1000, "Going offline");
+        drop(client);
+        thread::sleep(Duration::from_millis(80));
+
+        let mut reconnected = ws_connect_and_handshake(
+            port,
+            "session",
+            "phone-pixel-1",
+            "lan",
+            &device_token,
+            None,
+        )
+        .expect("reconnect with stored device token");
+        let ping2 = reconnected.rpc("r5", "ping", json!({}));
+        assert_eq!(ping2["ok"], true);
+
+        // 6. Instant live revocation pushes encrypted `session.revoked` and kicks the socket!
+        let ov_revoked = rt
+            .revoke_paired_phone("phone-pixel-1", Some("Lost phone".into()))
+            .unwrap();
+        assert_eq!(ov_revoked.paired_phones[0].status, "revoked");
+        assert!(!ov_revoked.paired_phones[0].online);
+
+        let (ev_op, ev_enc) = read_ws_frame(&mut reconnected.reader, false)
+            .expect("read revoked event frame")
+            .expect("expected encrypted session.revoked event");
+        assert_eq!(ev_op, 0x2);
+        let ev_pt = reconnected.cipher.decrypt_frame_body(&ev_enc).unwrap();
+        let ev_json: JsonValue = serde_json::from_slice(&ev_pt).unwrap();
+        assert_eq!(ev_json["kind"], "event");
+        assert_eq!(ev_json["event"], "session.revoked");
+        assert_eq!(ev_json["payload"]["reason"], "Lost phone");
+
+        // Subsequent reconnect attempt with revoked token is strictly denied & logged.
+        let revoked_err = ws_connect_and_handshake(
+            port,
+            "session",
+            "phone-pixel-1",
+            "lan",
+            &device_token,
+            None,
+        )
+        .err()
+        .expect("revoked phone must be rejected");
+        assert_eq!(revoked_err.code, "revoked");
+
+        let log = db.list_mobile_activity_log(50).unwrap();
+        assert!(log.iter().any(|e| e.event_kind == "phone_paired"));
+        assert!(log.iter().any(|e| e.event_kind == "session_reconnected"));
+        assert!(log.iter().any(|e| e.event_kind == "phone_revoked"));
+        assert!(log.iter().any(|e| e.event_kind == "revoked_denied"));
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn bad_code_lockout_tampered_frame_and_unpaired_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+        let rt = MobileGatewayRuntime::new_loopback_for_test(Arc::clone(&db), Arc::clone(&secrets));
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        let port = ov.bound_port.unwrap();
+
+        // 1. Unpaired phone rejected immediately.
+        let unpaired = ws_connect_and_handshake(
+            port,
+            "session",
+            "phone-unknown",
+            "lan",
+            "fake-token-1234",
+            None,
+        )
+        .err()
+        .expect("unpaired phone must fail");
+        assert_eq!(unpaired.code, "unpaired");
+
+        // 2. Five wrong codes lock out the invite permanently (even the real code fails afterward!).
+        let inv = rt
+            .create_pairing_invite(Some("lan".into()), None, None)
+            .unwrap();
+        let real_code = normalize_pairing_code(inv.pairing_code.as_deref().unwrap());
+        for _ in 0..MAX_INVITE_FAILED_ATTEMPTS {
+            let bad = ws_connect_and_handshake(
+                port,
+                "pair",
+                "phone-attacker",
+                "lan",
+                "WRONGCOD",
+                Some(&inv.id),
+            )
+            .err()
+            .expect("wrong code must fail");
+            assert_eq!(bad.code, "invalid_code");
+        }
+        let locked = ws_connect_and_handshake(
+            port,
+            "pair",
+            "phone-legit",
+            "lan",
+            &real_code,
+            Some(&inv.id),
+        )
+        .err()
+        .expect("locked invite must reject even real code");
+        assert_eq!(locked.code, "invite_locked");
+
+        // 3. Tampered ciphertext frame is rejected and drops the connection.
+        let inv2 = rt
+            .create_pairing_invite(Some("lan".into()), None, None)
+            .unwrap();
+        let code2 = normalize_pairing_code(inv2.pairing_code.as_deref().unwrap());
+        let mut client =
+            ws_connect_and_handshake(port, "pair", "phone-tamper", "lan", &code2, Some(&inv2.id))
+                .expect("pair handshake");
+        let mut tampered = client
+            .cipher
+            .encrypt_frame_body(br#"{"kind":"rpc_request","id":"t1","method":"pair.complete","params":{}}"#)
+            .unwrap();
+        // Flip a byte inside ciphertext!
+        tampered[12] ^= 0xff;
+        write_ws_frame(&mut client.writer, 0x2, &tampered, true).unwrap();
+        // Server responds with WebSocket Close (1002) and logs frame_rejected.
+        let close_frame = read_ws_frame(&mut client.reader, false);
+        assert!(matches!(close_frame, Ok(Some((0x8, _))) | Err(_)));
+        thread::sleep(Duration::from_millis(60));
+        let log = db.list_mobile_activity_log(20).unwrap();
+        assert!(log.iter().any(|e| e.event_kind == "frame_rejected"));
+
+        rt.shutdown();
+    }
+}

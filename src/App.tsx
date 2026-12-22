@@ -87,6 +87,9 @@ const UsageView = lazy(() =>
 const ComputersView = lazy(() =>
   import('./components/ComputersView').then((m) => ({ default: m.ComputersView })),
 );
+const PhoneAccessView = lazy(() =>
+  import('./components/PhoneAccessView').then((m) => ({ default: m.PhoneAccessView })),
+);
 const RemoteWorkspaceView = lazy(() =>
   import('./components/RemoteWorkspaceView').then((m) => ({ default: m.RemoteWorkspaceView })),
 );
@@ -197,37 +200,42 @@ export function App() {
     | 'apps'
     | 'providers'
     | 'computers'
+    | 'phone'
     | 'usage'
     | null
   >(null);
   const [libraryTargetItemId, setLibraryTargetItemId] = useState<string | null>(null);
   const [crmTarget, setCrmTarget] = useState<CrmInitialTarget | null>(null);
   const calendarReturnView = useRef<
-    'briefing' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'computers' | 'usage' | null
+    'briefing' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'computers' | 'phone' | 'usage' | null
   >(null);
   const calendarReturnFocusRef = useRef<HTMLElement | null>(null);
   const crmReturnView = useRef<
-    'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'computers' | 'usage' | null
+    'briefing' | 'calendar' | 'automations' | 'library' | 'apps' | 'providers' | 'computers' | 'phone' | 'usage' | null
   >(null);
   const crmReturnFocusRef = useRef<HTMLElement | null>(null);
   const libraryReturnView = useRef<
-    'briefing' | 'calendar' | 'automations' | 'crm' | 'apps' | 'providers' | 'computers' | 'usage' | null
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'apps' | 'providers' | 'computers' | 'phone' | 'usage' | null
   >(null);
   const libraryReturnFocusRef = useRef<HTMLElement | null>(null);
   const appsReturnView = useRef<
-    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'providers' | 'computers' | 'usage' | null
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'providers' | 'computers' | 'phone' | 'usage' | null
   >(null);
   const appsReturnFocusRef = useRef<HTMLElement | null>(null);
   const providersReturnView = useRef<
-    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'computers' | 'usage' | null
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'computers' | 'phone' | 'usage' | null
   >(null);
   const providersReturnFocusRef = useRef<HTMLElement | null>(null);
   const computersReturnView = useRef<
-    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'usage' | null
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'phone' | 'usage' | null
   >(null);
   const computersReturnFocusRef = useRef<HTMLElement | null>(null);
+  const phoneReturnView = useRef<
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'computers' | 'usage' | null
+  >(null);
+  const phoneReturnFocusRef = useRef<HTMLElement | null>(null);
   const usageReturnView = useRef<
-    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'computers' | null
+    'briefing' | 'calendar' | 'automations' | 'crm' | 'library' | 'apps' | 'providers' | 'computers' | 'phone' | null
   >(null);
   const usageReturnFocusRef = useRef<HTMLElement | null>(null);
   const usageReturnFromBriefingLinkRef = useRef(false);
@@ -361,6 +369,23 @@ export function App() {
     setWorkspaceView(computersReturnView.current);
     requestAnimationFrame(() => {
       const target = computersReturnFocusRef.current;
+      if (target && document.contains(target)) {
+        target.focus();
+      }
+    });
+  }, []);
+  const openPhoneWorkspace = useCallback(() => {
+    if (workspaceView === 'phone') return;
+    phoneReturnView.current = workspaceView;
+    phoneReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeProfile();
+    setWorkspaceView('phone');
+  }, [closeProfile, workspaceView]);
+  const closePhoneWorkspace = useCallback(() => {
+    setWorkspaceView(phoneReturnView.current);
+    requestAnimationFrame(() => {
+      const target = phoneReturnFocusRef.current;
       if (target && document.contains(target)) {
         target.focus();
       }
@@ -752,6 +777,7 @@ export function App() {
         onOpenRoles={() => setRolesModalOpen(true)}
         onOpenProviders={openProvidersWorkspace}
         onOpenComputers={openComputersWorkspace}
+        onOpenPhoneAccess={openPhoneWorkspace}
         onSelectMinion={handleSelectConversation}
         onSelectChannel={handleSelectConversation}
       />
@@ -841,6 +867,13 @@ export function App() {
               setWorkspaceView(null);
               void openMinionChat(id);
             }}
+          />
+        </Suspense>
+      ) : workspaceView === 'phone' ? (
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <PhoneAccessView
+            onClose={closePhoneWorkspace}
+            onOpenComputers={openComputersWorkspace}
           />
         </Suspense>
       ) : workspaceView === 'usage' ? (
