@@ -1,6 +1,6 @@
 # M Muse — Master Feature Plan (Simple Mode, Orchestrator, Spaces, Voice, Messaging & Companion API)
 
-- **Status:** Active (`MU.01` & `MU.02` **Approved**; `MU.03` **Ready for owner review** at [MU03-VOICE-REALTIME-CHECKPOINT.md](file:///C:/AI%20database/Mbot/docs/buckets/MU03-VOICE-REALTIME-CHECKPOINT.md); `MU.04`–`MU.05` queued behind explicit owner checkpoints)
+- **Status:** Active (`MU.01`–`MU.03` **Approved**; `MU.04` in progress on `mu-04-telegram-whatsapp`; `MU.05` queued behind explicit owner checkpoint)
 - **Base Architecture:** M Bots 2.0 (`B.01–B.20`, approved) + B9 Mobile Gateway `M.01` (`1d9da75`, schema v25, `src-tauri/src/mobile_gateway.rs`, `shared/mobile-protocol/index.ts`)
 - **Target Experience:** A fast, calm, Meta-Muse-style personal & business AI assistant inside M Bots for people who want a simpler interface — working independently **and** orchestrating every bot, workspace, app, and paired computer in the M-world.
 
