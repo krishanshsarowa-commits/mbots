@@ -25,11 +25,15 @@ import type {
   MuseTask,
   MuseTaskStep,
   MuseThread,
+  MuseVoiceCapabilities,
+  MuseVoiceCloudProvider,
+  MuseVoiceConfigView,
   ResolveMuseProposalResult,
   RunMuseHeartbeatResult,
   SaveMuseHeartbeatInput,
   SendMuseMessageResult,
   UiMode,
+  UpdateMuseVoiceConfigInput,
 } from './museApi';
 
 export const BROWSER_MUSE_STORAGE_KEY = 'mbots-v2-muse-preview-v1';
@@ -1702,4 +1706,161 @@ export async function browserGetMuseHeartbeatRuns(limit = 25): Promise<MuseHeart
   return [...state.heartbeatRuns]
     .sort((a, b) => b.createdAt - a.createdAt)
     .slice(0, Math.max(1, Math.min(50, limit)));
+}
+
+// ---------------------------------------------------------------------------
+// MU.03 Voice Config & Masked Secret Preview Storage (Browser Parity)
+// ---------------------------------------------------------------------------
+
+const VOICE_CONFIG_STORAGE_KEY = 'mbots-v2-muse-voice-config-v1';
+const VOICE_SECRET_HINT_KEY = 'mbots-v2-muse-voice-hints-v1';
+
+interface StoredVoicePrefs {
+  engineMode: 'browser_native' | 'local_offline' | 'cloud_realtime';
+  cloudProvider: MuseVoiceCloudProvider;
+  autoSpeakReplies: boolean;
+  handsFreeLoop: boolean;
+  bargeInEnabled: boolean;
+  speechRate: number;
+  language: string;
+  voiceName: string;
+  whisperBinaryPath: string;
+  piperBinaryPath: string;
+}
+
+interface StoredVoiceHints {
+  openaiKeyHint: string | null;
+  geminiKeyHint: string | null;
+}
+
+const DEFAULT_VOICE_PREFS: StoredVoicePrefs = {
+  engineMode: 'browser_native',
+  cloudProvider: 'openai_realtime',
+  autoSpeakReplies: true,
+  handsFreeLoop: true,
+  bargeInEnabled: true,
+  speechRate: 1.0,
+  language: 'en-US',
+  voiceName: '',
+  whisperBinaryPath: '',
+  piperBinaryPath: '',
+};
+
+function readVoicePrefs(): StoredVoicePrefs {
+  try {
+    const raw = window.localStorage.getItem(VOICE_CONFIG_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_VOICE_PREFS };
+    return { ...DEFAULT_VOICE_PREFS, ...(JSON.parse(raw) as Partial<StoredVoicePrefs>) };
+  } catch {
+    return { ...DEFAULT_VOICE_PREFS };
+  }
+}
+
+function readVoiceHints(): StoredVoiceHints {
+  try {
+    const raw = window.localStorage.getItem(VOICE_SECRET_HINT_KEY);
+    if (!raw) return { openaiKeyHint: null, geminiKeyHint: null };
+    const parsed = JSON.parse(raw) as Partial<StoredVoiceHints>;
+    return {
+      openaiKeyHint: typeof parsed.openaiKeyHint === 'string' ? parsed.openaiKeyHint : null,
+      geminiKeyHint: typeof parsed.geminiKeyHint === 'string' ? parsed.geminiKeyHint : null,
+    };
+  } catch {
+    return { openaiKeyHint: null, geminiKeyHint: null };
+  }
+}
+
+function maskVoiceHint(raw: string): string {
+  const clean = raw.trim();
+  if (clean.length <= 6) return '••••••';
+  return `${clean.slice(0, 3)}…${clean.slice(-4)}`;
+}
+
+function buildVoiceView(prefs: StoredVoicePrefs, hints: StoredVoiceHints): MuseVoiceConfigView {
+  return {
+    ...prefs,
+    whisperDetected: Boolean(prefs.whisperBinaryPath.trim()),
+    piperDetected: Boolean(prefs.piperBinaryPath.trim()),
+    hasOpenaiKey: Boolean(hints.openaiKeyHint),
+    openaiKeyHint: hints.openaiKeyHint,
+    hasGeminiKey: Boolean(hints.geminiKeyHint),
+    geminiKeyHint: hints.geminiKeyHint,
+  };
+}
+
+export async function browserGetMuseVoiceConfig(): Promise<MuseVoiceConfigView> {
+  return buildVoiceView(readVoicePrefs(), readVoiceHints());
+}
+
+export async function browserUpdateMuseVoiceConfig(
+  input: UpdateMuseVoiceConfigInput,
+): Promise<MuseVoiceConfigView> {
+  const prev = readVoicePrefs();
+  const next: StoredVoicePrefs = {
+    engineMode: input.engineMode ?? prev.engineMode,
+    cloudProvider: input.cloudProvider ?? prev.cloudProvider,
+    autoSpeakReplies: input.autoSpeakReplies ?? prev.autoSpeakReplies,
+    handsFreeLoop: input.handsFreeLoop ?? prev.handsFreeLoop,
+    bargeInEnabled: input.bargeInEnabled ?? prev.bargeInEnabled,
+    speechRate:
+      input.speechRate !== undefined
+        ? Math.round(Math.max(0.75, Math.min(1.5, input.speechRate)) * 100) / 100
+        : prev.speechRate,
+    language: input.language?.trim() || prev.language,
+    voiceName: input.voiceName !== undefined ? input.voiceName.trim() : prev.voiceName,
+    whisperBinaryPath:
+      input.whisperBinaryPath !== undefined
+        ? input.whisperBinaryPath.trim()
+        : prev.whisperBinaryPath,
+    piperBinaryPath:
+      input.piperBinaryPath !== undefined ? input.piperBinaryPath.trim() : prev.piperBinaryPath,
+  };
+  try {
+    window.localStorage.setItem(VOICE_CONFIG_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors in browser fallback.
+  }
+  notifyListeners();
+  return buildVoiceView(next, readVoiceHints());
+}
+
+export async function browserSetMuseVoiceApiKey(
+  provider: MuseVoiceCloudProvider,
+  apiKey: string | null,
+): Promise<MuseVoiceConfigView> {
+  const hints = readVoiceHints();
+  const clean = apiKey?.trim() ?? '';
+  if (clean && clean.length < 8) {
+    throw new Error('Enter a valid provider key.');
+  }
+  // Never store raw secret in browser preview localStorage; store masked hint only.
+  const nextHint = clean ? maskVoiceHint(clean) : null;
+  if (provider === 'gemini_live') {
+    hints.geminiKeyHint = nextHint;
+  } else {
+    hints.openaiKeyHint = nextHint;
+  }
+  try {
+    window.localStorage.setItem(VOICE_SECRET_HINT_KEY, JSON.stringify(hints));
+  } catch {
+    // Ignore storage quota errors.
+  }
+  notifyListeners();
+  return buildVoiceView(readVoicePrefs(), hints);
+}
+
+export async function browserProbeMuseVoiceCapabilities(): Promise<MuseVoiceCapabilities> {
+  const cfg = await browserGetMuseVoiceConfig();
+  const cloudReady =
+    cfg.cloudProvider === 'gemini_live' ? cfg.hasGeminiKey : cfg.hasOpenaiKey;
+  return {
+    builtInAvailable: true,
+    whisperDetected: cfg.whisperDetected,
+    piperDetected: cfg.piperDetected,
+    cloudReady,
+    summary:
+      cfg.engineMode === 'cloud_realtime' && cloudReady
+        ? 'Encrypted provider key is saved in your OS vault for realtime voice.'
+        : 'Built-in OS voice is ready immediately with zero extra setup.',
+  };
 }

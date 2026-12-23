@@ -12,6 +12,7 @@ mod lan_service;
 mod mobile_gateway;
 mod muse;
 mod muse_spaces;
+mod muse_voice;
 mod remote_jobs;
 mod remote_routes;
 mod workload;
@@ -4012,6 +4013,47 @@ fn get_muse_heartbeat_runs(
     muse_spaces::get_muse_heartbeat_runs(&db, limit.unwrap_or(25))
 }
 
+#[tauri::command]
+fn get_muse_voice_config(
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+) -> Result<muse_voice::MuseVoiceConfigView, String> {
+    muse_voice::get_muse_voice_config(&db, &secrets)
+}
+
+#[tauri::command]
+fn update_muse_voice_config(
+    input: muse_voice::UpdateMuseVoiceConfigInput,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+) -> Result<muse_voice::MuseVoiceConfigView, String> {
+    let view = muse_voice::update_muse_voice_config(&db, &secrets, input)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(view)
+}
+
+#[tauri::command]
+fn set_muse_voice_api_key(
+    provider: String,
+    api_key: Option<String>,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+) -> Result<muse_voice::MuseVoiceConfigView, String> {
+    let view = muse_voice::set_muse_voice_api_key(&db, &secrets, &provider, api_key.as_deref())?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(view)
+}
+
+#[tauri::command]
+fn probe_muse_voice_capabilities(
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+) -> Result<muse_voice::MuseVoiceCapabilities, String> {
+    muse_voice::probe_muse_voice_capabilities(&db, &secrets)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -4363,7 +4405,11 @@ pub fn run(started_at: Instant) {
             delete_muse_heartbeat,
             run_muse_heartbeat_now,
             acknowledge_muse_heartbeat_run,
-            get_muse_heartbeat_runs
+            get_muse_heartbeat_runs,
+            get_muse_voice_config,
+            update_muse_voice_config,
+            set_muse_voice_api_key,
+            probe_muse_voice_capabilities
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

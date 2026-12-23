@@ -21,6 +21,8 @@ import {
   LayoutGrid,
   Loader2,
   MessageSquare,
+  Mic,
+  MicOff,
   Moon,
   PanelLeft,
   Pin,
@@ -59,6 +61,12 @@ import { Avatar, Button, DotText, IconButton, cn } from '../ui';
 import { ActionApprovalCard } from './ActionApprovalCard';
 import { MuseHeartbeatsPanel } from './MuseHeartbeatsPanel';
 import { MuseSpaceView } from './MuseSpaceView';
+import { MuseVoiceModal } from './MuseVoiceModal';
+import {
+  isSpeechRecognitionSupported,
+  startVoiceRecognition,
+  type RecognitionHandle,
+} from '../lib/museVoiceEngine';
 
 export type MuseJumpTarget =
   | { kind: 'team'; minionId?: string }
@@ -477,8 +485,13 @@ export function MuseWorkspace({
   const busyTaskId = useMuseStore((s) => s.busyTaskId);
   const busySpaceId = useMuseStore((s) => s.busySpaceId);
   const busyHeartbeatId = useMuseStore((s) => s.busyHeartbeatId);
+  const voiceConfig = useMuseStore((s) => s.voiceConfig);
+  const busyVoice = useMuseStore((s) => s.busyVoice);
   const error = useMuseStore((s) => s.error);
   const loadOverview = useMuseStore((s) => s.loadOverview);
+  const loadVoiceConfig = useMuseStore((s) => s.loadVoiceConfig);
+  const updateVoiceConfig = useMuseStore((s) => s.updateVoiceConfig);
+  const setVoiceApiKey = useMuseStore((s) => s.setVoiceApiKey);
   const selectThread = useMuseStore((s) => s.selectThread);
   const openSpace = useMuseStore((s) => s.openSpace);
   const createThread = useMuseStore((s) => s.createThread);
@@ -512,16 +525,22 @@ export function MuseWorkspace({
   const [drawerTab, setDrawerTab] = useState<'team' | 'heartbeats'>('team');
   const [newSpaceOpen, setNewSpaceOpen] = useState(false);
   const [spacePrompt, setSpacePrompt] = useState('');
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [dictating, setDictating] = useState(false);
+  const dictateRef = useRef<RecognitionHandle | null>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     void loadOverview();
+    void loadVoiceConfig();
     void ensureMuseEventSubscription();
     return () => {
+      dictateRef.current?.abort();
+      dictateRef.current = null;
       teardownMuseEventSubscription();
     };
-  }, [loadOverview]);
+  }, [loadOverview, loadVoiceConfig]);
 
   const messages: MuseMessage[] = useMemo(
     () => (activeThreadId ? messagesByThreadId[activeThreadId] ?? [] : []),
@@ -663,6 +682,42 @@ export function MuseWorkspace({
     [acknowledgeHeartbeatRun, handleSend, openSpace],
   );
 
+  const handleToggleDictation = useCallback(() => {
+    if (dictating) {
+      dictateRef.current?.stop();
+      dictateRef.current = null;
+      setDictating(false);
+      return;
+    }
+    if (!isSpeechRecognitionSupported()) {
+      setVoiceModalOpen(true);
+      showToast('Opened Live Voice mode — type or connect a microphone there.');
+      return;
+    }
+    const handle = startVoiceRecognition({
+      lang: voiceConfig?.language ?? 'en-US',
+      continuous: false,
+      onInterim: (text) => setDraft(text),
+      onFinal: (text) => {
+        setDraft((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+        setDictating(false);
+        composerRef.current?.focus();
+      },
+      onError: (msg) => {
+        setDictating(false);
+        showToast(msg);
+      },
+      onEnd: () => {
+        dictateRef.current = null;
+        setDictating(false);
+      },
+    });
+    if (handle) {
+      dictateRef.current = handle;
+      setDictating(true);
+    }
+  }, [dictating, showToast, voiceConfig?.language]);
+
   const spaces = useMemo(() => overview?.spaces ?? [], [overview?.spaces]);
   const activeSpace = useMemo(
     () => (activeSpaceId ? spaces.find((s) => s.id === activeSpaceId) ?? null : null),
@@ -762,6 +817,20 @@ export function MuseWorkspace({
 
         {/* Right Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <IconButton
+            aria-label="Open Live Voice conversation"
+            title="Live Voice mode"
+            size="sm"
+            data-testid="muse-open-voice"
+            onClick={() => {
+              dictateRef.current?.stop();
+              setDictating(false);
+              setVoiceModalOpen(true);
+            }}
+          >
+            <Mic className="h-4 w-4" aria-hidden="true" />
+          </IconButton>
+
           <div className="relative">
             <IconButton
               aria-label="Open Heartbeats"
@@ -1358,6 +1427,20 @@ export function MuseWorkspace({
                   onKeyDown={handleComposerKeyDown}
                   className="flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-fg-primary placeholder:text-fg-secondary focus:outline-none max-h-32"
                 />
+                <IconButton
+                  aria-label={dictating ? 'Stop voice dictation' : 'Dictate message with voice'}
+                  title={dictating ? 'Stop dictating' : 'Push-to-talk dictation'}
+                  size="sm"
+                  data-testid="muse-dictate-btn"
+                  onClick={handleToggleDictation}
+                  className={cn(dictating && 'bg-danger-subtle text-danger-ink border border-danger-border')}
+                >
+                  {dictating ? (
+                    <MicOff className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Mic className="h-4 w-4" aria-hidden="true" />
+                  )}
+                </IconButton>
                 <Button
                   variant="primary"
                   size="sm"
@@ -1545,6 +1628,35 @@ export function MuseWorkspace({
           </aside>
         ) : null}
       </div>
+
+      <MuseVoiceModal
+        open={voiceModalOpen}
+        config={voiceConfig}
+        busyConfig={busyVoice}
+        sending={sending}
+        messages={messages}
+        onClose={() => setVoiceModalOpen(false)}
+        onSendVoiceTurn={async (text) => {
+          openSpace(null);
+          const res = await sendMessage(text);
+          return res.assistantMessage;
+        }}
+        onUpdateConfig={async (input) => {
+          try {
+            await updateVoiceConfig(input);
+          } catch (err) {
+            showToast(formatApiError(err));
+          }
+        }}
+        onSaveApiKey={async (provider, key) => {
+          try {
+            await setVoiceApiKey(provider, key);
+            showToast(key ? 'Provider key saved to your OS vault.' : 'Provider key cleared.');
+          } catch (err) {
+            showToast(formatApiError(err));
+          }
+        }}
+      />
     </div>
   );
 }

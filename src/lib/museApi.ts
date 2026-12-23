@@ -12,19 +12,23 @@ import {
   browserGetMuseHeartbeatRuns,
   browserGetMuseMessages,
   browserGetMuseOverview,
+  browserGetMuseVoiceConfig,
   browserGetUiMode,
   browserListMuseHeartbeats,
   browserListMuseSpaces,
+  browserProbeMuseVoiceCapabilities,
   browserResolveMuseProposal,
   browserRunMuseHeartbeatNow,
   browserSaveMuseHeartbeat,
   browserSendMuseMessage,
   browserSetMuseHeartbeatEnabled,
+  browserSetMuseVoiceApiKey,
   browserSetUiMode,
   browserStopMuseTask,
   browserToggleMuseChecklistItem,
   browserToggleMuseSpacePin,
   browserToggleMuseThreadPin,
+  browserUpdateMuseVoiceConfig,
   subscribeBrowserMuseUpdates,
 } from './browserMuse';
 
@@ -222,6 +226,49 @@ export interface RunMuseHeartbeatResult {
   stayedQuiet: boolean;
 }
 
+export type MuseVoiceEngineMode = 'browser_native' | 'local_offline' | 'cloud_realtime';
+export type MuseVoiceCloudProvider = 'openai_realtime' | 'gemini_live';
+
+export interface MuseVoiceConfigView {
+  engineMode: MuseVoiceEngineMode | string;
+  cloudProvider: MuseVoiceCloudProvider | string;
+  autoSpeakReplies: boolean;
+  handsFreeLoop: boolean;
+  bargeInEnabled: boolean;
+  speechRate: number;
+  language: string;
+  voiceName: string;
+  whisperBinaryPath: string;
+  piperBinaryPath: string;
+  whisperDetected: boolean;
+  piperDetected: boolean;
+  hasOpenaiKey: boolean;
+  openaiKeyHint: string | null;
+  hasGeminiKey: boolean;
+  geminiKeyHint: string | null;
+}
+
+export interface UpdateMuseVoiceConfigInput {
+  engineMode?: MuseVoiceEngineMode;
+  cloudProvider?: MuseVoiceCloudProvider;
+  autoSpeakReplies?: boolean;
+  handsFreeLoop?: boolean;
+  bargeInEnabled?: boolean;
+  speechRate?: number;
+  language?: string;
+  voiceName?: string;
+  whisperBinaryPath?: string;
+  piperBinaryPath?: string;
+}
+
+export interface MuseVoiceCapabilities {
+  builtInAvailable: boolean;
+  whisperDetected: boolean;
+  piperDetected: boolean;
+  cloudReady: boolean;
+  summary: string;
+}
+
 export interface MusePulseSummary {
   teamCount: number;
   pendingApprovalsCount: number;
@@ -394,6 +441,34 @@ export async function acknowledgeMuseHeartbeatRun(runId: string): Promise<void> 
 export async function getMuseHeartbeatRuns(limit = 25): Promise<MuseHeartbeatRun[]> {
   if (!isTauriEnvironment()) return browserGetMuseHeartbeatRuns(limit);
   return invoke<MuseHeartbeatRun[]>('get_muse_heartbeat_runs', { limit });
+}
+
+export async function getMuseVoiceConfig(): Promise<MuseVoiceConfigView> {
+  if (!isTauriEnvironment()) return browserGetMuseVoiceConfig();
+  return invoke<MuseVoiceConfigView>('get_muse_voice_config');
+}
+
+export async function updateMuseVoiceConfig(
+  input: UpdateMuseVoiceConfigInput,
+): Promise<MuseVoiceConfigView> {
+  if (!isTauriEnvironment()) return browserUpdateMuseVoiceConfig(input);
+  return invoke<MuseVoiceConfigView>('update_muse_voice_config', { input });
+}
+
+export async function setMuseVoiceApiKey(
+  provider: MuseVoiceCloudProvider,
+  apiKey: string | null,
+): Promise<MuseVoiceConfigView> {
+  if (!isTauriEnvironment()) return browserSetMuseVoiceApiKey(provider, apiKey);
+  return invoke<MuseVoiceConfigView>('set_muse_voice_api_key', {
+    provider,
+    apiKey,
+  });
+}
+
+export async function probeMuseVoiceCapabilities(): Promise<MuseVoiceCapabilities> {
+  if (!isTauriEnvironment()) return browserProbeMuseVoiceCapabilities();
+  return invoke<MuseVoiceCapabilities>('probe_muse_voice_capabilities');
 }
 
 export async function subscribeMuseUpdates(handler: () => void): Promise<UnlistenFn> {

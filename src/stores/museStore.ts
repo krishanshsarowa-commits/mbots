@@ -9,25 +9,31 @@ import {
   deleteMuseThread,
   getMuseMessages,
   getMuseOverview,
+  getMuseVoiceConfig,
   resolveMuseProposal,
   runMuseHeartbeatNow,
   saveMuseHeartbeat,
   sendMuseMessage,
   setMuseHeartbeatEnabled,
+  setMuseVoiceApiKey,
   stopMuseTask,
   subscribeMuseUpdates,
   toggleMuseChecklistItem,
   toggleMuseSpacePin,
   toggleMuseThreadPin,
+  updateMuseVoiceConfig,
   type MuseHeartbeat,
   type MuseMessage,
   type MuseOverview,
   type MuseSpaceView,
   type MuseTask,
+  type MuseVoiceCloudProvider,
+  type MuseVoiceConfigView,
   type ResolveMuseProposalResult,
   type RunMuseHeartbeatResult,
   type SaveMuseHeartbeatInput,
   type SendMuseMessageResult,
+  type UpdateMuseVoiceConfigInput,
 } from '../lib/museApi';
 import { useMinionsStore } from './minionsStore';
 
@@ -43,6 +49,8 @@ export interface MuseStoreState {
   busyTaskId: string | null;
   busySpaceId: string | null;
   busyHeartbeatId: string | null;
+  voiceConfig: MuseVoiceConfigView | null;
+  busyVoice: boolean;
   error: string | null;
 
   loadOverview: () => Promise<MuseOverview | null>;
@@ -66,6 +74,12 @@ export interface MuseStoreState {
   deleteHeartbeat: (heartbeatId: string) => Promise<void>;
   runHeartbeatNow: (heartbeatId: string) => Promise<RunMuseHeartbeatResult>;
   acknowledgeHeartbeatRun: (runId: string) => Promise<void>;
+  loadVoiceConfig: () => Promise<MuseVoiceConfigView | null>;
+  updateVoiceConfig: (input: UpdateMuseVoiceConfigInput) => Promise<MuseVoiceConfigView>;
+  setVoiceApiKey: (
+    provider: MuseVoiceCloudProvider,
+    apiKey: string | null,
+  ) => Promise<MuseVoiceConfigView>;
   reset: () => void;
 }
 
@@ -105,6 +119,8 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
   busyTaskId: null,
   busySpaceId: null,
   busyHeartbeatId: null,
+  voiceConfig: null,
+  busyVoice: false,
   error: null,
 
   loadOverview: async () => {
@@ -432,6 +448,41 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
     }
   },
 
+  loadVoiceConfig: async () => {
+    try {
+      const voiceConfig = await getMuseVoiceConfig();
+      set({ voiceConfig });
+      return voiceConfig;
+    } catch (err) {
+      set({ error: formatApiError(err) });
+      return null;
+    }
+  },
+
+  updateVoiceConfig: async (input) => {
+    set({ busyVoice: true, error: null });
+    try {
+      const voiceConfig = await updateMuseVoiceConfig(input);
+      set({ voiceConfig, busyVoice: false });
+      return voiceConfig;
+    } catch (err) {
+      set({ busyVoice: false, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  setVoiceApiKey: async (provider, apiKey) => {
+    set({ busyVoice: true, error: null });
+    try {
+      const voiceConfig = await setMuseVoiceApiKey(provider, apiKey);
+      set({ voiceConfig, busyVoice: false });
+      return voiceConfig;
+    } catch (err) {
+      set({ busyVoice: false, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
   reset: () => {
     overviewSeq += 1;
     set({
@@ -444,6 +495,8 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
       busyTaskId: null,
       busySpaceId: null,
       busyHeartbeatId: null,
+      voiceConfig: null,
+      busyVoice: false,
       error: null,
     });
   },

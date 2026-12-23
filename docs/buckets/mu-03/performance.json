@@ -1,0 +1,69 @@
+{
+  "bucket": "MU.03",
+  "title": "Voice Input & Realtime Voice Conversation Mode",
+  "branch": "mu-03-voice-realtime",
+  "timestamp": "2026-12-23T15:57:03.736Z",
+  "platform": "win32",
+  "arch": "x64",
+  "mode": "full",
+  "seeded_minions": 50,
+  "budgets": {
+    "installer_mb": 100,
+    "startup_ms": 2000,
+    "warm_switch_p95_ms": 100,
+    "idle_ram_mb": null
+  },
+  "artifacts": {
+    "executable": {
+      "path": "src-tauri/target/release/mbots.exe",
+      "bytes": 11537408,
+      "mib": 11.0,
+      "sha256": "a7a4bf985904fb7d18793a8ab8fd4f27d7d0ca4c5eeccbc524701a92dac0d4d5"
+    },
+    "installer": {
+      "name": "M Bots_0.1.0_x64-setup.exe",
+      "bytes": 4352743,
+      "mb": 4.15,
+      "sha256": "ec0d29e722ffd042cf2f611784d3ecd56bd71eaea66b08935d319cdf4dbe539b"
+    }
+  },
+  "bundle_chunks": {
+    "index_js": {
+      "file": "index-vO0SOrej.js",
+      "raw_bytes": 422780,
+      "gzip_bytes": 120298
+    },
+    "muse_workspace_js": {
+      "file": "MuseWorkspace-BcYRN3D3.js",
+      "raw_bytes": 114000,
+      "gzip_bytes": 27862,
+      "loaded_on_initial_full_startup": false
+    }
+  },
+  "startup": {
+    "runs_ms": [1308, 1224, 1198, 1169, 1097],
+    "median_ms": 1198,
+    "passed": true
+  },
+  "warm_bot_switching": {
+    "bots": 50,
+    "switches": 20,
+    "median_ms": 33.2,
+    "p95_ms": 34.9,
+    "passed": true
+  },
+  "idle_ram": {
+    "total_mb": 421.59,
+    "mbots_exe_mb": 30.3,
+    "webview2_process_count": 6,
+    "webview2_total_mb": 391.29
+  },
+  "upgrade_and_continuity": {
+    "schema_version": 27,
+    "verified_tables_count": 59,
+    "verified_indexes_count": 97,
+    "mu02_27_to_mu03_27_all_59_tables_zero_drift": true,
+    "b7_8_to_27_and_rollback_8": true
+  },
+  "passed": true
+}

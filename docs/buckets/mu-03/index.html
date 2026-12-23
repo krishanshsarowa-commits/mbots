@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>M Bots — Bucket MU.03 Review Gallery (Voice Input &amp; Realtime Voice Mode)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0d0f;
+      --surface: #15171b;
+      --border: #2a2e36;
+      --fg: #f3f4f6;
+      --muted: #a1a7b3;
+      --accent: #e53935;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 24px 64px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.5;
+    }
+    header, main { max-width: 1180px; margin: 0 auto; }
+    header {
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+    h1 { margin: 8px 0 6px; font-size: 26px; }
+    p.lead { margin: 0; color: var(--muted); max-width: 78ch; }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin: 20px 0 28px;
+    }
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .metric .label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .metric .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 20px;
+    }
+    figure {
+      margin: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    figure img {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #000;
+    }
+    figcaption {
+      padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--muted);
+    }
+    figcaption strong { color: var(--fg); display: block; margin-bottom: 3px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="kicker"><span class="dot"></span>Bucket MU.03 &middot; Owner Checkpoint Gallery</div>
+    <h1>Voice Input &amp; Realtime Voice Conversation Mode</h1>
+    <p class="lead">
+      Offline desktop verification captures on Windows x64 across dark &amp; light themes, 1100&times;720 desktop,
+      760&times;520 compact, 880&times;576 reduced motion, and 0-bot / no-provider onboarding. Zero schema bump,
+      encrypted OS vault storage for optional cloud keys, and zero M Muse / Voice JS loaded on initial 50-bot Full
+      M Bots startup.
+    </p>
+    <div class="metrics">
+      <div class="metric">
+        <div class="label">50-Bot Cold Start</div>
+        <div class="val">1,198 ms</div>
+      </div>
+      <div class="metric">
+        <div class="label">NSIS Installer</div>
+        <div class="val">4.15 MB</div>
+      </div>
+      <div class="metric">
+        <div class="label">Warm Bot Switch (p95)</div>
+        <div class="val">34.9 ms</div>
+      </div>
+      <div class="metric">
+        <div class="label">Entry JS / Muse Chunk</div>
+        <div class="val">120.3 / 27.9 kB gz</div>
+      </div>
+      <div class="metric">
+        <div class="label">SQLite Schema v27</div>
+        <div class="val">59 tables &middot; 97 idx</div>
+      </div>
+    </div>
+  </header>
+
+  <main class="grid">
+    <figure>
+      <img src="captures/01-mu03-voice-live-dark-1100.png" alt="M Muse Live Voice modal dark 1100x720" />
+      <figcaption>
+        <strong>1. Live Voice Conversation Modal (Dark, 1100&times;720)</strong>
+        Nothing OS Live Voice orb, Start listening &amp; Audio controls, persisted transcript saved to M Muse chat,
+        and on-screen approval notice for proposals.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/02-mu03-voice-settings-dark-1100.png" alt="M Muse Voice Settings OS vault masked key dark" />
+      <figcaption>
+        <strong>2. Voice Settings &amp; Encrypted OS Vault Key Masking (Dark, 1100&times;720)</strong>
+        Built-in Voice (Free), Local Offline (Whisper &amp; Piper), and Cloud Realtime engine cards, barge-in &amp;
+        speed controls, and masked OS vault key hint (sk-&hellip;3322) with zero plaintext leakage.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/03-mu03-voice-live-light-1100.png" alt="M Muse Live Voice modal light 1100x720" />
+      <figcaption>
+        <strong>3. Live Voice Conversation Modal (Light, 1100&times;720)</strong>
+        Ceramic Light theme with crisp WCAG AA contrast across orb, controls, and saved conversation bubbles.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/04-mu03-voice-compact-light-760.png" alt="M Muse Live Voice compact 760x520 light" />
+      <figcaption>
+        <strong>4. Compact Viewport Layout (Light, 760&times;520)</strong>
+        Cleanly scrollable modal layout at minimum desktop viewport with zero horizontal overflow.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/05-mu03-voice-reduced-motion-dark-880.png" alt="M Muse Live Voice reduced motion dark 880x576" />
+      <figcaption>
+        <strong>5. Reduced Motion &amp; 125% Zoom Viewport (Dark, 880&times;576)</strong>
+        Orb transitions respect prefers-reduced-motion with crisp contrast and zero clipping.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/06-mu03-voice-empty-no-provider-dark-1100.png" alt="M Muse Live Voice empty no-provider dark" />
+      <figcaption>
+        <strong>6. Empty / No-Provider Workspace Onboarding (Dark, 1100&times;720)</strong>
+        Built-in Voice opens cleanly out of the box with zero provider keys or bots required.
+      </figcaption>
+    </figure>
+  </main>
+</body>
+</html>
