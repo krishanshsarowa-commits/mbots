@@ -1,6 +1,6 @@
 # Bucket `MU.04` — Owner Checkpoint: Local-First Telegram & WhatsApp Connectors
 
-- **Status:** Ready for owner review
+- **Status:** Approved by owner (2026-12-24)
 - **Branch:** `mu-04-telegram-whatsapp` (branched from `mu-03-voice-realtime` at `7fb6016`, schema v27 → v28)
 - **Plan:** [MU04-TELEGRAM-WHATSAPP-PLAN.md](file:///C:/AI%20database/Mbot/docs/buckets/MU04-TELEGRAM-WHATSAPP-PLAN.md)
 - **Master Roadmap:** [M-MUSE-PLAN.md](file:///C:/AI%20database/Mbot/docs/M-MUSE-PLAN.md)
