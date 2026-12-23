@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 27;
+pub const LATEST_SCHEMA_VERSION: u32 = 28;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -10840,6 +10840,94 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 27: {e}"))?;
     }
 
+    if version < 28 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 28: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to check schema version before migration 28: {e}"))?;
+        if current < 28 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS muse_messengers (
+                     platform TEXT PRIMARY KEY CHECK (platform IN ('telegram', 'whatsapp')),
+                     enabled INTEGER NOT NULL DEFAULT 0,
+                     transport_mode TEXT NOT NULL DEFAULT 'long_polling'
+                         CHECK (transport_mode IN ('long_polling', 'cloud_api', 'qr_bridge')),
+                     bot_label TEXT NOT NULL DEFAULT '',
+                     phone_number_id TEXT NOT NULL DEFAULT '',
+                     qr_bridge_url TEXT NOT NULL DEFAULT '',
+                     allowlisted_sender_id TEXT NOT NULL DEFAULT '',
+                     allowlisted_display_name TEXT NOT NULL DEFAULT '',
+                     pairing_code_hash TEXT,
+                     pairing_code_hint TEXT NOT NULL DEFAULT '',
+                     pairing_expires_at INTEGER,
+                     last_update_offset INTEGER NOT NULL DEFAULT 0,
+                     last_status TEXT NOT NULL DEFAULT 'off'
+                         CHECK (last_status IN ('off', 'ready', 'connected', 'pairing', 'error')),
+                     last_error TEXT,
+                     last_seen_at INTEGER,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_messenger_sessions (
+                     id TEXT PRIMARY KEY,
+                     platform TEXT NOT NULL CHECK (platform IN ('telegram', 'whatsapp')),
+                     sender_id TEXT NOT NULL,
+                     sender_name TEXT NOT NULL DEFAULT '',
+                     muse_thread_id TEXT NOT NULL,
+                     paired_at INTEGER NOT NULL,
+                     last_message_at INTEGER,
+                     revoked_at INTEGER
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_messenger_approvals (
+                     id TEXT PRIMARY KEY,
+                     platform TEXT NOT NULL CHECK (platform IN ('telegram', 'whatsapp')),
+                     target_kind TEXT NOT NULL CHECK (target_kind IN ('muse_proposal', 'action_approval')),
+                     target_id TEXT NOT NULL,
+                     risk_tier TEXT NOT NULL CHECK (risk_tier IN ('routine', 'high_risk')),
+                     code_hash TEXT,
+                     code_hint TEXT NOT NULL DEFAULT '',
+                     summary TEXT NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (status IN ('pending', 'approved', 'declined', 'blocked_desktop_only', 'expired')),
+                     expires_at INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     resolved_at INTEGER
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_messenger_log (
+                     id TEXT PRIMARY KEY,
+                     platform TEXT NOT NULL CHECK (platform IN ('telegram', 'whatsapp')),
+                     direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound', 'system')),
+                     sender_id TEXT NOT NULL DEFAULT '',
+                     outcome TEXT NOT NULL
+                         CHECK (outcome IN ('allowed', 'denied_unpaired', 'denied_high_risk', 'paired', 'approved', 'declined', 'revoked', 'error', 'sent')),
+                     detail TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO muse_messengers
+                     (platform, enabled, transport_mode, last_status, updated_at)
+                 VALUES
+                     ('telegram', 0, 'long_polling', 'off', 0),
+                     ('whatsapp', 0, 'cloud_api', 'off', 0);
+                 CREATE INDEX IF NOT EXISTS idx_muse_messenger_sessions_plat
+                     ON muse_messenger_sessions(platform, sender_id);
+                 CREATE INDEX IF NOT EXISTS idx_muse_messenger_approvals_status
+                     ON muse_messenger_approvals(status, expires_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_messenger_approvals_target
+                     ON muse_messenger_approvals(target_kind, target_id);
+                 CREATE INDEX IF NOT EXISTS idx_muse_messenger_log_created
+                     ON muse_messenger_log(created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_messenger_log_plat
+                     ON muse_messenger_log(platform, created_at DESC);
+                 PRAGMA user_version = 28;",
+            )
+            .map_err(|e| format!("failed to apply migration 28 schema: {e}"))?;
+            version = 28;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 28: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -10856,7 +10944,22 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v28_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_muse_messenger_sessions_plat;
+             DROP INDEX IF EXISTS idx_muse_messenger_approvals_status;
+             DROP INDEX IF EXISTS idx_muse_messenger_approvals_target;
+             DROP INDEX IF EXISTS idx_muse_messenger_log_created;
+             DROP INDEX IF EXISTS idx_muse_messenger_log_plat;
+             DROP TABLE IF EXISTS muse_messenger_log;
+             DROP TABLE IF EXISTS muse_messenger_approvals;
+             DROP TABLE IF EXISTS muse_messenger_sessions;
+             DROP TABLE IF EXISTS muse_messengers;",
+        );
+    }
+
     fn drop_v27_tables(conn: &Connection) {
+        drop_v28_tables(conn);
         let _ = conn.execute_batch(
             "DROP INDEX IF EXISTS idx_muse_spaces_pinned_order;
              DROP INDEX IF EXISTS idx_muse_space_widgets_space;
@@ -14073,6 +14176,69 @@ mod tests {
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
                  AND name IN ('idx_muse_spaces_pinned_order', 'idx_muse_space_widgets_space', 'idx_muse_heartbeats_enabled_next', 'idx_muse_heartbeat_runs_unread', 'idx_muse_heartbeat_runs_hb')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 5);
+    }
+
+    #[test]
+    fn migration_27_to_28_adds_messenger_tables_defaults_off_and_preserves_mu02() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let now = now_unix_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO muse_spaces
+                 (id, title, description, icon_key, template_kind, pinned, sort_order, created_at, updated_at)
+                 VALUES ('mspace-keep', 'Pipeline', 'Open deals', 'briefcase', 'pipeline', 1, 1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Downgrade cleanly to schema 27 (MU.02/MU.03)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v28_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 27;").unwrap();
+        }
+
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let conn = upgraded.lock_conn().unwrap();
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM muse_spaces WHERE id = 'mspace-keep'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+
+        // Both connectors seeded strictly OFF by default
+        let enabled_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM muse_messengers WHERE enabled != 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(enabled_cnt, 0);
+        let seeded_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM muse_messengers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seeded_cnt, 2);
+
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('muse_messengers', 'muse_messenger_sessions', 'muse_messenger_approvals', 'muse_messenger_log')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 4);
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN ('idx_muse_messenger_sessions_plat', 'idx_muse_messenger_approvals_status', 'idx_muse_messenger_approvals_target', 'idx_muse_messenger_log_created', 'idx_muse_messenger_log_plat')",
                 [],
                 |r| r.get(0),
             )

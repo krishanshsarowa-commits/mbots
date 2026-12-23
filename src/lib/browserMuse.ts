@@ -12,11 +12,20 @@ import { getBrowserSettingSync, setSetting } from './tauri';
 import type { MinionCharacterId, MinionPaletteId } from '../minions';
 import type {
   CreateScheduleProposalPayload,
+  DispatchMessengerApprovalInput,
+  DispatchMessengerApprovalResult,
   HireBotProposalPayload,
+  InboundMessengerOutcome,
+  MessengerPairingCodeView,
   MuseCitation,
   MuseHeartbeat,
   MuseHeartbeatRun,
   MuseMessage,
+  MuseMessengerApprovalView,
+  MuseMessengerLogEntry,
+  MuseMessengerPlatform,
+  MuseMessengersOverview,
+  MuseMessengerView,
   MuseOverview,
   MuseSpaceMetric,
   MuseSpaceView,
@@ -33,6 +42,7 @@ import type {
   SaveMuseHeartbeatInput,
   SendMuseMessageResult,
   UiMode,
+  UpdateMuseMessengerConfigInput,
   UpdateMuseVoiceConfigInput,
 } from './museApi';
 
@@ -155,6 +165,7 @@ function writeMuseState(state: StoredMuseState): void {
 export function resetBrowserMuseState(): void {
   try {
     window.localStorage.removeItem(BROWSER_MUSE_STORAGE_KEY);
+    window.localStorage.removeItem(BROWSER_MUSE_MESSENGERS_KEY);
   } catch {
     // Ignore.
   }
@@ -1863,4 +1874,795 @@ export async function browserProbeMuseVoiceCapabilities(): Promise<MuseVoiceCapa
         ? 'Encrypted provider key is saved in your OS vault for realtime voice.'
         : 'Built-in OS voice is ready immediately with zero extra setup.',
   };
+}
+
+// ---------------------------------------------------------------------------
+// MU.04 Local-First Telegram & WhatsApp Connectors (Browser Parity)
+// ---------------------------------------------------------------------------
+
+export const BROWSER_MUSE_MESSENGERS_KEY = 'mbots-v2-muse-messengers-v1';
+const MESSENGER_PAIRING_TTL_MS = 10 * 60 * 1000;
+const MESSENGER_APPROVAL_TTL_MS = 10 * 60 * 1000;
+
+interface StoredMessengerConfig {
+  platform: MuseMessengerPlatform;
+  enabled: boolean;
+  transportMode: 'long_polling' | 'cloud_api' | 'local_qr_bridge';
+  botLabel: string;
+  phoneNumberId: string;
+  qrBridgeUrl: string;
+  secretHint: string | null;
+  allowlistedSenderId: string;
+  allowlistedDisplayName: string;
+  pairingCodeHash: string | null;
+  pairingCodeHint: string;
+  pairingExpiresAt: number | null;
+  lastStatus: string;
+  lastError: string | null;
+  lastSeenAt: number | null;
+  updatedAt: number;
+}
+
+interface StoredMessengerApproval extends MuseMessengerApprovalView {
+  codeHash: string | null;
+}
+
+interface StoredMessengerSession {
+  platform: MuseMessengerPlatform;
+  senderId: string;
+  senderName: string;
+  museThreadId: string;
+  pairedAt: number;
+  revokedAt: number | null;
+}
+
+interface StoredMessengersState {
+  telegram: StoredMessengerConfig;
+  whatsapp: StoredMessengerConfig;
+  sessions: StoredMessengerSession[];
+  approvals: StoredMessengerApproval[];
+  log: MuseMessengerLogEntry[];
+}
+
+function defaultMessengerConfig(platform: MuseMessengerPlatform): StoredMessengerConfig {
+  return {
+    platform,
+    enabled: false,
+    transportMode: platform === 'telegram' ? 'long_polling' : 'cloud_api',
+    botLabel: '',
+    phoneNumberId: '',
+    qrBridgeUrl: '',
+    secretHint: null,
+    allowlistedSenderId: '',
+    allowlistedDisplayName: '',
+    pairingCodeHash: null,
+    pairingCodeHint: '',
+    pairingExpiresAt: null,
+    lastStatus: 'off',
+    lastError: null,
+    lastSeenAt: null,
+    updatedAt: 0,
+  };
+}
+
+function hashBrowserCode(domain: string, code: string): string {
+  const input = `${domain}:${code.trim().toUpperCase()}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+function randomDigits(count: number): string {
+  const buf = new Uint8Array(count);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < count; i += 1) {
+      buf[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = '';
+  for (let i = 0; i < count; i += 1) {
+    out += String(buf[i]! % 10);
+  }
+  return out;
+}
+
+function validateBrowserLoopbackUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Enter a valid local bridge address (for example http://127.0.0.1:48170).');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Local QR bridge must use http://127.0.0.1 or http://localhost.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+    throw new Error('For security, the local QR bridge must stay on localhost (127.0.0.1).');
+  }
+  return trimmed.slice(0, 256);
+}
+
+function isBrowserHighRiskApproval(riskLevel: string, summary: string): boolean {
+  const rl = riskLevel.trim().toLowerCase();
+  if (rl === 'money' || rl === 'payment' || rl === 'destructive') return true;
+  const lower = summary.toLowerCase();
+  return (
+    lower.includes('pay ') ||
+    lower.includes('payment') ||
+    lower.includes('wire ') ||
+    lower.includes('transfer funds') ||
+    lower.includes('refund ') ||
+    lower.includes('charge ') ||
+    lower.includes('delete all') ||
+    lower.includes('delete ') ||
+    lower.includes('wipe ') ||
+    lower.includes('drop ') ||
+    lower.includes('remove account') ||
+    lower.includes('invoice payment')
+  );
+}
+
+function readMessengersState(): StoredMessengersState {
+  const empty: StoredMessengersState = {
+    telegram: defaultMessengerConfig('telegram'),
+    whatsapp: defaultMessengerConfig('whatsapp'),
+    sessions: [],
+    approvals: [],
+    log: [],
+  };
+  try {
+    const raw = window.localStorage.getItem(BROWSER_MUSE_MESSENGERS_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<StoredMessengersState>;
+    return {
+      telegram: { ...empty.telegram, ...(parsed.telegram ?? {}), platform: 'telegram' },
+      whatsapp: { ...empty.whatsapp, ...(parsed.whatsapp ?? {}), platform: 'whatsapp' },
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
+      log: Array.isArray(parsed.log) ? parsed.log : [],
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function writeMessengersState(state: StoredMessengersState): void {
+  try {
+    window.localStorage.setItem(BROWSER_MUSE_MESSENGERS_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors in browser preview.
+  }
+  notifyListeners();
+}
+
+function pushMessengerLog(
+  state: StoredMessengersState,
+  platform: MuseMessengerPlatform,
+  direction: 'inbound' | 'outbound' | 'system',
+  senderId: string,
+  outcome: string,
+  detail: string,
+): void {
+  state.log = [
+    {
+      id: makeId('mmlog'),
+      platform,
+      direction,
+      senderId: senderId.slice(0, 120),
+      outcome,
+      detail: detail.slice(0, 500),
+      createdAt: Date.now(),
+    },
+    ...state.log,
+  ].slice(0, 80);
+}
+
+function toMessengerView(cfg: StoredMessengerConfig): MuseMessengerView {
+  const now = Date.now();
+  const pairingActive = Boolean(
+    cfg.pairingCodeHash && cfg.pairingExpiresAt && cfg.pairingExpiresAt > now,
+  );
+  return {
+    platform: cfg.platform,
+    enabled: cfg.enabled,
+    transportMode: cfg.transportMode,
+    botLabel: cfg.botLabel,
+    phoneNumberId: cfg.phoneNumberId,
+    qrBridgeUrl: cfg.qrBridgeUrl,
+    hasSecret: Boolean(cfg.secretHint),
+    secretHint: cfg.secretHint,
+    allowlistedSenderId: cfg.allowlistedSenderId,
+    allowlistedDisplayName: cfg.allowlistedDisplayName,
+    paired: Boolean(cfg.allowlistedSenderId.trim()),
+    pairingActive,
+    pairingCodeHint: pairingActive ? cfg.pairingCodeHint : '',
+    pairingExpiresAt: pairingActive ? cfg.pairingExpiresAt : null,
+    lastStatus: cfg.lastStatus,
+    lastError: cfg.lastError,
+    lastSeenAt: cfg.lastSeenAt,
+    updatedAt: cfg.updatedAt,
+  };
+}
+
+function stripApprovalHash(a: StoredMessengerApproval): MuseMessengerApprovalView {
+  return {
+    id: a.id,
+    platform: a.platform,
+    targetKind: a.targetKind,
+    targetId: a.targetId,
+    riskTier: a.riskTier,
+    codeHint: a.codeHint,
+    summary: a.summary,
+    status: a.status,
+    expiresAt: a.expiresAt,
+    createdAt: a.createdAt,
+    resolvedAt: a.resolvedAt,
+  };
+}
+
+export async function browserGetMuseMessengersOverview(): Promise<MuseMessengersOverview> {
+  const state = readMessengersState();
+  return {
+    telegram: toMessengerView(state.telegram),
+    whatsapp: toMessengerView(state.whatsapp),
+    pendingApprovals: state.approvals
+      .filter((a) => a.status === 'pending' || a.status === 'blocked_desktop_only')
+      .slice(0, 20)
+      .map(stripApprovalHash),
+    recentLog: state.log.slice(0, 40),
+  };
+}
+
+export async function browserUpdateMuseMessengerConfig(
+  input: UpdateMuseMessengerConfigInput,
+): Promise<MuseMessengerView> {
+  const state = readMessengersState();
+  const cfg = input.platform === 'whatsapp' ? state.whatsapp : state.telegram;
+  const now = Date.now();
+
+  if (input.transportMode) {
+    if (input.platform === 'telegram') {
+      cfg.transportMode = 'long_polling';
+    } else if (
+      input.transportMode === 'cloud_api' ||
+      input.transportMode === 'local_qr_bridge'
+    ) {
+      cfg.transportMode = input.transportMode;
+    } else {
+      throw new Error('Choose Official Cloud or Local QR Bridge for WhatsApp.');
+    }
+  }
+  if (input.botLabel !== undefined) cfg.botLabel = input.botLabel.trim().slice(0, 80);
+  if (input.phoneNumberId !== undefined) {
+    cfg.phoneNumberId = input.phoneNumberId.trim().slice(0, 64);
+  }
+  if (input.qrBridgeUrl !== undefined) {
+    cfg.qrBridgeUrl = validateBrowserLoopbackUrl(input.qrBridgeUrl);
+  }
+  if (input.enabled !== undefined) {
+    cfg.enabled = input.enabled;
+  }
+
+  cfg.lastStatus = !cfg.enabled
+    ? 'off'
+    : cfg.allowlistedSenderId.trim()
+      ? 'connected'
+      : cfg.secretHint || (cfg.platform === 'whatsapp' && cfg.transportMode === 'local_qr_bridge' && cfg.qrBridgeUrl)
+        ? 'awaiting_pairing'
+        : 'setup_needed';
+  cfg.lastError = null;
+  cfg.updatedAt = now;
+
+  const transportLabel =
+    cfg.transportMode === 'local_qr_bridge'
+      ? 'Local QR Bridge'
+      : cfg.transportMode === 'cloud_api'
+        ? 'Official Cloud'
+        : 'Long-polling';
+  pushMessengerLog(
+    state,
+    input.platform,
+    'system',
+    '',
+    'config_updated',
+    cfg.enabled
+      ? `Enabled (${transportLabel})`
+      : 'Disabled — zero background polling or sockets',
+  );
+  writeMessengersState(state);
+  return toMessengerView(cfg);
+}
+
+export async function browserSetMuseMessengerSecret(
+  platform: MuseMessengerPlatform,
+  secret: string | null,
+): Promise<MuseMessengerView> {
+  const state = readMessengersState();
+  const cfg = platform === 'whatsapp' ? state.whatsapp : state.telegram;
+  const clean = secret?.trim() ?? '';
+  if (clean && clean.length < 10) {
+    throw new Error('Enter a valid bot or access token.');
+  }
+  // Never persist raw token in browser localStorage; store masked hint only.
+  cfg.secretHint = clean ? maskVoiceHint(clean) : null;
+  cfg.updatedAt = Date.now();
+  if (cfg.enabled) {
+    cfg.lastStatus = cfg.allowlistedSenderId.trim()
+      ? 'connected'
+      : cfg.secretHint
+        ? 'awaiting_pairing'
+        : 'setup_needed';
+  }
+  pushMessengerLog(
+    state,
+    platform,
+    'system',
+    '',
+    clean ? 'secret_saved' : 'secret_cleared',
+    clean ? 'Saved encrypted token in OS vault.' : 'Cleared saved token from OS vault.',
+  );
+  writeMessengersState(state);
+  return toMessengerView(cfg);
+}
+
+export async function browserCreateMessengerPairingCode(
+  platform: MuseMessengerPlatform,
+): Promise<MessengerPairingCodeView> {
+  const state = readMessengersState();
+  const cfg = platform === 'whatsapp' ? state.whatsapp : state.telegram;
+  const now = Date.now();
+  const code = randomDigits(6);
+  const expiresAt = now + MESSENGER_PAIRING_TTL_MS;
+  cfg.pairingCodeHash = hashBrowserCode('mbots-muse-pair-v1', code);
+  cfg.pairingCodeHint = `•••${code.slice(-3)}`;
+  cfg.pairingExpiresAt = expiresAt;
+  cfg.updatedAt = now;
+
+  pushMessengerLog(
+    state,
+    platform,
+    'system',
+    '',
+    'pairing_code_created',
+    `Generated single-use 6-digit pairing code (hint ${cfg.pairingCodeHint}, valid 10 min).`,
+  );
+  writeMessengersState(state);
+
+  const label = platform === 'telegram' ? 'Telegram bot' : 'WhatsApp chat';
+  return {
+    platform,
+    pairingCode: code,
+    expiresAt,
+    instruction: `Send "/pair ${code}" from your own ${label} within 10 minutes. Only your account will be allowlisted.`,
+  };
+}
+
+export async function browserRevokeMessengerSender(
+  platform: MuseMessengerPlatform,
+): Promise<MuseMessengerView> {
+  const state = readMessengersState();
+  const cfg = platform === 'whatsapp' ? state.whatsapp : state.telegram;
+  const now = Date.now();
+  const prevSender = cfg.allowlistedSenderId;
+  cfg.allowlistedSenderId = '';
+  cfg.allowlistedDisplayName = '';
+  cfg.pairingCodeHash = null;
+  cfg.pairingCodeHint = '';
+  cfg.pairingExpiresAt = null;
+  cfg.lastStatus = cfg.enabled ? 'awaiting_pairing' : 'off';
+  cfg.updatedAt = now;
+
+  state.sessions = state.sessions.map((s) =>
+    s.platform === platform && !s.revokedAt ? { ...s, revokedAt: now } : s,
+  );
+  state.approvals = state.approvals.map((a) =>
+    a.platform === platform && a.status === 'pending'
+      ? { ...a, status: 'expired', resolvedAt: now }
+      : a,
+  );
+  pushMessengerLog(
+    state,
+    platform,
+    'system',
+    prevSender,
+    'revoked',
+    'Revoked paired account and cleared active sessions immediately.',
+  );
+  writeMessengersState(state);
+  return toMessengerView(cfg);
+}
+
+export async function browserDispatchMessengerApprovalChallenge(
+  input: DispatchMessengerApprovalInput,
+): Promise<DispatchMessengerApprovalResult> {
+  const state = readMessengersState();
+  const now = Date.now();
+  const expiresAt = now + MESSENGER_APPROVAL_TTL_MS;
+  const summary = input.summary.trim().slice(0, 280);
+  const highRisk = isBrowserHighRiskApproval(input.riskLevel, summary);
+  const id = makeId('mappr');
+
+  let oneTimeCode: string | null = null;
+  let codeHash: string | null = null;
+  let codeHint = '';
+  let status: StoredMessengerApproval['status'] = 'pending';
+  let riskTier: 'routine' | 'high_risk' = 'routine';
+  let messageSent: string;
+
+  if (highRisk) {
+    riskTier = 'high_risk';
+    status = 'blocked_desktop_only';
+    messageSent = `High-risk action blocked in ${
+      input.platform === 'telegram' ? 'Telegram' : 'WhatsApp'
+    }: "${summary}". Confirm directly inside M Bots Desktop or paired M Bots Mobile app.`;
+    pushMessengerLog(
+      state,
+      input.platform,
+      'outbound',
+      '',
+      'blocked_desktop_only',
+      `Locked high-risk action to Desktop/Mobile only: ${summary}`,
+    );
+  } else {
+    oneTimeCode = randomDigits(4);
+    codeHash = hashBrowserCode('mbots-muse-appr-v1', oneTimeCode);
+    codeHint = `••${oneTimeCode.slice(-2)}`;
+    messageSent = `Approval requested: ${summary}. Reply APPROVE ${oneTimeCode} to confirm or DECLINE ${oneTimeCode} to cancel (expires in 10 min).`;
+    pushMessengerLog(
+      state,
+      input.platform,
+      'outbound',
+      '',
+      'approval_dispatched',
+      `Sent routine approval challenge (hint ${codeHint}): ${summary}`,
+    );
+  }
+
+  const record: StoredMessengerApproval = {
+    id,
+    platform: input.platform,
+    targetKind: input.targetKind,
+    targetId: input.targetId,
+    riskTier,
+    codeHash,
+    codeHint,
+    summary,
+    status,
+    expiresAt,
+    createdAt: now,
+    resolvedAt: null,
+  };
+  state.approvals = [record, ...state.approvals].slice(0, 50);
+  writeMessengersState(state);
+
+  return {
+    approval: stripApprovalHash(record),
+    oneTimeCode,
+    messageSent,
+  };
+}
+
+function parseBrowserPairCommand(text: string): string | null {
+  const lower = text.trim().toLowerCase();
+  const rest = lower.startsWith('/pair ')
+    ? lower.slice(6)
+    : lower.startsWith('pair ')
+      ? lower.slice(5)
+      : null;
+  if (!rest) return null;
+  const digits = rest.replace(/\D/g, '');
+  return digits.length === 6 ? digits : null;
+}
+
+function parseBrowserApprovalCommand(text: string): { decision: 'approve' | 'decline'; token: string } | null {
+  const lower = text.trim().toLowerCase();
+  for (const [prefix, decision] of [
+    ['approve ', 'approve'],
+    ['/approve ', 'approve'],
+    ['decline ', 'decline'],
+    ['/decline ', 'decline'],
+  ] as const) {
+    if (lower.startsWith(prefix)) {
+      const token = lower.slice(prefix.length).trim();
+      if (token) return { decision, token };
+    }
+  }
+  return null;
+}
+
+export async function browserSimulateMessengerInbound(
+  platform: MuseMessengerPlatform,
+  senderIdRaw: string,
+  senderNameRaw: string,
+  textRaw: string,
+): Promise<InboundMessengerOutcome> {
+  const senderId = senderIdRaw.trim();
+  const senderName = senderNameRaw.trim();
+  const text = textRaw.trim();
+  if (!senderId || !text) {
+    throw new Error('Sender and message text are required.');
+  }
+
+  const state = readMessengersState();
+  const cfg = platform === 'whatsapp' ? state.whatsapp : state.telegram;
+  const now = Date.now();
+
+  if (!cfg.enabled) {
+    pushMessengerLog(
+      state,
+      platform,
+      'inbound',
+      senderId,
+      'denied_unpaired',
+      'Ignored message because connector is turned off.',
+    );
+    writeMessengersState(state);
+    return {
+      allowed: false,
+      outcome: 'denied_unpaired',
+      replyText: 'Connector is turned off on M Bots Desktop.',
+      threadId: null,
+      proposalCode: null,
+    };
+  }
+
+  const pairCode = parseBrowserPairCommand(text);
+  if (pairCode) {
+    const candidateHash = hashBrowserCode('mbots-muse-pair-v1', pairCode);
+    const validPair = Boolean(
+      cfg.pairingCodeHash &&
+        cfg.pairingCodeHash === candidateHash &&
+        cfg.pairingExpiresAt &&
+        cfg.pairingExpiresAt > now,
+    );
+    if (validPair) {
+      const displayName = senderName || senderId;
+      const thread = await browserCreateMuseThread(
+        `${platform === 'telegram' ? 'Telegram' : 'WhatsApp'} (${displayName})`,
+      );
+      cfg.allowlistedSenderId = senderId;
+      cfg.allowlistedDisplayName = displayName;
+      cfg.pairingCodeHash = null;
+      cfg.pairingCodeHint = '';
+      cfg.pairingExpiresAt = null;
+      cfg.lastStatus = 'connected';
+      cfg.lastSeenAt = now;
+      cfg.updatedAt = now;
+      state.sessions = [
+        {
+          platform,
+          senderId,
+          senderName: displayName,
+          museThreadId: thread.id,
+          pairedAt: now,
+          revokedAt: null,
+        },
+        ...state.sessions,
+      ];
+      pushMessengerLog(
+        state,
+        platform,
+        'inbound',
+        senderId,
+        'paired',
+        `Paired owner account (${displayName}) to strict allowlist.`,
+      );
+      writeMessengersState(state);
+      return {
+        allowed: true,
+        outcome: 'paired',
+        replyText:
+          'Paired with M Muse on your computer. Only your account can message M Muse here, and high-risk actions always require Desktop or Mobile confirmation.',
+        threadId: thread.id,
+        proposalCode: null,
+      };
+    }
+
+    pushMessengerLog(
+      state,
+      platform,
+      'inbound',
+      senderId,
+      'denied_unpaired',
+      'Rejected invalid or expired 6-digit pairing code.',
+    );
+    writeMessengersState(state);
+    return {
+      allowed: false,
+      outcome: 'denied_unpaired',
+      replyText:
+        'That pairing code is invalid or expired. Generate a fresh code on M Bots Desktop.',
+      threadId: null,
+      proposalCode: null,
+    };
+  }
+
+  // Strict single-owner allowlist check
+  if (!cfg.allowlistedSenderId.trim() || cfg.allowlistedSenderId.trim() !== senderId) {
+    pushMessengerLog(
+      state,
+      platform,
+      'inbound',
+      senderId,
+      'denied_unpaired',
+      'Blocked message from non-allowlisted sender.',
+    );
+    writeMessengersState(state);
+    return {
+      allowed: false,
+      outcome: 'denied_unpaired',
+      replyText:
+        'Access denied — this M Muse connector only accepts messages from the paired owner account.',
+      threadId: null,
+      proposalCode: null,
+    };
+  }
+
+  // Tiered approval commands
+  const apprCmd = parseBrowserApprovalCommand(text);
+  if (apprCmd) {
+    const candidateHash = hashBrowserCode('mbots-muse-appr-v1', apprCmd.token);
+    const routineIdx = state.approvals.findIndex(
+      (a) =>
+        a.platform === platform &&
+        a.status === 'pending' &&
+        a.riskTier === 'routine' &&
+        (a.codeHash === candidateHash || a.id === apprCmd.token),
+    );
+    if (routineIdx !== -1) {
+      const target = state.approvals[routineIdx]!;
+      if (target.expiresAt <= now) {
+        target.status = 'expired';
+        target.resolvedAt = now;
+        pushMessengerLog(
+          state,
+          platform,
+          'inbound',
+          senderId,
+          'declined',
+          'Approval code expired before confirmation.',
+        );
+        writeMessengersState(state);
+        return {
+          allowed: true,
+          outcome: 'declined',
+          replyText: 'That approval code expired. Request a new approval if still needed.',
+          threadId: null,
+          proposalCode: null,
+        };
+      }
+
+      let outcomeNote: string;
+      if (target.targetKind === 'muse_proposal') {
+        const res = await browserResolveMuseProposal(target.targetId, apprCmd.decision);
+        outcomeNote = res.note;
+      } else {
+        outcomeNote =
+          apprCmd.decision === 'approve'
+            ? `Approved routine action: ${target.summary}`
+            : `Declined action: ${target.summary}`;
+      }
+
+      const nextStatus = apprCmd.decision === 'approve' ? 'approved' : 'declined';
+      target.status = nextStatus;
+      target.resolvedAt = now;
+      pushMessengerLog(
+        state,
+        platform,
+        'inbound',
+        senderId,
+        nextStatus,
+        `Resolved routine approval in ${platform}: ${outcomeNote}`,
+      );
+      writeMessengersState(state);
+      return {
+        allowed: true,
+        outcome: nextStatus,
+        replyText: outcomeNote,
+        threadId: null,
+        proposalCode: null,
+      };
+    }
+
+    const highRiskMatch = state.approvals.find(
+      (a) =>
+        a.platform === platform &&
+        a.status === 'blocked_desktop_only' &&
+        (a.id === apprCmd.token || a.targetId === apprCmd.token || apprCmd.decision === 'approve'),
+    );
+    if (highRiskMatch) {
+      pushMessengerLog(
+        state,
+        platform,
+        'inbound',
+        senderId,
+        'denied_high_risk',
+        `Blocked chat approval attempt for high-risk action: ${highRiskMatch.summary}`,
+      );
+      writeMessengersState(state);
+      return {
+        allowed: false,
+        outcome: 'denied_high_risk',
+        replyText: `Blocked for your safety: "${highRiskMatch.summary}" involves a payment or destructive action and can only be confirmed inside M Bots Desktop or paired M Bots Mobile app.`,
+        threadId: null,
+        proposalCode: null,
+      };
+    }
+
+    pushMessengerLog(
+      state,
+      platform,
+      'inbound',
+      senderId,
+      'declined',
+      'Approval code did not match any active request.',
+    );
+    writeMessengersState(state);
+    return {
+      allowed: true,
+      outcome: 'declined',
+      replyText: 'No active approval matched that code.',
+      threadId: null,
+      proposalCode: null,
+    };
+  }
+
+  // Route allowlisted owner message through M Muse core engine
+  const activeSession = state.sessions.find(
+    (s) => s.platform === platform && s.senderId === senderId && !s.revokedAt,
+  );
+  const sent = await browserSendMuseMessage(activeSession?.museThreadId ?? null, text);
+  let replyText = sent.assistantMessage.content;
+  let proposalCode: string | null = null;
+
+  if (sent.task && sent.task.proposalStatus === 'pending') {
+    const challenge = await browserDispatchMessengerApprovalChallenge({
+      platform,
+      targetKind: 'muse_proposal',
+      targetId: sent.task.id,
+      riskLevel: 'routine',
+      summary: sent.task.title,
+    });
+    proposalCode = challenge.oneTimeCode;
+    replyText = `${replyText}\n\n${challenge.messageSent}`;
+  }
+
+  // Re-read after potential challenge write so we preserve the challenge record
+  const freshState = readMessengersState();
+  const freshCfg = platform === 'whatsapp' ? freshState.whatsapp : freshState.telegram;
+  freshCfg.lastSeenAt = now;
+  freshCfg.lastStatus = 'connected';
+  freshCfg.updatedAt = now;
+  pushMessengerLog(
+    freshState,
+    platform,
+    'inbound',
+    senderId,
+    'allowed',
+    `Handled M Muse turn (${sent.assistantMessage.mode} mode).`,
+  );
+  writeMessengersState(freshState);
+
+  return {
+    allowed: true,
+    outcome: 'allowed',
+    replyText,
+    threadId: sent.thread.id,
+    proposalCode,
+  };
+}
+
+export async function browserListMuseMessengerLog(limit = 40): Promise<MuseMessengerLogEntry[]> {
+  const state = readMessengersState();
+  return state.log.slice(0, Math.max(1, Math.min(80, limit)));
 }

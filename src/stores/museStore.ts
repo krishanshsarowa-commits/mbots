@@ -2,28 +2,42 @@ import { create } from 'zustand';
 import { formatApiError } from '../lib/api';
 import {
   acknowledgeMuseHeartbeatRun,
+  createMessengerPairingCode,
   createMuseSpaceFromPrompt,
   createMuseThread,
   deleteMuseHeartbeat,
   deleteMuseSpace,
   deleteMuseThread,
+  dispatchMessengerApprovalChallenge,
   getMuseMessages,
+  getMuseMessengersOverview,
   getMuseOverview,
   getMuseVoiceConfig,
   resolveMuseProposal,
+  revokeMessengerSender,
   runMuseHeartbeatNow,
   saveMuseHeartbeat,
   sendMuseMessage,
   setMuseHeartbeatEnabled,
+  setMuseMessengerSecret,
   setMuseVoiceApiKey,
+  simulateMessengerInbound,
   stopMuseTask,
   subscribeMuseUpdates,
   toggleMuseChecklistItem,
   toggleMuseSpacePin,
   toggleMuseThreadPin,
+  updateMuseMessengerConfig,
   updateMuseVoiceConfig,
+  type DispatchMessengerApprovalInput,
+  type DispatchMessengerApprovalResult,
+  type InboundMessengerOutcome,
+  type MessengerPairingCodeView,
   type MuseHeartbeat,
   type MuseMessage,
+  type MuseMessengerPlatform,
+  type MuseMessengersOverview,
+  type MuseMessengerView,
   type MuseOverview,
   type MuseSpaceView,
   type MuseTask,
@@ -33,6 +47,7 @@ import {
   type RunMuseHeartbeatResult,
   type SaveMuseHeartbeatInput,
   type SendMuseMessageResult,
+  type UpdateMuseMessengerConfigInput,
   type UpdateMuseVoiceConfigInput,
 } from '../lib/museApi';
 import { useMinionsStore } from './minionsStore';
@@ -51,6 +66,9 @@ export interface MuseStoreState {
   busyHeartbeatId: string | null;
   voiceConfig: MuseVoiceConfigView | null;
   busyVoice: boolean;
+  messengersOverview: MuseMessengersOverview | null;
+  busyMessenger: boolean;
+  latestPairingCode: MessengerPairingCodeView | null;
   error: string | null;
 
   loadOverview: () => Promise<MuseOverview | null>;
@@ -80,6 +98,23 @@ export interface MuseStoreState {
     provider: MuseVoiceCloudProvider,
     apiKey: string | null,
   ) => Promise<MuseVoiceConfigView>;
+  loadMessengersOverview: () => Promise<MuseMessengersOverview | null>;
+  updateMessengerConfig: (input: UpdateMuseMessengerConfigInput) => Promise<MuseMessengerView>;
+  setMessengerSecret: (
+    platform: MuseMessengerPlatform,
+    secret: string | null,
+  ) => Promise<MuseMessengerView>;
+  createPairingCode: (platform: MuseMessengerPlatform) => Promise<MessengerPairingCodeView>;
+  revokeMessenger: (platform: MuseMessengerPlatform) => Promise<MuseMessengerView>;
+  dispatchMessengerApproval: (
+    input: DispatchMessengerApprovalInput,
+  ) => Promise<DispatchMessengerApprovalResult>;
+  simulateMessengerInbound: (
+    platform: MuseMessengerPlatform,
+    senderId: string,
+    senderName: string,
+    text: string,
+  ) => Promise<InboundMessengerOutcome>;
   reset: () => void;
 }
 
@@ -121,6 +156,9 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
   busyHeartbeatId: null,
   voiceConfig: null,
   busyVoice: false,
+  messengersOverview: null,
+  busyMessenger: false,
+  latestPairingCode: null,
   error: null,
 
   loadOverview: async () => {
@@ -483,6 +521,116 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
     }
   },
 
+  loadMessengersOverview: async () => {
+    try {
+      const messengersOverview = await getMuseMessengersOverview();
+      set({ messengersOverview });
+      return messengersOverview;
+    } catch (err) {
+      set({ error: formatApiError(err) });
+      return null;
+    }
+  },
+
+  updateMessengerConfig: async (input) => {
+    set({ busyMessenger: true, error: null });
+    try {
+      const updated = await updateMuseMessengerConfig(input);
+      const messengersOverview = await getMuseMessengersOverview();
+      set({ messengersOverview, busyMessenger: false });
+      return updated;
+    } catch (err) {
+      set({ busyMessenger: false, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  setMessengerSecret: async (platform, secret) => {
+    set({ busyMessenger: true, error: null });
+    try {
+      const updated = await setMuseMessengerSecret(platform, secret);
+      const messengersOverview = await getMuseMessengersOverview();
+      set({ messengersOverview, busyMessenger: false });
+      return updated;
+    } catch (err) {
+      set({ busyMessenger: false, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  createPairingCode: async (platform) => {
+    set({ busyMessenger: true, error: null });
+    try {
+      const code = await createMessengerPairingCode(platform);
+      const messengersOverview = await getMuseMessengersOverview();
+      set({ messengersOverview, latestPairingCode: code, busyMessenger: false });
+      return code;
+    } catch (err) {
+      set({ busyMessenger: false, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  revokeMessenger: async (platform) => {
+    set({ busyMessenger: true, error: null });
+    try {
+      const updated = await revokeMessengerSender(platform);
+      const messengersOverview = await getMuseMessengersOverview();
+      set({
+        messengersOverview,
+        latestPairingCode:
+          get().latestPairingCode?.platform === platform ? null : get().latestPairingCode,
+        busyMessenger: false,
+      });
+      return updated;
+    } catch (err) {
+      set({ busyMessenger: false, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  dispatchMessengerApproval: async (input) => {
+    set({ busyMessenger: true, error: null });
+    try {
+      const res = await dispatchMessengerApprovalChallenge(input);
+      const messengersOverview = await getMuseMessengersOverview();
+      set({ messengersOverview, busyMessenger: false });
+      return res;
+    } catch (err) {
+      set({ busyMessenger: false, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  simulateMessengerInbound: async (platform, senderId, senderName, text) => {
+    set({ busyMessenger: true, error: null });
+    try {
+      const res = await simulateMessengerInbound(platform, senderId, senderName, text);
+      if (res.outcome === 'approved') {
+        await useMinionsStore.getState().loadMinions().catch(() => {});
+        void import('./automationsStore')
+          .then((m) => m.useAutomationsStore.getState().loadAutomationsData())
+          .catch(() => {});
+      }
+      const [messengersOverview] = await Promise.all([
+        getMuseMessengersOverview(),
+        get().loadOverview(),
+      ]);
+      set({
+        messengersOverview,
+        latestPairingCode:
+          res.outcome === 'paired' && get().latestPairingCode?.platform === platform
+            ? null
+            : get().latestPairingCode,
+        busyMessenger: false,
+      });
+      return res;
+    } catch (err) {
+      set({ busyMessenger: false, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
   reset: () => {
     overviewSeq += 1;
     set({
@@ -497,6 +645,9 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
       busyHeartbeatId: null,
       voiceConfig: null,
       busyVoice: false,
+      messengersOverview: null,
+      busyMessenger: false,
+      latestPairingCode: null,
       error: null,
     });
   },

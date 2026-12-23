@@ -4,30 +4,38 @@ import type { ActionApproval, Minion } from './api';
 import { isTauriEnvironment } from './tauri';
 import {
   browserAcknowledgeMuseHeartbeatRun,
+  browserCreateMessengerPairingCode,
   browserCreateMuseSpaceFromPrompt,
   browserCreateMuseThread,
   browserDeleteMuseHeartbeat,
   browserDeleteMuseSpace,
   browserDeleteMuseThread,
+  browserDispatchMessengerApprovalChallenge,
   browserGetMuseHeartbeatRuns,
   browserGetMuseMessages,
+  browserGetMuseMessengersOverview,
   browserGetMuseOverview,
   browserGetMuseVoiceConfig,
   browserGetUiMode,
   browserListMuseHeartbeats,
+  browserListMuseMessengerLog,
   browserListMuseSpaces,
   browserProbeMuseVoiceCapabilities,
   browserResolveMuseProposal,
+  browserRevokeMessengerSender,
   browserRunMuseHeartbeatNow,
   browserSaveMuseHeartbeat,
   browserSendMuseMessage,
   browserSetMuseHeartbeatEnabled,
+  browserSetMuseMessengerSecret,
   browserSetMuseVoiceApiKey,
   browserSetUiMode,
+  browserSimulateMessengerInbound,
   browserStopMuseTask,
   browserToggleMuseChecklistItem,
   browserToggleMuseSpacePin,
   browserToggleMuseThreadPin,
+  browserUpdateMuseMessengerConfig,
   browserUpdateMuseVoiceConfig,
   subscribeBrowserMuseUpdates,
 } from './browserMuse';
@@ -269,6 +277,99 @@ export interface MuseVoiceCapabilities {
   summary: string;
 }
 
+export type MuseMessengerPlatform = 'telegram' | 'whatsapp';
+export type WhatsAppTransportMode = 'cloud_api' | 'local_qr_bridge';
+
+export interface MuseMessengerView {
+  platform: MuseMessengerPlatform | string;
+  enabled: boolean;
+  transportMode: 'long_polling' | WhatsAppTransportMode | string;
+  botLabel: string;
+  phoneNumberId: string;
+  qrBridgeUrl: string;
+  hasSecret: boolean;
+  secretHint: string | null;
+  allowlistedSenderId: string;
+  allowlistedDisplayName: string;
+  paired: boolean;
+  pairingActive: boolean;
+  pairingCodeHint: string;
+  pairingExpiresAt: number | null;
+  lastStatus: string;
+  lastError: string | null;
+  lastSeenAt: number | null;
+  updatedAt: number;
+}
+
+export interface MuseMessengerApprovalView {
+  id: string;
+  platform: MuseMessengerPlatform | string;
+  targetKind: 'muse_proposal' | 'action_approval' | string;
+  targetId: string;
+  riskTier: 'routine' | 'high_risk' | string;
+  codeHint: string;
+  summary: string;
+  status: 'pending' | 'approved' | 'declined' | 'expired' | 'blocked_desktop_only' | string;
+  expiresAt: number;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+export interface MuseMessengerLogEntry {
+  id: string;
+  platform: MuseMessengerPlatform | string;
+  direction: 'inbound' | 'outbound' | 'system' | string;
+  senderId: string;
+  outcome: string;
+  detail: string;
+  createdAt: number;
+}
+
+export interface MuseMessengersOverview {
+  telegram: MuseMessengerView;
+  whatsapp: MuseMessengerView;
+  pendingApprovals: MuseMessengerApprovalView[];
+  recentLog: MuseMessengerLogEntry[];
+}
+
+export interface UpdateMuseMessengerConfigInput {
+  platform: MuseMessengerPlatform;
+  enabled?: boolean;
+  transportMode?: 'long_polling' | WhatsAppTransportMode;
+  botLabel?: string;
+  phoneNumberId?: string;
+  qrBridgeUrl?: string;
+}
+
+export interface MessengerPairingCodeView {
+  platform: MuseMessengerPlatform | string;
+  pairingCode: string;
+  expiresAt: number;
+  instruction: string;
+}
+
+export interface DispatchMessengerApprovalInput {
+  platform: MuseMessengerPlatform;
+  targetKind: 'muse_proposal' | 'action_approval';
+  targetId: string;
+  riskLevel: 'routine' | 'money' | 'destructive' | string;
+  summary: string;
+}
+
+export interface DispatchMessengerApprovalResult {
+  approval: MuseMessengerApprovalView;
+  oneTimeCode: string | null;
+  messageSent: string;
+}
+
+export interface InboundMessengerOutcome {
+  allowed: boolean;
+  outcome: string;
+  replyText: string;
+  threadId: string | null;
+  proposalCode: string | null;
+}
+
 export interface MusePulseSummary {
   teamCount: number;
   pendingApprovalsCount: number;
@@ -469,6 +570,71 @@ export async function setMuseVoiceApiKey(
 export async function probeMuseVoiceCapabilities(): Promise<MuseVoiceCapabilities> {
   if (!isTauriEnvironment()) return browserProbeMuseVoiceCapabilities();
   return invoke<MuseVoiceCapabilities>('probe_muse_voice_capabilities');
+}
+
+export async function getMuseMessengersOverview(): Promise<MuseMessengersOverview> {
+  if (!isTauriEnvironment()) return browserGetMuseMessengersOverview();
+  return invoke<MuseMessengersOverview>('get_muse_messengers_overview');
+}
+
+export async function updateMuseMessengerConfig(
+  input: UpdateMuseMessengerConfigInput,
+): Promise<MuseMessengerView> {
+  if (!isTauriEnvironment()) return browserUpdateMuseMessengerConfig(input);
+  return invoke<MuseMessengerView>('update_muse_messenger_config', { input });
+}
+
+export async function setMuseMessengerSecret(
+  platform: MuseMessengerPlatform,
+  secret: string | null,
+): Promise<MuseMessengerView> {
+  if (!isTauriEnvironment()) return browserSetMuseMessengerSecret(platform, secret);
+  return invoke<MuseMessengerView>('set_muse_messenger_secret', { platform, secret });
+}
+
+export async function createMessengerPairingCode(
+  platform: MuseMessengerPlatform,
+): Promise<MessengerPairingCodeView> {
+  if (!isTauriEnvironment()) return browserCreateMessengerPairingCode(platform);
+  return invoke<MessengerPairingCodeView>('create_messenger_pairing_code', { platform });
+}
+
+export async function revokeMessengerSender(
+  platform: MuseMessengerPlatform,
+): Promise<MuseMessengerView> {
+  if (!isTauriEnvironment()) return browserRevokeMessengerSender(platform);
+  return invoke<MuseMessengerView>('revoke_messenger_sender', { platform });
+}
+
+export async function dispatchMessengerApprovalChallenge(
+  input: DispatchMessengerApprovalInput,
+): Promise<DispatchMessengerApprovalResult> {
+  if (!isTauriEnvironment()) return browserDispatchMessengerApprovalChallenge(input);
+  return invoke<DispatchMessengerApprovalResult>('dispatch_messenger_approval_challenge', {
+    input,
+  });
+}
+
+export async function simulateMessengerInbound(
+  platform: MuseMessengerPlatform,
+  senderId: string,
+  senderName: string,
+  text: string,
+): Promise<InboundMessengerOutcome> {
+  if (!isTauriEnvironment()) {
+    return browserSimulateMessengerInbound(platform, senderId, senderName, text);
+  }
+  return invoke<InboundMessengerOutcome>('simulate_messenger_inbound', {
+    platform,
+    senderId,
+    senderName,
+    text,
+  });
+}
+
+export async function listMuseMessengerLog(limit = 40): Promise<MuseMessengerLogEntry[]> {
+  if (!isTauriEnvironment()) return browserListMuseMessengerLog(limit);
+  return invoke<MuseMessengerLogEntry[]>('list_muse_messenger_log', { limit });
 }
 
 export async function subscribeMuseUpdates(handler: () => void): Promise<UnlistenFn> {

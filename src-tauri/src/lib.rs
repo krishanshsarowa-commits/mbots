@@ -11,6 +11,7 @@ mod lan_crypto;
 mod lan_service;
 mod mobile_gateway;
 mod muse;
+mod muse_messengers;
 mod muse_spaces;
 mod muse_voice;
 mod remote_jobs;
@@ -4054,6 +4055,107 @@ fn probe_muse_voice_capabilities(
     muse_voice::probe_muse_voice_capabilities(&db, &secrets)
 }
 
+#[tauri::command]
+fn get_muse_messengers_overview(
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+) -> Result<muse_messengers::MuseMessengersOverview, String> {
+    muse_messengers::get_muse_messengers_overview(&db, &secrets)
+}
+
+#[tauri::command]
+fn update_muse_messenger_config(
+    input: muse_messengers::UpdateMuseMessengerConfigInput,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+    messengers: tauri::State<'_, Arc<muse_messengers::MuseMessengerRuntime>>,
+) -> Result<muse_messengers::MuseMessengerView, String> {
+    let view = muse_messengers::update_muse_messenger_config(&db, &secrets, input)?;
+    messengers.sync_telegram_poller();
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(view)
+}
+
+#[tauri::command]
+fn set_muse_messenger_secret(
+    platform: String,
+    secret: Option<String>,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+    messengers: tauri::State<'_, Arc<muse_messengers::MuseMessengerRuntime>>,
+) -> Result<muse_messengers::MuseMessengerView, String> {
+    let view = muse_messengers::set_muse_messenger_secret(&db, &secrets, &platform, secret.as_deref())?;
+    messengers.sync_telegram_poller();
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(view)
+}
+
+#[tauri::command]
+fn create_messenger_pairing_code(
+    platform: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse_messengers::MessengerPairingCodeView, String> {
+    let view = muse_messengers::create_messenger_pairing_code(&db, &platform)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(view)
+}
+
+#[tauri::command]
+fn revoke_messenger_sender(
+    platform: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+) -> Result<muse_messengers::MuseMessengerView, String> {
+    let view = muse_messengers::revoke_messenger_sender(&db, &secrets, &platform)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(view)
+}
+
+#[tauri::command]
+fn dispatch_messenger_approval_challenge(
+    input: muse_messengers::DispatchMessengerApprovalInput,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse_messengers::DispatchMessengerApprovalResult, String> {
+    let res = muse_messengers::dispatch_messenger_approval_challenge(&db, input)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(res)
+}
+
+#[tauri::command]
+fn simulate_messenger_inbound(
+    platform: String,
+    sender_id: String,
+    sender_name: String,
+    text: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<muse_messengers::InboundMessengerOutcome, String> {
+    let res = muse_messengers::process_inbound_messenger_message(
+        &db,
+        &workspace,
+        &platform,
+        &sender_id,
+        &sender_name,
+        &text,
+    )?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(res)
+}
+
+#[tauri::command]
+fn list_muse_messenger_log(
+    limit: Option<usize>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<muse_messengers::MuseMessengerLogEntry>, String> {
+    muse_messengers::list_muse_messenger_log(&db, limit.unwrap_or(40))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -4122,6 +4224,17 @@ pub fn run(started_at: Instant) {
                 Arc::clone(&db_arc),
                 Arc::clone(&secrets_arc),
             ));
+            let messengers_arc = Arc::new(muse_messengers::MuseMessengerRuntime::new(
+                Arc::clone(&db_arc),
+                Arc::clone(&ws_arc),
+                Arc::clone(&secrets_arc),
+            ));
+            let app_handle_messengers = app.handle().clone();
+            messengers_arc.set_change_listener(Arc::new(move || {
+                let _ = app_handle_messengers.emit(muse::MUSE_EVENT_NAME, true);
+            }));
+            // Strictly starts zero threads/sockets when Telegram & WhatsApp are OFF (default).
+            messengers_arc.sync_telegram_poller();
             let app_handle_mobile = app.handle().clone();
             mobile_arc.set_change_listener(Arc::new(move || {
                 let _ = app_handle_mobile.emit(mobile_gateway::MOBILE_EVENT_NAME, true);
@@ -4161,6 +4274,7 @@ pub fn run(started_at: Instant) {
             app.manage(scheduler_arc);
             app.manage(lan_arc);
             app.manage(mobile_arc);
+            app.manage(messengers_arc);
 
             Ok(())
         })
@@ -4409,13 +4523,24 @@ pub fn run(started_at: Instant) {
             get_muse_voice_config,
             update_muse_voice_config,
             set_muse_voice_api_key,
-            probe_muse_voice_capabilities
+            probe_muse_voice_capabilities,
+            get_muse_messengers_overview,
+            update_muse_messenger_config,
+            set_muse_messenger_secret,
+            create_messenger_pairing_code,
+            revoke_messenger_sender,
+            dispatch_messenger_approval_challenge,
+            simulate_messenger_inbound,
+            list_muse_messenger_log
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if let Some(messengers) = app_handle.try_state::<Arc<muse_messengers::MuseMessengerRuntime>>() {
+                messengers.shutdown();
+            }
             if let Some(mobile) = app_handle.try_state::<Arc<mobile_gateway::MobileGatewayRuntime>>() {
                 mobile.shutdown();
             }

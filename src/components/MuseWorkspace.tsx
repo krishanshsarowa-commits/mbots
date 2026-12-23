@@ -20,6 +20,7 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  MessageCircle,
   MessageSquare,
   Mic,
   MicOff,
@@ -60,6 +61,7 @@ import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, DotText, IconButton, cn } from '../ui';
 import { ActionApprovalCard } from './ActionApprovalCard';
 import { MuseHeartbeatsPanel } from './MuseHeartbeatsPanel';
+import { MuseMessengersModal } from './MuseMessengersModal';
 import { MuseSpaceView } from './MuseSpaceView';
 import { MuseVoiceModal } from './MuseVoiceModal';
 import {
@@ -487,11 +489,21 @@ export function MuseWorkspace({
   const busyHeartbeatId = useMuseStore((s) => s.busyHeartbeatId);
   const voiceConfig = useMuseStore((s) => s.voiceConfig);
   const busyVoice = useMuseStore((s) => s.busyVoice);
+  const messengersOverview = useMuseStore((s) => s.messengersOverview);
+  const busyMessenger = useMuseStore((s) => s.busyMessenger);
+  const latestPairingCode = useMuseStore((s) => s.latestPairingCode);
   const error = useMuseStore((s) => s.error);
   const loadOverview = useMuseStore((s) => s.loadOverview);
   const loadVoiceConfig = useMuseStore((s) => s.loadVoiceConfig);
   const updateVoiceConfig = useMuseStore((s) => s.updateVoiceConfig);
   const setVoiceApiKey = useMuseStore((s) => s.setVoiceApiKey);
+  const loadMessengersOverview = useMuseStore((s) => s.loadMessengersOverview);
+  const updateMessengerConfig = useMuseStore((s) => s.updateMessengerConfig);
+  const setMessengerSecret = useMuseStore((s) => s.setMessengerSecret);
+  const createPairingCode = useMuseStore((s) => s.createPairingCode);
+  const revokeMessenger = useMuseStore((s) => s.revokeMessenger);
+  const dispatchMessengerApproval = useMuseStore((s) => s.dispatchMessengerApproval);
+  const simulateMessengerInbound = useMuseStore((s) => s.simulateMessengerInbound);
   const selectThread = useMuseStore((s) => s.selectThread);
   const openSpace = useMuseStore((s) => s.openSpace);
   const createThread = useMuseStore((s) => s.createThread);
@@ -526,6 +538,7 @@ export function MuseWorkspace({
   const [newSpaceOpen, setNewSpaceOpen] = useState(false);
   const [spacePrompt, setSpacePrompt] = useState('');
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [messengersModalOpen, setMessengersModalOpen] = useState(false);
   const [dictating, setDictating] = useState(false);
   const dictateRef = useRef<RecognitionHandle | null>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
@@ -534,13 +547,14 @@ export function MuseWorkspace({
   useEffect(() => {
     void loadOverview();
     void loadVoiceConfig();
+    void loadMessengersOverview();
     void ensureMuseEventSubscription();
     return () => {
       dictateRef.current?.abort();
       dictateRef.current = null;
       teardownMuseEventSubscription();
     };
-  }, [loadOverview, loadVoiceConfig]);
+  }, [loadMessengersOverview, loadOverview, loadVoiceConfig]);
 
   const messages: MuseMessage[] = useMemo(
     () => (activeThreadId ? messagesByThreadId[activeThreadId] ?? [] : []),
@@ -817,6 +831,27 @@ export function MuseWorkspace({
 
         {/* Right Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <div className="relative">
+            <IconButton
+              aria-label="Open Telegram and WhatsApp messaging"
+              title="Telegram & WhatsApp"
+              size="sm"
+              data-testid="muse-open-messengers"
+              onClick={() => {
+                void loadMessengersOverview();
+                setMessengersModalOpen(true);
+              }}
+            >
+              <MessageCircle className="h-4 w-4" aria-hidden="true" />
+            </IconButton>
+            {(messengersOverview?.telegram.paired || messengersOverview?.whatsapp.paired) ? (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-fg-primary ring-2 ring-sidebar"
+              />
+            ) : null}
+          </div>
+
           <IconButton
             aria-label="Open Live Voice conversation"
             title="Live Voice mode"
@@ -1655,6 +1690,45 @@ export function MuseWorkspace({
           } catch (err) {
             showToast(formatApiError(err));
           }
+        }}
+      />
+
+      <MuseMessengersModal
+        open={messengersModalOpen}
+        overview={messengersOverview}
+        busy={busyMessenger}
+        latestPairingCode={latestPairingCode}
+        onClose={() => setMessengersModalOpen(false)}
+        onUpdateConfig={async (input) => {
+          await updateMessengerConfig(input);
+        }}
+        onSaveSecret={async (platform, secret) => {
+          await setMessengerSecret(platform, secret);
+          showToast(secret ? 'Token saved to your OS vault.' : 'Token cleared from OS vault.');
+        }}
+        onCreatePairingCode={async (platform) => {
+          try {
+            const code = await createPairingCode(platform);
+            showToast(`6-digit ${platform === 'telegram' ? 'Telegram' : 'WhatsApp'} pairing code ready.`);
+            return code;
+          } catch (err) {
+            showToast(formatApiError(err));
+            return null;
+          }
+        }}
+        onRevoke={async (platform) => {
+          try {
+            await revokeMessenger(platform);
+            showToast('Paired account revoked immediately.');
+          } catch (err) {
+            showToast(formatApiError(err));
+          }
+        }}
+        onDispatchApproval={async (input) => {
+          return dispatchMessengerApproval(input);
+        }}
+        onSimulateInbound={async (platform, senderId, senderName, text) => {
+          return simulateMessengerInbound(platform, senderId, senderName, text);
         }}
       />
     </div>

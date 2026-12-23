@@ -1,0 +1,70 @@
+{
+  "bucket": "MU.04",
+  "title": "Local-First Telegram & WhatsApp Connectors",
+  "branch": "mu-04-telegram-whatsapp",
+  "timestamp": "2026-12-23T18:59:02.000Z",
+  "platform": "win32",
+  "arch": "x64",
+  "mode": "full",
+  "seeded_minions": 50,
+  "budgets": {
+    "installer_mb": 100,
+    "startup_ms": 2000,
+    "warm_switch_p95_ms": 100,
+    "idle_ram_mb": null
+  },
+  "artifacts": {
+    "executable": {
+      "path": "src-tauri/target/release/mbots.exe",
+      "bytes": 11646464,
+      "mib": 11.11,
+      "sha256": "68c083cfd2a7e63782f321205c9e3e6ed1ff1e6559869f8218aaed9f58c19c5b"
+    },
+    "installer": {
+      "name": "M Bots_0.1.0_x64-setup.exe",
+      "bytes": 4389390,
+      "mb": 4.19,
+      "sha256": "8d0da9dc864b5efc511bcda543f698bfaf21dc31174046058562461fd4253b14"
+    }
+  },
+  "bundle_chunks": {
+    "index_js": {
+      "file": "index-I_BS_EZk.js",
+      "raw_bytes": 422822,
+      "gzip_bytes": 120316
+    },
+    "muse_workspace_js": {
+      "file": "MuseWorkspace-2_ggxTJl.js",
+      "raw_bytes": 155800,
+      "gzip_bytes": 36873,
+      "loaded_on_initial_full_startup": false
+    }
+  },
+  "startup": {
+    "runs_ms": [1181, 1242, 1141, 1099, 1205],
+    "median_ms": 1181,
+    "passed": true
+  },
+  "warm_bot_switching": {
+    "bots": 50,
+    "switches": 20,
+    "median_ms": 33.3,
+    "p95_ms": 34.1,
+    "passed": true
+  },
+  "idle_ram": {
+    "total_mb": 426.4,
+    "mbots_exe_mb": 30.27,
+    "webview2_process_count": 6,
+    "webview2_total_mb": 396.13
+  },
+  "upgrade_and_rollback": {
+    "schema_version": 28,
+    "verified_tables_count": 63,
+    "verified_indexes_count": 102,
+    "mu03_27_to_mu04_28_and_rollback_27": true,
+    "b7_8_to_28_and_rollback_8": true,
+    "messengers_default_off_verified": true
+  },
+  "passed": true
+}
