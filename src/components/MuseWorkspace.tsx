@@ -11,11 +11,13 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  Bell,
   Bot,
   Briefcase,
   CalendarClock,
   CheckCircle2,
   FolderOpen,
+  Layers,
   LayoutGrid,
   Loader2,
   MessageSquare,
@@ -55,6 +57,8 @@ import { useThemeStore } from '../stores/themeStore';
 import { useToastStore } from '../stores/toastStore';
 import { Avatar, Button, DotText, IconButton, cn } from '../ui';
 import { ActionApprovalCard } from './ActionApprovalCard';
+import { MuseHeartbeatsPanel } from './MuseHeartbeatsPanel';
+import { MuseSpaceView } from './MuseSpaceView';
 
 export type MuseJumpTarget =
   | { kind: 'team'; minionId?: string }
@@ -467,18 +471,31 @@ export function MuseWorkspace({
 }: MuseWorkspaceProps) {
   const overview = useMuseStore((s) => s.overview);
   const activeThreadId = useMuseStore((s) => s.activeThreadId);
+  const activeSpaceId = useMuseStore((s) => s.activeSpaceId);
   const messagesByThreadId = useMuseStore((s) => s.messagesByThreadId);
   const sending = useMuseStore((s) => s.sending);
   const busyTaskId = useMuseStore((s) => s.busyTaskId);
+  const busySpaceId = useMuseStore((s) => s.busySpaceId);
+  const busyHeartbeatId = useMuseStore((s) => s.busyHeartbeatId);
   const error = useMuseStore((s) => s.error);
   const loadOverview = useMuseStore((s) => s.loadOverview);
   const selectThread = useMuseStore((s) => s.selectThread);
+  const openSpace = useMuseStore((s) => s.openSpace);
   const createThread = useMuseStore((s) => s.createThread);
   const deleteThread = useMuseStore((s) => s.deleteThread);
   const togglePinThread = useMuseStore((s) => s.togglePinThread);
   const sendMessage = useMuseStore((s) => s.sendMessage);
   const stopTask = useMuseStore((s) => s.stopTask);
   const resolveProposal = useMuseStore((s) => s.resolveProposal);
+  const createSpaceFromPrompt = useMuseStore((s) => s.createSpaceFromPrompt);
+  const toggleSpacePin = useMuseStore((s) => s.toggleSpacePin);
+  const deleteSpace = useMuseStore((s) => s.deleteSpace);
+  const toggleChecklistItem = useMuseStore((s) => s.toggleChecklistItem);
+  const saveHeartbeat = useMuseStore((s) => s.saveHeartbeat);
+  const setHeartbeatEnabled = useMuseStore((s) => s.setHeartbeatEnabled);
+  const deleteHeartbeat = useMuseStore((s) => s.deleteHeartbeat);
+  const runHeartbeatNow = useMuseStore((s) => s.runHeartbeatNow);
+  const acknowledgeHeartbeatRun = useMuseStore((s) => s.acknowledgeHeartbeatRun);
 
   const minions = useMinionsStore((s) => s.minions);
   const roles = useRolesStore((s) => s.roles);
@@ -492,6 +509,9 @@ export function MuseWorkspace({
     typeof window !== 'undefined' ? window.innerWidth >= 900 : true,
   );
   const [activityOpen, setActivityOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'team' | 'heartbeats'>('team');
+  const [newSpaceOpen, setNewSpaceOpen] = useState(false);
+  const [spacePrompt, setSpacePrompt] = useState('');
   const streamEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
@@ -586,6 +606,10 @@ export function MuseWorkspace({
 
   const handleCitationClick = useCallback(
     (citation: MuseCitation) => {
+      if (citation.kind === 'space' && citation.id) {
+        openSpace(citation.id);
+        return;
+      }
       if (citation.kind === 'crm') {
         onSwitchToFull({ kind: 'crm', dealId: citation.id ?? undefined });
       } else if (citation.kind === 'library') {
@@ -598,11 +622,63 @@ export function MuseWorkspace({
         onSwitchToFull({ kind: 'team' });
       }
     },
-    [onSwitchToFull],
+    [onSwitchToFull, openSpace],
+  );
+
+  const handleCreateSpace = useCallback(async () => {
+    const clean = spacePrompt.trim();
+    if (!clean) return;
+    try {
+      const created = await createSpaceFromPrompt(clean);
+      setSpacePrompt('');
+      setNewSpaceOpen(false);
+      showToast(`Pinned "${created.title}" to Spaces.`);
+    } catch (err) {
+      showToast(formatApiError(err));
+    }
+  }, [createSpaceFromPrompt, showToast, spacePrompt]);
+
+  const handleRunHeartbeatNow = useCallback(
+    async (heartbeatId: string) => {
+      try {
+        const res = await runHeartbeatNow(heartbeatId);
+        if (res.stayedQuiet) {
+          showToast(`${res.heartbeat.name}: all calm — stayed quiet.`);
+        } else if (res.run) {
+          showToast(`${res.heartbeat.name}: ${res.run.headline}`);
+        }
+      } catch (err) {
+        showToast(formatApiError(err));
+      }
+    },
+    [runHeartbeatNow, showToast],
+  );
+
+  const handleActOnHeartbeat = useCallback(
+    async (prompt: string, runId: string) => {
+      await acknowledgeHeartbeatRun(runId).catch(() => {});
+      openSpace(null);
+      await handleSend(prompt);
+    },
+    [acknowledgeHeartbeatRun, handleSend, openSpace],
+  );
+
+  const spaces = useMemo(() => overview?.spaces ?? [], [overview?.spaces]);
+  const activeSpace = useMemo(
+    () => (activeSpaceId ? spaces.find((s) => s.id === activeSpaceId) ?? null : null),
+    [activeSpaceId, spaces],
+  );
+  const heartbeats = useMemo(() => overview?.heartbeats ?? [], [overview?.heartbeats]);
+  const unreadHeartbeatRuns = useMemo(
+    () => overview?.unreadHeartbeatRuns ?? [],
+    [overview?.unreadHeartbeatRuns],
   );
 
   const pulse = overview?.pulse;
-  const needsYouCount = pendingApprovals.length + (pulse?.pendingProposalsCount ?? 0);
+  const needsYouCount =
+    pendingApprovals.length +
+    (pulse?.pendingProposalsCount ?? 0) +
+    unreadHeartbeatRuns.length;
 
   return (
     <div
@@ -686,12 +762,35 @@ export function MuseWorkspace({
 
         {/* Right Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <div className="relative">
+            <IconButton
+              aria-label="Open Heartbeats"
+              size="sm"
+              data-testid="muse-open-heartbeats"
+              onClick={() => {
+                setDrawerTab('heartbeats');
+                setActivityOpen((prev) => (drawerTab === 'heartbeats' ? !prev : true));
+              }}
+            >
+              <Bell className="h-4 w-4" aria-hidden="true" />
+            </IconButton>
+            {unreadHeartbeatRuns.length > 0 ? (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-danger ring-2 ring-sidebar"
+              />
+            ) : null}
+          </div>
+
           <IconButton
             aria-label={activityOpen ? 'Hide team and activity' : 'Show team and activity'}
             aria-expanded={activityOpen}
             size="sm"
             data-testid="muse-toggle-activity"
-            onClick={() => setActivityOpen((prev) => !prev)}
+            onClick={() => {
+              setDrawerTab('team');
+              setActivityOpen((prev) => (drawerTab === 'team' ? !prev : true));
+            }}
           >
             <Activity className="h-4 w-4" aria-hidden="true" />
           </IconButton>
@@ -764,18 +863,125 @@ export function MuseWorkspace({
                         review
                       </div>
                     ) : null}
+                    {unreadHeartbeatRuns.length > 0 ? (
+                      <div>
+                        {unreadHeartbeatRuns.length}{' '}
+                        {unreadHeartbeatRuns.length === 1 ? 'heartbeat alert' : 'heartbeat alerts'}
+                      </div>
+                    ) : null}
                   </div>
                 </section>
               ) : null}
 
               <section aria-label="Pinned spaces">
-                <div className="px-2 pb-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
-                  Spaces
+                <div className="px-2 pb-1 flex items-center justify-between gap-1">
+                  <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
+                    Spaces ({spaces.length})
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="muse-new-space-btn"
+                    aria-label="Create new Space"
+                    onClick={() => setNewSpaceOpen((prev) => !prev)}
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary"
+                  >
+                    <Plus className="h-3 w-3" aria-hidden="true" />
+                    <span>New</span>
+                  </button>
                 </div>
-                <div className="rounded-lg border border-border-subtle bg-surface px-2.5 py-2 text-[11px] leading-snug text-fg-secondary">
-                  Live pinned tracker cards arrive in the next update. Meanwhile, ask M Muse for an
-                  instant snapshot anytime.
-                </div>
+
+                {newSpaceOpen ? (
+                  <div className="mb-2 rounded-lg border border-border-strong bg-surface p-2 space-y-1.5">
+                    <input
+                      type="text"
+                      data-testid="muse-space-prompt-input"
+                      aria-label="Describe what this Space should track"
+                      placeholder="e.g. Sales deals & approvals"
+                      value={spacePrompt}
+                      onChange={(e) => setSpacePrompt(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleCreateSpace();
+                        }
+                      }}
+                      className="w-full rounded-md border border-border-subtle bg-canvas px-2 py-1 text-xs text-fg-primary placeholder:text-fg-secondary focus:border-border-strong focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-1">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setNewSpaceOpen(false);
+                          setSpacePrompt('');
+                        }}
+                      >
+                        <span>Cancel</span>
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        data-testid="muse-space-create-submit"
+                        disabled={busySpaceId === 'new' || !spacePrompt.trim()}
+                        onClick={() => void handleCreateSpace()}
+                      >
+                        <span>Build Space</span>
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {spaces.length === 0 ? (
+                  <div className="rounded-lg border border-border-subtle bg-surface px-2.5 py-2 text-[11px] leading-snug text-fg-secondary">
+                    Pin live tracker cards for deals, schedules, or approvals. Click{' '}
+                    <strong className="font-semibold text-fg-primary">+ New</strong> or ask M Muse
+                    to build a Space.
+                  </div>
+                ) : (
+                  <ul className="space-y-1">
+                    {spaces.map((space) => {
+                      const active = space.id === activeSpaceId;
+                      return (
+                        <li key={space.id} className="group flex items-center gap-1">
+                          <button
+                            type="button"
+                            data-testid="muse-space-item"
+                            onClick={() => openSpace(space.id)}
+                            className={cn(
+                              'flex-1 min-w-0 flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors duration-fast',
+                              active
+                                ? 'bg-accent text-accent-fg font-medium'
+                                : 'text-fg-primary hover:bg-hover',
+                            )}
+                          >
+                            <Layers className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+                            <span className="truncate flex-1">{space.title}</span>
+                            {space.badgeCount > 0 ? (
+                              <span
+                                className={cn(
+                                  'shrink-0 rounded-full px-1.5 py-px font-mono text-[9.5px] font-semibold',
+                                  active
+                                    ? 'bg-accent-fg/15 text-accent-fg'
+                                    : 'border border-border-subtle bg-surface text-fg-primary',
+                                )}
+                              >
+                                {space.badgeCount}
+                              </span>
+                            ) : null}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={space.pinned ? `Unpin ${space.title}` : `Pin ${space.title}`}
+                            onClick={() => void toggleSpacePin(space.id)}
+                            className="p-1 rounded text-fg-secondary opacity-70 hover:opacity-100 hover:bg-hover hover:text-fg-primary"
+                          >
+                            <Pin className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </section>
 
               <section aria-label="Recent conversations">
@@ -881,6 +1087,21 @@ export function MuseWorkspace({
           className="flex-1 min-w-0 h-full flex flex-col bg-canvas overflow-hidden"
         >
           <div className="flex-1 min-h-0 overflow-y-auto mbots-scroll px-4 py-4 sm:px-6">
+            {activeSpace ? (
+              <MuseSpaceView
+                space={activeSpace}
+                busy={busySpaceId === activeSpace.id}
+                onBack={() => openSpace(null)}
+                onTogglePin={(id) => void toggleSpacePin(id)}
+                onDelete={(id) => void deleteSpace(id)}
+                onToggleChecklistItem={(wid, iid) => void toggleChecklistItem(wid, iid)}
+                onAskAboutSpace={(prompt) => {
+                  openSpace(null);
+                  void handleSend(prompt);
+                }}
+                onJump={onSwitchToFull}
+              />
+            ) : (
             <div className="mx-auto w-full max-w-3xl space-y-4">
               {error ? (
                 <div
@@ -889,6 +1110,60 @@ export function MuseWorkspace({
                 >
                   {error}
                 </div>
+              ) : null}
+
+              {/* Proactive Unread Heartbeat Alerts */}
+              {unreadHeartbeatRuns.length > 0 ? (
+                <section
+                  aria-label="Proactive heartbeat updates"
+                  data-testid="muse-heartbeat-alerts"
+                  className="space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-mono text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+                      Proactive Heartbeat update
+                    </h2>
+                    <span className="font-mono text-[11px] text-danger-ink font-semibold">
+                      {unreadHeartbeatRuns.length} unread
+                    </span>
+                  </div>
+                  {unreadHeartbeatRuns.slice(0, 2).map((run) => (
+                    <div
+                      key={run.id}
+                      data-testid="muse-heartbeat-alert-card"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger-border bg-danger-subtle px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-danger-ink">
+                          <Bell className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>{run.heartbeatName} · {run.headline}</span>
+                        </div>
+                        {run.detail ? (
+                          <p className="mt-0.5 text-[11px] text-danger-ink/90">{run.detail}</p>
+                        ) : null}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {run.actionPrompt ? (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => void handleActOnHeartbeat(run.actionPrompt, run.id)}
+                          >
+                            <Sparkles className="h-3 w-3" aria-hidden="true" />
+                            <span>Handle</span>
+                          </Button>
+                        ) : null}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => void acknowledgeHeartbeatRun(run.id)}
+                        >
+                          <span>Dismiss</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </section>
               ) : null}
 
               {/* Inline Pending Connected App Approvals */}
@@ -1065,6 +1340,7 @@ export function MuseWorkspace({
                 </div>
               )}
             </div>
+            )}
           </div>
 
           {/* Bottom Composer */}
@@ -1105,17 +1381,44 @@ export function MuseWorkspace({
           </div>
         </main>
 
-        {/* Right Collapsible Activity & Team Drawer */}
+        {/* Right Collapsible Activity, Team & Heartbeats Drawer */}
         {activityOpen ? (
           <aside
-            aria-label="M-world team and task activity"
+            aria-label="M-world team, tasks, and heartbeats"
             data-testid="muse-activity-drawer"
-            className="w-[264px] shrink-0 h-full border-l border-border-subtle bg-sidebar flex flex-col min-h-0"
+            className="w-[272px] shrink-0 h-full border-l border-border-subtle bg-sidebar flex flex-col min-h-0"
           >
-            <div className="h-11 shrink-0 border-b border-border-subtle px-3 flex items-center justify-between">
-              <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-fg-primary">
-                Team & Activity
-              </span>
+            <div className="h-11 shrink-0 border-b border-border-subtle px-2.5 flex items-center justify-between gap-2">
+              <div className="inline-flex items-center rounded-lg border border-border-subtle bg-surface p-0.5">
+                <button
+                  type="button"
+                  data-testid="muse-drawer-tab-team"
+                  aria-pressed={drawerTab === 'team'}
+                  onClick={() => setDrawerTab('team')}
+                  className={cn(
+                    'rounded-md px-2 py-1 font-mono text-[10px] font-semibold uppercase tracking-wide transition-colors duration-fast',
+                    drawerTab === 'team'
+                      ? 'bg-accent text-accent-fg'
+                      : 'text-fg-secondary hover:text-fg-primary',
+                  )}
+                >
+                  Team
+                </button>
+                <button
+                  type="button"
+                  data-testid="muse-drawer-tab-heartbeats"
+                  aria-pressed={drawerTab === 'heartbeats'}
+                  onClick={() => setDrawerTab('heartbeats')}
+                  className={cn(
+                    'rounded-md px-2 py-1 font-mono text-[10px] font-semibold uppercase tracking-wide transition-colors duration-fast',
+                    drawerTab === 'heartbeats'
+                      ? 'bg-accent text-accent-fg'
+                      : 'text-fg-secondary hover:text-fg-primary',
+                  )}
+                >
+                  Heartbeats{unreadHeartbeatRuns.length > 0 ? ` (${unreadHeartbeatRuns.length})` : ''}
+                </button>
+              </div>
               <IconButton
                 aria-label="Close team and activity drawer"
                 size="sm"
@@ -1126,6 +1429,32 @@ export function MuseWorkspace({
             </div>
 
             <div className="flex-1 overflow-y-auto mbots-scroll p-3 space-y-4">
+              {drawerTab === 'heartbeats' ? (
+                <MuseHeartbeatsPanel
+                  heartbeats={heartbeats}
+                  unreadRuns={unreadHeartbeatRuns}
+                  busyHeartbeatId={busyHeartbeatId}
+                  onAddStarter={(input) => {
+                    void saveHeartbeat(input)
+                      .then((hb) => showToast(`Added "${hb.name}" Heartbeat.`))
+                      .catch((err) => showToast(formatApiError(err)));
+                  }}
+                  onToggleEnabled={(id, enabled) => {
+                    void setHeartbeatEnabled(id, enabled).catch((err) =>
+                      showToast(formatApiError(err)),
+                    );
+                  }}
+                  onRunNow={(id) => void handleRunHeartbeatNow(id)}
+                  onDelete={(id) => {
+                    void deleteHeartbeat(id)
+                      .then(() => showToast('Heartbeat removed.'))
+                      .catch((err) => showToast(formatApiError(err)));
+                  }}
+                  onDismissRun={(runId) => void acknowledgeHeartbeatRun(runId)}
+                  onActOnRun={(prompt, runId) => void handleActOnHeartbeat(prompt, runId)}
+                />
+              ) : (
+                <>
               <section aria-label="Your bots">
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-secondary">
@@ -1210,6 +1539,8 @@ export function MuseWorkspace({
                   </ul>
                 )}
               </section>
+                </>
+              )}
             </div>
           </aside>
         ) : null}

@@ -1,0 +1,70 @@
+{
+  "bucket": "MU.02",
+  "title": "Dynamic Spaces & Proactive Background Heartbeats",
+  "branch": "mu-02-spaces-heartbeats",
+  "timestamp": "2026-12-23T15:22:52.071Z",
+  "platform": "win32",
+  "arch": "x64",
+  "mode": "full",
+  "seeded_minions": 50,
+  "budgets": {
+    "installer_mb": 100,
+    "startup_ms": 2000,
+    "warm_switch_p95_ms": 100,
+    "idle_ram_mb": null
+  },
+  "artifacts": {
+    "executable": {
+      "path": "src-tauri/target/release/mbots.exe",
+      "bytes": 11503616,
+      "mib": 10.97,
+      "sha256": "42110b90a734a19e29b951b0eede83bc0ffc60be6b6dc860e82dd9801fe8572a"
+    },
+    "installer": {
+      "name": "M Bots_0.1.0_x64-setup.exe",
+      "bytes": 4337805,
+      "mb": 4.14,
+      "sha256": "5fc0b1905b838b9525596ec9f7bb5a6df1da22204f52feb8df63e11dd3005470"
+    }
+  },
+  "bundle_chunks": {
+    "index_js": {
+      "file": "index-COQVu6K-.js",
+      "raw_bytes": 422770,
+      "gzip_bytes": 120289
+    },
+    "muse_workspace_js": {
+      "file": "MuseWorkspace-DmyqPVZG.js",
+      "raw_bytes": 86890,
+      "gzip_bytes": 21297,
+      "loaded_on_initial_full_startup": false
+    }
+  },
+  "startup": {
+    "runs_ms": [1208, 1142, 1031, 1306, 1172],
+    "median_ms": 1172,
+    "passed": true
+  },
+  "warm_bot_switching": {
+    "bots": 50,
+    "switches": 20,
+    "median_ms": 33.1,
+    "p95_ms": 34.8,
+    "passed": true
+  },
+  "idle_ram": {
+    "total_mb": 423.85,
+    "mbots_exe_mb": 30.32,
+    "webview2_process_count": 6,
+    "webview2_total_mb": 393.53
+  },
+  "upgrade_and_rollback": {
+    "schema_version": 27,
+    "verified_tables_count": 59,
+    "verified_indexes_count": 97,
+    "mu01_26_to_27_and_rollback_26_all_55_tables": true,
+    "b7_8_to_27_and_rollback_8": true,
+    "rust_migration_26_to_27_unit_verified": true
+  },
+  "passed": true
+}

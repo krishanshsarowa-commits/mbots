@@ -1189,6 +1189,7 @@ pub struct SchedulerRuntime {
     active_runs: Mutex<HashMap<String, ActiveAutomation>>,
     detected_provider: Mutex<Option<String>>,
     ticker_handle: Mutex<Option<JoinHandle<()>>>,
+    muse_change_listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl SchedulerRuntime {
@@ -1198,6 +1199,13 @@ impl SchedulerRuntime {
             active_runs: Mutex::new(HashMap::new()),
             detected_provider: Mutex::new(None),
             ticker_handle: Mutex::new(None),
+            muse_change_listener: Mutex::new(None),
+        }
+    }
+
+    pub fn set_muse_change_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.muse_change_listener.lock() {
+            *guard = Some(listener);
         }
     }
 
@@ -1246,6 +1254,18 @@ impl SchedulerRuntime {
         let now = now_unix_ms();
         let _ = reconcile_schedule_clock_changes(&ctx.db, now);
         let _ = ctx.db.process_due_crm_followups(now);
+        if let Ok(emitted) = crate::muse_spaces::run_due_muse_heartbeats(&ctx.db, now) {
+            if emitted {
+                let listener = self
+                    .muse_change_listener
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                if let Some(cb) = listener {
+                    cb();
+                }
+            }
+        }
         let Ok(claimed) = ctx.db.claim_due_automations(
             now,
             CATCH_UP_WINDOW_MS,

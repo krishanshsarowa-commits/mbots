@@ -11,6 +11,7 @@ mod lan_crypto;
 mod lan_service;
 mod mobile_gateway;
 mod muse;
+mod muse_spaces;
 mod remote_jobs;
 mod remote_routes;
 mod workload;
@@ -3888,6 +3889,129 @@ fn resolve_muse_proposal(
     Ok(res)
 }
 
+#[tauri::command]
+fn list_muse_spaces(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<muse_spaces::MuseSpaceView>, String> {
+    muse_spaces::list_muse_spaces(&db)
+}
+
+#[tauri::command]
+fn create_muse_space_from_prompt(
+    prompt: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse_spaces::MuseSpaceView, String> {
+    let space = muse_spaces::create_muse_space_from_prompt(&db, &prompt)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(space)
+}
+
+#[tauri::command]
+fn toggle_muse_space_pin(
+    space_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse_spaces::MuseSpaceView, String> {
+    let space = muse_spaces::toggle_muse_space_pin(&db, &space_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(space)
+}
+
+#[tauri::command]
+fn delete_muse_space(
+    space_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    muse_spaces::delete_muse_space(&db, &space_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_muse_checklist_item(
+    widget_id: String,
+    item_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse_spaces::MuseSpaceView, String> {
+    let space = muse_spaces::toggle_muse_checklist_item(&db, &widget_id, &item_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(space)
+}
+
+#[tauri::command]
+fn list_muse_heartbeats(
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<muse_spaces::MuseHeartbeat>, String> {
+    muse_spaces::list_muse_heartbeats(&db)
+}
+
+#[tauri::command]
+fn save_muse_heartbeat(
+    input: muse_spaces::SaveMuseHeartbeatInput,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse_spaces::MuseHeartbeat, String> {
+    let hb = muse_spaces::save_muse_heartbeat(&db, input)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(hb)
+}
+
+#[tauri::command]
+fn set_muse_heartbeat_enabled(
+    heartbeat_id: String,
+    enabled: bool,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse_spaces::MuseHeartbeat, String> {
+    let hb = muse_spaces::set_muse_heartbeat_enabled(&db, &heartbeat_id, enabled)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(hb)
+}
+
+#[tauri::command]
+fn delete_muse_heartbeat(
+    heartbeat_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    muse_spaces::delete_muse_heartbeat(&db, &heartbeat_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(())
+}
+
+#[tauri::command]
+fn run_muse_heartbeat_now(
+    heartbeat_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse_spaces::RunMuseHeartbeatResult, String> {
+    let res = muse_spaces::run_muse_heartbeat_now(&db, &heartbeat_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(res)
+}
+
+#[tauri::command]
+fn acknowledge_muse_heartbeat_run(
+    run_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    muse_spaces::acknowledge_muse_heartbeat_run(&db, &run_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_muse_heartbeat_runs(
+    limit: Option<usize>,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<muse_spaces::MuseHeartbeatRun>, String> {
+    muse_spaces::get_muse_heartbeat_runs(&db, limit.unwrap_or(25))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -3965,6 +4089,10 @@ pub fn run(started_at: Instant) {
 
             let app_handle_approval = app.handle().clone();
             let app_handle_auto = app.handle().clone();
+            let app_handle_muse = app.handle().clone();
+            scheduler_arc.set_muse_change_listener(Arc::new(move || {
+                let _ = app_handle_muse.emit(muse::MUSE_EVENT_NAME, true);
+            }));
             scheduler_arc.start_background_loop(SchedulerContext {
                 db: Arc::clone(&db_arc),
                 workspace: Arc::clone(&ws_arc),
@@ -4223,7 +4351,19 @@ pub fn run(started_at: Instant) {
             get_muse_messages,
             send_muse_message,
             stop_muse_task,
-            resolve_muse_proposal
+            resolve_muse_proposal,
+            list_muse_spaces,
+            create_muse_space_from_prompt,
+            toggle_muse_space_pin,
+            delete_muse_space,
+            toggle_muse_checklist_item,
+            list_muse_heartbeats,
+            save_muse_heartbeat,
+            set_muse_heartbeat_enabled,
+            delete_muse_heartbeat,
+            run_muse_heartbeat_now,
+            acknowledge_muse_heartbeat_run,
+            get_muse_heartbeat_runs
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

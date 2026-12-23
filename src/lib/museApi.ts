@@ -3,15 +3,27 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { ActionApproval, Minion } from './api';
 import { isTauriEnvironment } from './tauri';
 import {
+  browserAcknowledgeMuseHeartbeatRun,
+  browserCreateMuseSpaceFromPrompt,
   browserCreateMuseThread,
+  browserDeleteMuseHeartbeat,
+  browserDeleteMuseSpace,
   browserDeleteMuseThread,
+  browserGetMuseHeartbeatRuns,
   browserGetMuseMessages,
   browserGetMuseOverview,
   browserGetUiMode,
+  browserListMuseHeartbeats,
+  browserListMuseSpaces,
   browserResolveMuseProposal,
+  browserRunMuseHeartbeatNow,
+  browserSaveMuseHeartbeat,
   browserSendMuseMessage,
+  browserSetMuseHeartbeatEnabled,
   browserSetUiMode,
   browserStopMuseTask,
+  browserToggleMuseChecklistItem,
+  browserToggleMuseSpacePin,
   browserToggleMuseThreadPin,
   subscribeBrowserMuseUpdates,
 } from './browserMuse';
@@ -21,7 +33,7 @@ export type UiMode = 'full' | 'muse';
 export const MUSE_UPDATED_EVENT = 'muse:updated';
 
 export interface MuseCitation {
-  kind: 'crm' | 'library' | 'schedule' | 'bot' | string;
+  kind: 'crm' | 'library' | 'schedule' | 'bot' | 'space' | string;
   id: string | null;
   label: string;
   detail: string;
@@ -107,6 +119,109 @@ export interface MuseTask {
   completedAt: number | null;
 }
 
+export interface MuseSpaceMetric {
+  label: string;
+  value: string;
+  tone: 'neutral' | 'attention' | string;
+}
+
+export interface MuseSpaceWidgetItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  done: boolean | null;
+  targetKind: string | null;
+  targetId: string | null;
+}
+
+export interface MuseSpaceWidgetView {
+  id: string;
+  spaceId: string;
+  widgetOrder: number;
+  widgetKind:
+    | 'kpi_strip'
+    | 'crm_deals'
+    | 'pending_approvals'
+    | 'upcoming_schedules'
+    | 'library_recent'
+    | 'team_roster'
+    | 'checklist'
+    | string;
+  title: string;
+  metrics: MuseSpaceMetric[];
+  items: MuseSpaceWidgetItem[];
+  emptyText: string;
+}
+
+export interface MuseSpaceView {
+  id: string;
+  title: string;
+  description: string;
+  iconKey: string;
+  templateKind: string;
+  pinned: boolean;
+  sortOrder: number;
+  badgeCount: number;
+  widgets: MuseSpaceWidgetView[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type MuseHeartbeatKind =
+  | 'morning_pulse'
+  | 'stale_deals'
+  | 'approval_nudge'
+  | 'budget_watch'
+  | 'schedule_digest'
+  | 'custom';
+
+export interface MuseHeartbeat {
+  id: string;
+  name: string;
+  kind: MuseHeartbeatKind | string;
+  description: string;
+  intervalMinutes: number;
+  quietWhenCalm: boolean;
+  enabled: boolean;
+  lastRunAt: number | null;
+  lastStatus: 'idle' | 'calm' | 'attention' | 'error' | string;
+  lastSummary: string;
+  nextRunAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MuseHeartbeatRun {
+  id: string;
+  heartbeatId: string;
+  heartbeatName: string;
+  status: 'calm' | 'attention' | 'dismissed' | 'error' | string;
+  headline: string;
+  detail: string;
+  actionPrompt: string;
+  targetKind: string | null;
+  unread: boolean;
+  createdAt: number;
+  acknowledgedAt: number | null;
+}
+
+export interface SaveMuseHeartbeatInput {
+  id?: string | null;
+  name: string;
+  kind: MuseHeartbeatKind;
+  description?: string;
+  intervalMinutes?: number;
+  quietWhenCalm?: boolean;
+  enabled?: boolean;
+}
+
+export interface RunMuseHeartbeatResult {
+  heartbeat: MuseHeartbeat;
+  run: MuseHeartbeatRun | null;
+  stayedQuiet: boolean;
+}
+
 export interface MusePulseSummary {
   teamCount: number;
   pendingApprovalsCount: number;
@@ -118,6 +233,8 @@ export interface MusePulseSummary {
   libraryItemsCount: number;
   pairedComputersCount: number;
   todayUsageAttempts: number;
+  spacesCount: number;
+  unreadHeartbeatsCount: number;
 }
 
 export interface MuseOverview {
@@ -126,6 +243,9 @@ export interface MuseOverview {
   threads: MuseThread[];
   recentTasks: MuseTask[];
   pendingApprovals: ActionApproval[];
+  spaces: MuseSpaceView[];
+  heartbeats: MuseHeartbeat[];
+  unreadHeartbeatRuns: MuseHeartbeatRun[];
 }
 
 export interface SendMuseMessageResult {
@@ -204,6 +324,76 @@ export async function resolveMuseProposal(
     taskId,
     decision,
   });
+}
+
+export async function listMuseSpaces(): Promise<MuseSpaceView[]> {
+  if (!isTauriEnvironment()) return browserListMuseSpaces();
+  return invoke<MuseSpaceView[]>('list_muse_spaces');
+}
+
+export async function createMuseSpaceFromPrompt(prompt: string): Promise<MuseSpaceView> {
+  if (!isTauriEnvironment()) return browserCreateMuseSpaceFromPrompt(prompt);
+  return invoke<MuseSpaceView>('create_muse_space_from_prompt', { prompt });
+}
+
+export async function toggleMuseSpacePin(spaceId: string): Promise<MuseSpaceView> {
+  if (!isTauriEnvironment()) return browserToggleMuseSpacePin(spaceId);
+  return invoke<MuseSpaceView>('toggle_muse_space_pin', { spaceId });
+}
+
+export async function deleteMuseSpace(spaceId: string): Promise<void> {
+  if (!isTauriEnvironment()) return browserDeleteMuseSpace(spaceId);
+  await invoke<void>('delete_muse_space', { spaceId });
+}
+
+export async function toggleMuseChecklistItem(
+  widgetId: string,
+  itemId: string,
+): Promise<MuseSpaceView> {
+  if (!isTauriEnvironment()) return browserToggleMuseChecklistItem(widgetId, itemId);
+  return invoke<MuseSpaceView>('toggle_muse_checklist_item', { widgetId, itemId });
+}
+
+export async function listMuseHeartbeats(): Promise<MuseHeartbeat[]> {
+  if (!isTauriEnvironment()) return browserListMuseHeartbeats();
+  return invoke<MuseHeartbeat[]>('list_muse_heartbeats');
+}
+
+export async function saveMuseHeartbeat(
+  input: SaveMuseHeartbeatInput,
+): Promise<MuseHeartbeat> {
+  if (!isTauriEnvironment()) return browserSaveMuseHeartbeat(input);
+  return invoke<MuseHeartbeat>('save_muse_heartbeat', { input });
+}
+
+export async function setMuseHeartbeatEnabled(
+  heartbeatId: string,
+  enabled: boolean,
+): Promise<MuseHeartbeat> {
+  if (!isTauriEnvironment()) return browserSetMuseHeartbeatEnabled(heartbeatId, enabled);
+  return invoke<MuseHeartbeat>('set_muse_heartbeat_enabled', { heartbeatId, enabled });
+}
+
+export async function deleteMuseHeartbeat(heartbeatId: string): Promise<void> {
+  if (!isTauriEnvironment()) return browserDeleteMuseHeartbeat(heartbeatId);
+  await invoke<void>('delete_muse_heartbeat', { heartbeatId });
+}
+
+export async function runMuseHeartbeatNow(
+  heartbeatId: string,
+): Promise<RunMuseHeartbeatResult> {
+  if (!isTauriEnvironment()) return browserRunMuseHeartbeatNow(heartbeatId);
+  return invoke<RunMuseHeartbeatResult>('run_muse_heartbeat_now', { heartbeatId });
+}
+
+export async function acknowledgeMuseHeartbeatRun(runId: string): Promise<void> {
+  if (!isTauriEnvironment()) return browserAcknowledgeMuseHeartbeatRun(runId);
+  await invoke<void>('acknowledge_muse_heartbeat_run', { runId });
+}
+
+export async function getMuseHeartbeatRuns(limit = 25): Promise<MuseHeartbeatRun[]> {
+  if (!isTauriEnvironment()) return browserGetMuseHeartbeatRuns(limit);
+  return invoke<MuseHeartbeatRun[]>('get_muse_heartbeat_runs', { limit });
 }
 
 export async function subscribeMuseUpdates(handler: () => void): Promise<UnlistenFn> {

@@ -1,19 +1,32 @@
 import { create } from 'zustand';
 import { formatApiError } from '../lib/api';
 import {
+  acknowledgeMuseHeartbeatRun,
+  createMuseSpaceFromPrompt,
   createMuseThread,
+  deleteMuseHeartbeat,
+  deleteMuseSpace,
   deleteMuseThread,
   getMuseMessages,
   getMuseOverview,
   resolveMuseProposal,
+  runMuseHeartbeatNow,
+  saveMuseHeartbeat,
   sendMuseMessage,
+  setMuseHeartbeatEnabled,
   stopMuseTask,
   subscribeMuseUpdates,
+  toggleMuseChecklistItem,
+  toggleMuseSpacePin,
   toggleMuseThreadPin,
+  type MuseHeartbeat,
   type MuseMessage,
   type MuseOverview,
+  type MuseSpaceView,
   type MuseTask,
   type ResolveMuseProposalResult,
+  type RunMuseHeartbeatResult,
+  type SaveMuseHeartbeatInput,
   type SendMuseMessageResult,
 } from '../lib/museApi';
 import { useMinionsStore } from './minionsStore';
@@ -23,14 +36,18 @@ import { useMinionsStore } from './minionsStore';
 export interface MuseStoreState {
   overview: MuseOverview | null;
   activeThreadId: string | null;
+  activeSpaceId: string | null;
   messagesByThreadId: Record<string, MuseMessage[]>;
   loading: boolean;
   sending: boolean;
   busyTaskId: string | null;
+  busySpaceId: string | null;
+  busyHeartbeatId: string | null;
   error: string | null;
 
   loadOverview: () => Promise<MuseOverview | null>;
   selectThread: (threadId: string | null) => Promise<void>;
+  openSpace: (spaceId: string | null) => void;
   createThread: (title?: string) => Promise<string>;
   deleteThread: (threadId: string) => Promise<void>;
   togglePinThread: (threadId: string) => Promise<void>;
@@ -40,6 +57,15 @@ export interface MuseStoreState {
     taskId: string,
     decision: 'approve' | 'decline',
   ) => Promise<ResolveMuseProposalResult>;
+  createSpaceFromPrompt: (prompt: string) => Promise<MuseSpaceView>;
+  toggleSpacePin: (spaceId: string) => Promise<MuseSpaceView>;
+  deleteSpace: (spaceId: string) => Promise<void>;
+  toggleChecklistItem: (widgetId: string, itemId: string) => Promise<MuseSpaceView>;
+  saveHeartbeat: (input: SaveMuseHeartbeatInput) => Promise<MuseHeartbeat>;
+  setHeartbeatEnabled: (heartbeatId: string, enabled: boolean) => Promise<MuseHeartbeat>;
+  deleteHeartbeat: (heartbeatId: string) => Promise<void>;
+  runHeartbeatNow: (heartbeatId: string) => Promise<RunMuseHeartbeatResult>;
+  acknowledgeHeartbeatRun: (runId: string) => Promise<void>;
   reset: () => void;
 }
 
@@ -72,10 +98,13 @@ export function teardownMuseEventSubscription(): void {
 export const useMuseStore = create<MuseStoreState>((set, get) => ({
   overview: null,
   activeThreadId: null,
+  activeSpaceId: null,
   messagesByThreadId: {},
   loading: false,
   sending: false,
   busyTaskId: null,
+  busySpaceId: null,
+  busyHeartbeatId: null,
   error: null,
 
   loadOverview: async () => {
@@ -87,7 +116,14 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
       const prevActive = get().activeThreadId;
       const stillExists = prevActive && overview.threads.some((t) => t.id === prevActive);
       const nextActive = stillExists ? prevActive : null;
-      set({ overview, activeThreadId: nextActive, loading: false });
+      const prevSpace = get().activeSpaceId;
+      const spaceExists = prevSpace && overview.spaces.some((s) => s.id === prevSpace);
+      set({
+        overview,
+        activeThreadId: nextActive,
+        activeSpaceId: spaceExists ? prevSpace : null,
+        loading: false,
+      });
       if (nextActive) {
         const msgs = await getMuseMessages(nextActive);
         if (seq !== overviewSeq) return get().overview;
@@ -105,7 +141,7 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
   },
 
   selectThread: async (threadId) => {
-    set({ activeThreadId: threadId, error: null });
+    set({ activeThreadId: threadId, activeSpaceId: null, error: null });
     if (!threadId) return;
     try {
       const msgs = await getMuseMessages(threadId);
@@ -117,12 +153,17 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
     }
   },
 
+  openSpace: (spaceId) => {
+    set({ activeSpaceId: spaceId, error: null });
+  },
+
   createThread: async (title) => {
     overviewSeq += 1;
-    set({ error: null });
+    set({ error: null, activeSpaceId: null });
     const thread = await createMuseThread(title ?? null);
     set((state) => ({
       activeThreadId: thread.id,
+      activeSpaceId: null,
       messagesByThreadId: { ...state.messagesByThreadId, [thread.id]: [] },
       overview: state.overview
         ? {
@@ -159,7 +200,7 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
 
   sendMessage: async (content) => {
     overviewSeq += 1;
-    set({ sending: true, error: null });
+    set({ sending: true, activeSpaceId: null, error: null });
     try {
       const res = await sendMuseMessage(get().activeThreadId, content);
       const seq = ++overviewSeq;
@@ -171,6 +212,7 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
         set((state) => ({
           overview,
           activeThreadId: res.thread.id,
+          activeSpaceId: null,
           messagesByThreadId: { ...state.messagesByThreadId, [res.thread.id]: msgs },
           sending: false,
         }));
@@ -231,14 +273,177 @@ export const useMuseStore = create<MuseStoreState>((set, get) => ({
     }
   },
 
+  createSpaceFromPrompt: async (prompt) => {
+    overviewSeq += 1;
+    set({ busySpaceId: 'new', error: null });
+    try {
+      const space = await createMuseSpaceFromPrompt(prompt);
+      const seq = ++overviewSeq;
+      const overview = await getMuseOverview();
+      if (seq === overviewSeq) {
+        set({ overview, activeSpaceId: space.id, busySpaceId: null });
+      } else {
+        set({ activeSpaceId: space.id, busySpaceId: null });
+      }
+      return space;
+    } catch (err) {
+      set({ busySpaceId: null, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  toggleSpacePin: async (spaceId) => {
+    overviewSeq += 1;
+    set({ busySpaceId: spaceId, error: null });
+    try {
+      const updated = await toggleMuseSpacePin(spaceId);
+      const seq = ++overviewSeq;
+      const overview = await getMuseOverview();
+      if (seq === overviewSeq) {
+        set({ overview, busySpaceId: null });
+      } else {
+        set({ busySpaceId: null });
+      }
+      return updated;
+    } catch (err) {
+      set({ busySpaceId: null, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  deleteSpace: async (spaceId) => {
+    overviewSeq += 1;
+    set({ busySpaceId: spaceId, error: null });
+    try {
+      await deleteMuseSpace(spaceId);
+      const seq = ++overviewSeq;
+      const overview = await getMuseOverview();
+      const wasActive = get().activeSpaceId === spaceId;
+      if (seq === overviewSeq) {
+        set({
+          overview,
+          activeSpaceId: wasActive ? null : get().activeSpaceId,
+          busySpaceId: null,
+        });
+      } else {
+        set({ busySpaceId: null });
+      }
+    } catch (err) {
+      set({ busySpaceId: null, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  toggleChecklistItem: async (widgetId, itemId) => {
+    overviewSeq += 1;
+    set({ error: null });
+    const updated = await toggleMuseChecklistItem(widgetId, itemId);
+    const seq = ++overviewSeq;
+    const overview = await getMuseOverview();
+    if (seq === overviewSeq) {
+      set({ overview });
+    }
+    return updated;
+  },
+
+  saveHeartbeat: async (input) => {
+    overviewSeq += 1;
+    set({ busyHeartbeatId: input.id ?? 'new', error: null });
+    try {
+      const hb = await saveMuseHeartbeat(input);
+      const seq = ++overviewSeq;
+      const overview = await getMuseOverview();
+      if (seq === overviewSeq) {
+        set({ overview, busyHeartbeatId: null });
+      } else {
+        set({ busyHeartbeatId: null });
+      }
+      return hb;
+    } catch (err) {
+      set({ busyHeartbeatId: null, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  setHeartbeatEnabled: async (heartbeatId, enabled) => {
+    overviewSeq += 1;
+    set({ busyHeartbeatId: heartbeatId, error: null });
+    try {
+      const hb = await setMuseHeartbeatEnabled(heartbeatId, enabled);
+      const seq = ++overviewSeq;
+      const overview = await getMuseOverview();
+      if (seq === overviewSeq) {
+        set({ overview, busyHeartbeatId: null });
+      } else {
+        set({ busyHeartbeatId: null });
+      }
+      return hb;
+    } catch (err) {
+      set({ busyHeartbeatId: null, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  deleteHeartbeat: async (heartbeatId) => {
+    overviewSeq += 1;
+    set({ busyHeartbeatId: heartbeatId, error: null });
+    try {
+      await deleteMuseHeartbeat(heartbeatId);
+      const seq = ++overviewSeq;
+      const overview = await getMuseOverview();
+      if (seq === overviewSeq) {
+        set({ overview, busyHeartbeatId: null });
+      } else {
+        set({ busyHeartbeatId: null });
+      }
+    } catch (err) {
+      set({ busyHeartbeatId: null, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  runHeartbeatNow: async (heartbeatId) => {
+    overviewSeq += 1;
+    set({ busyHeartbeatId: heartbeatId, error: null });
+    try {
+      const res = await runMuseHeartbeatNow(heartbeatId);
+      const seq = ++overviewSeq;
+      const overview = await getMuseOverview();
+      if (seq === overviewSeq) {
+        set({ overview, busyHeartbeatId: null });
+      } else {
+        set({ busyHeartbeatId: null });
+      }
+      return res;
+    } catch (err) {
+      set({ busyHeartbeatId: null, error: formatApiError(err) });
+      throw err;
+    }
+  },
+
+  acknowledgeHeartbeatRun: async (runId) => {
+    overviewSeq += 1;
+    set({ error: null });
+    await acknowledgeMuseHeartbeatRun(runId);
+    const seq = ++overviewSeq;
+    const overview = await getMuseOverview();
+    if (seq === overviewSeq) {
+      set({ overview });
+    }
+  },
+
   reset: () => {
+    overviewSeq += 1;
     set({
       overview: null,
       activeThreadId: null,
+      activeSpaceId: null,
       messagesByThreadId: {},
       loading: false,
       sending: false,
       busyTaskId: null,
+      busySpaceId: null,
+      busyHeartbeatId: null,
       error: null,
     });
   },

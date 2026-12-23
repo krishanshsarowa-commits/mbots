@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 26;
+pub const LATEST_SCHEMA_VERSION: u32 = 27;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -10759,6 +10759,87 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 26: {e}"))?;
     }
 
+    if version < 27 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 27: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to check schema version before migration 27: {e}"))?;
+        if current < 27 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS muse_spaces (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT '',
+                     icon_key TEXT NOT NULL DEFAULT 'sparkles',
+                     template_kind TEXT NOT NULL DEFAULT 'custom',
+                     pinned INTEGER NOT NULL DEFAULT 1,
+                     sort_order INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_space_widgets (
+                     id TEXT PRIMARY KEY,
+                     space_id TEXT NOT NULL REFERENCES muse_spaces(id) ON DELETE CASCADE,
+                     widget_order INTEGER NOT NULL DEFAULT 0,
+                     widget_kind TEXT NOT NULL
+                         CHECK (widget_kind IN ('kpi_strip', 'crm_deals', 'pending_approvals', 'upcoming_schedules', 'library_recent', 'team_roster', 'checklist')),
+                     title TEXT NOT NULL,
+                     config_json TEXT NOT NULL DEFAULT '{}',
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_heartbeats (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     kind TEXT NOT NULL
+                         CHECK (kind IN ('morning_pulse', 'stale_deals', 'approval_nudge', 'budget_watch', 'schedule_digest', 'custom')),
+                     description TEXT NOT NULL DEFAULT '',
+                     interval_minutes INTEGER NOT NULL DEFAULT 60,
+                     quiet_when_calm INTEGER NOT NULL DEFAULT 1,
+                     enabled INTEGER NOT NULL DEFAULT 0,
+                     last_run_at INTEGER,
+                     last_status TEXT NOT NULL DEFAULT 'idle'
+                         CHECK (last_status IN ('idle', 'calm', 'attention', 'error')),
+                     last_summary TEXT NOT NULL DEFAULT '',
+                     next_run_at INTEGER,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_heartbeat_runs (
+                     id TEXT PRIMARY KEY,
+                     heartbeat_id TEXT NOT NULL REFERENCES muse_heartbeats(id) ON DELETE CASCADE,
+                     heartbeat_name_snapshot TEXT NOT NULL,
+                     status TEXT NOT NULL
+                         CHECK (status IN ('calm', 'attention', 'dismissed', 'error')),
+                     headline TEXT NOT NULL,
+                     detail TEXT NOT NULL DEFAULT '',
+                     action_prompt TEXT NOT NULL DEFAULT '',
+                     target_kind TEXT,
+                     unread INTEGER NOT NULL DEFAULT 1,
+                     created_at INTEGER NOT NULL,
+                     acknowledged_at INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_muse_spaces_pinned_order
+                     ON muse_spaces(pinned DESC, sort_order ASC, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_space_widgets_space
+                     ON muse_space_widgets(space_id, widget_order ASC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_heartbeats_enabled_next
+                     ON muse_heartbeats(enabled, next_run_at);
+                 CREATE INDEX IF NOT EXISTS idx_muse_heartbeat_runs_unread
+                     ON muse_heartbeat_runs(unread, created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_heartbeat_runs_hb
+                     ON muse_heartbeat_runs(heartbeat_id, created_at DESC);
+                 PRAGMA user_version = 27;",
+            )
+            .map_err(|e| format!("failed to apply migration 27 schema: {e}"))?;
+            version = 27;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 27: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -10775,7 +10856,22 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v27_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_muse_spaces_pinned_order;
+             DROP INDEX IF EXISTS idx_muse_space_widgets_space;
+             DROP INDEX IF EXISTS idx_muse_heartbeats_enabled_next;
+             DROP INDEX IF EXISTS idx_muse_heartbeat_runs_unread;
+             DROP INDEX IF EXISTS idx_muse_heartbeat_runs_hb;
+             DROP TABLE IF EXISTS muse_heartbeat_runs;
+             DROP TABLE IF EXISTS muse_heartbeats;
+             DROP TABLE IF EXISTS muse_space_widgets;
+             DROP TABLE IF EXISTS muse_spaces;",
+        );
+    }
+
     fn drop_v26_tables(conn: &Connection) {
+        drop_v27_tables(conn);
         let _ = conn.execute_batch(
             "DROP INDEX IF EXISTS idx_muse_threads_updated;
              DROP INDEX IF EXISTS idx_muse_messages_thread;
@@ -13923,6 +14019,60 @@ mod tests {
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
                  AND name IN ('idx_muse_threads_updated', 'idx_muse_messages_thread', 'idx_muse_tasks_thread', 'idx_muse_tasks_status', 'idx_muse_task_steps_task')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 5);
+    }
+
+    #[test]
+    fn migration_26_to_27_adds_muse_spaces_and_heartbeats_preserving_mu01() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let now = now_unix_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO muse_threads
+                 (id, title, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
+                 VALUES ('mth-mu01-keep', 'Morning Review', 1, 0, 'All clear', ?1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Downgrade cleanly to schema 26 (MU.01)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v27_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 26;").unwrap();
+        }
+
+        // Reopen -> Migration 26 -> 27 applies cleanly, preserves MU.01 thread, creates 4 tables + 5 indexes
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let conn = upgraded.lock_conn().unwrap();
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM muse_threads WHERE id = 'mth-mu01-keep'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('muse_spaces', 'muse_space_widgets', 'muse_heartbeats', 'muse_heartbeat_runs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 4);
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN ('idx_muse_spaces_pinned_order', 'idx_muse_space_widgets_space', 'idx_muse_heartbeats_enabled_next', 'idx_muse_heartbeat_runs_unread', 'idx_muse_heartbeat_runs_hb')",
                 [],
                 |r| r.get(0),
             )

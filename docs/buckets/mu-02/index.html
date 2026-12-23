@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>M Bots — Bucket MU.02 Review Gallery (Dynamic Spaces &amp; Proactive Heartbeats)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0d0f;
+      --surface: #15171b;
+      --border: #2a2e36;
+      --fg: #f3f4f6;
+      --muted: #a1a7b3;
+      --accent: #e53935;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 24px 64px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.5;
+    }
+    header, main { max-width: 1180px; margin: 0 auto; }
+    header {
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+    h1 { margin: 8px 0 6px; font-size: 26px; }
+    p.lead { margin: 0; color: var(--muted); max-width: 78ch; }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin: 20px 0 28px;
+    }
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .metric .label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .metric .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 20px;
+    }
+    figure {
+      margin: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    figure img {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #000;
+    }
+    figcaption {
+      padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--muted);
+    }
+    figcaption strong { color: var(--fg); display: block; margin-bottom: 3px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="kicker"><span class="dot"></span>Bucket MU.02 &middot; Owner Checkpoint Gallery</div>
+    <h1>Dynamic Spaces &amp; Proactive Background Heartbeats</h1>
+    <p class="lead">
+      Offline desktop verification captures on Windows x64 across dark &amp; light themes, 1100&times;720 desktop,
+      760&times;520 compact, 880&times;576 reduced motion, and 0-bot / no-provider onboarding. Declarative live
+      Spaces execute zero arbitrary code, Heartbeats stay OFF by default and quiet when calm, and zero M Muse JS
+      loads on initial 50-bot Full M Bots startup.
+    </p>
+    <div class="metrics">
+      <div class="metric">
+        <div class="label">50-Bot Cold Start</div>
+        <div class="val">1,172 ms</div>
+      </div>
+      <div class="metric">
+        <div class="label">NSIS Installer</div>
+        <div class="val">4.14 MB</div>
+      </div>
+      <div class="metric">
+        <div class="label">Warm Bot Switch (p95)</div>
+        <div class="val">34.8 ms</div>
+      </div>
+      <div class="metric">
+        <div class="label">Entry JS / Muse Chunk</div>
+        <div class="val">120.3 / 21.3 kB gz</div>
+      </div>
+      <div class="metric">
+        <div class="label">SQLite Schema v27</div>
+        <div class="val">59 tables &middot; 97 idx</div>
+      </div>
+    </div>
+  </header>
+
+  <main class="grid">
+    <figure>
+      <img src="captures/01-mu02-space-live-dark-1100.png" alt="Live declarative Space view dark 1100x720" />
+      <figcaption>
+        <strong>1. Live Declarative Space View (Dark, 1100&times;720)</strong>
+        Pinned "Sales &amp; Approvals Tracker" hydrating real CRM deals ($30,500 pipeline), pending external
+        approval card, live pulse metrics, and persistent interactive checklist.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/02-mu02-heartbeats-alert-dark-1100.png" alt="Proactive Heartbeats drawer and alert banner dark" />
+      <figcaption>
+        <strong>2. Proactive Heartbeats Drawer &amp; Quiet-When-Calm Verification (Dark, 1100&times;720)</strong>
+        Budget watch stays calm &amp; silent when healthy, while Sales pipeline watch surfaces an actionable
+        Proactive Heartbeat alert with 1-click Handle or Dismiss.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/03-mu02-space-heartbeats-light-1100.png" alt="Live Space and Heartbeats drawer light 1100x720" />
+      <figcaption>
+        <strong>3. Live Space + Heartbeats Side-by-Side (Light, 1100&times;720)</strong>
+        Ceramic Light theme with full WCAG AA contrast across live metric cards, deal rows, and Heartbeats drawer.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/04-mu02-compact-space-light-760.png" alt="Compact 760x520 Space view light" />
+      <figcaption>
+        <strong>4. Compact Viewport Space View (Light, 760&times;520)</strong>
+        Collapsible sidebar and drawer preserve spacious card readability with zero horizontal overflow.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/05-mu02-reduced-motion-dark-880.png" alt="Reduced motion dark 880x576" />
+      <figcaption>
+        <strong>5. Reduced Motion &amp; 125% Zoom Viewport (Dark, 880&times;576)</strong>
+        Crisp hierarchy and contrast under prefers-reduced-motion with zero clipped actions.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/06-mu02-empty-no-provider-dark-1100.png" alt="Empty no-provider Space builder dark" />
+      <figcaption>
+        <strong>6. Empty / No-Provider Workspace Space (Dark, 1100&times;720)</strong>
+        Clean declarative empty states for 0-bot, no-provider onboarding without crashes or jargon.
+      </figcaption>
+    </figure>
+  </main>
+</body>
+</html>

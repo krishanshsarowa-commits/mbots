@@ -1,6 +1,6 @@
-// Strictly lazy browser preview fallback for Bucket MU.01 (M Muse Simple Mode & M-World Orchestrator).
-// Mirrors `src-tauri/src/muse.rs` behavior while reading real M Bots browser DB, CRM, Library,
-// Schedules, Pending Approvals, and Paired Computers without loading on initial Full Team startup.
+// Strictly lazy browser preview fallback for M Muse (MU.01 Core + MU.02 Dynamic Spaces & Proactive Heartbeats).
+// Mirrors `src-tauri/src/muse.rs` & `src-tauri/src/muse_spaces.rs` while reading real M Bots browser DB,
+// CRM, Library, Schedules, Pending Approvals, Usage Budgets, and Paired Computers.
 import {
   browserRuntime,
   createMinion,
@@ -14,12 +14,20 @@ import type {
   CreateScheduleProposalPayload,
   HireBotProposalPayload,
   MuseCitation,
+  MuseHeartbeat,
+  MuseHeartbeatRun,
   MuseMessage,
   MuseOverview,
+  MuseSpaceMetric,
+  MuseSpaceView,
+  MuseSpaceWidgetItem,
+  MuseSpaceWidgetView,
   MuseTask,
   MuseTaskStep,
   MuseThread,
   ResolveMuseProposalResult,
+  RunMuseHeartbeatResult,
+  SaveMuseHeartbeatInput,
   SendMuseMessageResult,
   UiMode,
 } from './museApi';
@@ -29,10 +37,42 @@ const CRM_STORAGE_KEY = 'mbots-v2-crm-preview-v1';
 const LIBRARY_STORAGE_KEY = 'mbots-v2-library-preview-v1';
 const COMPUTERS_STORAGE_KEY = 'mbots-v2-computers-preview-v1';
 
+interface StoredChecklistItem {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+interface StoredMuseWidget {
+  id: string;
+  spaceId: string;
+  widgetOrder: number;
+  widgetKind: MuseSpaceWidgetView['widgetKind'];
+  title: string;
+  limit?: number;
+  checklistItems?: StoredChecklistItem[];
+}
+
+interface StoredMuseSpace {
+  id: string;
+  title: string;
+  description: string;
+  iconKey: string;
+  templateKind: string;
+  pinned: boolean;
+  sortOrder: number;
+  widgets: StoredMuseWidget[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 interface StoredMuseState {
   threads: MuseThread[];
   messagesByThread: Record<string, MuseMessage[]>;
   tasks: MuseTask[];
+  spaces: StoredMuseSpace[];
+  heartbeats: MuseHeartbeat[];
+  heartbeatRuns: MuseHeartbeatRun[];
 }
 
 const listeners = new Set<() => void>();
@@ -65,7 +105,16 @@ function makeId(prefix: string): string {
 function readMuseState(): StoredMuseState {
   try {
     const raw = window.localStorage.getItem(BROWSER_MUSE_STORAGE_KEY);
-    if (!raw) return { threads: [], messagesByThread: {}, tasks: [] };
+    if (!raw) {
+      return {
+        threads: [],
+        messagesByThread: {},
+        tasks: [],
+        spaces: [],
+        heartbeats: [],
+        heartbeatRuns: [],
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<StoredMuseState>;
     return {
       threads: Array.isArray(parsed.threads) ? parsed.threads : [],
@@ -74,9 +123,19 @@ function readMuseState(): StoredMuseState {
           ? parsed.messagesByThread
           : {},
       tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+      spaces: Array.isArray(parsed.spaces) ? parsed.spaces : [],
+      heartbeats: Array.isArray(parsed.heartbeats) ? parsed.heartbeats : [],
+      heartbeatRuns: Array.isArray(parsed.heartbeatRuns) ? parsed.heartbeatRuns : [],
     };
   } catch {
-    return { threads: [], messagesByThread: {}, tasks: [] };
+    return {
+      threads: [],
+      messagesByThread: {},
+      tasks: [],
+      spaces: [],
+      heartbeats: [],
+      heartbeatRuns: [],
+    };
   }
 }
 
@@ -142,7 +201,7 @@ function readCrmSnapshot(): CrmSnapshot {
 
 interface LibrarySnapshot {
   totalCount: number;
-  recent: Array<{ id: string; title: string; filename: string }>;
+  recent: Array<{ id: string; title: string; filename: string; category: string }>;
 }
 
 function readLibrarySnapshot(): LibrarySnapshot {
@@ -154,6 +213,7 @@ function readLibrarySnapshot(): LibrarySnapshot {
         id: string;
         title?: string;
         filename?: string;
+        category?: string;
         archived?: boolean;
         updatedAt?: number;
       }>;
@@ -163,10 +223,11 @@ function readLibrarySnapshot(): LibrarySnapshot {
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
     return {
       totalCount: active.length,
-      recent: active.slice(0, 2).map((item) => ({
+      recent: active.slice(0, 6).map((item) => ({
         id: item.id,
         title: item.title || item.filename || 'Saved file',
         filename: item.filename || 'document',
+        category: item.category || 'file',
       })),
     };
   } catch {
@@ -195,6 +256,291 @@ function readPairedComputersMap(): { count: number; nameById: Map<string, string
 function formatCurrencyMinor(minor: number): string {
   const dollars = Math.trunc(minor / 100);
   return `$${dollars.toLocaleString('en-US')}`;
+}
+
+function hydrateStoredSpace(stored: StoredMuseSpace): MuseSpaceView {
+  const db = browserRuntime.readBrowserDb();
+  const crm = readCrmSnapshot();
+  const lib = readLibrarySnapshot();
+  const computers = readPairedComputersMap();
+  const pendingApprovals = (db.actionApprovals ?? []).filter((a) => a.status === 'pending');
+  const activeAutos = (db.automations ?? []).filter((a) => a.enabled);
+  const roleById = new Map((db.roles ?? []).map((r) => [r.id, r.name]));
+  const minionById = new Map(db.minions.map((m) => [m.id, m.name]));
+
+  let badgeCount = 0;
+  const widgets: MuseSpaceWidgetView[] = [...stored.widgets]
+    .sort((a, b) => a.widgetOrder - b.widgetOrder)
+    .map((w) => {
+      const limit = Math.max(1, Math.min(12, w.limit ?? 5));
+      const metrics: MuseSpaceMetric[] = [];
+      const items: MuseSpaceWidgetItem[] = [];
+      let emptyText = 'Everything looks clear right now.';
+
+      if (w.widgetKind === 'kpi_strip') {
+        metrics.push(
+          {
+            label: 'Open pipeline',
+            value:
+              crm.openDeals.length > 0
+                ? `${crm.openDeals.length} · ${formatCurrencyMinor(crm.openDealsValueMinor)}`
+                : '0 deals',
+            tone: 'neutral',
+          },
+          {
+            label: 'Waiting on you',
+            value: `${pendingApprovals.length} pending`,
+            tone: pendingApprovals.length > 0 ? 'attention' : 'neutral',
+          },
+          {
+            label: 'Schedules',
+            value: `${activeAutos.length} active`,
+            tone: 'neutral',
+          },
+          {
+            label: 'Team',
+            value: `${db.minions.length} ${db.minions.length === 1 ? 'bot' : 'bots'}`,
+            tone: 'neutral',
+          },
+        );
+      } else if (w.widgetKind === 'crm_deals') {
+        emptyText = 'No open deals tracked in CRM yet.';
+        for (const d of crm.openDeals.slice(0, limit)) {
+          badgeCount += 1;
+          items.push({
+            id: d.id,
+            title: d.title,
+            subtitle: `Stage: ${d.stageName}`,
+            badge: formatCurrencyMinor(d.amountMinor),
+            done: null,
+            targetKind: 'crm',
+            targetId: d.id,
+          });
+        }
+      } else if (w.widgetKind === 'pending_approvals') {
+        emptyText = 'No external actions waiting for approval.';
+        for (const a of pendingApprovals.slice(0, limit)) {
+          badgeCount += 1;
+          items.push({
+            id: a.id,
+            title: a.actionTitle,
+            subtitle: `${a.minionName} via ${a.appName}`,
+            badge:
+              a.riskLevel === 'money'
+                ? 'Money'
+                : a.riskLevel === 'send'
+                  ? 'External'
+                  : 'Update',
+            done: null,
+            targetKind: 'apps',
+            targetId: a.id,
+          });
+        }
+      } else if (w.widgetKind === 'upcoming_schedules') {
+        emptyText = 'No active schedules running yet.';
+        for (const auto of activeAutos.slice(0, limit)) {
+          items.push({
+            id: auto.id,
+            title: auto.name,
+            subtitle: `Run by ${minionById.get(auto.minionId) ?? 'Bot'} · ${auto.scheduleKind}`,
+            badge: auto.scheduleTime,
+            done: null,
+            targetKind: 'automations',
+            targetId: auto.id,
+          });
+        }
+      } else if (w.widgetKind === 'library_recent') {
+        emptyText = 'No files saved in Library yet.';
+        for (const item of lib.recent.slice(0, limit)) {
+          items.push({
+            id: item.id,
+            title: item.title,
+            subtitle: item.filename,
+            badge: item.category,
+            done: null,
+            targetKind: 'library',
+            targetId: item.id,
+          });
+        }
+      } else if (w.widgetKind === 'team_roster') {
+        emptyText = 'No bots hired yet.';
+        for (const m of db.minions.slice(0, limit)) {
+          const compName =
+            m.assignedComputerId && m.assignedComputerId !== 'local'
+              ? computers.nameById.get(m.assignedComputerId) ?? 'Paired computer'
+              : 'This computer';
+          items.push({
+            id: m.id,
+            title: m.name,
+            subtitle: roleById.get(m.roleId) ?? m.roleId,
+            badge: compName,
+            done: null,
+            targetKind: 'team',
+            targetId: m.id,
+          });
+        }
+      } else if (w.widgetKind === 'checklist') {
+        emptyText = 'No checklist steps yet.';
+        for (const item of w.checklistItems ?? []) {
+          if (!item.done) badgeCount += 1;
+          items.push({
+            id: item.id,
+            title: item.text,
+            subtitle: item.done ? 'Completed' : 'Open step',
+            badge: item.done ? 'Done' : 'To do',
+            done: item.done,
+            targetKind: null,
+            targetId: null,
+          });
+        }
+      }
+
+      return {
+        id: w.id,
+        spaceId: w.spaceId,
+        widgetOrder: w.widgetOrder,
+        widgetKind: w.widgetKind,
+        title: w.title,
+        metrics,
+        items,
+        emptyText,
+      };
+    });
+
+  return {
+    id: stored.id,
+    title: stored.title,
+    description: stored.description,
+    iconKey: stored.iconKey,
+    templateKind: stored.templateKind,
+    pinned: stored.pinned,
+    sortOrder: stored.sortOrder,
+    badgeCount,
+    widgets,
+    createdAt: stored.createdAt,
+    updatedAt: stored.updatedAt,
+  };
+}
+
+function buildStoredSpaceFromPrompt(prompt: string, sortOrder: number, now: number): StoredMuseSpace {
+  const clean = prompt.trim();
+  const lower = clean.toLowerCase();
+  const wantsSales =
+    lower.includes('sales') ||
+    lower.includes('deal') ||
+    lower.includes('pipeline') ||
+    lower.includes('revenue') ||
+    lower.includes('crm');
+  const wantsApprovals =
+    lower.includes('approval') ||
+    lower.includes('review') ||
+    lower.includes('safety') ||
+    lower.includes('pending');
+  const wantsSchedules =
+    lower.includes('schedule') ||
+    lower.includes('morning') ||
+    lower.includes('ops') ||
+    lower.includes('daily') ||
+    lower.includes('routine');
+  const wantsLibrary =
+    lower.includes('library') ||
+    lower.includes('file') ||
+    lower.includes('document') ||
+    lower.includes('pricing') ||
+    lower.includes('deck');
+  const wantsTeam = lower.includes('team') || lower.includes('bot') || lower.includes('roster');
+
+  let title = clean.slice(0, 42) || 'Executive Command Space';
+  let description = 'Custom live workspace tracker built by M Muse.';
+  let iconKey = 'sparkles';
+  let templateKind = 'custom';
+
+  if (wantsSales && wantsApprovals) {
+    title = 'Sales & Approvals Tracker';
+    description = 'Live open CRM deals alongside actions waiting for your review.';
+    iconKey = 'briefcase';
+    templateKind = 'pipeline';
+  } else if (wantsSales) {
+    title = 'Sales Pipeline Space';
+    description = 'Live CRM deal progress, key metrics, and follow-up checklist.';
+    iconKey = 'briefcase';
+    templateKind = 'pipeline';
+  } else if (wantsApprovals) {
+    title = 'Owner Approvals Hub';
+    description = 'Everything waiting for your sign-off before running.';
+    iconKey = 'shield';
+    templateKind = 'approvals';
+  } else if (wantsLibrary) {
+    title = 'Knowledge & Files Space';
+    description = 'Recent Library deliverables, specs, and team roster.';
+    iconKey = 'folder';
+    templateKind = 'library_watch';
+  } else if (wantsSchedules) {
+    title = 'Daily Operations Space';
+    description = 'Live active schedules, team roster, and daily review checklist.';
+    iconKey = 'calendar';
+    templateKind = 'daily_ops';
+  }
+
+  const spaceId = makeId('mspace');
+  const widgets: StoredMuseWidget[] = [];
+  let order = 1;
+  const pushWidget = (
+    widgetKind: StoredMuseWidget['widgetKind'],
+    wtitle: string,
+    extra?: Partial<StoredMuseWidget>,
+  ) => {
+    widgets.push({
+      id: makeId('msw'),
+      spaceId,
+      widgetOrder: order++,
+      widgetKind,
+      title: wtitle,
+      limit: 5,
+      ...extra,
+    });
+  };
+
+  pushWidget('kpi_strip', 'Live Pulse');
+  if (wantsSales || (!wantsApprovals && !wantsSchedules && !wantsLibrary && !wantsTeam)) {
+    pushWidget('crm_deals', 'Open Deals');
+  }
+  if (wantsApprovals || wantsSales || (!wantsSchedules && !wantsLibrary)) {
+    pushWidget('pending_approvals', 'Waiting for Your Approval');
+  }
+  if (wantsSchedules || (!wantsSales && !wantsApprovals && !wantsLibrary)) {
+    pushWidget('upcoming_schedules', 'Active Schedules');
+  }
+  if (wantsLibrary) {
+    pushWidget('library_recent', 'Recent Library Files');
+  }
+  if (wantsTeam || wantsSchedules) {
+    pushWidget('team_roster', 'Assigned Bots', { limit: 6 });
+  }
+  pushWidget('checklist', 'Action Checklist', {
+    checklistItems: wantsSales
+      ? [
+          { id: 'chk-1', text: 'Review top open proposal values', done: false },
+          { id: 'chk-2', text: 'Approve or decline outbound customer drafts', done: false },
+        ]
+      : [
+          { id: 'chk-1', text: 'Check pending approvals and schedules', done: false },
+          { id: 'chk-2', text: 'Confirm next steps with your bots', done: false },
+        ],
+  });
+
+  return {
+    id: spaceId,
+    title,
+    description,
+    iconKey,
+    templateKind,
+    pinned: true,
+    sortOrder,
+    widgets,
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 function suggestRoleForHire(lower: string): {
@@ -249,6 +595,17 @@ function parseScheduleKindHint(lower: string): {
   if (lower.includes('friday')) return { kind: 'weekly', days: [5], label: 'Every Friday' };
   if (lower.includes('every day') || lower.includes('daily')) return { kind: 'daily', days: [], label: 'Every day' };
   return { kind: 'weekdays', days: [], label: 'Weekdays' };
+}
+
+function shouldBuildSpace(lower: string): boolean {
+  return (
+    lower.includes('build a space') ||
+    lower.includes('create a space') ||
+    lower.includes('new space') ||
+    lower.includes('build a tracker') ||
+    lower.includes('create a tracker') ||
+    lower.includes('pin a space')
+  );
 }
 
 function shouldProposeHire(lower: string): boolean {
@@ -379,6 +736,23 @@ export async function browserGetMuseOverview(): Promise<MuseOverview> {
     })
     .slice(0, 25);
 
+  const spaces = [...state.spaces]
+    .sort(
+      (a, b) =>
+        Number(b.pinned) - Number(a.pinned) ||
+        a.sortOrder - b.sortOrder ||
+        b.updatedAt - a.updatedAt,
+    )
+    .map(hydrateStoredSpace);
+
+  const heartbeats = [...state.heartbeats].sort(
+    (a, b) => Number(b.enabled) - Number(a.enabled) || b.updatedAt - a.updatedAt,
+  );
+  const unreadHeartbeatRuns = [...state.heartbeatRuns]
+    .filter((r) => r.unread && r.status === 'attention')
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 15);
+
   return {
     uiMode,
     pulse: {
@@ -392,10 +766,15 @@ export async function browserGetMuseOverview(): Promise<MuseOverview> {
       libraryItemsCount: lib.totalCount,
       pairedComputersCount: computers.count,
       todayUsageAttempts: db.usageState?.records?.length ?? 0,
+      spacesCount: spaces.length,
+      unreadHeartbeatsCount: unreadHeartbeatRuns.length,
     },
     threads: sortedThreads,
     recentTasks: sortedTasks,
     pendingApprovals,
+    spaces,
+    heartbeats,
+    unreadHeartbeatRuns,
   };
 }
 
@@ -543,7 +922,7 @@ export async function browserSendMuseMessage(
   }
 
   if (lib.recent.length > 0) {
-    for (const item of lib.recent) {
+    for (const item of lib.recent.slice(0, 2)) {
       citations.push({
         kind: 'library',
         id: item.id,
@@ -551,7 +930,12 @@ export async function browserSendMuseMessage(
         detail: item.filename,
       });
     }
-    contextBullets.push(`Library files available: ${lib.recent.map((i) => i.title).join(', ')}.`);
+    contextBullets.push(
+      `Library files available: ${lib.recent
+        .slice(0, 2)
+        .map((i) => i.title)
+        .join(', ')}.`,
+    );
   }
 
   if (pendingApprovals.length > 0) {
@@ -567,7 +951,20 @@ export async function browserSendMuseMessage(
   let msgStatus: MuseMessage['status'] = 'completed';
   let createdTask: MuseTask | null = null;
 
-  if (shouldProposeHire(lower)) {
+  if (shouldBuildSpace(lower)) {
+    const nextOrder = state.spaces.reduce((m, s) => Math.max(m, s.sortOrder), 0) + 1;
+    const storedSpace = buildStoredSpaceFromPrompt(clean, nextOrder, replyTs);
+    state.spaces = [storedSpace, ...state.spaces];
+    citations.unshift({
+      kind: 'space',
+      id: storedSpace.id,
+      label: storedSpace.title,
+      detail: `${storedSpace.widgets.length} live widgets`,
+    });
+    assistantContent = `I built and pinned your live Space **${storedSpace.title}** with ${storedSpace.widgets.length} real-time widgets.\n\n- **What it tracks:** ${storedSpace.description}\n- Click **${storedSpace.title}** below or open it from **Spaces** in your left sidebar anytime.`;
+    mode = 'direct';
+    msgStatus = 'completed';
+  } else if (shouldProposeHire(lower)) {
     const spec = suggestRoleForHire(lower);
     const botName = pickUniqueBotName(minions, spec.preferredName);
     const taskId = makeId('mtask');
@@ -820,7 +1217,7 @@ export async function browserSendMuseMessage(
     }.\n`;
     if (contextBullets.length === 0) {
       assistantContent +=
-        '- **Workspace:** Your CRM pipeline, Library, and Schedules are clean and ready. Ask me to hire a specialist bot, create a recurring schedule, or coordinate a task anytime.';
+        '- **Workspace:** Your CRM pipeline, Library, and Schedules are clean and ready. Ask me to build a live Space, hire a specialist bot, create a recurring schedule, or coordinate a task anytime.';
     } else {
       assistantContent += contextBullets.map((b) => `- ${b}`).join('\n');
     }
@@ -918,7 +1315,13 @@ export async function browserResolveMuseProposal(
       summaryText: 'Declined by owner — no changes were made.',
       steps: existing.steps.map((s) =>
         s.status === 'awaiting_approval'
-          ? { ...s, title: 'Declined by owner', detail: 'No workspace changes were made.', status: 'declined', completedAt: now }
+          ? {
+              ...s,
+              title: 'Declined by owner',
+              detail: 'No workspace changes were made.',
+              status: 'declined',
+              completedAt: now,
+            }
           : s,
       ),
       updatedAt: now,
@@ -990,4 +1393,313 @@ export async function browserResolveMuseProposal(
     createdAutomationId,
     note,
   };
+}
+
+// ---------------------------------------------------------------------------
+// MU.02 Dynamic Spaces & Proactive Heartbeats (Browser Parity)
+// ---------------------------------------------------------------------------
+
+export async function browserListMuseSpaces(): Promise<MuseSpaceView[]> {
+  const state = readMuseState();
+  return [...state.spaces]
+    .sort(
+      (a, b) =>
+        Number(b.pinned) - Number(a.pinned) ||
+        a.sortOrder - b.sortOrder ||
+        b.updatedAt - a.updatedAt,
+    )
+    .map(hydrateStoredSpace);
+}
+
+export async function browserCreateMuseSpaceFromPrompt(prompt: string): Promise<MuseSpaceView> {
+  if (!prompt.trim()) throw new Error('Describe what you want this Space to track.');
+  const state = readMuseState();
+  const now = Date.now();
+  const nextOrder = state.spaces.reduce((m, s) => Math.max(m, s.sortOrder), 0) + 1;
+  const stored = buildStoredSpaceFromPrompt(prompt, nextOrder, now);
+  state.spaces = [stored, ...state.spaces];
+  writeMuseState(state);
+  return hydrateStoredSpace(stored);
+}
+
+export async function browserToggleMuseSpacePin(spaceId: string): Promise<MuseSpaceView> {
+  const state = readMuseState();
+  const idx = state.spaces.findIndex((s) => s.id === spaceId);
+  if (idx === -1) throw new Error('Space not found.');
+  const updated: StoredMuseSpace = {
+    ...state.spaces[idx]!,
+    pinned: !state.spaces[idx]!.pinned,
+    updatedAt: Date.now(),
+  };
+  state.spaces[idx] = updated;
+  writeMuseState(state);
+  return hydrateStoredSpace(updated);
+}
+
+export async function browserDeleteMuseSpace(spaceId: string): Promise<void> {
+  const state = readMuseState();
+  state.spaces = state.spaces.filter((s) => s.id !== spaceId);
+  writeMuseState(state);
+}
+
+export async function browserToggleMuseChecklistItem(
+  widgetId: string,
+  itemId: string,
+): Promise<MuseSpaceView> {
+  const state = readMuseState();
+  const now = Date.now();
+  let targetSpace: StoredMuseSpace | null = null;
+  state.spaces = state.spaces.map((space) => {
+    const hasWidget = space.widgets.some((w) => w.id === widgetId && w.widgetKind === 'checklist');
+    if (!hasWidget) return space;
+    const nextWidgets = space.widgets.map((w) => {
+      if (w.id !== widgetId) return w;
+      return {
+        ...w,
+        checklistItems: (w.checklistItems ?? []).map((item) =>
+          item.id === itemId ? { ...item, done: !item.done } : item,
+        ),
+      };
+    });
+    const nextSpace: StoredMuseSpace = { ...space, widgets: nextWidgets, updatedAt: now };
+    targetSpace = nextSpace;
+    return nextSpace;
+  });
+  if (!targetSpace) throw new Error('Checklist widget not found.');
+  writeMuseState(state);
+  return hydrateStoredSpace(targetSpace);
+}
+
+export async function browserListMuseHeartbeats(): Promise<MuseHeartbeat[]> {
+  const state = readMuseState();
+  return [...state.heartbeats].sort(
+    (a, b) => Number(b.enabled) - Number(a.enabled) || b.updatedAt - a.updatedAt,
+  );
+}
+
+export async function browserSaveMuseHeartbeat(
+  input: SaveMuseHeartbeatInput,
+): Promise<MuseHeartbeat> {
+  const cleanName = input.name.trim();
+  if (!cleanName) throw new Error('Enter a name for this Heartbeat.');
+  const state = readMuseState();
+  const now = Date.now();
+  const intervalMinutes = Math.max(15, Math.min(1440, input.intervalMinutes ?? 60));
+  const quietWhenCalm = input.quietWhenCalm ?? true;
+  const enabled = input.enabled ?? false;
+  const nextRunAt = enabled ? now + intervalMinutes * 60_000 : null;
+
+  if (input.id) {
+    const idx = state.heartbeats.findIndex((h) => h.id === input.id);
+    if (idx === -1) throw new Error('Heartbeat not found.');
+    const updated: MuseHeartbeat = {
+      ...state.heartbeats[idx]!,
+      name: cleanName.slice(0, 80),
+      kind: input.kind,
+      description: (input.description ?? '').trim().slice(0, 240),
+      intervalMinutes,
+      quietWhenCalm,
+      enabled,
+      nextRunAt,
+      updatedAt: now,
+    };
+    state.heartbeats[idx] = updated;
+    writeMuseState(state);
+    return updated;
+  }
+
+  const created: MuseHeartbeat = {
+    id: makeId('mhb'),
+    name: cleanName.slice(0, 80),
+    kind: input.kind,
+    description: (input.description ?? '').trim().slice(0, 240),
+    intervalMinutes,
+    quietWhenCalm,
+    enabled,
+    lastRunAt: null,
+    lastStatus: 'idle',
+    lastSummary: '',
+    nextRunAt,
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.heartbeats = [created, ...state.heartbeats];
+  writeMuseState(state);
+  return created;
+}
+
+export async function browserSetMuseHeartbeatEnabled(
+  heartbeatId: string,
+  enabled: boolean,
+): Promise<MuseHeartbeat> {
+  const state = readMuseState();
+  const idx = state.heartbeats.findIndex((h) => h.id === heartbeatId);
+  if (idx === -1) throw new Error('Heartbeat not found.');
+  const now = Date.now();
+  const cur = state.heartbeats[idx]!;
+  const updated: MuseHeartbeat = {
+    ...cur,
+    enabled,
+    nextRunAt: enabled ? now + cur.intervalMinutes * 60_000 : null,
+    updatedAt: now,
+  };
+  state.heartbeats[idx] = updated;
+  writeMuseState(state);
+  return updated;
+}
+
+export async function browserDeleteMuseHeartbeat(heartbeatId: string): Promise<void> {
+  const state = readMuseState();
+  state.heartbeats = state.heartbeats.filter((h) => h.id !== heartbeatId);
+  state.heartbeatRuns = state.heartbeatRuns.filter((r) => r.heartbeatId !== heartbeatId);
+  writeMuseState(state);
+}
+
+export async function browserRunMuseHeartbeatNow(
+  heartbeatId: string,
+): Promise<RunMuseHeartbeatResult> {
+  const state = readMuseState();
+  const idx = state.heartbeats.findIndex((h) => h.id === heartbeatId);
+  if (idx === -1) throw new Error('Heartbeat not found.');
+  const hb = state.heartbeats[idx]!;
+  const db = browserRuntime.readBrowserDb();
+  const crm = readCrmSnapshot();
+  const now = Date.now();
+
+  const pendingApps = (db.actionApprovals ?? []).filter((a) => a.status === 'pending').length;
+  const pendingProposals = state.tasks.filter(
+    (t) => t.status === 'awaiting_approval' && t.proposalStatus === 'pending',
+  ).length;
+  const activeAutos = (db.automations ?? []).filter((a) => a.enabled).length;
+  const openBudgetAlerts = (db.usageState?.budgetAlerts ?? []).filter(
+    (a) => !a.acknowledgedAt,
+  ).length;
+  const failedRuns = (db.automationRuns ?? []).filter(
+    (r) => r.status === 'failed' || r.status === 'missed',
+  ).length;
+
+  let needsAttention = false;
+  let headline = 'Workspace is calm.';
+  let detail = 'Nothing requires your attention right now.';
+  let actionPrompt = '';
+  let targetKind: string | null = null;
+
+  if (hb.kind === 'approval_nudge') {
+    const total = pendingApps + pendingProposals;
+    if (total > 0) {
+      needsAttention = true;
+      headline = `${total} ${total === 1 ? 'item is' : 'items are'} waiting for your review`;
+      detail = `${pendingApps} external app ${pendingApps === 1 ? 'action' : 'actions'} and ${pendingProposals} M Muse ${pendingProposals === 1 ? 'proposal' : 'proposals'}.`;
+      actionPrompt = 'Summarize everything waiting for my approval right now.';
+      targetKind = 'apps';
+    } else {
+      headline = 'All approvals are clear.';
+      detail = 'No pending external actions or proposals.';
+    }
+  } else if (hb.kind === 'stale_deals') {
+    if (crm.openDeals.length > 0) {
+      needsAttention = true;
+      headline = `${crm.openDeals.length} open ${crm.openDeals.length === 1 ? 'deal' : 'deals'} (${formatCurrencyMinor(crm.openDealsValueMinor)}) in pipeline`;
+      detail = `${crm.upcomingFollowupsCount} active ${crm.upcomingFollowupsCount === 1 ? 'follow-up' : 'follow-ups'} tracked in CRM — review next moves with your team.`;
+      actionPrompt = "Coordinate my team to review open deals and prepare today's follow-up plan.";
+      targetKind = 'crm';
+    } else {
+      headline = 'Pipeline is quiet.';
+      detail = 'No open CRM deals require attention right now.';
+    }
+  } else if (hb.kind === 'budget_watch') {
+    if (openBudgetAlerts > 0) {
+      needsAttention = true;
+      headline = `${openBudgetAlerts} usage budget ${openBudgetAlerts === 1 ? 'alert needs' : 'alerts need'} attention`;
+      detail = 'One or more monthly or daily usage thresholds crossed your limit.';
+      actionPrompt = 'Give me a live summary of my business across CRM, schedules, and files.';
+      targetKind = 'usage';
+    } else {
+      headline = 'Usage budgets are within limits.';
+      detail = 'No active budget alerts.';
+    }
+  } else if (hb.kind === 'schedule_digest') {
+    if (failedRuns > 0) {
+      needsAttention = true;
+      headline = `${failedRuns} scheduled ${failedRuns === 1 ? 'run needs' : 'runs need'} a look`;
+      detail = `${activeAutos} active schedules configured.`;
+      actionPrompt = 'Give me a live summary of my business across CRM, schedules, and files.';
+      targetKind = 'automations';
+    } else {
+      headline = `${activeAutos} schedules running smoothly.`;
+      detail = 'No missed or failed schedule runs.';
+    }
+  } else if (pendingApps > 0 || crm.openDeals.length > 0) {
+    needsAttention = true;
+    headline = `Morning pulse: ${crm.openDeals.length} open ${crm.openDeals.length === 1 ? 'deal' : 'deals'}, ${pendingApps} pending ${pendingApps === 1 ? 'approval' : 'approvals'}`;
+    detail = `${activeAutos} active schedules tracked across your workspace.`;
+    actionPrompt = 'Give me a live summary of my business across CRM, schedules, and files.';
+    targetKind = 'briefing';
+  }
+
+  const nextRunAt = hb.enabled ? now + hb.intervalMinutes * 60_000 : null;
+
+  if (!needsAttention && hb.quietWhenCalm) {
+    const updated: MuseHeartbeat = {
+      ...hb,
+      lastRunAt: now,
+      lastStatus: 'calm',
+      lastSummary: headline,
+      nextRunAt,
+      updatedAt: now,
+    };
+    state.heartbeats[idx] = updated;
+    writeMuseState(state);
+    return { heartbeat: updated, run: null, stayedQuiet: true };
+  }
+
+  const status = needsAttention ? 'attention' : 'calm';
+  const run: MuseHeartbeatRun = {
+    id: makeId('mhbr'),
+    heartbeatId: hb.id,
+    heartbeatName: hb.name,
+    status,
+    headline,
+    detail,
+    actionPrompt,
+    targetKind,
+    unread: needsAttention,
+    createdAt: now,
+    acknowledgedAt: null,
+  };
+  const updated: MuseHeartbeat = {
+    ...hb,
+    lastRunAt: now,
+    lastStatus: status,
+    lastSummary: headline,
+    nextRunAt,
+    updatedAt: now,
+  };
+  state.heartbeats[idx] = updated;
+  state.heartbeatRuns = [run, ...state.heartbeatRuns].slice(0, 50);
+  writeMuseState(state);
+  return { heartbeat: updated, run, stayedQuiet: false };
+}
+
+export async function browserAcknowledgeMuseHeartbeatRun(runId: string): Promise<void> {
+  const state = readMuseState();
+  const now = Date.now();
+  state.heartbeatRuns = state.heartbeatRuns.map((r) =>
+    r.id === runId
+      ? {
+          ...r,
+          unread: false,
+          status: r.status === 'attention' ? 'dismissed' : r.status,
+          acknowledgedAt: now,
+        }
+      : r,
+  );
+  writeMuseState(state);
+}
+
+export async function browserGetMuseHeartbeatRuns(limit = 25): Promise<MuseHeartbeatRun[]> {
+  const state = readMuseState();
+  return [...state.heartbeatRuns]
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, Math.max(1, Math.min(50, limit)));
 }

@@ -14,6 +14,10 @@
 
 use crate::db::{now_unix_ms, ActionApproval, Database, Minion, SaveAutomationInput};
 use crate::lan_crypto::hex_encode;
+use crate::muse_spaces::{
+    create_muse_space_from_prompt_conn, list_muse_heartbeats_conn, list_muse_spaces_conn,
+    list_unread_heartbeat_runs_conn, MuseHeartbeat, MuseHeartbeatRun, MuseSpaceView,
+};
 use crate::scheduler::compute_next_run_at;
 use crate::secrets::fill_os_random;
 use crate::service;
@@ -120,6 +124,8 @@ pub struct MusePulseSummary {
     pub library_items_count: i64,
     pub paired_computers_count: i64,
     pub today_usage_attempts: i64,
+    pub spaces_count: i64,
+    pub unread_heartbeats_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +136,9 @@ pub struct MuseOverview {
     pub threads: Vec<MuseThread>,
     pub recent_tasks: Vec<MuseTask>,
     pub pending_approvals: Vec<ActionApproval>,
+    pub spaces: Vec<MuseSpaceView>,
+    pub heartbeats: Vec<MuseHeartbeat>,
+    pub unread_heartbeat_runs: Vec<MuseHeartbeatRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,6 +416,10 @@ pub fn get_muse_overview(db: &Database) -> Result<MuseOverview, String> {
         }
     }
 
+    let spaces = list_muse_spaces_conn(&conn)?;
+    let heartbeats = list_muse_heartbeats_conn(&conn)?;
+    let unread_heartbeat_runs = list_unread_heartbeat_runs_conn(&conn, 15)?;
+
     Ok(MuseOverview {
         ui_mode,
         pulse: MusePulseSummary {
@@ -420,10 +433,15 @@ pub fn get_muse_overview(db: &Database) -> Result<MuseOverview, String> {
             library_items_count,
             paired_computers_count,
             today_usage_attempts,
+            spaces_count: spaces.len() as i64,
+            unread_heartbeats_count: unread_heartbeat_runs.len() as i64,
         },
         threads,
         recent_tasks,
         pending_approvals,
+        spaces,
+        heartbeats,
+        unread_heartbeat_runs,
     })
 }
 
@@ -569,6 +587,15 @@ fn parse_schedule_kind_hint(lower: &str) -> (&'static str, Vec<u8>, &'static str
     } else {
         ("weekdays", vec![], "Weekdays")
     }
+}
+
+fn should_build_space(lower: &str) -> bool {
+    lower.contains("build a space")
+        || lower.contains("create a space")
+        || lower.contains("new space")
+        || lower.contains("build a tracker")
+        || lower.contains("create a tracker")
+        || lower.contains("pin a space")
 }
 
 fn should_propose_hire(lower: &str) -> bool {
@@ -830,8 +857,27 @@ pub fn send_muse_message(
     let (mut citations, context_bullets) = gather_workspace_context(&conn);
     let reply_ts = now + 1;
 
-    // Decide route: Proposal (hire / schedule) -> Orchestrated multi-bot -> Direct workspace synthesis
-    let (assistant_content, mode, msg_status, task_opt) = if should_propose_hire(&lower) {
+    // Decide route: Space builder -> Proposal (hire / schedule) -> Orchestrated multi-bot -> Direct workspace synthesis
+    let (assistant_content, mode, msg_status, task_opt) = if should_build_space(&lower) {
+        let space = create_muse_space_from_prompt_conn(&conn, &clean_bounded)?;
+        citations.insert(
+            0,
+            MuseCitation {
+                kind: "space".to_string(),
+                id: Some(space.id.clone()),
+                label: space.title.clone(),
+                detail: format!("{} live widgets", space.widgets.len()),
+            },
+        );
+        let body = format!(
+            "I built and pinned your live Space **{}** with {} real-time widgets.\n\n- **What it tracks:** {}\n- Click **{}** below or open it from **Spaces** in your left sidebar anytime.",
+            space.title,
+            space.widgets.len(),
+            space.description,
+            space.title
+        );
+        (body, "direct".to_string(), "completed".to_string(), None)
+    } else if should_propose_hire(&lower) {
         let (role_id, role_name, pref_name, character_id, palette_id) =
             suggest_role_for_hire(&lower);
         let bot_name = pick_unique_bot_name(&minions, pref_name);
