@@ -3989,9 +3989,21 @@ fn run_muse_heartbeat_now(
     heartbeat_id: String,
     app: tauri::AppHandle,
     db: tauri::State<'_, Arc<Database>>,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
 ) -> Result<muse_spaces::RunMuseHeartbeatResult, String> {
     let res = muse_spaces::run_muse_heartbeat_now(&db, &heartbeat_id)?;
     let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    if let Some(ref run) = res.run {
+        if run.unread {
+            mobile.broadcast_event(
+                "muse.heartbeat",
+                serde_json::json!({
+                    "heartbeatId": res.heartbeat.id,
+                    "run": run,
+                }),
+            );
+        }
+    }
     Ok(res)
 }
 
@@ -4120,9 +4132,22 @@ fn dispatch_messenger_approval_challenge(
     input: muse_messengers::DispatchMessengerApprovalInput,
     app: tauri::AppHandle,
     db: tauri::State<'_, Arc<Database>>,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
 ) -> Result<muse_messengers::DispatchMessengerApprovalResult, String> {
     let res = muse_messengers::dispatch_messenger_approval_challenge(&db, input)?;
     let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    if res.approval.status == "blocked_desktop_only" {
+        mobile.broadcast_event(
+            "muse.approval.requested",
+            serde_json::json!({
+                "targetKind": "messenger_high_risk",
+                "targetId": res.approval.id,
+                "riskTier": "high_risk",
+                "platform": res.approval.platform,
+                "summary": res.approval.summary,
+            }),
+        );
+    }
     Ok(res)
 }
 
@@ -4222,6 +4247,8 @@ pub fn run(started_at: Instant) {
             ));
             let mobile_arc = Arc::new(mobile_gateway::MobileGatewayRuntime::new(
                 Arc::clone(&db_arc),
+                Arc::clone(&ws_arc),
+                Arc::clone(&broker_arc),
                 Arc::clone(&secrets_arc),
             ));
             let messengers_arc = Arc::new(muse_messengers::MuseMessengerRuntime::new(
@@ -4245,8 +4272,21 @@ pub fn run(started_at: Instant) {
             let app_handle_approval = app.handle().clone();
             let app_handle_auto = app.handle().clone();
             let app_handle_muse = app.handle().clone();
+            let mobile_for_muse = Arc::clone(&mobile_arc);
+            let db_for_muse_push = Arc::clone(&db_arc);
             scheduler_arc.set_muse_change_listener(Arc::new(move || {
                 let _ = app_handle_muse.emit(muse::MUSE_EVENT_NAME, true);
+                if let Ok(runs) = muse_spaces::get_muse_heartbeat_runs(&db_for_muse_push, 1) {
+                    if let Some(latest) = runs.into_iter().find(|r| r.unread) {
+                        mobile_for_muse.broadcast_event(
+                            "muse.heartbeat",
+                            serde_json::json!({
+                                "heartbeatId": latest.heartbeat_id,
+                                "run": latest,
+                            }),
+                        );
+                    }
+                }
             }));
             scheduler_arc.start_background_loop(SchedulerContext {
                 db: Arc::clone(&db_arc),

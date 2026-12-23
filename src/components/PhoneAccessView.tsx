@@ -2,6 +2,8 @@ import { useEffect, useId, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   KeyRound,
   Laptop,
@@ -13,6 +15,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Smartphone,
+  Sparkles,
   Wifi,
   X,
 } from 'lucide-react';
@@ -94,6 +97,18 @@ function activityEventLabel(kind: string): string {
       return 'Phone Access on';
     case 'gateway_disabled':
       return 'Phone Access off';
+    case 'muse_send':
+      return 'M Muse chat';
+    case 'muse_proposal_resolved':
+      return 'Proposal resolved';
+    case 'muse_approval_resolved':
+      return 'Approval resolved';
+    case 'high_risk_approval_resolved':
+      return 'High-risk confirmed';
+    case 'action_approval_resolved':
+      return 'Action resolved';
+    case 'scope_denied':
+      return 'Scope blocked';
     default:
       return 'Phone event';
   }
@@ -129,6 +144,7 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
   const [activityFilter, setActivityFilter] = useState<'all' | 'allowed' | 'denied'>('all');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [museMethodsOpen, setMuseMethodsOpen] = useState(false);
 
   const labelInputId = useId();
   const layerId = useId();
@@ -745,6 +761,135 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
               )}
             </div>
           </div>
+        </div>
+
+        {/* M Muse Mobile Companion API (`muse-v1` over `mbots-mobile-v1`) */}
+        <div
+          data-testid="phone-muse-companion-card"
+          className="rounded-xl border border-border-subtle bg-surface p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Sparkles className="h-4 w-4 text-fg-primary shrink-0" aria-hidden="true" />
+                <h2 className="text-sm font-semibold text-fg-primary">
+                  M Muse Mobile Companion API
+                </h2>
+                <span
+                  data-testid="phone-muse-namespace-badge"
+                  className="rounded-full border border-border-strong bg-subtle px-2 py-0.5 font-mono text-[10px] font-semibold text-fg-primary"
+                >
+                  {overview?.museNamespaceVersion ?? 'muse-v1'}
+                </span>
+                <span className="rounded-full border border-border-subtle bg-canvas px-2 py-0.5 font-mono text-[10px] text-fg-secondary">
+                  {overview?.museRpcMethods.length ?? 14} calls · {overview?.museEvents.length ?? 4} live events
+                </span>
+              </div>
+              <p className="text-xs text-fg-muted leading-relaxed">
+                Ready for the separate MBOT Mobile app over your encrypted link — talk to M Muse,
+                open pinned Spaces, receive Heartbeat alerts, and confirm payments or destructive
+                actions that are locked out of Telegram &amp; WhatsApp.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="phone-muse-copy-spec"
+                onClick={() => {
+                  const summary = [
+                    `Protocol: ${overview?.protocolVersion ?? 'mbots-mobile-v1'}`,
+                    `Namespace: ${overview?.museNamespaceVersion ?? 'muse-v1'}`,
+                    `Host: ${overview?.hostDisplayName ?? 'This Computer'} (${overview?.hostFingerprint.slice(0, 9) ?? '----'})`,
+                    `Endpoint: ${activeRouteInfo?.wsUrl || `ws://${overview?.localLanIp ?? '127.0.0.1'}:${overview?.config.port ?? 48164}/ws/mobile`}`,
+                    `Contract file: shared/mobile-protocol/muse-v1.json`,
+                  ].join('\n');
+                  void handleCopy('muse-spec', summary, 'Companion connection details');
+                }}
+              >
+                {copiedKey === 'muse-spec' ? (
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{copiedKey === 'muse-spec' ? 'Copied' : 'Copy details'}</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="phone-muse-methods-toggle"
+                aria-expanded={museMethodsOpen}
+                onClick={() => setMuseMethodsOpen((prev) => !prev)}
+              >
+                {museMethodsOpen ? (
+                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{museMethodsOpen ? 'Hide methods' : 'Inspect calls'}</span>
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+            <div className="rounded-lg border border-border-subtle bg-canvas px-3 py-2">
+              <div className="font-semibold text-fg-primary">Full control phones</div>
+              <p className="mt-0.5 text-fg-muted">
+                Send prompts, stop tasks, create Spaces, acknowledge Heartbeats, hire proposed
+                bots, and confirm high-risk approvals.
+              </p>
+            </div>
+            <div className="rounded-lg border border-border-subtle bg-canvas px-3 py-2">
+              <div className="font-semibold text-fg-primary">Read only phones</div>
+              <p className="mt-0.5 text-fg-muted">
+                View M Muse pulse, conversations, Spaces, and pending approvals. Every write or
+                approval command is strictly blocked.
+              </p>
+            </div>
+          </div>
+
+          {museMethodsOpen ? (
+            <div
+              data-testid="phone-muse-methods-drawer"
+              className="rounded-lg border border-border-subtle bg-canvas p-3 space-y-2.5"
+            >
+              <div>
+                <div className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted mb-1.5">
+                  Encrypted M Muse calls ({overview?.museRpcMethods.length ?? 0})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(overview?.museRpcMethods ?? []).map((method) => (
+                    <code
+                      key={method}
+                      className="rounded border border-border-subtle bg-surface px-2 py-0.5 font-mono text-[10.5px] text-fg-primary"
+                    >
+                      {method}
+                    </code>
+                  ))}
+                </div>
+              </div>
+              <div className="pt-2 border-t border-border-subtle">
+                <div className="font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted mb-1.5">
+                  Live encrypted push events ({overview?.museEvents.length ?? 0})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(overview?.museEvents ?? []).map((ev) => (
+                    <code
+                      key={ev}
+                      className="rounded border border-border-strong bg-surface px-2 py-0.5 font-mono text-[10.5px] text-fg-primary"
+                    >
+                      {ev}
+                    </code>
+                  ))}
+                </div>
+              </div>
+              <p className="text-[11px] text-fg-muted">
+                Zero AI logins, Connected App secrets, Telegram/WhatsApp tokens, or Voice keys ever
+                leave this computer.
+              </p>
+            </div>
+          ) : null}
         </div>
 
         {/* Paired Phones List */}

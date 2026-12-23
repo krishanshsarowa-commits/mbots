@@ -790,6 +790,8 @@ export function App() {
       } else if (target.kind === 'apps') {
         if (target.appId) openContextualAppsModal(target.appId);
         else openAppsWorkspace();
+      } else if (target.kind === 'phone') {
+        openPhoneWorkspace();
       } else if (target.kind === 'team') {
         setWorkspaceView(null);
         if (target.minionId) {
@@ -806,6 +808,7 @@ export function App() {
       openLibraryItem,
       openLibraryWorkspace,
       openMinionChat,
+      openPhoneWorkspace,
     ],
   );
 

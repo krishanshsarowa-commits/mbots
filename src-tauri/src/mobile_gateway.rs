@@ -12,14 +12,19 @@
 //! - AI provider credentials, Connected App OAuth secrets, and browser cookies NEVER leave the
 //!   desktop host and are never serialized on any mobile endpoint.
 
+use crate::ApprovalBroker;
 use crate::db::Database;
 use crate::lan_crypto::{
     base64url_decode, base64url_encode, format_device_fingerprint, hex_encode, hmac_sha256,
     x25519_keypair, x25519_shared_secret, SessionCipher, SessionRole, MAX_FRAME_PLAINTEXT_BYTES,
 };
 use crate::lan_service::{current_platform_str, detect_lan_ipv4};
+use crate::muse;
+use crate::muse_messengers;
+use crate::muse_spaces;
 use crate::secrets::{constant_time_eq, fill_os_random, generate_random_token, SecretStore};
 use crate::usage::{now_ms, sha256_bytes, sha256_hex};
+use crate::workspace::WorkspaceRoot;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
@@ -32,6 +37,29 @@ use std::thread;
 use std::time::Duration;
 
 pub const MOBILE_PROTOCOL_VERSION: &str = "mbots-mobile-v1";
+pub const MUSE_MOBILE_NAMESPACE_VERSION: &str = "muse-v1";
+pub const MUSE_MOBILE_RPC_METHODS: &[&str] = &[
+    "muse.overview",
+    "muse.threads.list",
+    "muse.messages.list",
+    "muse.tasks.list",
+    "muse.spaces.list",
+    "muse.heartbeats.list",
+    "muse.approvals.list",
+    "muse.send",
+    "muse.tasks.stop",
+    "muse.proposals.resolve",
+    "muse.spaces.create",
+    "muse.spaces.toggle_checklist",
+    "muse.heartbeats.acknowledge",
+    "muse.approvals.resolve",
+];
+pub const MUSE_MOBILE_EVENTS: &[&str] = &[
+    "muse.delta",
+    "muse.task.updated",
+    "muse.heartbeat",
+    "muse.approval.requested",
+];
 pub const MOBILE_EVENT_NAME: &str = "mobile-gateway:changed";
 pub const DEFAULT_MOBILE_GATEWAY_PORT: u16 = 48164;
 const MOBILE_HKDF_INFO: &[u8] = b"mbots-mobile-v1-session-keys";
@@ -228,6 +256,9 @@ pub struct MobileActivityEntry {
 #[serde(rename_all = "camelCase")]
 pub struct MobileGatewayOverview {
     pub protocol_version: String,
+    pub muse_namespace_version: String,
+    pub muse_rpc_methods: Vec<String>,
+    pub muse_events: Vec<String>,
     pub config: MobileGatewayConfigView,
     pub running: bool,
     pub bound_port: Option<u16>,
@@ -570,6 +601,8 @@ struct ServerHandle {
 
 pub struct MobileGatewayRuntime {
     db: Arc<Database>,
+    workspace: Arc<WorkspaceRoot>,
+    broker: Arc<ApprovalBroker>,
     secrets: Arc<SecretStore>,
     server: Mutex<Option<ServerHandle>>,
     active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
@@ -580,9 +613,16 @@ pub struct MobileGatewayRuntime {
 }
 
 impl MobileGatewayRuntime {
-    pub fn new(db: Arc<Database>, secrets: Arc<SecretStore>) -> Self {
+    pub fn new(
+        db: Arc<Database>,
+        workspace: Arc<WorkspaceRoot>,
+        broker: Arc<ApprovalBroker>,
+        secrets: Arc<SecretStore>,
+    ) -> Self {
         Self {
             db,
+            workspace,
+            broker,
             secrets,
             server: Mutex::new(None),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -593,15 +633,62 @@ impl MobileGatewayRuntime {
     }
 
     #[cfg(test)]
-    fn new_loopback_for_test(db: Arc<Database>, secrets: Arc<SecretStore>) -> Self {
+    fn new_loopback_for_test_with_workspace(
+        db: Arc<Database>,
+        workspace: Arc<WorkspaceRoot>,
+        secrets: Arc<SecretStore>,
+    ) -> Self {
         Self {
             db,
+            workspace,
+            broker: Arc::new(ApprovalBroker::new()),
             secrets,
             server: Mutex::new(None),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             active_connections: Arc::new(AtomicUsize::new(0)),
             on_change: Mutex::new(None),
             bind_host_override: Some("127.0.0.1".into()),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_loopback_for_test(db: Arc<Database>, secrets: Arc<SecretStore>) -> Self {
+        let ws_dir = std::env::temp_dir().join(format!(
+            "mbots-mobile-test-ws-{}",
+            new_id("ws").unwrap_or_else(|_| now_ms().to_string())
+        ));
+        let workspace = Arc::new(WorkspaceRoot::new(ws_dir).expect("test workspace root"));
+        Self::new_loopback_for_test_with_workspace(db, workspace, secrets)
+    }
+
+    /// Broadcasts an encrypted `kind: "event"` frame over every active, non-revoked paired phone
+    /// WebSocket channel (`muse.delta`, `muse.task.updated`, `muse.heartbeat`, `muse.approval.requested`).
+    /// No-op when Phone Access is OFF or no phone is connected.
+    pub fn broadcast_event(&self, event_name: &str, payload: JsonValue) {
+        let envelope = json!({
+            "kind": "event",
+            "event": event_name,
+            "payload": payload,
+        });
+        let Ok(bytes) = serde_json::to_vec(&envelope) else {
+            return;
+        };
+        type SessionPushTarget = (Arc<Mutex<TcpStream>>, Arc<Mutex<SessionCipher>>);
+        let targets: Vec<SessionPushTarget> = {
+            let Ok(map) = self.active_sessions.lock() else {
+                return;
+            };
+            map.values()
+                .filter(|s| !s.revoked.load(Ordering::Acquire))
+                .map(|s| (Arc::clone(&s.writer), Arc::clone(&s.cipher)))
+                .collect()
+        };
+        for (writer, cipher) in targets {
+            if let (Ok(mut c), Ok(mut w)) = (cipher.lock(), writer.lock()) {
+                if let Ok(enc_body) = c.encrypt_frame_body(&bytes) {
+                    let _ = write_ws_frame(&mut w, 0x2, &enc_body, false);
+                }
+            }
         }
     }
 
@@ -682,6 +769,8 @@ impl MobileGatewayRuntime {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let t_stop = Arc::clone(&stop_flag);
         let t_db = Arc::clone(&self.db);
+        let t_workspace = Arc::clone(&self.workspace);
+        let t_broker = Arc::clone(&self.broker);
         let t_secrets = Arc::clone(&self.secrets);
         let t_sessions = Arc::clone(&self.active_sessions);
         let t_conn_count = Arc::clone(&self.active_connections);
@@ -706,6 +795,8 @@ impl MobileGatewayRuntime {
                                 continue;
                             }
                             let c_db = Arc::clone(&t_db);
+                            let c_workspace = Arc::clone(&t_workspace);
+                            let c_broker = Arc::clone(&t_broker);
                             let c_secrets = Arc::clone(&t_secrets);
                             let c_sessions = Arc::clone(&t_sessions);
                             let c_count = Arc::clone(&t_conn_count);
@@ -719,6 +810,8 @@ impl MobileGatewayRuntime {
                                         stream,
                                         peer_addr,
                                         c_db,
+                                        c_workspace,
+                                        c_broker,
                                         c_secrets,
                                         c_sessions,
                                         c_stop,
@@ -867,6 +960,15 @@ impl MobileGatewayRuntime {
 
         Ok(MobileGatewayOverview {
             protocol_version: MOBILE_PROTOCOL_VERSION.into(),
+            muse_namespace_version: MUSE_MOBILE_NAMESPACE_VERSION.into(),
+            muse_rpc_methods: MUSE_MOBILE_RPC_METHODS
+                .iter()
+                .map(|m| (*m).to_string())
+                .collect(),
+            muse_events: MUSE_MOBILE_EVENTS
+                .iter()
+                .map(|e| (*e).to_string())
+                .collect(),
             config: cfg,
             running,
             bound_port,
@@ -1534,10 +1636,13 @@ fn verify_client_hello_auth(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     db: Arc<Database>,
+    workspace: Arc<WorkspaceRoot>,
+    broker: Arc<ApprovalBroker>,
     secrets: Arc<SecretStore>,
     active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
     stop_flag: Arc<AtomicBool>,
@@ -1830,24 +1935,30 @@ fn handle_connection(
                     }
                 };
 
-                let response_json = match serde_json::from_slice::<MobileRpcRequest>(&plaintext) {
-                    Ok(req) if req.kind == "rpc_request" => dispatch_encrypted_rpc(
-                        &req,
-                        &hello,
-                        &auth,
-                        &mut pair_completed,
-                        &remote_addr,
-                        &db,
-                        &secrets,
-                        on_change.as_ref(),
-                    ),
-                    _ => json!({
-                        "kind": "rpc_response",
-                        "id": "",
-                        "ok": false,
-                        "error": { "code": "invalid_request", "message": "Malformed encrypted RPC envelope." }
-                    }),
-                };
+                let (response_json, push_events) =
+                    match serde_json::from_slice::<MobileRpcRequest>(&plaintext) {
+                        Ok(req) if req.kind == "rpc_request" => dispatch_encrypted_rpc(
+                            &req,
+                            &hello,
+                            &auth,
+                            &mut pair_completed,
+                            &remote_addr,
+                            &db,
+                            &workspace,
+                            &broker,
+                            &secrets,
+                            on_change.as_ref(),
+                        ),
+                        _ => (
+                            json!({
+                                "kind": "rpc_response",
+                                "id": "",
+                                "ok": false,
+                                "error": { "code": "invalid_request", "message": "Malformed encrypted RPC envelope." }
+                            }),
+                            Vec::new(),
+                        ),
+                    };
 
                 if let Ok(resp_bytes) = serde_json::to_vec(&response_json) {
                     let enc_resp = {
@@ -1863,6 +1974,33 @@ fn handle_connection(
                         break;
                     };
                     if write_ws_frame(&mut w, 0x2, &enc_resp, false).is_err() {
+                        break;
+                    }
+                }
+
+                // Emit any encrypted push events generated by this RPC (muse.delta, muse.task.updated, muse.approval.requested).
+                for (event_name, event_payload) in push_events {
+                    let envelope = json!({
+                        "kind": "event",
+                        "event": event_name,
+                        "payload": event_payload,
+                    });
+                    let Ok(ev_bytes) = serde_json::to_vec(&envelope) else {
+                        continue;
+                    };
+                    let enc_ev = {
+                        let Ok(mut c) = cipher.lock() else {
+                            break;
+                        };
+                        match c.encrypt_frame_body(&ev_bytes) {
+                            Ok(b) => b,
+                            Err(_) => break,
+                        }
+                    };
+                    let Ok(mut w) = writer_arc.lock() else {
+                        break;
+                    };
+                    if write_ws_frame(&mut w, 0x2, &enc_ev, false).is_err() {
                         break;
                     }
                 }
@@ -1943,24 +2081,63 @@ fn dispatch_encrypted_rpc(
     pair_completed: &mut bool,
     remote_addr: &str,
     db: &Database,
+    workspace: &WorkspaceRoot,
+    broker: &ApprovalBroker,
     secrets: &SecretStore,
     on_change: Option<&Arc<dyn Fn() + Send + Sync>>,
-) -> JsonValue {
-    let ok = |result: JsonValue| {
-        json!({
-            "kind": "rpc_response",
-            "id": req.id,
-            "ok": true,
-            "result": result,
-        })
+) -> (JsonValue, Vec<(String, JsonValue)>) {
+    let ok = |result: JsonValue| -> (JsonValue, Vec<(String, JsonValue)>) {
+        (
+            json!({
+                "kind": "rpc_response",
+                "id": req.id,
+                "ok": true,
+                "result": result,
+            }),
+            Vec::new(),
+        )
     };
-    let err = |code: &str, msg: &str| {
-        json!({
-            "kind": "rpc_response",
-            "id": req.id,
-            "ok": false,
-            "error": { "code": code, "message": msg },
-        })
+    let ok_with_events = |result: JsonValue,
+                          events: Vec<(String, JsonValue)>|
+     -> (JsonValue, Vec<(String, JsonValue)>) {
+        (
+            json!({
+                "kind": "rpc_response",
+                "id": req.id,
+                "ok": true,
+                "result": result,
+            }),
+            events,
+        )
+    };
+    let err = |code: &str, msg: &str| -> (JsonValue, Vec<(String, JsonValue)>) {
+        (
+            json!({
+                "kind": "rpc_response",
+                "id": req.id,
+                "ok": false,
+                "error": { "code": code, "message": msg },
+            }),
+            Vec::new(),
+        )
+    };
+    let require_full_control = |method_name: &str| -> Option<(JsonValue, Vec<(String, JsonValue)>)> {
+        if auth.scope == "full_control" {
+            return None;
+        }
+        let _ = db.log_mobile_activity(
+            "scope_denied",
+            Some(&hello.phone_id),
+            &hello.display_name,
+            &hello.route_kind,
+            remote_addr,
+            "denied",
+            &format!("Blocked {method_name} for read-only paired phone."),
+        );
+        Some(err(
+            "scope_denied",
+            "This phone is paired in Read only mode. Re-pair with Full control to send messages or confirm actions.",
+        ))
     };
 
     // Enforce that pairing sessions MUST call `pair.complete` before other RPCs.
@@ -2150,6 +2327,9 @@ fn dispatch_encrypted_rpc(
                 "activeRouteKind": cfg.active_route_kind,
                 "availableRoutes": available_routes,
                 "pairedComputersCount": paired_computers_count,
+                "museNamespaceVersion": MUSE_MOBILE_NAMESPACE_VERSION,
+                "museRpcMethods": MUSE_MOBILE_RPC_METHODS,
+                "museEvents": MUSE_MOBILE_EVENTS,
             }))
         }
 
@@ -2192,6 +2372,448 @@ fn dispatch_encrypted_rpc(
                 "pendingApprovalsCount": pending_approvals_count,
                 "pairedComputersCount": paired_computers_count,
             }))
+        }
+
+        // ---- Bucket MU.05: M Muse Companion API (`muse-v1` over `mbots-mobile-v1`) ----
+        // Strictly ZERO provider keys, OAuth tokens, browser cookies, Telegram/WhatsApp tokens,
+        // or Voice cloud keys are ever returned across any `muse.*` endpoint.
+
+        "muse.overview" => match muse::get_muse_overview(db) {
+            Ok(overview) => ok(json!({
+                "namespace": MUSE_MOBILE_NAMESPACE_VERSION,
+                "scope": auth.scope,
+                "overview": overview,
+            })),
+            Err(e) => err("internal_error", &e),
+        },
+
+        "muse.threads.list" => match muse::get_muse_overview(db) {
+            Ok(overview) => ok(json!({
+                "threads": overview.threads,
+            })),
+            Err(e) => err("internal_error", &e),
+        },
+
+        "muse.messages.list" => {
+            let Some(thread_id) = req
+                .params
+                .get("threadId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "threadId is required.");
+            };
+            match muse::get_muse_messages(db, thread_id) {
+                Ok(messages) => ok(json!({
+                    "threadId": thread_id,
+                    "messages": messages,
+                })),
+                Err(e) => err("internal_error", &e),
+            }
+        }
+
+        "muse.tasks.list" => {
+            let limit = req
+                .params
+                .get("limit")
+                .and_then(JsonValue::as_u64)
+                .map(|n| (n as usize).clamp(1, 50))
+                .unwrap_or(25);
+            match muse::get_muse_overview(db) {
+                Ok(mut overview) => {
+                    overview.recent_tasks.truncate(limit);
+                    ok(json!({ "tasks": overview.recent_tasks }))
+                }
+                Err(e) => err("internal_error", &e),
+            }
+        }
+
+        "muse.spaces.list" => match muse_spaces::list_muse_spaces(db) {
+            Ok(spaces) => ok(json!({ "spaces": spaces })),
+            Err(e) => err("internal_error", &e),
+        },
+
+        "muse.heartbeats.list" => {
+            let heartbeats = match muse_spaces::list_muse_heartbeats(db) {
+                Ok(h) => h,
+                Err(e) => return err("internal_error", &e),
+            };
+            let unread_runs = match muse_spaces::get_muse_heartbeat_runs(db, 25) {
+                Ok(r) => r,
+                Err(e) => return err("internal_error", &e),
+            };
+            ok(json!({
+                "heartbeats": heartbeats,
+                "unreadRuns": unread_runs,
+            }))
+        }
+
+        "muse.approvals.list" => {
+            let action_approvals = db.list_pending_approvals().unwrap_or_default();
+            let pending_proposals: Vec<muse::MuseTask> = muse::get_muse_overview(db)
+                .map(|ov| {
+                    ov.recent_tasks
+                        .into_iter()
+                        .filter(|t| t.proposal_status.as_deref() == Some("pending"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let high_risk_messenger_locks =
+                muse_messengers::list_high_risk_messenger_approvals(db).unwrap_or_default();
+            ok(json!({
+                "actionApprovals": action_approvals,
+                "pendingProposals": pending_proposals,
+                "highRiskMessengerLocks": high_risk_messenger_locks,
+            }))
+        }
+
+        "muse.send" => {
+            if let Some(denied) = require_full_control("muse.send") {
+                return denied;
+            }
+            let thread_id = req
+                .params
+                .get("threadId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(content) = req
+                .params
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "Message content is required.");
+            };
+            match muse::send_muse_message(db, thread_id, content) {
+                Ok(sent) => {
+                    let mut events = vec![(
+                        "muse.delta".to_string(),
+                        json!({
+                            "threadId": sent.thread.id,
+                            "messageId": sent.assistant_message.id,
+                            "delta": sent.assistant_message.content,
+                            "done": true,
+                            "taskId": sent.assistant_message.task_id,
+                        }),
+                    )];
+                    if let Some(ref task) = sent.task {
+                        events.push(("muse.task.updated".to_string(), json!({ "task": task })));
+                        if task.proposal_status.as_deref() == Some("pending") {
+                            events.push((
+                                "muse.approval.requested".to_string(),
+                                json!({
+                                    "targetKind": "muse_proposal",
+                                    "targetId": task.id,
+                                    "riskTier": "routine",
+                                    "summary": task.title,
+                                }),
+                            ));
+                        }
+                    }
+                    let _ = db.log_mobile_activity(
+                        "muse_send",
+                        Some(&hello.phone_id),
+                        &hello.display_name,
+                        &hello.route_kind,
+                        remote_addr,
+                        "allowed",
+                        &format!("Sent M Muse message ({} mode).", sent.assistant_message.mode),
+                    );
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok_with_events(json!(sent), events)
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "muse.tasks.stop" => {
+            if let Some(denied) = require_full_control("muse.tasks.stop") {
+                return denied;
+            }
+            let Some(task_id) = req
+                .params
+                .get("taskId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "taskId is required.");
+            };
+            match muse::stop_muse_task(db, task_id) {
+                Ok(task) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    let ev = vec![("muse.task.updated".to_string(), json!({ "task": task }))];
+                    ok_with_events(json!({ "task": task }), ev)
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "muse.proposals.resolve" => {
+            if let Some(denied) = require_full_control("muse.proposals.resolve") {
+                return denied;
+            }
+            let Some(task_id) = req
+                .params
+                .get("taskId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "taskId is required.");
+            };
+            let Some(decision) = req
+                .params
+                .get("decision")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "decision ('approve' or 'decline') is required.");
+            };
+            match muse::resolve_muse_proposal(db, workspace, task_id, decision) {
+                Ok(res) => {
+                    let _ = db.log_mobile_activity(
+                        "muse_proposal_resolved",
+                        Some(&hello.phone_id),
+                        &hello.display_name,
+                        &hello.route_kind,
+                        remote_addr,
+                        "allowed",
+                        &res.note,
+                    );
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    let ev = vec![("muse.task.updated".to_string(), json!({ "task": res.task }))];
+                    ok_with_events(json!(res), ev)
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "muse.spaces.create" => {
+            if let Some(denied) = require_full_control("muse.spaces.create") {
+                return denied;
+            }
+            let Some(prompt) = req
+                .params
+                .get("prompt")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "prompt is required.");
+            };
+            match muse_spaces::create_muse_space_from_prompt(db, prompt) {
+                Ok(space) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "space": space }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "muse.spaces.toggle_checklist" => {
+            if let Some(denied) = require_full_control("muse.spaces.toggle_checklist") {
+                return denied;
+            }
+            let Some(widget_id) = req
+                .params
+                .get("widgetId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "widgetId is required.");
+            };
+            let Some(item_id) = req
+                .params
+                .get("itemId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "itemId is required.");
+            };
+            match muse_spaces::toggle_muse_checklist_item(db, widget_id, item_id) {
+                Ok(space) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "space": space }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "muse.heartbeats.acknowledge" => {
+            if let Some(denied) = require_full_control("muse.heartbeats.acknowledge") {
+                return denied;
+            }
+            let Some(run_id) = req
+                .params
+                .get("runId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "runId is required.");
+            };
+            match muse_spaces::acknowledge_muse_heartbeat_run(db, run_id) {
+                Ok(()) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "acknowledged": true, "runId": run_id }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "muse.approvals.resolve" => {
+            if let Some(denied) = require_full_control("muse.approvals.resolve") {
+                return denied;
+            }
+            let target_kind = req
+                .params
+                .get("targetKind")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let target_id = req
+                .params
+                .get("targetId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let decision = req
+                .params
+                .get("decision")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let note = req
+                .params
+                .get("note")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+
+            if target_id.is_empty() || decision.is_empty() {
+                return err(
+                    "invalid_request",
+                    "targetKind, targetId, and decision ('approve' or 'decline') are required.",
+                );
+            }
+
+            match target_kind {
+                "muse_proposal" => match muse::resolve_muse_proposal(db, workspace, target_id, decision) {
+                    Ok(res) => {
+                        let _ = db.log_mobile_activity(
+                            "muse_approval_resolved",
+                            Some(&hello.phone_id),
+                            &hello.display_name,
+                            &hello.route_kind,
+                            remote_addr,
+                            "allowed",
+                            &res.note,
+                        );
+                        if let Some(cb) = on_change {
+                            cb();
+                        }
+                        let ev = vec![("muse.task.updated".to_string(), json!({ "task": res.task }))];
+                        ok_with_events(
+                            json!({
+                                "targetKind": "muse_proposal",
+                                "targetId": target_id,
+                                "result": res,
+                            }),
+                            ev,
+                        )
+                    }
+                    Err(e) => err("invalid_request", &e),
+                },
+                "messenger_high_risk" => {
+                    match muse_messengers::resolve_high_risk_approval_from_trusted_app(
+                        db,
+                        target_id,
+                        decision,
+                        &format!("mobile:{}", hello.phone_id),
+                    ) {
+                        Ok(appr) => {
+                            let _ = db.log_mobile_activity(
+                                "high_risk_approval_resolved",
+                                Some(&hello.phone_id),
+                                &hello.display_name,
+                                &hello.route_kind,
+                                remote_addr,
+                                "allowed",
+                                &format!("{} high-risk action: {}", appr.status, appr.summary),
+                            );
+                            if let Some(cb) = on_change {
+                                cb();
+                            }
+                            ok(json!({
+                                "targetKind": "messenger_high_risk",
+                                "targetId": appr.id,
+                                "approval": appr,
+                            }))
+                        }
+                        Err(e) => err("invalid_request", &e),
+                    }
+                }
+                "action_approval" => {
+                    let approved = matches!(
+                        decision.to_ascii_lowercase().as_str(),
+                        "approve" | "approved"
+                    );
+                    let delivered = match broker.decide(target_id, approved, note) {
+                        Ok(d) => d,
+                        Err(e) => return err("invalid_request", &e),
+                    };
+                    match db.get_action_approval(target_id) {
+                        Ok(card) => {
+                            if !delivered && card.status == "pending" {
+                                return err(
+                                    "invalid_state",
+                                    "This approval request is no longer waiting.",
+                                );
+                            }
+                            let _ = db.log_mobile_activity(
+                                "action_approval_resolved",
+                                Some(&hello.phone_id),
+                                &hello.display_name,
+                                &hello.route_kind,
+                                remote_addr,
+                                "allowed",
+                                &format!("Action approval {}: {}", card.status, card.action_title),
+                            );
+                            if let Some(cb) = on_change {
+                                cb();
+                            }
+                            ok(json!({
+                                "targetKind": "action_approval",
+                                "targetId": card.id,
+                                "approval": card,
+                            }))
+                        }
+                        Err(e) => err("invalid_request", &e),
+                    }
+                }
+                _ => err(
+                    "invalid_request",
+                    "targetKind must be 'muse_proposal', 'action_approval', or 'messenger_high_risk'.",
+                ),
+            }
         }
 
         _ => {
@@ -2948,6 +3570,241 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         let log = db.list_mobile_activity_log(20).unwrap();
         assert!(log.iter().any(|e| e.event_kind == "frame_rejected"));
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn mu05_muse_mobile_companion_e2ee_rpcs_streaming_events_scope_lock_high_risk_approval_and_zero_secret_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("MBots")).unwrap());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+
+        // Seed sensitive secrets across ALL secret categories to prove ZERO leaks on `muse.*`!
+        let canary_composio = "sk-CANARY-COMPOSIO-554433";
+        let canary_tg = "999111:CANARY-TELEGRAM-BOT-TOKEN";
+        let canary_voice = "sk-CANARY-OPENAI-REALTIME-887766";
+        secrets.set("composio_api_key", canary_composio).unwrap();
+        secrets
+            .set("muse_messenger:telegram_bot_token", canary_tg)
+            .unwrap();
+        secrets
+            .set("muse_voice:openai_realtime_api_key", canary_voice)
+            .unwrap();
+
+        // Seed a bot, a Space, a Heartbeat, and a high-risk Telegram-locked payment challenge.
+        let now = now_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, pinned_at, created_at, updated_at)
+                 VALUES ('bot-sales', 'Bramble', 'sales', 'bramble', 'sky', 'bramble', 'ask', ?1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let seeded_space =
+            muse_spaces::create_muse_space_from_prompt(&db, "Track open sales deals").unwrap();
+        let high_risk = muse_messengers::dispatch_messenger_approval_challenge(
+            &db,
+            muse_messengers::DispatchMessengerApprovalInput {
+                platform: "telegram".to_string(),
+                target_kind: "action_approval".to_string(),
+                target_id: "pay-mu05-1".to_string(),
+                risk_level: "money".to_string(),
+                summary: "Pay vendor invoice $2,400".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(high_risk.approval.status, "blocked_desktop_only");
+
+        let rt = MobileGatewayRuntime::new_loopback_for_test_with_workspace(
+            Arc::clone(&db),
+            Arc::clone(&workspace),
+            Arc::clone(&secrets),
+        );
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        assert_eq!(ov.muse_namespace_version, MUSE_MOBILE_NAMESPACE_VERSION);
+        assert_eq!(ov.muse_rpc_methods.len(), 14);
+        assert_eq!(ov.muse_events.len(), 4);
+        let port = ov.bound_port.unwrap();
+
+        // 1. Pair a READ-ONLY phone -> verify read RPCs succeed AND control RPCs return `scope_denied`!
+        let ro_inv = rt
+            .create_pairing_invite(
+                Some("lan".into()),
+                Some("read_only".into()),
+                Some("Read-Only Tablet".into()),
+            )
+            .unwrap();
+        let ro_code = normalize_pairing_code(ro_inv.pairing_code.as_deref().unwrap());
+        let mut ro_client = ws_connect_and_handshake(
+            port,
+            "pair",
+            "phone-readonly-1",
+            "lan",
+            &ro_code,
+            Some(&ro_inv.id),
+        )
+        .expect("pair read_only phone");
+        assert_eq!(ro_client.rpc("ro1", "pair.complete", json!({}))["ok"], true);
+
+        let ro_ov = ro_client.rpc("ro2", "muse.overview", json!({}));
+        assert_eq!(ro_ov["ok"], true);
+        assert_eq!(ro_ov["result"]["namespace"], "muse-v1");
+        assert_eq!(ro_ov["result"]["scope"], "read_only");
+        assert_eq!(ro_ov["result"]["overview"]["spaces"][0]["id"], seeded_space.id);
+
+        let ro_apprs = ro_client.rpc("ro3", "muse.approvals.list", json!({}));
+        assert_eq!(ro_apprs["ok"], true);
+        assert_eq!(
+            ro_apprs["result"]["highRiskMessengerLocks"][0]["id"],
+            high_risk.approval.id
+        );
+
+        let ro_send_denied = ro_client.rpc(
+            "ro4",
+            "muse.send",
+            json!({ "content": "Hire a Marketing bot" }),
+        );
+        assert_eq!(ro_send_denied["ok"], false);
+        assert_eq!(ro_send_denied["error"]["code"], "scope_denied");
+
+        let ro_resolve_denied = ro_client.rpc(
+            "ro5",
+            "muse.approvals.resolve",
+            json!({
+                "targetKind": "messenger_high_risk",
+                "targetId": high_risk.approval.id,
+                "decision": "approve"
+            }),
+        );
+        assert_eq!(ro_resolve_denied["ok"], false);
+        assert_eq!(ro_resolve_denied["error"]["code"], "scope_denied");
+
+        // 2. Pair a FULL-CONTROL phone -> exercise muse.send + encrypted streaming events + proposal hire + Space create + high-risk confirmation!
+        let fc_inv = rt
+            .create_pairing_invite(
+                Some("lan".into()),
+                Some("full_control".into()),
+                Some("Owner Phone".into()),
+            )
+            .unwrap();
+        let fc_code = normalize_pairing_code(fc_inv.pairing_code.as_deref().unwrap());
+        let mut fc_client = ws_connect_and_handshake(
+            port,
+            "pair",
+            "phone-owner-1",
+            "lan",
+            &fc_code,
+            Some(&fc_inv.id),
+        )
+        .expect("pair full_control phone");
+        assert_eq!(fc_client.rpc("fc0", "pair.complete", json!({}))["ok"], true);
+
+        let host_id = fc_client.rpc("fc1", "host.identity", json!({}));
+        assert_eq!(host_id["result"]["museNamespaceVersion"], "muse-v1");
+
+        // Send a hire proposal via mobile -> receives RPC result + 3 encrypted push events (muse.delta, muse.task.updated, muse.approval.requested)
+        let sent = fc_client.rpc(
+            "fc2",
+            "muse.send",
+            json!({ "content": "Hire a Marketing bot to write weekly customer updates" }),
+        );
+        assert_eq!(sent["ok"], true);
+        let task_id = sent["result"]["task"]["id"].as_str().unwrap().to_string();
+        assert_eq!(sent["result"]["task"]["proposalKind"], "hire_bot");
+
+        let mut received_events = Vec::new();
+        for _ in 0..3 {
+            let (op, enc) = read_ws_frame(&mut fc_client.reader, false)
+                .expect("read encrypted push event")
+                .expect("expected binary event frame");
+            assert_eq!(op, 0x2);
+            let pt = fc_client.cipher.decrypt_frame_body(&enc).unwrap();
+            let ev: JsonValue = serde_json::from_slice(&pt).unwrap();
+            assert_eq!(ev["kind"], "event");
+            received_events.push(ev["event"].as_str().unwrap().to_string());
+        }
+        assert_eq!(
+            received_events,
+            vec!["muse.delta", "muse.task.updated", "muse.approval.requested"]
+        );
+
+        // Approve the Hire Bot proposal via `muse.approvals.resolve` -> hires real bot on desktop!
+        let minions_before = db.list_minions().unwrap().len();
+        let resolved_prop = fc_client.rpc(
+            "fc3",
+            "muse.approvals.resolve",
+            json!({
+                "targetKind": "muse_proposal",
+                "targetId": task_id,
+                "decision": "approve"
+            }),
+        );
+        assert_eq!(resolved_prop["ok"], true);
+        // Drain encrypted `muse.task.updated` event
+        let (_op, enc_upd) = read_ws_frame(&mut fc_client.reader, false).unwrap().unwrap();
+        let upd_ev: JsonValue =
+            serde_json::from_slice(&fc_client.cipher.decrypt_frame_body(&enc_upd).unwrap())
+                .unwrap();
+        assert_eq!(upd_ev["event"], "muse.task.updated");
+        assert_eq!(db.list_minions().unwrap().len(), minions_before + 1);
+
+        // Create a live Space from mobile
+        let created_space = fc_client.rpc(
+            "fc4",
+            "muse.spaces.create",
+            json!({ "prompt": "Track pending approvals and schedules" }),
+        );
+        assert_eq!(created_space["ok"], true);
+
+        // Confirm the high-risk payment that was BLOCKED in Telegram via E2EE Mobile app!
+        let resolved_pay = fc_client.rpc(
+            "fc5",
+            "muse.approvals.resolve",
+            json!({
+                "targetKind": "messenger_high_risk",
+                "targetId": high_risk.approval.id,
+                "decision": "approve"
+            }),
+        );
+        assert_eq!(resolved_pay["ok"], true);
+        assert_eq!(resolved_pay["result"]["approval"]["status"], "approved");
+
+        // Broadcast an async `muse.heartbeat` push event from desktop -> both phones receive encrypted event!
+        rt.broadcast_event(
+            "muse.heartbeat",
+            json!({ "heartbeatId": "mhb-1", "headline": "1 deal needs follow-up" }),
+        );
+        let (_hb_op, hb_enc) = read_ws_frame(&mut fc_client.reader, false).unwrap().unwrap();
+        let hb_ev: JsonValue =
+            serde_json::from_slice(&fc_client.cipher.decrypt_frame_body(&hb_enc).unwrap()).unwrap();
+        assert_eq!(hb_ev["event"], "muse.heartbeat");
+        assert_eq!(hb_ev["payload"]["headline"], "1 deal needs follow-up");
+
+        // Verify ZERO canary secrets appeared in ANY response!
+        let all_payloads = format!("{ro_ov}{ro_apprs}{host_id}{sent}{resolved_prop}{created_space}{resolved_pay}");
+        for secret in [canary_composio, canary_tg, canary_voice] {
+            assert!(
+                !all_payloads.contains(secret),
+                "Secret canary leaked across mobile protocol!"
+            );
+        }
+
+        // Verify audit log captured scope_denied and high_risk_approval_resolved
+        let log = db.list_mobile_activity_log(50).unwrap();
+        assert!(log.iter().any(|e| e.event_kind == "scope_denied"));
+        assert!(log.iter().any(|e| e.event_kind == "high_risk_approval_resolved"));
 
         rt.shutdown();
     }

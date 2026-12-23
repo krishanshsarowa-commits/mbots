@@ -16,6 +16,7 @@
  */
 
 export const MOBILE_PROTOCOL_VERSION = 'mbots-mobile-v1' as const;
+export const MUSE_MOBILE_NAMESPACE_VERSION = 'muse-v1' as const;
 export const MOBILE_PAIRING_URI_SCHEME = 'mbots-mobile://' as const;
 export const DEFAULT_MOBILE_GATEWAY_PORT = 48164;
 export const MOBILE_WS_PATH = '/ws/mobile' as const;
@@ -137,13 +138,107 @@ export type MobileEncryptedEnvelope =
   | MobileRpcResponse
   | MobileServerEvent;
 
+export const MUSE_MOBILE_RPC_METHODS = [
+  'muse.overview',
+  'muse.threads.list',
+  'muse.messages.list',
+  'muse.tasks.list',
+  'muse.spaces.list',
+  'muse.heartbeats.list',
+  'muse.approvals.list',
+  'muse.send',
+  'muse.tasks.stop',
+  'muse.proposals.resolve',
+  'muse.spaces.create',
+  'muse.spaces.toggle_checklist',
+  'muse.heartbeats.acknowledge',
+  'muse.approvals.resolve',
+] as const;
+
+export const MUSE_MOBILE_EVENTS = [
+  'muse.delta',
+  'muse.task.updated',
+  'muse.heartbeat',
+  'muse.approval.requested',
+] as const;
+
+export type MuseMobileRpcMethod = (typeof MUSE_MOBILE_RPC_METHODS)[number];
+export type MuseMobileEventName = (typeof MUSE_MOBILE_EVENTS)[number];
+
 export type MobileRpcMethod =
   | 'pair.complete'
   | 'ping'
   | 'host.identity'
-  | 'workspace.summary';
+  | 'workspace.summary'
+  | MuseMobileRpcMethod;
 
-export type MobileEventName = 'session.revoked' | 'host.status_changed';
+export type MobileEventName =
+  | 'session.revoked'
+  | 'host.status_changed'
+  | MuseMobileEventName;
+
+export type MuseApprovalTargetKind =
+  | 'muse_proposal'
+  | 'action_approval'
+  | 'messenger_high_risk';
+
+export interface MuseSendParams {
+  threadId?: string | null;
+  content: string;
+}
+
+export interface MuseMessagesListParams {
+  threadId: string;
+}
+
+export interface MuseTasksListParams {
+  limit?: number;
+}
+
+export interface MuseTaskStopParams {
+  taskId: string;
+}
+
+export interface MuseProposalResolveParams {
+  taskId: string;
+  decision: 'approve' | 'decline';
+}
+
+export interface MuseSpaceCreateParams {
+  prompt: string;
+}
+
+export interface MuseSpaceToggleChecklistParams {
+  widgetId: string;
+  itemId: string;
+}
+
+export interface MuseHeartbeatAcknowledgeParams {
+  runId: string;
+}
+
+export interface MuseApprovalResolveParams {
+  targetKind: MuseApprovalTargetKind;
+  targetId: string;
+  decision: 'approve' | 'decline';
+  note?: string | null;
+}
+
+export interface MuseDeltaEventPayload {
+  threadId: string;
+  messageId: string;
+  delta: string;
+  done: boolean;
+  taskId: string | null;
+}
+
+export interface MuseApprovalRequestedEventPayload {
+  targetKind: MuseApprovalTargetKind;
+  targetId: string;
+  riskTier: 'routine' | 'high_risk';
+  platform?: 'telegram' | 'whatsapp' | string;
+  summary: string;
+}
 
 export interface PairCompleteResult {
   phoneId: string;
@@ -175,6 +270,9 @@ export interface MobileHostIdentityResult {
     endpoint: string;
   }>;
   pairedComputersCount: number;
+  museNamespaceVersion?: typeof MUSE_MOBILE_NAMESPACE_VERSION;
+  museRpcMethods?: readonly MuseMobileRpcMethod[];
+  museEvents?: readonly MuseMobileEventName[];
 }
 
 export interface MobileMinionSummary {
@@ -197,6 +295,9 @@ export interface MobileWorkspaceSummaryResult {
   channelsCount: number;
   pendingApprovalsCount: number;
   pairedComputersCount: number;
+  museNamespaceVersion?: typeof MUSE_MOBILE_NAMESPACE_VERSION;
+  museRpcMethods?: readonly MuseMobileRpcMethod[];
+  museEvents?: readonly MuseMobileEventName[];
 }
 
 // ---- Pairing Code & URI Utilities ----

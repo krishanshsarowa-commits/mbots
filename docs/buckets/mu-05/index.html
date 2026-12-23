@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>M Bots — Bucket MU.05 Review Gallery (M Bots Mobile Companion API: muse.* over mbots-mobile-v1)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0d0f;
+      --surface: #15171b;
+      --border: #2a2e36;
+      --fg: #f3f4f6;
+      --muted: #a1a7b3;
+      --accent: #e53935;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 24px 64px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.5;
+    }
+    header, main { max-width: 1180px; margin: 0 auto; }
+    header {
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+    h1 { margin: 8px 0 6px; font-size: 26px; }
+    p.lead { margin: 0; color: var(--muted); max-width: 78ch; }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin: 20px 0 28px;
+    }
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .metric .label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .metric .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 20px;
+    }
+    figure {
+      margin: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    figure img {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #000;
+    }
+    figcaption {
+      padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--muted);
+    }
+    figcaption strong { color: var(--fg); display: block; margin-bottom: 3px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="kicker"><span class="dot"></span>Bucket MU.05 &middot; Owner Checkpoint Gallery</div>
+    <h1>M Bots Mobile Companion API (<code>muse.*</code> over <code>mbots-mobile-v1</code>)</h1>
+    <p class="lead">
+      Offline desktop verification captures on Windows x64 across dark &amp; light themes, 1100&times;720 desktop,
+      760&times;520 compact, 880&times;576 reduced motion, and 0-bot / no-provider onboarding. Extends M Bots'
+      E2EE X25519 + ChaCha20-HMAC-SHA256 mobile gateway with 14 encrypted <code>muse.*</code> calls, 4 live push
+      events, strict <code>read_only</code> vs <code>full_control</code> scope enforcement, high-risk Telegram/WhatsApp
+      approval confirmation, and exported <code>shared/mobile-protocol/muse-v1.json</code> for the separate MBOT
+      mobile app.
+    </p>
+    <div class="metrics">
+      <div class="metric">
+        <div class="label">50-Bot Cold Start</div>
+        <div class="val">1,101 ms</div>
+      </div>
+      <div class="metric">
+        <div class="label">NSIS Installer</div>
+        <div class="val">4.20 MB</div>
+      </div>
+      <div class="metric">
+        <div class="label">Warm Bot Switch (p95)</div>
+        <div class="val">34.4 ms</div>
+      </div>
+      <div class="metric">
+        <div class="label">Entry / Muse / Phone JS</div>
+        <div class="val">120.3 / 37.0 / 9.8 kB gz</div>
+      </div>
+      <div class="metric">
+        <div class="label">Schema v28 (Zero Bump)</div>
+        <div class="val">63 tables &middot; 102 idx</div>
+      </div>
+    </div>
+  </header>
+
+  <main class="grid">
+    <figure>
+      <img src="captures/01-mu05-muse-to-phone-jump-dark-1100.png" alt="M Muse sidebar 1-click Mobile App Phone Access button dark" />
+      <figcaption>
+        <strong>1. 1-Click Mobile App &middot; Phone Access Jump in M Muse (Dark, 1100&times;720)</strong>
+        M Muse Simple Mode sidebar provides a single click into Phone Access without crowding the top header.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/02-mu05-phone-companion-api-dark-1100.png" alt="Phone Access M Muse Mobile Companion API muse-v1 expanded calls dark" />
+      <figcaption>
+        <strong>2. M Muse Mobile Companion API (<code>muse-v1</code>) Expanded (Dark, 1100&times;720)</strong>
+        Displays all 14 encrypted <code>muse.*</code> calls, 4 live push events, and clear Full control vs Read only
+        scope boundaries with Phone Access strictly OFF by default.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/03-mu05-phone-qr-active-dark-1100.png" alt="Phone Access active QR code and pairing code above M Muse Companion API dark" />
+      <figcaption>
+        <strong>3. Live QR &amp; 8-Character Pairing Code Active (Dark, 1100&times;720)</strong>
+        High-contrast ISO QR code and single-use pairing code listening on port 48164 ready for the separate
+        MBOT Mobile app to pair over LAN, Tailscale, or Cloudflare Tunnel.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/04-mu05-phone-companion-light-1100.png" alt="Phone Access M Muse Mobile Companion API ceramic light 1100x720" />
+      <figcaption>
+        <strong>4. M Muse Companion API in Ceramic Light Theme (Light, 1100&times;720)</strong>
+        Full WCAG AA contrast across monochrome method chips, scope cards, and pairing controls.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/05-mu05-phone-companion-reduced-dark-880.png" alt="Phone Access M Muse Companion API 880x576 reduced motion dark" />
+      <figcaption>
+        <strong>5. Reduced Motion &amp; 125% Zoom Viewport (Dark, 880&times;576)</strong>
+        Clean wrapping across all 14 calls and 4 live events with zero clipping or horizontal overflow.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/06-mu05-phone-empty-no-provider-dark-1100.png" alt="Phone Access default OFF empty no-provider workspace dark" />
+      <figcaption>
+        <strong>6. Default OFF Empty / No-Provider Onboarding (Dark, 1100&times;720)</strong>
+        Opens cleanly from M Muse in a 0-bot / no-provider workspace with Phone Access strictly OFF by default.
+      </figcaption>
+    </figure>
+  </main>
+</body>
+</html>

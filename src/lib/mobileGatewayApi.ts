@@ -6,7 +6,14 @@ import type {
   MobilePairingScope,
   MobilePlatform,
   MobileRouteKind,
+  MuseMobileEventName,
+  MuseMobileRpcMethod,
   PairedPhoneStatus,
+} from '../../shared/mobile-protocol';
+import {
+  MUSE_MOBILE_EVENTS,
+  MUSE_MOBILE_NAMESPACE_VERSION,
+  MUSE_MOBILE_RPC_METHODS,
 } from '../../shared/mobile-protocol';
 import {
   browserCancelMobilePairingInvite,
@@ -17,11 +24,18 @@ import {
   browserUpdateMobileGatewayConfig,
 } from './browserMobileGateway';
 
+export {
+  MUSE_MOBILE_EVENTS,
+  MUSE_MOBILE_NAMESPACE_VERSION,
+  MUSE_MOBILE_RPC_METHODS,
+};
 export type {
   MobileActivityOutcome,
   MobilePairingScope,
   MobilePlatform,
   MobileRouteKind,
+  MuseMobileEventName,
+  MuseMobileRpcMethod,
   PairedPhoneStatus,
 };
 
@@ -97,6 +111,9 @@ export interface MobileActivityEntry {
 
 export interface MobileGatewayOverview {
   protocolVersion: string;
+  museNamespaceVersion: string;
+  museRpcMethods: string[];
+  museEvents: string[];
   config: MobileGatewayConfigView;
   running: boolean;
   boundPort: number | null;

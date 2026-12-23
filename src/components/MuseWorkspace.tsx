@@ -30,6 +30,7 @@ import {
   Plus,
   Send,
   ShieldAlert,
+  Smartphone,
   Sparkles,
   Square,
   Sun,
@@ -76,7 +77,8 @@ export type MuseJumpTarget =
   | { kind: 'library'; itemId?: string }
   | { kind: 'automations' }
   | { kind: 'briefing' }
-  | { kind: 'apps'; appId?: string };
+  | { kind: 'apps'; appId?: string }
+  | { kind: 'phone' };
 
 export interface MuseWorkspaceProps {
   onSwitchToFull: (target?: MuseJumpTarget) => void;
@@ -1181,6 +1183,15 @@ export function MuseWorkspace({
                   <span className="truncate">Briefing</span>
                 </button>
               </div>
+              <button
+                type="button"
+                data-testid="muse-open-phone-access"
+                onClick={() => onSwitchToFull({ kind: 'phone' })}
+                className="w-full flex items-center justify-center gap-1.5 rounded-md border border-border-subtle bg-surface px-2 py-1 text-[11px] font-medium text-fg-primary hover:bg-hover"
+              >
+                <Smartphone className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">Mobile App · Phone Access</span>
+              </button>
             </div>
           </aside>
         ) : null}

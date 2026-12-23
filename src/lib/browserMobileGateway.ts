@@ -9,6 +9,9 @@ import {
   DEFAULT_MOBILE_GATEWAY_PORT,
   formatPairingCode,
   MOBILE_PROTOCOL_VERSION,
+  MUSE_MOBILE_EVENTS,
+  MUSE_MOBILE_NAMESPACE_VERSION,
+  MUSE_MOBILE_RPC_METHODS,
   type MobilePairingScope,
   type MobileRouteKind,
 } from '../../shared/mobile-protocol';
@@ -178,6 +181,9 @@ export async function browserGetMobileGatewayOverview(): Promise<MobileGatewayOv
     .map((i) => ({ ...i, pairingCode: null, pairingUri: null, wsUrl: null }));
   return {
     protocolVersion: MOBILE_PROTOCOL_VERSION,
+    museNamespaceVersion: MUSE_MOBILE_NAMESPACE_VERSION,
+    museRpcMethods: [...MUSE_MOBILE_RPC_METHODS],
+    museEvents: [...MUSE_MOBILE_EVENTS],
     config: {
       enabled: state.enabled,
       port: state.port,

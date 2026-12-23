@@ -1,0 +1,414 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mbots.local/protocol/muse-v1.json",
+  "title": "M Bots Mobile Companion API — M Muse Namespace (muse-v1 over mbots-mobile-v1)",
+  "description": "Versioned end-to-end encrypted RPC and push-event contract for connecting the separate MBOT Mobile app to M Muse running locally on M Bots Desktop.",
+  "version": "1.0.0",
+  "protocol": "mbots-mobile-v1",
+  "namespace": "muse-v1",
+  "transport": {
+    "defaultPort": 48164,
+    "healthPath": "/health",
+    "websocketPath": "/ws/mobile",
+    "pairingUriScheme": "mbots-mobile://1",
+    "encryption": "X25519 + HKDF-SHA256 + ChaCha20-HMAC-SHA256 (domain-separated mbots-mobile-v1 binary frames)",
+    "routes": ["lan", "tailscale", "cloudflare", "relay"],
+    "defaultEnabled": false
+  },
+  "securityInvariants": [
+    "Phone Access starts strictly OFF by default (zero sockets bound until owner enables it).",
+    "Pairing codes never cross the wire in plaintext; proved via HMAC-SHA256 bound to ephemeral key, nonce, phoneId, and routeKind.",
+    "AI provider credentials, Connected App OAuth secrets, Telegram/WhatsApp tokens, Voice API keys, and browser cookies NEVER leave the desktop host.",
+    "Read-only paired phones may call read methods only; write/control methods strictly require full_control scope and return scope_denied otherwise.",
+    "High-risk payments and destructive actions blocked in Telegram/WhatsApp can be reviewed and confirmed directly over this E2EE channel via muse.approvals.resolve (targetKind='messenger_high_risk')."
+  ],
+  "scopes": {
+    "read_only": [
+      "muse.overview",
+      "muse.threads.list",
+      "muse.messages.list",
+      "muse.tasks.list",
+      "muse.spaces.list",
+      "muse.heartbeats.list",
+      "muse.approvals.list"
+    ],
+    "full_control": [
+      "muse.overview",
+      "muse.threads.list",
+      "muse.messages.list",
+      "muse.tasks.list",
+      "muse.spaces.list",
+      "muse.heartbeats.list",
+      "muse.approvals.list",
+      "muse.send",
+      "muse.tasks.stop",
+      "muse.proposals.resolve",
+      "muse.spaces.create",
+      "muse.spaces.toggle_checklist",
+      "muse.heartbeats.acknowledge",
+      "muse.approvals.resolve"
+    ]
+  },
+  "envelopeSchemas": {
+    "rpcRequest": {
+      "type": "object",
+      "required": ["kind", "id", "method", "params"],
+      "properties": {
+        "kind": { "const": "rpc_request" },
+        "id": { "type": "string", "minLength": 1 },
+        "method": { "type": "string" },
+        "params": { "type": "object" }
+      }
+    },
+    "rpcResponse": {
+      "type": "object",
+      "required": ["kind", "id", "ok"],
+      "properties": {
+        "kind": { "const": "rpc_response" },
+        "id": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "result": {},
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "invalid_request",
+                "pairing_incomplete",
+                "scope_denied",
+                "method_not_found",
+                "invalid_state",
+                "internal_error"
+              ]
+            },
+            "message": { "type": "string" }
+          }
+        }
+      }
+    },
+    "serverEvent": {
+      "type": "object",
+      "required": ["kind", "event", "payload"],
+      "properties": {
+        "kind": { "const": "event" },
+        "event": {
+          "type": "string",
+          "enum": [
+            "session.revoked",
+            "host.status_changed",
+            "muse.delta",
+            "muse.task.updated",
+            "muse.heartbeat",
+            "muse.approval.requested"
+          ]
+        },
+        "payload": { "type": "object" }
+      }
+    }
+  },
+  "methods": {
+    "muse.overview": {
+      "scope": "read_only",
+      "description": "Returns the complete M Muse overview (pulse counters, threads, recent tasks, pending approvals, live Spaces, Heartbeats, and unread runs).",
+      "params": { "type": "object", "additionalProperties": false },
+      "result": {
+        "type": "object",
+        "required": ["namespace", "scope", "overview"],
+        "properties": {
+          "namespace": { "const": "muse-v1" },
+          "scope": { "enum": ["read_only", "full_control"] },
+          "overview": { "type": "object" }
+        }
+      }
+    },
+    "muse.threads.list": {
+      "scope": "read_only",
+      "description": "Lists M Muse conversation threads ordered by pinned status and recent activity.",
+      "params": { "type": "object", "additionalProperties": false },
+      "result": {
+        "type": "object",
+        "required": ["threads"],
+        "properties": {
+          "threads": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "muse.messages.list": {
+      "scope": "read_only",
+      "description": "Returns chronological messages for a specific M Muse conversation thread.",
+      "params": {
+        "type": "object",
+        "required": ["threadId"],
+        "properties": {
+          "threadId": { "type": "string", "minLength": 1 }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["threadId", "messages"],
+        "properties": {
+          "threadId": { "type": "string" },
+          "messages": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "muse.tasks.list": {
+      "scope": "read_only",
+      "description": "Lists recent M Muse orchestration tasks and proposals with step-by-step progress.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 25 }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["tasks"],
+        "properties": {
+          "tasks": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "muse.spaces.list": {
+      "scope": "read_only",
+      "description": "Lists all dynamic pinned Spaces with live resolved widget metrics and items.",
+      "params": { "type": "object", "additionalProperties": false },
+      "result": {
+        "type": "object",
+        "required": ["spaces"],
+        "properties": {
+          "spaces": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "muse.heartbeats.list": {
+      "scope": "read_only",
+      "description": "Lists configured background Heartbeats and recent proactive runs.",
+      "params": { "type": "object", "additionalProperties": false },
+      "result": {
+        "type": "object",
+        "required": ["heartbeats", "unreadRuns"],
+        "properties": {
+          "heartbeats": { "type": "array", "items": { "type": "object" } },
+          "unreadRuns": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "muse.approvals.list": {
+      "scope": "read_only",
+      "description": "Lists pending Connected App action approvals, pending M Muse proposals, and high-risk Telegram/WhatsApp items locked to Desktop or Mobile confirmation.",
+      "params": { "type": "object", "additionalProperties": false },
+      "result": {
+        "type": "object",
+        "required": ["actionApprovals", "pendingProposals", "highRiskMessengerLocks"],
+        "properties": {
+          "actionApprovals": { "type": "array", "items": { "type": "object" } },
+          "pendingProposals": { "type": "array", "items": { "type": "object" } },
+          "highRiskMessengerLocks": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "muse.send": {
+      "scope": "full_control",
+      "description": "Sends a prompt to M Muse (creating a thread if omitted) and emits encrypted muse.delta, muse.task.updated, and optional muse.approval.requested events.",
+      "params": {
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+          "threadId": { "type": ["string", "null"] },
+          "content": { "type": "string", "minLength": 1, "maxLength": 4000 }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["thread", "userMessage", "assistantMessage", "task"],
+        "properties": {
+          "thread": { "type": "object" },
+          "userMessage": { "type": "object" },
+          "assistantMessage": { "type": "object" },
+          "task": { "type": ["object", "null"] }
+        }
+      }
+    },
+    "muse.tasks.stop": {
+      "scope": "full_control",
+      "description": "Stops an active M Muse task immediately and emits muse.task.updated.",
+      "params": {
+        "type": "object",
+        "required": ["taskId"],
+        "properties": {
+          "taskId": { "type": "string", "minLength": 1 }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["task"],
+        "properties": {
+          "task": { "type": "object" }
+        }
+      }
+    },
+    "muse.proposals.resolve": {
+      "scope": "full_control",
+      "description": "Approves or declines a pending M Muse proposal (hire_bot or create_schedule).",
+      "params": {
+        "type": "object",
+        "required": ["taskId", "decision"],
+        "properties": {
+          "taskId": { "type": "string", "minLength": 1 },
+          "decision": { "enum": ["approve", "decline"] }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["task", "note"],
+        "properties": {
+          "task": { "type": "object" },
+          "createdMinion": { "type": ["object", "null"] },
+          "createdAutomationId": { "type": ["string", "null"] },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "muse.spaces.create": {
+      "scope": "full_control",
+      "description": "Builds and pins a declarative sandboxed Space from a plain-English prompt.",
+      "params": {
+        "type": "object",
+        "required": ["prompt"],
+        "properties": {
+          "prompt": { "type": "string", "minLength": 1, "maxLength": 400 }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["space"],
+        "properties": {
+          "space": { "type": "object" }
+        }
+      }
+    },
+    "muse.spaces.toggle_checklist": {
+      "scope": "full_control",
+      "description": "Toggles a checklist item inside a Space widget and returns the updated Space.",
+      "params": {
+        "type": "object",
+        "required": ["widgetId", "itemId"],
+        "properties": {
+          "widgetId": { "type": "string", "minLength": 1 },
+          "itemId": { "type": "string", "minLength": 1 }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["space"],
+        "properties": {
+          "space": { "type": "object" }
+        }
+      }
+    },
+    "muse.heartbeats.acknowledge": {
+      "scope": "full_control",
+      "description": "Marks an unread proactive Heartbeat alert as reviewed.",
+      "params": {
+        "type": "object",
+        "required": ["runId"],
+        "properties": {
+          "runId": { "type": "string", "minLength": 1 }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["acknowledged", "runId"],
+        "properties": {
+          "acknowledged": { "const": true },
+          "runId": { "type": "string" }
+        }
+      }
+    },
+    "muse.approvals.resolve": {
+      "scope": "full_control",
+      "description": "Unified approval resolver for M Muse proposals, Connected App actions, and high-risk Telegram/WhatsApp locks requiring Desktop or paired Mobile confirmation.",
+      "params": {
+        "type": "object",
+        "required": ["targetKind", "targetId", "decision"],
+        "properties": {
+          "targetKind": {
+            "enum": ["muse_proposal", "action_approval", "messenger_high_risk"]
+          },
+          "targetId": { "type": "string", "minLength": 1 },
+          "decision": { "enum": ["approve", "decline"] },
+          "note": { "type": ["string", "null"] }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["targetKind", "targetId"],
+        "properties": {
+          "targetKind": {
+            "enum": ["muse_proposal", "action_approval", "messenger_high_risk"]
+          },
+          "targetId": { "type": "string" },
+          "approval": { "type": "object" },
+          "result": { "type": "object" }
+        }
+      }
+    }
+  },
+  "events": {
+    "muse.delta": {
+      "description": "Encrypted streaming response frame emitted when M Muse produces a reply.",
+      "payload": {
+        "type": "object",
+        "required": ["threadId", "messageId", "delta", "done"],
+        "properties": {
+          "threadId": { "type": "string" },
+          "messageId": { "type": "string" },
+          "delta": { "type": "string" },
+          "done": { "type": "boolean" },
+          "taskId": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "muse.task.updated": {
+      "description": "Emitted whenever an M Muse orchestration task or proposal changes status.",
+      "payload": {
+        "type": "object",
+        "required": ["task"],
+        "properties": {
+          "task": { "type": "object" }
+        }
+      }
+    },
+    "muse.heartbeat": {
+      "description": "Emitted when a background Heartbeat detects an item requiring attention.",
+      "payload": {
+        "type": "object",
+        "required": ["heartbeatId"],
+        "properties": {
+          "heartbeatId": { "type": "string" },
+          "run": { "type": "object" },
+          "headline": { "type": "string" }
+        }
+      }
+    },
+    "muse.approval.requested": {
+      "description": "Emitted when a routine proposal or high-risk Desktop/Mobile-only action requires owner confirmation.",
+      "payload": {
+        "type": "object",
+        "required": ["targetKind", "targetId", "riskTier", "summary"],
+        "properties": {
+          "targetKind": {
+            "enum": ["muse_proposal", "action_approval", "messenger_high_risk"]
+          },
+          "targetId": { "type": "string" },
+          "riskTier": { "enum": ["routine", "high_risk"] },
+          "platform": { "type": "string" },
+          "summary": { "type": "string" }
+        }
+      }
+    }
+  }
+}

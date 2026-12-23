@@ -1,0 +1,85 @@
+{
+  "bucket": "MU.05",
+  "title": "M Bots Mobile Companion API (muse.* over mbots-mobile-v1)",
+  "branch": "mu-05-mobile-companion-api",
+  "timestamp": "2026-12-23T19:21:01.000Z",
+  "platform": "win32",
+  "arch": "x64",
+  "mode": "full",
+  "seeded_minions": 50,
+  "budgets": {
+    "installer_mb": 100,
+    "startup_ms": 2000,
+    "warm_switch_p95_ms": 100,
+    "idle_ram_mb": null
+  },
+  "artifacts": {
+    "executable": {
+      "path": "src-tauri/target/release/mbots.exe",
+      "bytes": 11704832,
+      "mib": 11.16,
+      "sha256": "df10c13decfc718b42813222637278cb282bd44791c5ab3a7ae870412f76aaad"
+    },
+    "installer": {
+      "name": "M Bots_0.1.0_x64-setup.exe",
+      "bytes": 4404889,
+      "mb": 4.2,
+      "sha256": "977e1c93caa41c145d11b814bb246d2e0ce2d2f27456b715b5d4fe29265d1f57"
+    }
+  },
+  "bundle_chunks": {
+    "index_js": {
+      "file": "index-BmeTwiK_.js",
+      "raw_bytes": 422845,
+      "gzip_bytes": 120338
+    },
+    "muse_workspace_js": {
+      "file": "MuseWorkspace-CJcahfAR.js",
+      "raw_bytes": 156230,
+      "gzip_bytes": 36952,
+      "loaded_on_initial_full_startup": false
+    },
+    "phone_access_view_js": {
+      "file": "PhoneAccessView-DIrNJda0.js",
+      "raw_bytes": 34921,
+      "gzip_bytes": 9787,
+      "loaded_on_initial_full_startup": false
+    },
+    "mobile_gateway_api_js": {
+      "file": "mobileGatewayApi-CLOD8Whw.js",
+      "raw_bytes": 6891,
+      "gzip_bytes": 2860,
+      "loaded_on_initial_full_startup": false
+    }
+  },
+  "startup": {
+    "runs_ms": [1101, 1095, 1139, 1128, 1056],
+    "median_ms": 1101,
+    "passed": true
+  },
+  "warm_bot_switching": {
+    "bots": 50,
+    "switches": 20,
+    "median_ms": 33.3,
+    "p95_ms": 34.4,
+    "passed": true
+  },
+  "idle_ram": {
+    "reported_total_mb": 761.11,
+    "mbots_plus_webview2_subtotal_mb": 426.99,
+    "mbots_exe_mb": 30.32,
+    "webview2_process_count": 6,
+    "webview2_total_mb": 396.67,
+    "unrelated_host_copilot_webview_mb": 334.12,
+    "note": "Official perf script summed 17 processes including 10 unrelated Windows copilotapp*.exe processes sharing the WebView2 pool; M Bots + its 6 WebView2 processes totaled 426.99 MB."
+  },
+  "upgrade_and_continuity": {
+    "schema_version": 28,
+    "verified_tables_count": 63,
+    "verified_indexes_count": 102,
+    "mu04_28_to_mu05_28_all_63_tables_zero_drift": true,
+    "b7_8_to_28_and_rollback_8": true,
+    "mobile_gateway_default_off_verified": true
+  },
+  "passed": true
+}

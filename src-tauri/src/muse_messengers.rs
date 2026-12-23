@@ -1162,6 +1162,115 @@ pub fn process_inbound_messenger_message(
     })
 }
 
+/// Returns high-risk Telegram/WhatsApp approval challenges locked to Desktop or paired Mobile app.
+pub fn list_high_risk_messenger_approvals(
+    db: &Database,
+) -> Result<Vec<MuseMessengerApprovalView>, String> {
+    let conn = db.lock_conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, platform, target_kind, target_id, risk_tier, code_hint, summary, status,
+                    expires_at, created_at, resolved_at
+             FROM muse_messenger_approvals
+             WHERE status = 'blocked_desktop_only'
+             ORDER BY created_at DESC
+             LIMIT 25",
+        )
+        .map_err(|e| format!("Failed to list locked messenger approvals: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MuseMessengerApprovalView {
+                id: r.get(0)?,
+                platform: r.get(1)?,
+                target_kind: r.get(2)?,
+                target_id: r.get(3)?,
+                risk_tier: r.get(4)?,
+                code_hint: r.get(5)?,
+                summary: r.get(6)?,
+                status: r.get(7)?,
+                expires_at: r.get(8)?,
+                created_at: r.get(9)?,
+                resolved_at: r.get(10)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+/// Resolves a `blocked_desktop_only` high-risk approval directly from a trusted E2EE-paired
+/// M Bots Mobile app (or Desktop), closing the MU.04/MU.05 tiered-security loop.
+pub fn resolve_high_risk_approval_from_trusted_app(
+    db: &Database,
+    approval_id: &str,
+    decision: &str,
+    actor_label: &str,
+) -> Result<MuseMessengerApprovalView, String> {
+    let norm_decision = decision.trim().to_ascii_lowercase();
+    let next_status = match norm_decision.as_str() {
+        "approve" | "approved" => "approved",
+        "decline" | "declined" | "deny" => "declined",
+        _ => return Err("Decision must be 'approve' or 'decline'.".to_string()),
+    };
+    let clean_id = approval_id.trim();
+    if clean_id.is_empty() {
+        return Err("Approval ID is required.".to_string());
+    }
+    let now = now_unix_ms();
+    let conn = db.lock_conn()?;
+    let existing: Option<MuseMessengerApprovalView> = conn
+        .query_row(
+            "SELECT id, platform, target_kind, target_id, risk_tier, code_hint, summary, status,
+                    expires_at, created_at, resolved_at
+             FROM muse_messenger_approvals
+             WHERE (id = ?1 OR target_id = ?1) AND status = 'blocked_desktop_only'
+             ORDER BY created_at DESC LIMIT 1",
+            params![clean_id],
+            |r| {
+                Ok(MuseMessengerApprovalView {
+                    id: r.get(0)?,
+                    platform: r.get(1)?,
+                    target_kind: r.get(2)?,
+                    target_id: r.get(3)?,
+                    risk_tier: r.get(4)?,
+                    code_hint: r.get(5)?,
+                    summary: r.get(6)?,
+                    status: r.get(7)?,
+                    expires_at: r.get(8)?,
+                    created_at: r.get(9)?,
+                    resolved_at: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("Failed to read locked approval: {e}"))?;
+
+    let mut row = existing.ok_or_else(|| {
+        "No waiting Desktop/Mobile-only approval matched that ID.".to_string()
+    })?;
+    conn.execute(
+        "UPDATE muse_messenger_approvals SET status = ?2, resolved_at = ?3 WHERE id = ?1",
+        params![row.id, next_status, now],
+    )
+    .map_err(|e| format!("Failed to resolve high-risk approval: {e}"))?;
+
+    row.status = next_status.to_string();
+    row.resolved_at = Some(now);
+    append_log_conn(
+        &conn,
+        &row.platform,
+        "system",
+        actor_label,
+        next_status,
+        &format!(
+            "Resolved high-risk action from trusted paired app ({actor_label}): {}",
+            row.summary
+        ),
+    )?;
+    Ok(row)
+}
+
 /// Optional live Telegram Bot API long-polling runtime (strictly idle & zero threads when OFF).
 pub struct MuseMessengerRuntime {
     db: Arc<Database>,
