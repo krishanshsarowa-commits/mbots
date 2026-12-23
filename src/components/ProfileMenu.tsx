@@ -7,6 +7,7 @@ const ProfileMenuItems = lazy(() =>
 );
 
 export interface ProfileMenuProps {
+  onOpenMuse?: () => void;
   onOpenBriefing?: () => void;
   onOpenAutomations?: () => void;
   onOpenArchitect: () => void;

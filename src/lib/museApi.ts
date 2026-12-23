@@ -1,0 +1,212 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { ActionApproval, Minion } from './api';
+import { isTauriEnvironment } from './tauri';
+import {
+  browserCreateMuseThread,
+  browserDeleteMuseThread,
+  browserGetMuseMessages,
+  browserGetMuseOverview,
+  browserGetUiMode,
+  browserResolveMuseProposal,
+  browserSendMuseMessage,
+  browserSetUiMode,
+  browserStopMuseTask,
+  browserToggleMuseThreadPin,
+  subscribeBrowserMuseUpdates,
+} from './browserMuse';
+
+export type UiMode = 'full' | 'muse';
+
+export const MUSE_UPDATED_EVENT = 'muse:updated';
+
+export interface MuseCitation {
+  kind: 'crm' | 'library' | 'schedule' | 'bot' | string;
+  id: string | null;
+  label: string;
+  detail: string;
+}
+
+export interface MuseThread {
+  id: string;
+  title: string;
+  pinned: boolean;
+  archived: boolean;
+  lastMessagePreview: string;
+  lastMessageAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MuseMessage {
+  id: string;
+  threadId: string;
+  role: 'user' | 'assistant' | string;
+  content: string;
+  taskId: string | null;
+  mode: 'direct' | 'orchestrated' | 'proposal' | string;
+  status: 'completed' | 'awaiting_approval' | 'stopped' | 'needs_review' | string;
+  providerId: string | null;
+  modelId: string | null;
+  citations: MuseCitation[];
+  createdAt: number;
+  completedAt: number | null;
+}
+
+export interface MuseTaskStep {
+  id: string;
+  taskId: string;
+  stepOrder: number;
+  kind: 'context' | 'delegate' | 'synthesize' | 'proposal' | string;
+  title: string;
+  detail: string;
+  minionId: string | null;
+  minionName: string;
+  computerName: string;
+  status: 'pending' | 'running' | 'completed' | 'awaiting_approval' | 'declined' | 'stopped' | string;
+  startedAt: number | null;
+  completedAt: number | null;
+}
+
+export interface HireBotProposalPayload {
+  name: string;
+  roleId: string;
+  roleName: string;
+  characterId: string;
+  paletteId: string;
+  instructions?: string;
+}
+
+export interface CreateScheduleProposalPayload {
+  name: string;
+  minionId: string;
+  minionName?: string;
+  prompt: string;
+  scheduleKind: 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'interval_hours';
+  scheduleTime: string;
+  scheduleDays?: number[];
+  cadenceLabel?: string;
+}
+
+export interface MuseTask {
+  id: string;
+  threadId: string;
+  messageId: string | null;
+  title: string;
+  goalText: string;
+  executionMode: 'direct' | 'orchestrated' | 'proposal' | string;
+  status: 'planning' | 'running' | 'awaiting_approval' | 'completed' | 'stopped' | 'needs_review' | string;
+  hasSideEffectRisk: boolean;
+  summaryText: string;
+  proposalKind: 'hire_bot' | 'create_schedule' | null | string;
+  proposalPayload: Record<string, unknown>;
+  proposalStatus: 'pending' | 'approved' | 'declined' | null | string;
+  steps: MuseTaskStep[];
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface MusePulseSummary {
+  teamCount: number;
+  pendingApprovalsCount: number;
+  pendingProposalsCount: number;
+  openDealsCount: number;
+  openDealsValueMinor: number;
+  upcomingFollowupsCount: number;
+  activeSchedulesCount: number;
+  libraryItemsCount: number;
+  pairedComputersCount: number;
+  todayUsageAttempts: number;
+}
+
+export interface MuseOverview {
+  uiMode: UiMode;
+  pulse: MusePulseSummary;
+  threads: MuseThread[];
+  recentTasks: MuseTask[];
+  pendingApprovals: ActionApproval[];
+}
+
+export interface SendMuseMessageResult {
+  thread: MuseThread;
+  userMessage: MuseMessage;
+  assistantMessage: MuseMessage;
+  task: MuseTask | null;
+}
+
+export interface ResolveMuseProposalResult {
+  task: MuseTask;
+  createdMinion: Minion | null;
+  createdAutomationId: string | null;
+  note: string;
+}
+
+export async function getUiMode(): Promise<UiMode> {
+  if (!isTauriEnvironment()) return browserGetUiMode();
+  const mode = await invoke<string>('get_ui_mode');
+  return mode === 'muse' ? 'muse' : 'full';
+}
+
+export async function setUiMode(mode: UiMode): Promise<UiMode> {
+  if (!isTauriEnvironment()) return browserSetUiMode(mode);
+  const res = await invoke<string>('set_ui_mode', { mode });
+  return res === 'muse' ? 'muse' : 'full';
+}
+
+export async function getMuseOverview(): Promise<MuseOverview> {
+  if (!isTauriEnvironment()) return browserGetMuseOverview();
+  return invoke<MuseOverview>('get_muse_overview');
+}
+
+export async function createMuseThread(title?: string | null): Promise<MuseThread> {
+  if (!isTauriEnvironment()) return browserCreateMuseThread(title ?? null);
+  return invoke<MuseThread>('create_muse_thread', { title: title ?? null });
+}
+
+export async function deleteMuseThread(threadId: string): Promise<void> {
+  if (!isTauriEnvironment()) return browserDeleteMuseThread(threadId);
+  await invoke<void>('delete_muse_thread', { threadId });
+}
+
+export async function toggleMuseThreadPin(threadId: string): Promise<MuseThread> {
+  if (!isTauriEnvironment()) return browserToggleMuseThreadPin(threadId);
+  return invoke<MuseThread>('toggle_muse_thread_pin', { threadId });
+}
+
+export async function getMuseMessages(threadId: string): Promise<MuseMessage[]> {
+  if (!isTauriEnvironment()) return browserGetMuseMessages(threadId);
+  return invoke<MuseMessage[]>('get_muse_messages', { threadId });
+}
+
+export async function sendMuseMessage(
+  threadId: string | null,
+  content: string,
+): Promise<SendMuseMessageResult> {
+  if (!isTauriEnvironment()) return browserSendMuseMessage(threadId, content);
+  return invoke<SendMuseMessageResult>('send_muse_message', {
+    threadId,
+    content,
+  });
+}
+
+export async function stopMuseTask(taskId: string): Promise<MuseTask> {
+  if (!isTauriEnvironment()) return browserStopMuseTask(taskId);
+  return invoke<MuseTask>('stop_muse_task', { taskId });
+}
+
+export async function resolveMuseProposal(
+  taskId: string,
+  decision: 'approve' | 'decline',
+): Promise<ResolveMuseProposalResult> {
+  if (!isTauriEnvironment()) return browserResolveMuseProposal(taskId, decision);
+  return invoke<ResolveMuseProposalResult>('resolve_muse_proposal', {
+    taskId,
+    decision,
+  });
+}
+
+export async function subscribeMuseUpdates(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return subscribeBrowserMuseUpdates(handler);
+  return listen(MUSE_UPDATED_EVENT, () => handler());
+}

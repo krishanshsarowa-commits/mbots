@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 25;
+pub const LATEST_SCHEMA_VERSION: u32 = 26;
 pub const LOCAL_COMPUTER_ID: &str = "local";
 pub const MAX_PINNED_MINIONS: i64 = 3;
 pub const PIN_LIMIT_ERROR: &str = "You can pin up to 3 minions. Unpin one first.";
@@ -10668,6 +10668,97 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to commit migration 25: {e}"))?;
     }
 
+    if version < 26 {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin migration 26: {e}"))?;
+        let current: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to check schema version before migration 26: {e}"))?;
+        if current < 26 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS muse_threads (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     pinned INTEGER NOT NULL DEFAULT 0,
+                     archived INTEGER NOT NULL DEFAULT 0,
+                     last_message_preview TEXT NOT NULL DEFAULT '',
+                     last_message_at INTEGER,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_messages (
+                     id TEXT PRIMARY KEY,
+                     thread_id TEXT NOT NULL REFERENCES muse_threads(id) ON DELETE CASCADE,
+                     role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+                     content TEXT NOT NULL DEFAULT '',
+                     task_id TEXT,
+                     mode TEXT NOT NULL DEFAULT 'direct'
+                         CHECK (mode IN ('direct', 'orchestrated', 'proposal')),
+                     status TEXT NOT NULL DEFAULT 'completed'
+                         CHECK (status IN ('streaming', 'completed', 'needs_approval', 'stopped', 'error')),
+                     provider_id TEXT,
+                     model_id TEXT,
+                     citations_json TEXT NOT NULL DEFAULT '[]',
+                     created_at INTEGER NOT NULL,
+                     completed_at INTEGER
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_tasks (
+                     id TEXT PRIMARY KEY,
+                     thread_id TEXT NOT NULL REFERENCES muse_threads(id) ON DELETE CASCADE,
+                     message_id TEXT,
+                     title TEXT NOT NULL,
+                     goal_text TEXT NOT NULL,
+                     execution_mode TEXT NOT NULL DEFAULT 'direct'
+                         CHECK (execution_mode IN ('direct', 'orchestrated', 'proposal')),
+                     status TEXT NOT NULL DEFAULT 'planning'
+                         CHECK (status IN ('planning', 'running', 'awaiting_approval', 'completed', 'stopped', 'needs_review', 'error')),
+                     has_side_effect_risk INTEGER NOT NULL DEFAULT 0,
+                     summary_text TEXT NOT NULL DEFAULT '',
+                     proposal_kind TEXT
+                         CHECK (proposal_kind IS NULL OR proposal_kind IN ('hire_bot', 'create_schedule', 'action_approval')),
+                     proposal_payload_json TEXT NOT NULL DEFAULT '{}',
+                     proposal_status TEXT
+                         CHECK (proposal_status IS NULL OR proposal_status IN ('pending', 'approved', 'declined')),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     completed_at INTEGER
+                 );
+                 CREATE TABLE IF NOT EXISTS muse_task_steps (
+                     id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES muse_tasks(id) ON DELETE CASCADE,
+                     step_order INTEGER NOT NULL,
+                     kind TEXT NOT NULL
+                         CHECK (kind IN ('plan', 'context', 'delegate', 'tool', 'approval', 'proposal', 'synthesize')),
+                     title TEXT NOT NULL,
+                     detail TEXT NOT NULL DEFAULT '',
+                     minion_id TEXT,
+                     minion_name TEXT NOT NULL DEFAULT '',
+                     computer_name TEXT NOT NULL DEFAULT '',
+                     status TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (status IN ('pending', 'running', 'awaiting_approval', 'completed', 'declined', 'stopped', 'error')),
+                     started_at INTEGER,
+                     completed_at INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_muse_threads_updated
+                     ON muse_threads(archived, pinned DESC, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_messages_thread
+                     ON muse_messages(thread_id, created_at ASC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_tasks_thread
+                     ON muse_tasks(thread_id, created_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_tasks_status
+                     ON muse_tasks(status, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_muse_task_steps_task
+                     ON muse_task_steps(task_id, step_order ASC);
+                 PRAGMA user_version = 26;",
+            )
+            .map_err(|e| format!("failed to apply migration 26 schema: {e}"))?;
+            version = 26;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migration 26: {e}"))?;
+    }
+
     if version > LATEST_SCHEMA_VERSION {
         return Err("This data needs a newer version of M Bots.".into());
     }
@@ -10684,7 +10775,22 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn drop_v26_tables(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_muse_threads_updated;
+             DROP INDEX IF EXISTS idx_muse_messages_thread;
+             DROP INDEX IF EXISTS idx_muse_tasks_thread;
+             DROP INDEX IF EXISTS idx_muse_tasks_status;
+             DROP INDEX IF EXISTS idx_muse_task_steps_task;
+             DROP TABLE IF EXISTS muse_task_steps;
+             DROP TABLE IF EXISTS muse_tasks;
+             DROP TABLE IF EXISTS muse_messages;
+             DROP TABLE IF EXISTS muse_threads;",
+        );
+    }
+
     fn drop_v25_tables(conn: &Connection) {
+        drop_v26_tables(conn);
         let _ = conn.execute_batch(
             "DROP INDEX IF EXISTS idx_mobile_invites_expires;
              DROP INDEX IF EXISTS idx_mobile_paired_status;
@@ -13761,5 +13867,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx_count, 4);
+    }
+
+    #[test]
+    fn migration_25_to_26_adds_muse_tables_and_preserves_b9_mobile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mbots.db");
+        let db = Database::open(&path).unwrap();
+        let now = now_unix_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, created_at, updated_at)
+                 VALUES ('bot-mu01', 'Bramble', 'sales', 'bramble', 'sky', 'bramble', 'ask', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO mobile_gateway_config
+                 (id, enabled, port, active_route_kind, relay_url, updated_at)
+                 VALUES (1, 0, 48164, 'lan', '', ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Downgrade cleanly to schema 25 (pre-MU.01)
+        {
+            let conn = Connection::open(&path).unwrap();
+            drop_v26_tables(&conn);
+            conn.execute_batch("PRAGMA user_version = 25;").unwrap();
+        }
+
+        // Reopen -> Migration 25 -> 26 applies cleanly, preserves bots & mobile config, keeps ui_mode unset (defaults to full)
+        let upgraded = Database::open(&path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(upgraded.get_setting("ui_mode").unwrap(), None);
+        let bots = upgraded.list_minions().unwrap();
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].id, "bot-mu01");
+
+        let conn = upgraded.lock_conn().unwrap();
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('muse_threads', 'muse_messages', 'muse_tasks', 'muse_task_steps')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 4);
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN ('idx_muse_threads_updated', 'idx_muse_messages_thread', 'idx_muse_tasks_thread', 'idx_muse_tasks_status', 'idx_muse_task_steps_task')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 5);
     }
 }

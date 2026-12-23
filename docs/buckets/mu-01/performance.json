@@ -1,0 +1,70 @@
+{
+  "bucket": "MU.01",
+  "title": "M Muse Simple Mode, M-World Orchestrator & Live Task Cards",
+  "branch": "mu-01-muse-core",
+  "timestamp": "2026-12-23T14:46:54.637Z",
+  "platform": "win32",
+  "arch": "x64",
+  "mode": "full",
+  "seeded_minions": 50,
+  "budgets": {
+    "installer_mb": 100,
+    "startup_ms": 2000,
+    "warm_switch_p95_ms": 100,
+    "idle_ram_mb": null
+  },
+  "artifacts": {
+    "executable": {
+      "path": "src-tauri/target/release/mbots.exe",
+      "bytes": 11375104,
+      "mib": 10.85,
+      "sha256": "12cff2d873c7a99017603b345f78a443df6aae97ad4ea95dd4ea59ab1a56faa0"
+    },
+    "installer": {
+      "name": "M Bots_0.1.0_x64-setup.exe",
+      "bytes": 4296912,
+      "mb": 4.1,
+      "sha256": "9f031ce7926e63f11b09f3461197860743025c67986460495177627c9c4b4ffe"
+    }
+  },
+  "bundle_chunks": {
+    "index_js": {
+      "file": "index-CbwruGuS.js",
+      "raw_bytes": 422656,
+      "gzip_bytes": 120233
+    },
+    "muse_workspace_js": {
+      "file": "MuseWorkspace-BBREwaG7.js",
+      "raw_bytes": 51760,
+      "gzip_bytes": 13582,
+      "loaded_on_initial_full_startup": false
+    }
+  },
+  "startup": {
+    "runs_ms": [1086, 1212, 1047, 1246, 1368],
+    "median_ms": 1212,
+    "passed": true
+  },
+  "warm_bot_switching": {
+    "bots": 50,
+    "switches": 20,
+    "median_ms": 33.1,
+    "p95_ms": 34.2,
+    "passed": true
+  },
+  "idle_ram": {
+    "total_mb": 422.71,
+    "mbots_exe_mb": 30.24,
+    "webview2_process_count": 6,
+    "webview2_total_mb": 392.47
+  },
+  "upgrade_and_rollback": {
+    "schema_version": 26,
+    "verified_tables_count": 55,
+    "verified_indexes_count": 92,
+    "b20_rc_24_to_26_and_rollback_24": true,
+    "b7_8_to_26_and_rollback_8": true,
+    "rust_migration_25_to_26_unit_verified": true
+  },
+  "passed": true
+}

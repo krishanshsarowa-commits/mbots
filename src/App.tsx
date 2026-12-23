@@ -4,11 +4,19 @@ import { EmptyState } from './components/EmptyState';
 import { Sidebar } from './components/Sidebar';
 import type { ReviewInChatResult } from './components/MorningBriefingView';
 import type { CrmInitialTarget } from './components/CrmView';
+import type { MuseJumpTarget } from './components/MuseWorkspace';
 import type { OriginatingChatResult } from './components/LibraryPreviewPane';
 import type { LibraryItem } from './lib/libraryApi';
 import { formatApiError, listThreads, type ActionApproval, type Channel } from './lib/api';
 import { markAppReadyComplete, markAppReadyPending } from './lib/appReady';
-import { reportReady, showMainWindow } from './lib/tauri';
+import {
+  getBrowserSettingSync,
+  getSetting,
+  isTauriEnvironment,
+  reportReady,
+  setSetting,
+  showMainWindow,
+} from './lib/tauri';
 import {
   ensureActionApprovalSubscription,
   teardownActionApprovalSubscription,
@@ -92,6 +100,9 @@ const PhoneAccessView = lazy(() =>
 );
 const RemoteWorkspaceView = lazy(() =>
   import('./components/RemoteWorkspaceView').then((m) => ({ default: m.RemoteWorkspaceView })),
+);
+const MuseWorkspace = lazy(() =>
+  import('./components/MuseWorkspace').then((m) => ({ default: m.MuseWorkspace })),
 );
 
 let ready: Promise<void> | undefined;
@@ -179,6 +190,9 @@ export function App() {
   const showToast = useToastStore((state) => state.showToast);
 
   const [listCollapsed, setListCollapsed] = useState(false);
+  const [uiMode, setUiModeState] = useState<'full' | 'muse'>(() =>
+    !isTauriEnvironment() && getBrowserSettingSync('ui_mode') === 'muse' ? 'muse' : 'full',
+  );
   const [hireModalOpen, setHireModalOpen] = useState(false);
   const [architectModalOpen, setArchitectModalOpen] = useState(false);
   const [orgChartModalOpen, setOrgChartModalOpen] = useState(false);
@@ -635,6 +649,11 @@ export function App() {
 
   useEffect(() => {
     void hydrateTheme();
+    void getSetting('ui_mode')
+      .then((val) => {
+        if (val === 'muse') setUiModeState('muse');
+      })
+      .catch(() => {});
     void Promise.all([loadRoles(), loadMinions(), loadChannels()]).catch((err) => {
       showToast(formatApiError(err));
     });
@@ -745,6 +764,69 @@ export function App() {
     [roles, selectedMinion],
   );
 
+  const switchToMuse = useCallback(() => {
+    closeProfile();
+    setUiModeState('muse');
+    void setSetting('ui_mode', 'muse');
+  }, [closeProfile]);
+
+  const switchToFull = useCallback(
+    (target?: MuseJumpTarget) => {
+      setUiModeState('full');
+      void setSetting('ui_mode', 'full');
+      if (!target) return;
+      if (target.kind === 'crm') {
+        if (target.dealId) openCrmDeal(target.dealId);
+        else openCrmWorkspace();
+      } else if (target.kind === 'library') {
+        if (target.itemId) openLibraryItem(target.itemId);
+        else openLibraryWorkspace();
+      } else if (target.kind === 'automations') {
+        closeProfile();
+        setWorkspaceView('automations');
+      } else if (target.kind === 'briefing') {
+        closeProfile();
+        setWorkspaceView('briefing');
+      } else if (target.kind === 'apps') {
+        if (target.appId) openContextualAppsModal(target.appId);
+        else openAppsWorkspace();
+      } else if (target.kind === 'team') {
+        setWorkspaceView(null);
+        if (target.minionId) {
+          void openMinionChat(target.minionId);
+        }
+      }
+    },
+    [
+      closeProfile,
+      openAppsWorkspace,
+      openContextualAppsModal,
+      openCrmDeal,
+      openCrmWorkspace,
+      openLibraryItem,
+      openLibraryWorkspace,
+      openMinionChat,
+    ],
+  );
+
+  if (uiMode === 'muse') {
+    return (
+      <div className="flex h-full w-full overflow-hidden bg-canvas text-fg-primary">
+        <Suspense fallback={<div className="flex-1 bg-canvas" />}>
+          <MuseWorkspace
+            onSwitchToFull={switchToFull}
+            onManageApprovalPermissions={(approval) => {
+              setUiModeState('full');
+              void setSetting('ui_mode', 'full');
+              openContextualAppsModal(approval.appId);
+            }}
+          />
+        </Suspense>
+        <ToastViewport />
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-canvas text-fg-primary">
       <Sidebar
@@ -752,6 +834,7 @@ export function App() {
         remoteWorkspaceActive={workspaceView === null && remoteWorkspaceActive && Boolean(remoteSnapshot)}
         listCollapsed={listCollapsed}
         onToggleListCollapsed={() => setListCollapsed((prev) => !prev)}
+        onOpenMuse={switchToMuse}
         onOpenTeam={() => setWorkspaceView(null)}
         onOpenBriefing={() => {
           closeProfile();
@@ -965,6 +1048,7 @@ export function App() {
           onHire={() => setHireModalOpen(true)}
           onOpenArchitect={() => setArchitectModalOpen(true)}
           onOpenProviders={() => openContextualProvidersModal(null)}
+          onOpenMuse={switchToMuse}
         />
       )}
 

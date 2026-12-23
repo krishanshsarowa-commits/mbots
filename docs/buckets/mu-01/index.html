@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>M Bots — Bucket MU.01 Review Gallery (M Muse Simple Mode)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0d0f;
+      --surface: #15171b;
+      --border: #2a2e36;
+      --fg: #f3f4f6;
+      --muted: #a1a7b3;
+      --accent: #e53935;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 24px 64px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.5;
+    }
+    header, main { max-width: 1180px; margin: 0 auto; }
+    header {
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+    h1 { margin: 8px 0 6px; font-size: 26px; }
+    p.lead { margin: 0; color: var(--muted); max-width: 78ch; }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin: 20px 0 28px;
+    }
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .metric .label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .metric .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 20px;
+    }
+    figure {
+      margin: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    figure img {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #000;
+    }
+    figcaption {
+      padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--muted);
+    }
+    figcaption strong { color: var(--fg); display: block; margin-bottom: 3px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="kicker"><span class="dot"></span>Bucket MU.01 &middot; Owner Checkpoint Gallery</div>
+    <h1>M Muse Simple Mode, M-World Orchestrator &amp; Live Task Cards</h1>
+    <p class="lead">
+      Offline desktop verification captures on Windows x64 across dark &amp; light themes, 1100&times;720 desktop,
+      760&times;520 compact, 880&times;576 reduced motion, and 0-bot / no-provider onboarding. Zero M Muse JS loads
+      on initial 50-bot Full M Bots startup.
+    </p>
+    <div class="metrics">
+      <div class="metric">
+        <div class="label">50-Bot Cold Start</div>
+        <div class="val">1,212 ms</div>
+      </div>
+      <div class="metric">
+        <div class="label">NSIS Installer</div>
+        <div class="val">4.10 MB</div>
+      </div>
+      <div class="metric">
+        <div class="label">Warm Bot Switch (p95)</div>
+        <div class="val">34.2 ms</div>
+      </div>
+      <div class="metric">
+        <div class="label">Entry JS / Muse Chunk</div>
+        <div class="val">120.2 / 13.6 kB gz</div>
+      </div>
+      <div class="metric">
+        <div class="label">SQLite Schema v26</div>
+        <div class="val">55 tables &middot; 92 idx</div>
+      </div>
+    </div>
+  </header>
+
+  <main class="grid">
+    <figure>
+      <img src="captures/01-muse-home-dark-1100.png" alt="M Muse home dark 1100x720" />
+      <figcaption>
+        <strong>1. M Muse Simple Mode Home (Dark, 1100&times;720)</strong>
+        1-click entry from Full M Bots rail, live workspace pulse chips (bots, open deals, schedules, Needs you),
+        inline pending Connected App approval card, and 4 starter intent cards.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/02-muse-orchestrated-dark-1100.png" alt="M Muse multi-bot orchestration card" />
+      <figcaption>
+        <strong>2. Multi-Bot M-World Orchestration Card (Dark, 1100&times;720)</strong>
+        Coordinated specialist bots with ordered Task Steps, computer attribution, live CRM &amp; Library workspace
+        synthesis, and clickable citation chips back to Full M Bots workspaces.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/03-muse-hire-proposal-dark-1100.png" alt="M Muse hire bot proposal card" />
+      <figcaption>
+        <strong>3. Owner-Approved Hire Bot Proposal Card (Dark, 1100&times;720)</strong>
+        On-demand specialist bot recommendation showing live avatar preview, role, and instructions — nothing is
+        created until the owner clicks Approve &amp; Hire.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/04-muse-approved-drawer-light-1100.png" alt="M Muse approved schedule and Team Activity drawer light" />
+      <figcaption>
+        <strong>4. Approved Schedule Proposal &amp; Team/Activity Drawer (Light, 1100&times;720)</strong>
+        After approving Hire Bot and Create Schedule proposals, Clover and Pipeline Digest appear immediately in
+        the M-world Team &amp; Activity drawer and Full M Bots.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/05-muse-compact-light-760.png" alt="M Muse compact light 760x520" />
+      <figcaption>
+        <strong>5. Compact Viewport Layout (Light, 760&times;520)</strong>
+        Collapsible sidebar and right drawer keep zero horizontal overflow, clean composer readability, and full
+        WCAG AA contrast at minimum desktop width.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/06-muse-reduced-motion-dark-880.png" alt="M Muse reduced motion dark 880x576" />
+      <figcaption>
+        <strong>6. Reduced Motion &amp; 125% Zoom Viewport (Dark, 880&times;576)</strong>
+        Clean hierarchy and contrast under prefers-reduced-motion with zero clipped actions.
+      </figcaption>
+    </figure>
+
+    <figure>
+      <img src="captures/07-muse-empty-no-provider-dark-1100.png" alt="M Muse empty no-provider onboarding dark" />
+      <figcaption>
+        <strong>7. Fresh Empty / No-Provider Onboarding (Dark, 1100&times;720)</strong>
+        Accessible directly from EmptyState ("Prefer a simpler assistant? Open M Muse") without breaking classic
+        Hire a minion or Team Architect flows.
+      </figcaption>
+    </figure>
+  </main>
+</body>
+</html>

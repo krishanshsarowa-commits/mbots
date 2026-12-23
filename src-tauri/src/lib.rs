@@ -10,6 +10,7 @@ mod db;
 mod lan_crypto;
 mod lan_service;
 mod mobile_gateway;
+mod muse;
 mod remote_jobs;
 mod remote_routes;
 mod workload;
@@ -3789,6 +3790,104 @@ fn list_mobile_activity_log(
     db.list_mobile_activity_log(limit.unwrap_or(50))
 }
 
+#[tauri::command]
+fn get_ui_mode(db: tauri::State<'_, Arc<Database>>) -> Result<String, String> {
+    muse::get_ui_mode(&db)
+}
+
+#[tauri::command]
+fn set_ui_mode(
+    mode: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<String, String> {
+    let normalized = muse::set_ui_mode(&db, &mode)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(normalized)
+}
+
+#[tauri::command]
+fn get_muse_overview(db: tauri::State<'_, Arc<Database>>) -> Result<muse::MuseOverview, String> {
+    muse::get_muse_overview(&db)
+}
+
+#[tauri::command]
+fn create_muse_thread(
+    title: Option<String>,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse::MuseThread, String> {
+    let thread = muse::create_muse_thread(&db, title.as_deref())?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(thread)
+}
+
+#[tauri::command]
+fn delete_muse_thread(
+    thread_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<(), String> {
+    muse::delete_muse_thread(&db, &thread_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_muse_thread_pin(
+    thread_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse::MuseThread, String> {
+    let thread = muse::toggle_muse_thread_pin(&db, &thread_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(thread)
+}
+
+#[tauri::command]
+fn get_muse_messages(
+    thread_id: String,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<Vec<muse::MuseMessage>, String> {
+    muse::get_muse_messages(&db, &thread_id)
+}
+
+#[tauri::command]
+fn send_muse_message(
+    thread_id: Option<String>,
+    content: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse::SendMuseMessageResult, String> {
+    let res = muse::send_muse_message(&db, thread_id.as_deref(), &content)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(res)
+}
+
+#[tauri::command]
+fn stop_muse_task(
+    task_id: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+) -> Result<muse::MuseTask, String> {
+    let task = muse::stop_muse_task(&db, &task_id)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(task)
+}
+
+#[tauri::command]
+fn resolve_muse_proposal(
+    task_id: String,
+    decision: String,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+) -> Result<muse::ResolveMuseProposalResult, String> {
+    let res = muse::resolve_muse_proposal(&db, &workspace, &task_id, &decision)?;
+    let _ = app.emit(muse::MUSE_EVENT_NAME, true);
+    Ok(res)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(started_at: Instant) {
     let app = tauri::Builder::default()
@@ -4114,7 +4213,17 @@ pub fn run(started_at: Instant) {
             create_mobile_pairing_invite,
             cancel_mobile_pairing_invite,
             revoke_paired_phone,
-            list_mobile_activity_log
+            list_mobile_activity_log,
+            get_ui_mode,
+            set_ui_mode,
+            get_muse_overview,
+            create_muse_thread,
+            delete_muse_thread,
+            toggle_muse_thread_pin,
+            get_muse_messages,
+            send_muse_message,
+            stop_muse_task,
+            resolve_muse_proposal
         ])
         .build(tauri::generate_context!())
         .expect("error while building M Bots");

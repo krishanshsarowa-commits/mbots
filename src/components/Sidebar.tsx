@@ -78,6 +78,7 @@ export interface SidebarProps {
   onOpenProviders: () => void;
   onOpenComputers?: () => void;
   onOpenPhoneAccess?: () => void;
+  onOpenMuse?: () => void;
   onSelectMinion?: (id: string) => void;
   onSelectChannel?: (id: string) => void;
 }
@@ -285,6 +286,7 @@ export function Sidebar({
   onOpenProviders,
   onOpenComputers,
   onOpenPhoneAccess,
+  onOpenMuse,
   onSelectMinion,
   onSelectChannel,
 }: SidebarProps) {
@@ -530,6 +532,17 @@ export function Sidebar({
           >
             <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
           </IconButton>
+        ) : onOpenMuse ? (
+          <button
+            type="button"
+            data-testid="switch-to-muse-rail"
+            aria-label="M Muse — Switch to Simple Mode"
+            title="Switch to M Muse (Simple Mode)"
+            onClick={onOpenMuse}
+            className="mb-0.5 flex h-6 w-6 min-[900px]:h-7 min-[900px]:w-7 items-center justify-center rounded-full border border-border-subtle bg-surface hover:border-border-strong hover:bg-hover transition-colors duration-fast"
+          >
+            <span className="h-2 w-2 rounded-full bg-danger" aria-hidden="true" />
+          </button>
         ) : (
           <div
             aria-hidden="true"
@@ -745,6 +758,7 @@ export function Sidebar({
         <div className="w-7 h-px bg-border-subtle my-0.5" aria-hidden="true" />
 
         <ProfileMenu
+          onOpenMuse={onOpenMuse}
           onOpenBriefing={onOpenBriefing}
           onOpenAutomations={onOpenAutomations}
           onOpenArchitect={onOpenArchitect}

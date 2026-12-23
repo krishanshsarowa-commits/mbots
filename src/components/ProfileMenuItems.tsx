@@ -54,6 +54,7 @@ const MOTION_OPTIONS: ReadonlyArray<{
 
 export function ProfileMenuItems({
   close,
+  onOpenMuse,
   onOpenBriefing,
   onOpenAutomations,
   onOpenArchitect,
@@ -141,6 +142,28 @@ export function ProfileMenuItems({
       <div className="px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
         Workspace
       </div>
+      {onOpenMuse ? (
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="switch-to-muse-menu"
+          onClick={() => {
+            close();
+            onOpenMuse();
+          }}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg-primary transition-colors duration-fast ease-out"
+        >
+          <span className="flex items-center gap-2">
+            <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+              <span className="h-2 w-2 rounded-full bg-danger" aria-hidden="true" />
+            </span>
+            <span>M Muse</span>
+          </span>
+          <span className="rounded-full border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-[9.5px] font-semibold leading-none text-fg-primary">
+            Simple
+          </span>
+        </button>
+      ) : null}
       {onOpenBriefing ? (
         <button
           type="button"

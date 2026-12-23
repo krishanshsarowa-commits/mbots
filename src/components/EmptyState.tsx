@@ -6,12 +6,14 @@ export interface EmptyStateProps {
   onHire: () => void;
   onOpenArchitect?: () => void;
   onOpenProviders?: () => void;
+  onOpenMuse?: () => void;
 }
 
 export function EmptyState({
   onHire,
   onOpenArchitect,
   onOpenProviders,
+  onOpenMuse,
 }: EmptyStateProps) {
   const providersLoaded = useProvidersStore((state) => state.loaded);
   const hasReadyProvider = useProvidersStore((state) =>
@@ -56,6 +58,18 @@ export function EmptyState({
             <span>Hire a minion</span>
           </Button>
         </div>
+
+        {onOpenMuse ? (
+          <button
+            type="button"
+            data-testid="empty-open-muse"
+            onClick={onOpenMuse}
+            className="mt-4 inline-flex items-center gap-2 rounded-full border border-border-strong bg-surface px-3.5 py-1.5 text-xs font-medium text-fg-primary hover:bg-hover transition-colors duration-fast"
+          >
+            <span className="h-2 w-2 rounded-full bg-danger" aria-hidden="true" />
+            <span>Prefer a simpler assistant? Open M Muse</span>
+          </button>
+        ) : null}
 
         {providersLoaded && !hasReadyProvider && onOpenProviders ? (
           <button
