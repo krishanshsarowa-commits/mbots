@@ -1,6 +1,6 @@
 # Bucket `MU.05` — Owner Checkpoint: M Bots Mobile Companion API (`muse.*` over `mbots-mobile-v1`)
 
-- **Status:** Ready for owner review
+- **Status:** Approved by owner (2026-12-24)
 - **Branch:** `mu-05-mobile-companion-api` (branched from approved `mu-04-telegram-whatsapp` at `be943ca`, schema v28 preserved — zero schema bump)
 - **Plan:** [MU05-MOBILE-COMPANION-PLAN.md](file:///C:/AI%20database/Mbot/docs/buckets/MU05-MOBILE-COMPANION-PLAN.md)
 - **Master Roadmap:** [M-MUSE-PLAN.md](file:///C:/AI%20database/Mbot/docs/M-MUSE-PLAN.md)

@@ -1,6 +1,6 @@
 # M Muse — Master Feature Plan (Simple Mode, Orchestrator, Spaces, Voice, Messaging & Companion API)
 
-- **Status:** Complete pending final owner review (`MU.01`–`MU.04` **Approved**; `MU.05` ready for owner checkpoint on `mu-05-mobile-companion-api`)
+- **Status:** Complete & Approved (`MU.01`–`MU.05` **Approved** through `mu-05-mobile-companion-api`)
 - **Base Architecture:** M Bots 2.0 (`B.01–B.20`, approved) + B9 Mobile Gateway `M.01` (`1d9da75`, schema v25, `src-tauri/src/mobile_gateway.rs`, `shared/mobile-protocol/index.ts`)
 - **Target Experience:** A fast, calm, Meta-Muse-style personal & business AI assistant inside M Bots for people who want a simpler interface — working independently **and** orchestrating every bot, workspace, app, and paired computer in the M-world.
 
