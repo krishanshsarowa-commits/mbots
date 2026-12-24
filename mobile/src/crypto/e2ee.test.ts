@@ -167,6 +167,9 @@ describe('M Bots Mobile E2EE Crypto (byte-exact mirror of src-tauri/src/lan_cryp
     expect(normalizeGatewayWsUrl('https://mbots.example.com', 'cloudflare')).toBe(
       'wss://mbots.example.com/ws/mobile',
     );
+    expect(() => normalizeGatewayWsUrl('ws://192.168.1.42:0/ws/mobile', 'lan')).toThrow(
+      /invalid computer port/i,
+    );
     expect(deriveHealthUrlFromWsUrl('ws://192.168.1.42:48164/ws/mobile')).toBe(
       'http://192.168.1.42:48164/health',
     );

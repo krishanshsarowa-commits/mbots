@@ -1,11 +1,14 @@
 import React from 'react';
 import { Tabs } from 'expo-router';
 import { Monitor, SlidersHorizontal, Users } from 'lucide-react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MONO_FONT } from '../../src/theme/tokens';
 import { useNothingTheme } from '../../src/theme/useNothingTheme';
 
 export default function TabsLayout() {
   const { palette } = useNothingTheme();
+  const insets = useSafeAreaInsets();
+  const bottomPad = Math.max(insets.bottom, 12);
 
   return (
     <Tabs
@@ -17,8 +20,8 @@ export default function TabsLayout() {
           backgroundColor: palette.tabBarBg,
           borderTopColor: palette.borderSubtle,
           borderTopWidth: 1,
-          height: 62,
-          paddingBottom: 8,
+          height: 56 + bottomPad,
+          paddingBottom: bottomPad,
           paddingTop: 6,
         },
         tabBarLabelStyle: {

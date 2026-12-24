@@ -97,6 +97,16 @@ function buildRouteCandidates(computer: PairedComputerRecord): Array<{
   const add = (routeKind: MobileRouteKind, wsUrl: string) => {
     const clean = wsUrl.trim();
     if (!clean || routeKind === 'relay') return;
+    // Skip any malformed or port-0 endpoints so native Android OkHttp never throws.
+    try {
+      const u = new URL(clean);
+      if (u.port) {
+        const p = Number(u.port);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) return;
+      }
+    } catch {
+      return;
+    }
     const key = `${routeKind}|${clean}`;
     if (seen.has(key)) return;
     seen.add(key);

@@ -1778,6 +1778,10 @@ fn handle_connection(
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let remote_addr = peer_addr.to_string();
+    let local_bound_port = stream
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(DEFAULT_MOBILE_GATEWAY_PORT);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(SOCKET_HANDSHAKE_TIMEOUT));
@@ -2074,6 +2078,7 @@ fn handle_connection(
                             &auth,
                             &mut pair_completed,
                             &remote_addr,
+                            local_bound_port,
                             &db,
                             &workspace,
                             &broker,
@@ -2190,6 +2195,7 @@ fn dispatch_encrypted_rpc(
     auth: &VerifiedHandshakeAuth,
     pair_completed: &mut bool,
     remote_addr: &str,
+    local_bound_port: u16,
     db: &Database,
     workspace: &WorkspaceRoot,
     broker: &ApprovalBroker,
@@ -2393,11 +2399,16 @@ fn dispatch_encrypted_rpc(
                 .list_paired_computers_raw()
                 .map(|list| list.iter().filter(|c| c.status == "paired").count())
                 .unwrap_or(0);
+            let effective_port = if cfg.port == 0 {
+                local_bound_port
+            } else {
+                cfg.port
+            };
             let lan_ip = detect_lan_ipv4();
             let mut available_routes = vec![json!({
                 "routeKind": "lan",
                 "enabled": true,
-                "endpoint": format!("ws://{lan_ip}:{}/ws/mobile", cfg.port),
+                "endpoint": format!("ws://{lan_ip}:{effective_port}/ws/mobile"),
             })];
             for r in &remote_cfgs {
                 if r.route_kind == "tailscale" {
@@ -2407,7 +2418,7 @@ fn dispatch_encrypted_rpc(
                         "endpoint": if r.endpoint_host.trim().is_empty() {
                             String::new()
                         } else {
-                            format!("ws://{}:{}/ws/mobile", r.endpoint_host.trim(), cfg.port)
+                            format!("ws://{}:{effective_port}/ws/mobile", r.endpoint_host.trim())
                         },
                     }));
                 } else if r.route_kind == "cloudflare" {

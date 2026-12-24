@@ -177,7 +177,12 @@ export function normalizeGatewayWsUrl(raw: string, routeKind: MobileRouteKind = 
     throw new GatewayClientError('invalid_url', 'Invalid computer address format.');
   }
 
-  if (!parsed.port && (routeKind === 'lan' || routeKind === 'tailscale') && parsed.protocol === 'ws:') {
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new GatewayClientError('invalid_url', 'Invalid computer port number.');
+    }
+  } else if ((routeKind === 'lan' || routeKind === 'tailscale') && parsed.protocol === 'ws:') {
     parsed.port = '48164';
   }
   if (!parsed.pathname || parsed.pathname === '/') {
