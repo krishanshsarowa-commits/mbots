@@ -1,6 +1,6 @@
 # Bucket M.04 Checkpoint — Briefing, Unified Approval Cards, Heartbeats, Zero-Cloud Alerts (`#6`) & M Bots / M Muse Top-Left Area Switcher
 
-- **Status:** Awaiting Owner Review & Approval
+- **Status:** Approved by owner (2026-12-24)
 - **Branch:** `b9-m04-briefing-approvals-alerts` (branched from approved `b9-m03-chat-channels-muse-voice` at `084e494`)
 - **Charter:** [B9-MOBILE-CHARTER.md](../B9-MOBILE-CHARTER.md)
 - **Approved Plan:** [B9-M04-PLAN.md](./B9-M04-PLAN.md)
@@ -82,4 +82,4 @@
 ---
 
 ## 5. Checkpoint Sign-Off
-- [ ] **Owner approved Bucket M.04** — proceed to present the plan for **Bucket M.05 (Hire / Create Bots, Bot Management, M Muse Pinned Spaces & Connected Apps `#4`)**.
+- [x] **Owner approved Bucket M.04** — proceed to present the plan for **Bucket M.05 (Hire / Create Bots, Bot Management, M Muse Pinned Spaces & Connected Apps `#4`)**.

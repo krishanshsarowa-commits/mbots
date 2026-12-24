@@ -2,7 +2,7 @@
   "expo": {
     "name": "M Bots",
     "slug": "mbots-mobile",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "scheme": "mbots-mobile",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -17,7 +17,7 @@
     },
     "android": {
       "package": "com.mbots.mobile",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "backgroundColor": "#090909",
         "foregroundImage": "./assets/android-icon-foreground.png",

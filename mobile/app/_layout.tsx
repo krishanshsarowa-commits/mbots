@@ -59,6 +59,10 @@ export default function RootLayout() {
         <Stack.Screen name="chat/[minionId]" />
         <Stack.Screen name="channel/[channelId]" />
         <Stack.Screen name="muse/index" />
+        <Stack.Screen name="hire-bot" />
+        <Stack.Screen name="bot/[minionId]" />
+        <Stack.Screen name="apps" />
+        <Stack.Screen name="spaces/[spaceId]" />
         <Stack.Screen
           name="pair"
           options={{

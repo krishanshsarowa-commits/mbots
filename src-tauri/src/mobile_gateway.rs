@@ -13,7 +13,7 @@
 //!   desktop host and are never serialized on any mobile endpoint.
 
 use crate::ApprovalBroker;
-use crate::db::Database;
+use crate::db::{ConnectedApp, Database, Minion, ModelSelectionMode};
 use crate::lan_crypto::{
     base64url_decode, base64url_encode, format_device_fingerprint, hex_encode, hmac_sha256,
     x25519_keypair, x25519_shared_secret, SessionCipher, SessionRole, MAX_FRAME_PLAINTEXT_BYTES,
@@ -24,6 +24,7 @@ use crate::muse_messengers;
 use crate::muse_spaces;
 use crate::scheduler;
 use crate::secrets::{constant_time_eq, fill_os_random, generate_random_token, SecretStore};
+use crate::service;
 use crate::usage::{now_ms, sha256_bytes, sha256_hex};
 use crate::workspace::WorkspaceRoot;
 use rusqlite::{params, OptionalExtension};
@@ -1614,6 +1615,46 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
 
+    // Seed Bucket M.05 realistic Connected Apps (#4) + permissions + bot instructions/memory.
+    // Deliberately embeds a secret canary inside `config_json` to prove mobile NEVER leaks it!
+    {
+        let conn = db.lock_conn()?;
+        conn.execute(
+            "INSERT INTO connected_apps
+             (id, kind, slug, name, category, icon_key, status, config_json, tools_cache_json, last_tested_at, last_error, created_at, updated_at)
+             VALUES
+             ('app-gmail', 'composio', 'gmail', 'Gmail', 'email', 'mail', 'connected',
+              '{\"oauth_secret\":\"sk-CANARY-M05-APP-CONFIG-SECRET\"}',
+              '[{\"name\":\"list_messages\",\"title\":\"List Messages\",\"description\":\"Read inbox threads\",\"riskLevel\":\"read\"},{\"name\":\"send_email\",\"title\":\"Send Email\",\"description\":\"Send an outbound email\",\"riskLevel\":\"send\"},{\"name\":\"create_draft\",\"title\":\"Create Draft\",\"description\":\"Save an email draft\",\"riskLevel\":\"write\"}]',
+              ?1, NULL, ?1, ?1),
+             ('app-stripe', 'composio', 'stripe', 'Stripe', 'finance', 'credit-card', 'connected',
+              '{\"api_key\":\"sk-CANARY-M05-STRIPE-SECRET\"}',
+              '[{\"name\":\"list_invoices\",\"title\":\"List Invoices\",\"description\":\"Inspect Stripe invoices\",\"riskLevel\":\"read\"},{\"name\":\"create_payout\",\"title\":\"Create Payout\",\"description\":\"Transfer funds\",\"riskLevel\":\"money\"}]',
+              ?1, NULL, ?1, ?1),
+             ('app-slack', 'mcp_http', 'slack', 'Slack', 'messaging', 'message-square', 'needs_auth',
+              '{\"token\":\"xoxb-CANARY-M05-SLACK-SECRET\"}',
+              '[{\"name\":\"post_message\",\"title\":\"Post Message\",\"description\":\"Send a Slack channel message\",\"riskLevel\":\"send\"}]',
+              NULL, 'Reconnect OAuth on desktop to refresh Slack access.', ?1, ?1)",
+            params![now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let _ = db.set_minion_app_permission("bot-sales", "app-gmail", "ask_to_act");
+    let _ = db.set_minion_app_permission("bot-cfo", "app-stripe", "ask_to_act");
+    let _ = db.set_minion_app_permission("bot-cfo", "app-gmail", "read_only");
+    let _ = service::set_minion_instructions_impl(
+        &db,
+        &workspace,
+        "bot-sales",
+        "Focus on high-intent enterprise deals like Northstar ($45k). Always draft clear pricing summaries before asking to send.",
+    );
+    let _ = service::set_minion_memory_impl(
+        &db,
+        &workspace,
+        "bot-sales",
+        "- Northstar Enterprise prefers net-30 billing.\n- Primary contact: Elena Vance (elena@northstar.io).",
+    );
+
     let mut rt_raw = MobileGatewayRuntime::new(
         Arc::clone(&db),
         Arc::clone(&workspace),
@@ -2841,6 +2882,86 @@ fn handle_connection(
     }
 }
 
+fn safe_connected_app_json(app: &ConnectedApp) -> JsonValue {
+    // Strictly omit `config_json` so OAuth tokens, Composio keys, and MCP headers NEVER leave desktop.
+    json!({
+        "id": app.id,
+        "kind": app.kind,
+        "slug": app.slug,
+        "name": app.name,
+        "category": app.category,
+        "iconKey": app.icon_key,
+        "status": app.status,
+        "toolCount": app.tools.len(),
+        "lastTestedAt": app.last_tested_at,
+        "lastError": app.last_error,
+    })
+}
+
+fn safe_minion_detail_json(m: &Minion) -> JsonValue {
+    json!({
+        "id": m.id,
+        "name": m.name,
+        "roleId": m.role_id,
+        "characterId": m.character_id,
+        "paletteId": m.palette_id,
+        "pinned": m.pinned_at.is_some(),
+        "permissionLevel": m.permission_level,
+        "modelSelectionMode": m.model_selection_mode.as_str(),
+        "providerId": m.provider_id,
+        "providerAccountId": m.provider_account_id,
+        "modelId": m.model_id,
+        "assignedComputerId": m.assigned_computer_id,
+        "computerAssignmentMode": m.computer_assignment_mode,
+        "createdAt": m.created_at,
+        "updatedAt": m.updated_at,
+    })
+}
+
+fn safe_provider_accounts_json(db: &Database) -> Vec<JsonValue> {
+    db.list_provider_accounts(None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "providerId": a.provider_id,
+                "name": a.name,
+                "enabled": a.enabled,
+                "isDefault": a.profile_kind == "system",
+                "autoEligible": a.auto_eligible,
+            })
+        })
+        .collect()
+}
+
+fn safe_computers_options_json(db: &Database, secrets: &SecretStore) -> Vec<JsonValue> {
+    let mut out = Vec::new();
+    let local_name = db
+        .ensure_local_device_identity(secrets)
+        .map(|l| l.display_name)
+        .unwrap_or_else(|_| "Host PC".into());
+    out.push(json!({
+        "id": "local",
+        "name": local_name,
+        "platform": current_platform_str(),
+        "isLocal": true,
+    }));
+    if let Ok(peers) = db.list_paired_computers_raw() {
+        for p in peers {
+            if p.status == "paired" {
+                out.push(json!({
+                    "id": p.device_id,
+                    "name": p.display_name,
+                    "platform": p.platform,
+                    "isLocal": false,
+                }));
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_encrypted_rpc(
     req: &MobileRpcRequest,
@@ -3601,6 +3722,479 @@ fn dispatch_encrypted_rpc(
             Ok(spaces) => ok(json!({ "spaces": spaces })),
             Err(e) => err("internal_error", &e),
         },
+
+        "muse.spaces.toggle_pin" => {
+            if let Some(denied) = require_full_control("muse.spaces.toggle_pin") {
+                return denied;
+            }
+            let Some(space_id) = req
+                .params
+                .get("spaceId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "spaceId is required.");
+            };
+            match muse_spaces::toggle_muse_space_pin(db, space_id) {
+                Ok(space) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "space": space }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "muse.spaces.delete" => {
+            if let Some(denied) = require_full_control("muse.spaces.delete") {
+                return denied;
+            }
+            let Some(space_id) = req
+                .params
+                .get("spaceId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "spaceId is required.");
+            };
+            match muse_spaces::delete_muse_space(db, space_id) {
+                Ok(()) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "deleted": true, "spaceId": space_id }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        // ---- Bucket M.05: Hire / Create Bots, Bot Management & Connected Apps (#4) ----
+
+        "roles.list" => match db.list_roles() {
+            Ok(roles) => ok(json!({
+                "roles": roles,
+                "accounts": safe_provider_accounts_json(db),
+                "computers": safe_computers_options_json(db, secrets),
+            })),
+            Err(e) => err("internal_error", &e),
+        },
+
+        "roles.create" => {
+            if let Some(denied) = require_full_control("roles.create") {
+                return denied;
+            }
+            let name = req
+                .params
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let purpose = req
+                .params
+                .get("purpose")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let instructions = req
+                .params
+                .get("instructions")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let tone = req
+                .params
+                .get("tone")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("neutral");
+            match db.create_role(name, purpose, instructions, tone) {
+                Ok(role) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "role": role }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "minions.create" => {
+            if let Some(denied) = require_full_control("minions.create") {
+                return denied;
+            }
+            let name = req
+                .params
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let role_id = req
+                .params
+                .get("roleId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let character_id = req
+                .params
+                .get("characterId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("bramble");
+            let palette_id = req
+                .params
+                .get("paletteId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("sky");
+            let instructions = req
+                .params
+                .get("instructions")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut created = match service::create_minion_impl(
+                db,
+                workspace,
+                name,
+                role_id,
+                character_id,
+                palette_id,
+                instructions,
+            ) {
+                Ok(m) => m,
+                Err(e) => return err("invalid_request", &e),
+            };
+
+            if let Some(perm) = req
+                .params
+                .get("permissionLevel")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(updated) = db.set_minion_permission(&created.id, perm) {
+                    created = updated;
+                }
+            }
+            if let Some(mode_str) = req
+                .params
+                .get("modelSelectionMode")
+                .and_then(JsonValue::as_str)
+            {
+                if let Some(mode) = ModelSelectionMode::parse_str(mode_str) {
+                    let acct = req
+                        .params
+                        .get("providerAccountId")
+                        .and_then(JsonValue::as_str);
+                    let model = req.params.get("modelId").and_then(JsonValue::as_str);
+                    if let Ok(updated) =
+                        db.set_minion_primary_choice(&created.id, mode, acct, model, None)
+                    {
+                        created = updated;
+                    }
+                }
+            }
+            if let Some(comp) = req
+                .params
+                .get("assignedComputerId")
+                .and_then(JsonValue::as_str)
+            {
+                if let Ok(updated) = db.set_minion_assigned_computer(&created.id, Some(comp), None)
+                {
+                    created = updated;
+                }
+            }
+            if req.params.get("pinned").and_then(JsonValue::as_bool) == Some(true) {
+                if let Ok(updated) = db.set_minion_pinned(&created.id, true) {
+                    created = updated;
+                }
+            }
+
+            let _ = db.log_mobile_activity(
+                "minion_hired",
+                Some(&hello.phone_id),
+                &hello.display_name,
+                &hello.route_kind,
+                remote_addr,
+                "allowed",
+                &format!("Hired bot '{}' ({}) from mobile.", created.name, created.role_id),
+            );
+            if let Some(cb) = on_change {
+                cb();
+            }
+            ok(json!({ "minion": safe_minion_detail_json(&created) }))
+        }
+
+        "minions.profile.get" => {
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let minion = match db.get_minion(minion_id) {
+                Ok(m) => m,
+                Err(e) => return err("invalid_request", &e),
+            };
+            let instructions = service::get_minion_instructions_impl(db, workspace, minion_id)
+                .map(|i| i.content)
+                .unwrap_or_default();
+            let memory = service::get_minion_memory_impl(db, workspace, minion_id)
+                .unwrap_or_default();
+            let run_log = service::get_minion_run_log_impl(db, workspace, minion_id)
+                .unwrap_or_default();
+            let roles = db.list_roles().unwrap_or_default();
+            let apps: Vec<JsonValue> = db
+                .list_connected_apps()
+                .unwrap_or_default()
+                .iter()
+                .map(safe_connected_app_json)
+                .collect();
+            let app_permissions = db
+                .list_minion_app_permissions(minion_id)
+                .unwrap_or_default();
+            ok(json!({
+                "minion": safe_minion_detail_json(&minion),
+                "instructions": instructions,
+                "memory": memory,
+                "runLog": run_log,
+                "roles": roles,
+                "accounts": safe_provider_accounts_json(db),
+                "computers": safe_computers_options_json(db, secrets),
+                "apps": apps,
+                "appPermissions": app_permissions,
+            }))
+        }
+
+        "minions.update" => {
+            if let Some(denied) = require_full_control("minions.update") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let mut current = match db.get_minion(minion_id) {
+                Ok(m) => m,
+                Err(e) => return err("invalid_request", &e),
+            };
+
+            let next_name = req
+                .params
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&current.name);
+            let next_role = req
+                .params
+                .get("roleId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&current.role_id);
+            let next_char = req
+                .params
+                .get("characterId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&current.character_id);
+            let next_pal = req
+                .params
+                .get("paletteId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&current.palette_id);
+
+            if next_name != current.name
+                || next_role != current.role_id
+                || next_char != current.character_id
+                || next_pal != current.palette_id
+            {
+                current = match service::update_minion_impl(
+                    db, workspace, minion_id, next_name, next_role, next_char, next_pal,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return err("invalid_request", &e),
+                };
+            }
+
+            if let Some(perm) = req
+                .params
+                .get("permissionLevel")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                current = match db.set_minion_permission(minion_id, perm) {
+                    Ok(m) => m,
+                    Err(e) => return err("invalid_request", &e),
+                };
+            }
+            if let Some(pin_val) = req.params.get("pinned").and_then(JsonValue::as_bool) {
+                current = match db.set_minion_pinned(minion_id, pin_val) {
+                    Ok(m) => m,
+                    Err(e) => return err("invalid_request", &e),
+                };
+            }
+            if let Some(mode_str) = req
+                .params
+                .get("modelSelectionMode")
+                .and_then(JsonValue::as_str)
+            {
+                if let Some(mode) = ModelSelectionMode::parse_str(mode_str) {
+                    let acct = req
+                        .params
+                        .get("providerAccountId")
+                        .and_then(JsonValue::as_str);
+                    let model = req.params.get("modelId").and_then(JsonValue::as_str);
+                    current = match db.set_minion_primary_choice(
+                        minion_id, mode, acct, model, None,
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => return err("invalid_request", &e),
+                    };
+                }
+            }
+            if let Some(comp) = req
+                .params
+                .get("assignedComputerId")
+                .and_then(JsonValue::as_str)
+            {
+                current = match db.set_minion_assigned_computer(minion_id, Some(comp), None) {
+                    Ok(m) => m,
+                    Err(e) => return err("invalid_request", &e),
+                };
+            }
+
+            if let Some(cb) = on_change {
+                cb();
+            }
+            ok(json!({ "minion": safe_minion_detail_json(&current) }))
+        }
+
+        "minions.instructions.set" => {
+            if let Some(denied) = require_full_control("minions.instructions.set") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let content = req
+                .params
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            match service::set_minion_instructions_impl(db, workspace, minion_id, content) {
+                Ok(()) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "saved": true, "minionId": minion_id }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "minions.memory.set" => {
+            if let Some(denied) = require_full_control("minions.memory.set") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let content = req
+                .params
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            match service::set_minion_memory_impl(db, workspace, minion_id, content) {
+                Ok(()) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "saved": true, "minionId": minion_id }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "apps.list" => {
+            let apps: Vec<JsonValue> = db
+                .list_connected_apps()
+                .unwrap_or_default()
+                .iter()
+                .map(safe_connected_app_json)
+                .collect();
+            let permissions = db.list_all_minion_app_permissions().unwrap_or_default();
+            ok(json!({
+                "apps": apps,
+                "permissions": permissions,
+            }))
+        }
+
+        "apps.permission.set" => {
+            if let Some(denied) = require_full_control("apps.permission.set") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let Some(app_id) = req
+                .params
+                .get("appId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "appId is required.");
+            };
+            let access_mode = req
+                .params
+                .get("accessMode")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("off");
+            match db.set_minion_app_permission(minion_id, app_id, access_mode) {
+                Ok(permission) => {
+                    let _ = db.log_mobile_activity(
+                        "app_permission_changed",
+                        Some(&hello.phone_id),
+                        &hello.display_name,
+                        &hello.route_kind,
+                        remote_addr,
+                        "allowed",
+                        &format!("Set app '{app_id}' access for '{minion_id}' to '{access_mode}'."),
+                    );
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({
+                        "minionId": minion_id,
+                        "appId": app_id,
+                        "accessMode": access_mode,
+                        "permission": permission,
+                    }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
 
         "muse.heartbeats.list" => {
             let heartbeats = match muse_spaces::list_muse_heartbeats(db) {
@@ -5752,6 +6346,173 @@ mod tests {
 
         let all = format!("{ro_brief}{ro_appr}{decided}{decided_tg}{ack_brief}");
         assert!(!all.contains(canary), "Secret canary must never leak!");
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn b9_m05_hire_bot_profile_apps_permissions_spaces_and_zero_secret_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("MBots")).unwrap());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+
+        let canary_store = "sk-CANARY-M05-STORE-9988";
+        let canary_cfg = "sk-CANARY-M05-CONFIG-JSON-7766";
+        secrets.set("composio_api_key", canary_store).unwrap();
+
+        let now = now_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO connected_apps
+                 (id, kind, slug, name, category, icon_key, status, config_json, tools_cache_json, created_at, updated_at)
+                 VALUES ('app-gmail', 'composio', 'gmail', 'Gmail', 'email', 'mail', 'connected', ?1,
+                         '[{\"name\":\"send_email\"}]', ?2, ?2)",
+                params![format!("{{\"secret\":\"{canary_cfg}\"}}"), now],
+            )
+            .unwrap();
+        }
+        let seeded_space =
+            muse_spaces::create_muse_space_from_prompt(&db, "Track weekly deliverables").unwrap();
+
+        let rt = Arc::new(MobileGatewayRuntime::new_loopback_for_test_with_workspace(
+            Arc::clone(&db),
+            Arc::clone(&workspace),
+            Arc::clone(&secrets),
+        ));
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        let port = ov.bound_port.unwrap();
+
+        // 1. Read-only phone can read roles & apps, but gets `scope_denied` on all M.05 write RPCs.
+        let ro_inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("read_only".into()), None)
+            .unwrap();
+        let ro_code = normalize_pairing_code(ro_inv.pairing_code.as_deref().unwrap());
+        let mut ro = ws_connect_and_handshake(port, "pair", "phone-m05-ro", "lan", &ro_code, Some(&ro_inv.id))
+            .expect("pair ro");
+        assert_eq!(ro.rpc("ro0", "pair.complete", json!({}))["ok"], true);
+        let ro_roles = ro.rpc("ro1", "roles.list", json!({}));
+        assert_eq!(ro_roles["ok"], true);
+        assert!(!ro_roles["result"]["roles"].as_array().unwrap().is_empty());
+        let ro_apps = ro.rpc("ro2", "apps.list", json!({}));
+        assert_eq!(ro_apps["ok"], true);
+        assert_eq!(ro_apps["result"]["apps"][0]["name"], "Gmail");
+        assert!(ro_apps["result"]["apps"][0].get("configJson").is_none());
+
+        for (idx, (method, params)) in [
+            ("roles.create", json!({ "name": "Legal", "purpose": "Contracts", "instructions": "Review", "tone": "neutral" })),
+            ("minions.create", json!({ "name": "Nova", "roleId": "sales" })),
+            ("apps.permission.set", json!({ "minionId": "x", "appId": "app-gmail", "accessMode": "read_only" })),
+            ("muse.spaces.toggle_pin", json!({ "spaceId": seeded_space.id })),
+            ("muse.spaces.delete", json!({ "spaceId": seeded_space.id })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = ro.rpc(&format!("ro-deny-{idx}"), method, params);
+            assert_eq!(res["ok"], false, "{method} should deny read_only");
+            assert_eq!(res["error"]["code"], "scope_denied");
+        }
+
+        // 2. Full-control phone creates a custom role, hires a bot, updates instructions/memory,
+        //    sets Connected App permission, and pins/deletes an M Muse Space!
+        let fc_inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("full_control".into()), None)
+            .unwrap();
+        let fc_code = normalize_pairing_code(fc_inv.pairing_code.as_deref().unwrap());
+        let mut fc = ws_connect_and_handshake(port, "pair", "phone-m05-fc", "lan", &fc_code, Some(&fc_inv.id))
+            .expect("pair fc");
+        assert_eq!(fc.rpc("fc0", "pair.complete", json!({}))["ok"], true);
+
+        let custom_role = fc.rpc(
+            "fc1",
+            "roles.create",
+            json!({
+                "name": "Growth Partner",
+                "purpose": "Grow inbound leads",
+                "instructions": "Audit funnel conversion weekly.",
+                "tone": "emerald"
+            }),
+        );
+        assert_eq!(custom_role["ok"], true);
+        let role_id = custom_role["result"]["role"]["id"].as_str().unwrap().to_string();
+
+        let hired = fc.rpc(
+            "fc2",
+            "minions.create",
+            json!({
+                "name": "Saffron",
+                "roleId": role_id,
+                "characterId": "saffron",
+                "paletteId": "amber",
+                "permissionLevel": "ask",
+                "instructions": "Send weekly funnel recap every Friday.",
+                "assignedComputerId": "auto"
+            }),
+        );
+        assert_eq!(hired["ok"], true);
+        let bot_id = hired["result"]["minion"]["id"].as_str().unwrap().to_string();
+        assert_eq!(hired["result"]["minion"]["computerAssignmentMode"], "auto");
+
+        // Update instructions, memory, and Connected App permission (Off -> Can act)
+        assert_eq!(
+            fc.rpc(
+                "fc3",
+                "minions.instructions.set",
+                json!({ "minionId": bot_id, "content": "Updated Friday funnel checklist." })
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            fc.rpc(
+                "fc4",
+                "minions.memory.set",
+                json!({ "minionId": bot_id, "content": "- Target CPA: $120" })
+            )["ok"],
+            true
+        );
+        let perm_set = fc.rpc(
+            "fc5",
+            "apps.permission.set",
+            json!({ "minionId": bot_id, "appId": "app-gmail", "accessMode": "ask_to_act" }),
+        );
+        assert_eq!(perm_set["ok"], true);
+
+        let profile = fc.rpc("fc6", "minions.profile.get", json!({ "minionId": bot_id }));
+        assert_eq!(profile["ok"], true);
+        assert!(profile["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Updated Friday funnel checklist"));
+        assert!(profile["result"]["memory"]
+            .as_str()
+            .unwrap()
+            .contains("Target CPA: $120"));
+        assert_eq!(profile["result"]["appPermissions"][0]["accessMode"], "ask_to_act");
+
+        // Toggle Space pin & delete cleanly
+        let toggled_pin = fc.rpc(
+            "fc7",
+            "muse.spaces.toggle_pin",
+            json!({ "spaceId": seeded_space.id }),
+        );
+        assert_eq!(toggled_pin["ok"], true);
+        assert_eq!(toggled_pin["result"]["space"]["pinned"], !seeded_space.pinned);
+        let deleted = fc.rpc("fc8", "muse.spaces.delete", json!({ "spaceId": seeded_space.id }));
+        assert_eq!(deleted["ok"], true);
+
+        // Zero secret canary leaked from SecretStore OR connected_apps.config_json!
+        let all_wire = format!("{ro_roles}{ro_apps}{custom_role}{hired}{perm_set}{profile}{toggled_pin}");
+        assert!(!all_wire.contains(canary_store), "SecretStore canary leaked!");
+        assert!(!all_wire.contains(canary_cfg), "ConnectedApp config_json secret leaked!");
 
         rt.shutdown();
     }

@@ -307,4 +307,74 @@ describe('Offline SQLite Cache & Keystore TokenVault (D-M4, D-M5)', () => {
     expect(cache.getBriefing('pc-1')).toBeNull();
     expect(cache.getHeartbeats('pc-1')).toBeNull();
   });
+
+  it('caches roles, Connected Apps (#4) without secrets, and M Muse Pinned Spaces (M.05)', () => {
+    const cache = new InMemoryOfflineCache();
+    cache.upsertComputer(sampleComputer('pc-1', 'Main PC', true));
+
+    cache.saveRolesAndOptions('pc-1', {
+      roles: [
+        {
+          id: 'sales',
+          name: 'Sales Executive',
+          purpose: 'Pipeline',
+          instructions: 'Follow up',
+          tone: 'Direct',
+          builtin: true,
+        },
+      ],
+      accounts: [],
+      computers: [{ id: 'local', name: 'Main PC', platform: 'windows', isLocal: true }],
+    });
+    expect(cache.getRolesAndOptions('pc-1')?.roles).toHaveLength(1);
+
+    cache.saveConnectedApps('pc-1', {
+      apps: [
+        {
+          id: 'app-gmail',
+          kind: 'composio',
+          slug: 'gmail',
+          name: 'Gmail',
+          category: 'email',
+          iconKey: 'mail',
+          status: 'connected',
+          toolCount: 3,
+          lastTestedAt: Date.now(),
+          lastError: null,
+        },
+      ],
+      permissions: [
+        {
+          minionId: 'bot-sales',
+          appId: 'app-gmail',
+          accessMode: 'ask_to_act',
+          updatedAt: Date.now(),
+        },
+      ],
+    });
+    expect(cache.getConnectedApps('pc-1')?.apps[0]?.name).toBe('Gmail');
+    expect(cache.getConnectedApps('pc-1')?.permissions[0]?.accessMode).toBe('ask_to_act');
+
+    cache.saveMuseSpaces('pc-1', [
+      {
+        id: 'sp-1',
+        title: 'Sales Deals',
+        description: 'Track active deals',
+        iconKey: 'layers',
+        templateKind: 'deals',
+        pinned: true,
+        sortOrder: 0,
+        badgeCount: 1,
+        widgets: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    ]);
+    expect(cache.getMuseSpaces('pc-1')[0]?.title).toBe('Sales Deals');
+
+    cache.clearWorkspaceCache();
+    expect(cache.getRolesAndOptions('pc-1')).toBeNull();
+    expect(cache.getConnectedApps('pc-1')).toBeNull();
+    expect(cache.getMuseSpaces('pc-1')).toHaveLength(0);
+  });
 });

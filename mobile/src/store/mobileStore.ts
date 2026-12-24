@@ -14,6 +14,7 @@
 import { Platform } from 'react-native';
 import { create } from 'zustand';
 import type {
+  MobileAppAccessMode,
   MobileAttachmentInput,
   MobileBriefingSnapshot,
   MobileChannelMessage,
@@ -21,8 +22,16 @@ import type {
   MobileChannelSummary,
   MobileChatMessage,
   MobileChatStreamPayload,
+  MobileConnectedAppSummary,
+  MobileMinionAppPermission,
+  MobileMinionDetail,
+  MobileMinionProfileResult,
   MobileMinionSummary,
+  MobileMuseSpace,
+  MobilePairedComputerOption,
+  MobileRoleSummary,
   MobileRouteKind,
+  MobileSafeProviderAccount,
   MobileThreadSummary,
   MuseApprovalTargetKind,
 } from '../../../shared/mobile-protocol';
@@ -31,11 +40,13 @@ import {
   GatewayClientError,
   MbotsGatewayClient,
   type MobileApprovalsInboxResult,
+  type MobileConnectedAppsResult,
   type MobileHeartbeatsListResult,
   type MobileMuseMessage,
   type MobileMuseProposalResolveResult,
   type MobileMuseTask,
   type MobileMuseThread,
+  type MobileRolesAndOptionsResult,
   type MusePulseOverviewResult,
 } from '../net/gatewayClient';
 import {
@@ -106,6 +117,14 @@ interface MobileAppState {
   briefing: MobileBriefingSnapshot | null;
   heartbeats: MobileHeartbeatsListResult;
 
+  // Bucket M.05: Hire / Create Bots, Bot Management, Connected Apps (#4) & M Muse Spaces
+  roles: MobileRoleSummary[];
+  providerAccounts: MobileSafeProviderAccount[];
+  computerOptions: MobilePairedComputerOption[];
+  connectedApps: MobileConnectedAppSummary[];
+  appPermissions: MobileMinionAppPermission[];
+  museSpaces: MobileMuseSpace[];
+
   // Bucket M.03: Conversations, live streaming & FIFO offline outbox
   minionExpressions: Record<string, BotExpression>;
   threadsByMinion: Record<string, MobileThreadSummary[]>;
@@ -156,6 +175,55 @@ interface MobileAppState {
   acknowledgeBriefing: (runIds?: string[]) => Promise<void>;
   acknowledgeHeartbeat: (runId: string) => Promise<void>;
 
+  // Bucket M.05 actions (all mutations strictly live-verified, never queued offline)
+  loadRolesAndOptions: () => Promise<MobileRolesAndOptionsResult>;
+  createCustomRole: (params: {
+    name: string;
+    purpose: string;
+    instructions: string;
+    tone?: string;
+  }) => Promise<MobileRoleSummary>;
+  hireMinion: (params: {
+    name: string;
+    roleId: string;
+    characterId: string;
+    paletteId: string;
+    instructions?: string;
+    permissionLevel?: string;
+    modelSelectionMode?: 'auto' | 'fixed';
+    providerAccountId?: string | null;
+    modelId?: string | null;
+    assignedComputerId?: string | null;
+    pinned?: boolean;
+  }) => Promise<MobileMinionDetail>;
+  loadMinionProfile: (minionId: string) => Promise<MobileMinionProfileResult>;
+  updateMinionProfile: (params: {
+    minionId: string;
+    name?: string;
+    roleId?: string;
+    characterId?: string;
+    paletteId?: string;
+    permissionLevel?: string;
+    pinned?: boolean;
+    modelSelectionMode?: 'auto' | 'fixed';
+    providerAccountId?: string | null;
+    modelId?: string | null;
+    assignedComputerId?: string | null;
+  }) => Promise<MobileMinionDetail>;
+  saveMinionInstructions: (minionId: string, content: string) => Promise<void>;
+  saveMinionMemory: (minionId: string, content: string) => Promise<void>;
+  loadConnectedApps: () => Promise<MobileConnectedAppsResult>;
+  setAppPermission: (
+    minionId: string,
+    appId: string,
+    accessMode: MobileAppAccessMode,
+  ) => Promise<void>;
+  loadMuseSpaces: () => Promise<MobileMuseSpace[]>;
+  createMuseSpace: (prompt: string) => Promise<MobileMuseSpace>;
+  toggleMuseChecklist: (widgetId: string, itemId: string) => Promise<MobileMuseSpace>;
+  toggleMuseSpacePin: (spaceId: string) => Promise<MobileMuseSpace>;
+  deleteMuseSpace: (spaceId: string) => Promise<void>;
+
   // Bucket M.03 actions
   loadMinionThreads: (minionId: string) => Promise<MobileThreadSummary[]>;
   createMinionThread: (minionId: string, title?: string) => Promise<MobileThreadSummary>;
@@ -190,7 +258,7 @@ interface MobileAppState {
 }
 
 const gatewayClient = new MbotsGatewayClient();
-const APP_VERSION = '0.4.0';
+const APP_VERSION = '0.5.0';
 let outboxCounter = 0;
 
 const EMPTY_APPROVALS: MobileApprovalsInboxResult = {
@@ -582,6 +650,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     approvalsInbox: EMPTY_APPROVALS,
     briefing: null,
     heartbeats: EMPTY_HEARTBEATS,
+    roles: [],
+    providerAccounts: [],
+    computerOptions: [],
+    connectedApps: [],
+    appPermissions: [],
+    museSpaces: [],
 
     minionExpressions: {},
     threadsByMinion: {},
@@ -618,6 +692,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const approvalsInbox = (activeId ? cache.getApprovalsInbox(activeId) : null) ?? EMPTY_APPROVALS;
       const briefing = activeId ? cache.getBriefing(activeId) : null;
       const heartbeats = (activeId ? cache.getHeartbeats(activeId) : null) ?? EMPTY_HEARTBEATS;
+      const rolesCache = activeId ? cache.getRolesAndOptions(activeId) : null;
+      const appsCache = activeId ? cache.getConnectedApps(activeId) : null;
+      const museSpaces = activeId ? cache.getMuseSpaces(activeId) : [];
 
       set({
         hydrated: true,
@@ -637,6 +714,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         approvalsInbox,
         briefing,
         heartbeats,
+        roles: rolesCache?.roles ?? [],
+        providerAccounts: rolesCache?.accounts ?? [],
+        computerOptions: rolesCache?.computers ?? [],
+        connectedApps: appsCache?.apps ?? [],
+        appPermissions: appsCache?.permissions ?? [],
+        museSpaces,
         connectionState:
           initial?.status === 'revoked'
             ? 'revoked'
@@ -685,17 +768,31 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
         await defaultTokenVault.saveDeviceToken(pairResult.hostDeviceId, pairResult.deviceToken);
 
-        const [identity, summary, channelsRes, museOv, approvalsRes, briefingRes, heartbeatsRes, pingRes] =
-          await Promise.all([
-            gatewayClient.getHostIdentity().catch(() => null),
-            gatewayClient.getWorkspaceSummary().catch(() => null),
-            gatewayClient.listChannels().catch(() => null),
-            gatewayClient.getMuseOverview().catch(() => null),
-            gatewayClient.listApprovals().catch(() => null),
-            gatewayClient.getBriefing(24).catch(() => null),
-            gatewayClient.listHeartbeats().catch(() => null),
-            gatewayClient.ping().catch(() => null),
-          ]);
+        const [
+          identity,
+          summary,
+          channelsRes,
+          museOv,
+          approvalsRes,
+          briefingRes,
+          heartbeatsRes,
+          rolesRes,
+          appsRes,
+          spacesRes,
+          pingRes,
+        ] = await Promise.all([
+          gatewayClient.getHostIdentity().catch(() => null),
+          gatewayClient.getWorkspaceSummary().catch(() => null),
+          gatewayClient.listChannels().catch(() => null),
+          gatewayClient.getMuseOverview().catch(() => null),
+          gatewayClient.listApprovals().catch(() => null),
+          gatewayClient.getBriefing(24).catch(() => null),
+          gatewayClient.listHeartbeats().catch(() => null),
+          gatewayClient.listRoles().catch(() => null),
+          gatewayClient.listConnectedApps().catch(() => null),
+          gatewayClient.listMuseSpaces().catch(() => null),
+          gatewayClient.ping().catch(() => null),
+        ]);
 
         const availableRoutes: AvailableRouteRecord[] =
           identity?.availableRoutes?.map((r) => ({
@@ -750,6 +847,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         cache.saveApprovalsInbox(record.hostDeviceId, nextApprovals);
         if (nextBriefing) cache.saveBriefing(record.hostDeviceId, nextBriefing);
         cache.saveHeartbeats(record.hostDeviceId, nextHeartbeats);
+        if (rolesRes) cache.saveRolesAndOptions(record.hostDeviceId, rolesRes);
+        if (appsRes) cache.saveConnectedApps(record.hostDeviceId, appsRes);
+        if (spacesRes) cache.saveMuseSpaces(record.hostDeviceId, spacesRes.spaces);
 
         const pulse = mapMusePulse(
           record.hostDeviceId,
@@ -772,6 +872,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           approvalsInbox: nextApprovals,
           briefing: nextBriefing,
           heartbeats: nextHeartbeats,
+          roles: rolesRes?.roles ?? [],
+          providerAccounts: rolesRes?.accounts ?? [],
+          computerOptions: rolesRes?.computers ?? [],
+          connectedApps: appsRes?.apps ?? [],
+          appPermissions: appsRes?.permissions ?? [],
+          museSpaces: spacesRes?.spaces ?? [],
           outbox: cache.listOutbox(record.hostDeviceId),
           connectionState: 'online',
           activeRouteKind: session.routeKind,
@@ -913,6 +1019,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           approvalsRes,
           briefingRes,
           heartbeatsRes,
+          rolesRes,
+          appsRes,
+          spacesRes,
           pingRes,
         ] = await Promise.all([
           gatewayClient.getHostIdentity().catch(() => null),
@@ -922,6 +1031,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           gatewayClient.listApprovals().catch(() => null),
           gatewayClient.getBriefing(24).catch(() => null),
           gatewayClient.listHeartbeats().catch(() => null),
+          gatewayClient.listRoles().catch(() => null),
+          gatewayClient.listConnectedApps().catch(() => null),
+          gatewayClient.listMuseSpaces().catch(() => null),
           gatewayClient.ping().catch(() => null),
         ]);
 
@@ -960,6 +1072,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         if (approvalsRes) cache.saveApprovalsInbox(activeId, approvalsRes);
         if (briefingRes?.briefing) cache.saveBriefing(activeId, briefingRes.briefing);
         if (heartbeatsRes) cache.saveHeartbeats(activeId, heartbeatsRes);
+        if (rolesRes) cache.saveRolesAndOptions(activeId, rolesRes);
+        if (appsRes) cache.saveConnectedApps(activeId, appsRes);
+        if (spacesRes) cache.saveMuseSpaces(activeId, spacesRes.spaces);
 
         const pulse = mapMusePulse(
           activeId,
@@ -981,6 +1096,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           approvalsInbox: nextApprovals,
           briefing: nextBriefing,
           heartbeats: nextHeartbeats,
+          roles: rolesRes?.roles ?? get().roles,
+          providerAccounts: rolesRes?.accounts ?? get().providerAccounts,
+          computerOptions: rolesRes?.computers ?? get().computerOptions,
+          connectedApps: appsRes?.apps ?? get().connectedApps,
+          appPermissions: appsRes?.permissions ?? get().appPermissions,
+          museSpaces: spacesRes?.spaces ?? get().museSpaces,
           outbox: cache.listOutbox(activeId),
           lastPingMs: pingRes?.latencyMs ?? get().lastPingMs,
           connectionState: 'online',
@@ -1028,6 +1149,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       gatewayClient.disconnect();
       cache.setPreference('active_host_device_id', hostDeviceId);
       const comp = cache.listComputers().find((c) => c.hostDeviceId === hostDeviceId);
+      const rolesCache = cache.getRolesAndOptions(hostDeviceId);
+      const appsCache = cache.getConnectedApps(hostDeviceId);
       set({
         activeHostDeviceId: hostDeviceId,
         minions: cache.listMinions(hostDeviceId),
@@ -1038,6 +1161,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         approvalsInbox: cache.getApprovalsInbox(hostDeviceId) ?? EMPTY_APPROVALS,
         briefing: cache.getBriefing(hostDeviceId),
         heartbeats: cache.getHeartbeats(hostDeviceId) ?? EMPTY_HEARTBEATS,
+        roles: rolesCache?.roles ?? [],
+        providerAccounts: rolesCache?.accounts ?? [],
+        computerOptions: rolesCache?.computers ?? [],
+        connectedApps: appsCache?.apps ?? [],
+        appPermissions: appsCache?.permissions ?? [],
+        museSpaces: cache.getMuseSpaces(hostDeviceId),
         outbox: cache.listOutbox(hostDeviceId),
         threadsByMinion: {},
         messagesByThread: {},
@@ -1073,6 +1202,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const next = pickInitialComputer(remaining, null);
       const nextId = next?.hostDeviceId ?? null;
       cache.setPreference('active_host_device_id', nextId ?? '');
+      const rolesCache = nextId ? cache.getRolesAndOptions(nextId) : null;
+      const appsCache = nextId ? cache.getConnectedApps(nextId) : null;
       set({
         computers: remaining,
         activeHostDeviceId: nextId,
@@ -1084,6 +1215,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         approvalsInbox: (nextId ? cache.getApprovalsInbox(nextId) : null) ?? EMPTY_APPROVALS,
         briefing: nextId ? cache.getBriefing(nextId) : null,
         heartbeats: (nextId ? cache.getHeartbeats(nextId) : null) ?? EMPTY_HEARTBEATS,
+        roles: rolesCache?.roles ?? [],
+        providerAccounts: rolesCache?.accounts ?? [],
+        computerOptions: rolesCache?.computers ?? [],
+        connectedApps: appsCache?.apps ?? [],
+        appPermissions: appsCache?.permissions ?? [],
+        museSpaces: nextId ? cache.getMuseSpaces(nextId) : [],
         outbox: nextId ? cache.listOutbox(nextId) : [],
         threadsByMinion: {},
         messagesByThread: {},
@@ -1115,6 +1252,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         approvalsInbox: EMPTY_APPROVALS,
         briefing: null,
         heartbeats: EMPTY_HEARTBEATS,
+        roles: [],
+        providerAccounts: [],
+        computerOptions: [],
+        connectedApps: [],
+        appPermissions: [],
+        museSpaces: [],
         outbox: [],
       });
     },
@@ -1725,6 +1868,235 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       }
       await gatewayClient.acknowledgeHeartbeat(runId);
       await get().refreshActiveComputer();
+    },
+
+    // ---- Bucket M.05: Hire / Create Bots, Bot Management, Connected Apps (#4) & M Muse Spaces ----
+
+    loadRolesAndOptions: async () => {
+      const activeId = get().activeHostDeviceId;
+      const cache = getOfflineCache();
+      const cached = activeId ? cache.getRolesAndOptions(activeId) : null;
+      if (cached) {
+        set({
+          roles: cached.roles,
+          providerAccounts: cached.accounts,
+          computerOptions: cached.computers,
+        });
+      }
+      if (!activeId || !gatewayClient.connected) {
+        return cached ?? { roles: [], accounts: [], computers: [] };
+      }
+      const res = await gatewayClient.listRoles();
+      cache.saveRolesAndOptions(activeId, res);
+      set({
+        roles: res.roles,
+        providerAccounts: res.accounts,
+        computerOptions: res.computers,
+      });
+      return res;
+    },
+
+    createCustomRole: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Creating a custom role requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.createRole(params);
+      await get().loadRolesAndOptions();
+      return res.role;
+    },
+
+    hireMinion: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Hiring a bot requires a live desktop connection and is never queued offline.',
+        );
+      }
+      const res = await gatewayClient.createMinion(params);
+      await get().refreshActiveComputer();
+      return res.minion;
+    },
+
+    loadMinionProfile: async (minionId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Connect to desktop to load full bot instructions, memory, and app permissions.',
+        );
+      }
+      const profile = await gatewayClient.getMinionProfile(minionId);
+      const activeId = get().activeHostDeviceId;
+      if (activeId) {
+        const cache = getOfflineCache();
+        cache.saveRolesAndOptions(activeId, {
+          roles: profile.roles,
+          accounts: profile.accounts,
+          computers: profile.computers,
+        });
+        set({
+          roles: profile.roles,
+          providerAccounts: profile.accounts,
+          computerOptions: profile.computers,
+          connectedApps: profile.apps,
+        });
+      }
+      return profile;
+    },
+
+    updateMinionProfile: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Editing a bot profile requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.updateMinion(params);
+      await get().refreshActiveComputer();
+      return res.minion;
+    },
+
+    saveMinionInstructions: async (minionId, content) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Saving bot instructions requires a live desktop connection.',
+        );
+      }
+      await gatewayClient.setMinionInstructions(minionId, content);
+    },
+
+    saveMinionMemory: async (minionId, content) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Saving bot memory requires a live desktop connection.',
+        );
+      }
+      await gatewayClient.setMinionMemory(minionId, content);
+    },
+
+    loadConnectedApps: async () => {
+      const activeId = get().activeHostDeviceId;
+      const cache = getOfflineCache();
+      const cached = activeId ? cache.getConnectedApps(activeId) : null;
+      if (cached) {
+        set({
+          connectedApps: cached.apps,
+          appPermissions: cached.permissions,
+        });
+      }
+      if (!activeId || !gatewayClient.connected) {
+        return cached ?? { apps: [], permissions: [] };
+      }
+      const res = await gatewayClient.listConnectedApps();
+      cache.saveConnectedApps(activeId, res);
+      set({
+        connectedApps: res.apps,
+        appPermissions: res.permissions,
+      });
+      return res;
+    },
+
+    setAppPermission: async (minionId, appId, accessMode) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Changing Connected App permissions requires a live desktop connection.',
+        );
+      }
+      await gatewayClient.setAppPermission(minionId, appId, accessMode);
+      await get().loadConnectedApps();
+    },
+
+    loadMuseSpaces: async () => {
+      const activeId = get().activeHostDeviceId;
+      const cache = getOfflineCache();
+      const cached = activeId ? cache.getMuseSpaces(activeId) : [];
+      if (cached.length > 0) {
+        set({ museSpaces: cached });
+      }
+      if (!activeId || !gatewayClient.connected) {
+        return cached;
+      }
+      const res = await gatewayClient.listMuseSpaces();
+      cache.saveMuseSpaces(activeId, res.spaces);
+      set({ museSpaces: res.spaces });
+      return res.spaces;
+    },
+
+    createMuseSpace: async (prompt) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Creating an M Muse Space requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.createMuseSpace(prompt);
+      const activeId = get().activeHostDeviceId;
+      const list = await gatewayClient.listMuseSpaces();
+      if (activeId) {
+        getOfflineCache().saveMuseSpaces(activeId, list.spaces);
+      }
+      set({ museSpaces: list.spaces });
+      void get().refreshActiveComputer();
+      return res.space;
+    },
+
+    toggleMuseChecklist: async (widgetId, itemId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Toggling a Space checklist item requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.toggleMuseChecklist(widgetId, itemId);
+      const activeId = get().activeHostDeviceId;
+      const updated = get().museSpaces.map((sp) => (sp.id === res.space.id ? res.space : sp));
+      const finalSpaces = updated.some((sp) => sp.id === res.space.id)
+        ? updated
+        : [res.space, ...updated];
+      if (activeId) {
+        getOfflineCache().saveMuseSpaces(activeId, finalSpaces);
+      }
+      set({ museSpaces: finalSpaces });
+      return res.space;
+    },
+
+    toggleMuseSpacePin: async (spaceId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Pinning or unpinning a Space requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.toggleMuseSpacePin(spaceId);
+      const activeId = get().activeHostDeviceId;
+      const list = await gatewayClient.listMuseSpaces();
+      if (activeId) {
+        getOfflineCache().saveMuseSpaces(activeId, list.spaces);
+      }
+      set({ museSpaces: list.spaces });
+      return res.space;
+    },
+
+    deleteMuseSpace: async (spaceId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Deleting a Space requires a live desktop connection.',
+        );
+      }
+      await gatewayClient.deleteMuseSpace(spaceId);
+      const activeId = get().activeHostDeviceId;
+      const list = await gatewayClient.listMuseSpaces();
+      if (activeId) {
+        getOfflineCache().saveMuseSpaces(activeId, list.spaces);
+      }
+      set({ museSpaces: list.spaces });
+      void get().refreshActiveComputer();
     },
   };
 });

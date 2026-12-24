@@ -273,6 +273,82 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
     const pushedAppr = await liveApprovalPush;
     expect(pushedAppr.summary).toContain('Northstar');
 
+    // 4f. Bucket M.05: Hire / Create Bot, Bot Profile/Instructions/Memory, Connected Apps (#4) & M Muse Spaces!
+    const rolesRes = await client.listRoles();
+    expect(rolesRes.roles.length).toBeGreaterThanOrEqual(5);
+    expect(rolesRes.computers.some((c) => c.id === 'local')).toBe(true);
+
+    const createdRole = await client.createRole({
+      name: 'Growth Partner',
+      purpose: 'Drive weekly pipeline expansion',
+      instructions: 'Audit inbound funnels every Friday.',
+      tone: 'emerald',
+    });
+    expect(createdRole.role.name).toBe('Growth Partner');
+
+    const hiredRes = await client.createMinion({
+      name: 'Saffron',
+      roleId: createdRole.role.id,
+      characterId: 'saffron',
+      paletteId: 'amber',
+      permissionLevel: 'full',
+      instructions: 'Send concise weekly conversion recaps.',
+      assignedComputerId: 'auto',
+    });
+    expect(hiredRes.minion.name).toBe('Saffron');
+    expect(hiredRes.minion.computerAssignmentMode).toBe('auto');
+
+    await client.setMinionInstructions(hiredRes.minion.id, 'Updated weekly funnel playbook.');
+    await client.setMinionMemory(hiredRes.minion.id, '- Target CPA: $120');
+
+    const appsBefore = await client.listConnectedApps();
+    expect(appsBefore.apps.some((a) => a.name === 'Gmail')).toBe(true);
+    expect(appsBefore.apps.some((a) => a.name === 'Stripe')).toBe(true);
+    expect(appsBefore.apps.some((a) => a.name === 'Slack')).toBe(true);
+
+    const permSet = await client.setAppPermission(hiredRes.minion.id, 'app-gmail', 'ask_to_act');
+    expect(permSet.accessMode).toBe('ask_to_act');
+
+    const profileRes = await client.getMinionProfile(hiredRes.minion.id);
+    expect(profileRes.instructions).toContain('Updated weekly funnel playbook.');
+    expect(profileRes.memory).toContain('Target CPA: $120');
+    expect(
+      profileRes.appPermissions.some((p) => p.appId === 'app-gmail' && p.accessMode === 'ask_to_act'),
+    ).toBe(true);
+
+    const updatedMinion = await client.updateMinion({
+      minionId: hiredRes.minion.id,
+      name: 'Saffron Prime',
+      pinned: true,
+    });
+    expect(updatedMinion.minion.name).toBe('Saffron Prime');
+    expect(updatedMinion.minion.pinned).toBe(true);
+
+    // M Muse Spaces: list, create, toggle checklist, toggle pin, delete!
+    const spacesBefore = await client.listMuseSpaces();
+    expect(spacesBefore.spaces.length).toBeGreaterThanOrEqual(1);
+
+    const createdSpace = await client.createMuseSpace('Track weekly deliverables');
+    expect(createdSpace.space.title.length).toBeGreaterThan(0);
+
+    const checklistWidget = createdSpace.space.widgets.find((w) =>
+      w.items.some((i) => i.done !== null && i.done !== undefined),
+    );
+    if (checklistWidget) {
+      const targetItem = checklistWidget.items.find((i) => i.done !== null && i.done !== undefined)!;
+      const beforeDone = targetItem.done;
+      const toggled = await client.toggleMuseChecklist(checklistWidget.id, targetItem.id);
+      const afterWidget = toggled.space.widgets.find((w) => w.id === checklistWidget.id)!;
+      const afterItem = afterWidget.items.find((i) => i.id === targetItem.id)!;
+      expect(afterItem.done).toBe(!beforeDone);
+    }
+
+    const pinnedToggle = await client.toggleMuseSpacePin(createdSpace.space.id);
+    expect(pinnedToggle.space.pinned).toBe(!createdSpace.space.pinned);
+
+    const deletedSpace = await client.deleteMuseSpace(createdSpace.space.id);
+    expect(deletedSpace.deleted).toBe(true);
+
     // Verify ZERO desktop canary secrets leaked across ANY mobile payload!
     const allWire = JSON.stringify({
       health,
@@ -289,10 +365,19 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
       inboxBefore,
       hbsBefore,
       pushedAppr,
+      rolesRes,
+      hiredRes,
+      appsBefore,
+      profileRes,
+      spacesBefore,
+      createdSpace,
     });
     expect(allWire).not.toContain('sk-CANARY-M02-COMPOSIO-998877');
     expect(allWire).not.toContain('777:CANARY-M02-TG-TOKEN');
     expect(allWire).not.toContain('sk-CANARY-M02-VOICE-5544');
+    expect(allWire).not.toContain('sk-CANARY-M05-APP-CONFIG-SECRET');
+    expect(allWire).not.toContain('sk-CANARY-M05-STRIPE-SECRET');
+    expect(allWire).not.toContain('xoxb-CANARY-M05-SLACK-SECRET');
 
     // 5. Disconnect and reconnect using the saved Keystore deviceToken + pinned host fingerprint
     client.disconnect();

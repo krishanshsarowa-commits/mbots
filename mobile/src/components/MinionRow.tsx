@@ -1,6 +1,6 @@
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { ChevronRight, Pin } from 'lucide-react-native';
+import { ChevronRight, Pin, SlidersHorizontal } from 'lucide-react-native';
 import type { MobileMinionSummary } from '../../../shared/mobile-protocol';
 import type { BotExpression } from '../minions/sprites';
 import { MONO_FONT, type NothingPalette } from '../theme/tokens';
@@ -12,6 +12,7 @@ export interface MinionRowProps {
   palette: NothingPalette;
   monoAvatars: boolean;
   onPress: () => void;
+  onPressProfile?: () => void;
 }
 
 function formatRoleLabel(roleId: string): string {
@@ -38,6 +39,8 @@ function formatPermission(level: string): string {
     case 'autonomous':
     case 'full':
       return 'Can act';
+    case 'auto_edits':
+      return 'Auto edits';
     case 'read_only':
       return 'Read only';
     default:
@@ -51,6 +54,7 @@ export function MinionRow({
   palette,
   monoAvatars,
   onPress,
+  onPressProfile,
 }: MinionRowProps) {
   const computerLabel =
     minion.computerAssignmentMode === 'auto'
@@ -136,6 +140,22 @@ export function MinionRow({
             {formatPermission(minion.permissionLevel)}
           </Text>
         </View>
+        {onPressProfile ? (
+          <Pressable
+            onPress={(ev) => {
+              ev.stopPropagation();
+              onPressProfile();
+            }}
+            hitSlop={8}
+            accessibilityLabel={`Manage ${minion.name}`}
+            style={[
+              styles.manageBtn,
+              { backgroundColor: palette.surface2, borderColor: palette.borderSubtle },
+            ]}
+          >
+            <SlidersHorizontal size={13} color={palette.fgPrimary} />
+          </Pressable>
+        ) : null}
         <ChevronRight size={16} color={palette.fgMuted} />
       </View>
     </Pressable>
@@ -172,7 +192,15 @@ const styles = StyleSheet.create({
   trailing: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+  },
+  manageBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   permBadge: {
     borderWidth: 1,

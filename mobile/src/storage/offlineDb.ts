@@ -21,18 +21,21 @@ import type {
   MobileChannelSummary,
   MobileChatMessage,
   MobileMinionSummary,
+  MobileMuseSpace,
   MobilePairingScope,
   MobileRouteKind,
   MobileThreadSummary,
 } from '../../../shared/mobile-protocol';
 import type {
   MobileApprovalsInboxResult,
+  MobileConnectedAppsResult,
   MobileHeartbeatsListResult,
   MobileMuseCitation,
   MobileMuseMessage,
   MobileMuseTask,
   MobileMuseTaskStep,
   MobileMuseThread,
+  MobileRolesAndOptionsResult,
 } from '../net/gatewayClient';
 import type { AvatarStyleMode, ThemePreference } from '../theme/tokens';
 
@@ -327,6 +330,27 @@ CREATE TABLE IF NOT EXISTS cached_heartbeats (
   FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS cached_roles (
+  host_device_id TEXT PRIMARY KEY NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS cached_apps (
+  host_device_id TEXT PRIMARY KEY NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS cached_muse_spaces (
+  host_device_id TEXT PRIMARY KEY NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS app_preferences (
   key TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL
@@ -380,6 +404,14 @@ export interface OfflineCacheRepository {
   saveBriefing(hostDeviceId: string, briefing: MobileBriefingSnapshot): void;
   getHeartbeats(hostDeviceId: string): MobileHeartbeatsListResult | null;
   saveHeartbeats(hostDeviceId: string, heartbeats: MobileHeartbeatsListResult): void;
+
+  // Bucket M.05: Cached Roles, Connected Apps (#4) & M Muse Pinned Spaces
+  getRolesAndOptions(hostDeviceId: string): MobileRolesAndOptionsResult | null;
+  saveRolesAndOptions(hostDeviceId: string, data: MobileRolesAndOptionsResult): void;
+  getConnectedApps(hostDeviceId: string): MobileConnectedAppsResult | null;
+  saveConnectedApps(hostDeviceId: string, data: MobileConnectedAppsResult): void;
+  getMuseSpaces(hostDeviceId: string): MobileMuseSpace[];
+  saveMuseSpaces(hostDeviceId: string, spaces: MobileMuseSpace[]): void;
 
   clearWorkspaceCache(): void;
   getPreferences(): AppPreferences;
@@ -490,6 +522,9 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
   }
 
   deleteComputer(hostDeviceId: string): void {
+    this.db.runSync('DELETE FROM cached_muse_spaces WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_apps WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_roles WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM cached_heartbeats WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM cached_briefing WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM cached_approvals WHERE host_device_id = ?', [hostDeviceId]);
@@ -1129,7 +1164,67 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
     );
   }
 
+  getRolesAndOptions(hostDeviceId: string): MobileRolesAndOptionsResult | null {
+    const row = this.db.getFirstSync<{ payload_json: string }>(
+      'SELECT payload_json FROM cached_roles WHERE host_device_id = ?',
+      [hostDeviceId],
+    );
+    return row ? safeJsonParse<MobileRolesAndOptionsResult | null>(row.payload_json, null) : null;
+  }
+
+  saveRolesAndOptions(hostDeviceId: string, data: MobileRolesAndOptionsResult): void {
+    this.db.runSync(
+      `INSERT INTO cached_roles (host_device_id, payload_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_device_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [hostDeviceId, JSON.stringify(data), Date.now()],
+    );
+  }
+
+  getConnectedApps(hostDeviceId: string): MobileConnectedAppsResult | null {
+    const row = this.db.getFirstSync<{ payload_json: string }>(
+      'SELECT payload_json FROM cached_apps WHERE host_device_id = ?',
+      [hostDeviceId],
+    );
+    return row ? safeJsonParse<MobileConnectedAppsResult | null>(row.payload_json, null) : null;
+  }
+
+  saveConnectedApps(hostDeviceId: string, data: MobileConnectedAppsResult): void {
+    this.db.runSync(
+      `INSERT INTO cached_apps (host_device_id, payload_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_device_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [hostDeviceId, JSON.stringify(data), Date.now()],
+    );
+  }
+
+  getMuseSpaces(hostDeviceId: string): MobileMuseSpace[] {
+    const row = this.db.getFirstSync<{ payload_json: string }>(
+      'SELECT payload_json FROM cached_muse_spaces WHERE host_device_id = ?',
+      [hostDeviceId],
+    );
+    return row ? safeJsonParse<MobileMuseSpace[]>(row.payload_json, []) : [];
+  }
+
+  saveMuseSpaces(hostDeviceId: string, spaces: MobileMuseSpace[]): void {
+    this.db.runSync(
+      `INSERT INTO cached_muse_spaces (host_device_id, payload_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_device_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [hostDeviceId, JSON.stringify(spaces), Date.now()],
+    );
+  }
+
   clearWorkspaceCache(): void {
+    this.db.runSync('DELETE FROM cached_muse_spaces', []);
+    this.db.runSync('DELETE FROM cached_apps', []);
+    this.db.runSync('DELETE FROM cached_roles', []);
     this.db.runSync('DELETE FROM cached_heartbeats', []);
     this.db.runSync('DELETE FROM cached_briefing', []);
     this.db.runSync('DELETE FROM cached_approvals', []);
@@ -1191,6 +1286,9 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
   private approvals = new Map<string, MobileApprovalsInboxResult>();
   private briefings = new Map<string, MobileBriefingSnapshot>();
   private heartbeats = new Map<string, MobileHeartbeatsListResult>();
+  private roles = new Map<string, MobileRolesAndOptionsResult>();
+  private apps = new Map<string, MobileConnectedAppsResult>();
+  private spaces = new Map<string, MobileMuseSpace[]>();
   private prefs = new Map<string, string>();
 
   listComputers(): PairedComputerRecord[] {
@@ -1235,6 +1333,9 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.approvals.delete(hostDeviceId);
     this.briefings.delete(hostDeviceId);
     this.heartbeats.delete(hostDeviceId);
+    this.roles.delete(hostDeviceId);
+    this.apps.delete(hostDeviceId);
+    this.spaces.delete(hostDeviceId);
     for (const k of [...this.threads.keys()]) {
       if (k.startsWith(`${hostDeviceId}:`)) this.threads.delete(k);
     }
@@ -1434,6 +1535,30 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.heartbeats.set(hostDeviceId, { ...heartbeats });
   }
 
+  getRolesAndOptions(hostDeviceId: string): MobileRolesAndOptionsResult | null {
+    return this.roles.get(hostDeviceId) ?? null;
+  }
+
+  saveRolesAndOptions(hostDeviceId: string, data: MobileRolesAndOptionsResult): void {
+    this.roles.set(hostDeviceId, { ...data });
+  }
+
+  getConnectedApps(hostDeviceId: string): MobileConnectedAppsResult | null {
+    return this.apps.get(hostDeviceId) ?? null;
+  }
+
+  saveConnectedApps(hostDeviceId: string, data: MobileConnectedAppsResult): void {
+    this.apps.set(hostDeviceId, { ...data });
+  }
+
+  getMuseSpaces(hostDeviceId: string): MobileMuseSpace[] {
+    return [...(this.spaces.get(hostDeviceId) ?? [])];
+  }
+
+  saveMuseSpaces(hostDeviceId: string, spaces: MobileMuseSpace[]): void {
+    this.spaces.set(hostDeviceId, [...spaces]);
+  }
+
   clearWorkspaceCache(): void {
     this.minions.clear();
     this.pulses.clear();
@@ -1447,6 +1572,9 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.approvals.clear();
     this.briefings.clear();
     this.heartbeats.clear();
+    this.roles.clear();
+    this.apps.clear();
+    this.spaces.clear();
     this.outbox = [];
   }
 

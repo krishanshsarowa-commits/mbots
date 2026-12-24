@@ -1,10 +1,12 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { useRouter } from 'expo-router';
@@ -14,13 +16,18 @@ import {
   BellRing,
   ChevronRight,
   Clock,
+  LayoutGrid,
   MessageSquare,
   Monitor,
   Palette,
+  Pin,
+  Plug,
+  Plus,
   QrCode,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  UserPlus,
 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AvatarGroup } from '../../src/components/AvatarGroup';
@@ -56,6 +63,8 @@ export default function TeamHomeScreen() {
   const outbox = useMobileStore((s) => s.outbox);
   const musePulse = useMobileStore((s) => s.musePulse);
   const museThreads = useMobileStore((s) => s.museThreads);
+  const museSpaces = useMobileStore((s) => s.museSpaces);
+  const connectedApps = useMobileStore((s) => s.connectedApps);
   const approvalsInbox = useMobileStore((s) => s.approvalsInbox);
   const heartbeats = useMobileStore((s) => s.heartbeats);
   const workspaceMode = useMobileStore((s) => s.workspaceMode);
@@ -70,6 +79,29 @@ export default function TeamHomeScreen() {
   const refreshActiveComputer = useMobileStore((s) => s.refreshActiveComputer);
   const connectActiveComputer = useMobileStore((s) => s.connectActiveComputer);
   const flushOutbox = useMobileStore((s) => s.flushOutbox);
+  const createMuseSpace = useMobileStore((s) => s.createMuseSpace);
+
+  const [newSpaceOpen, setNewSpaceOpen] = useState(false);
+  const [newSpacePrompt, setNewSpacePrompt] = useState('');
+  const [creatingSpace, setCreatingSpace] = useState(false);
+  const [spaceError, setSpaceError] = useState<string | null>(null);
+
+  const handleCreateSpace = async () => {
+    const clean = newSpacePrompt.trim();
+    if (!clean || creatingSpace) return;
+    setSpaceError(null);
+    setCreatingSpace(true);
+    try {
+      const created = await createMuseSpace(clean);
+      setNewSpacePrompt('');
+      setNewSpaceOpen(false);
+      router.push({ pathname: '/spaces/[spaceId]', params: { spaceId: created.id } });
+    } catch (err) {
+      setSpaceError(err instanceof Error ? err.message : 'Failed to create Space.');
+    } finally {
+      setCreatingSpace(false);
+    }
+  };
 
   const activeComputer =
     computers.find((c) => c.hostDeviceId === activeHostDeviceId) ?? computers[0] ?? null;
@@ -408,6 +440,173 @@ export default function TeamHomeScreen() {
               </Pressable>
             ) : null}
 
+            {/* Pinned M Muse Spaces */}
+            <View style={styles.sectionHeader}>
+              <Text style={[styles.sectionTitle, { color: palette.fgMuted }]}>
+                PINNED SPACES · {museSpaces.length}
+              </Text>
+              <Pressable
+                onPress={() => {
+                  setSpaceError(null);
+                  setNewSpaceOpen((v) => !v);
+                }}
+                accessibilityLabel="Create new M Muse Space"
+                style={[
+                  styles.headerActionPill,
+                  {
+                    backgroundColor: newSpaceOpen ? palette.surface2 : palette.danger,
+                    borderColor: newSpaceOpen ? palette.borderStrong : palette.danger,
+                  },
+                ]}
+              >
+                <Plus size={12} color={newSpaceOpen ? palette.fgPrimary : '#FFFFFF'} />
+                <Text
+                  style={[
+                    styles.headerActionPillText,
+                    { color: newSpaceOpen ? palette.fgPrimary : '#FFFFFF' },
+                  ]}
+                >
+                  {newSpaceOpen ? 'Close' : 'New Space'}
+                </Text>
+              </Pressable>
+            </View>
+
+            {newSpaceOpen ? (
+              <View
+                style={[
+                  styles.newSpaceCard,
+                  { backgroundColor: palette.surface, borderColor: palette.borderStrong },
+                ]}
+              >
+                <Text style={[styles.newSpaceLabel, { color: palette.fgPrimary }]}>
+                  Build a live M Muse Space
+                </Text>
+                <TextInput
+                  value={newSpacePrompt}
+                  onChangeText={setNewSpacePrompt}
+                  placeholder="e.g. Track weekly deliverables"
+                  placeholderTextColor={palette.fgMuted}
+                  accessibilityLabel="New Space prompt"
+                  style={[
+                    styles.newSpaceInput,
+                    {
+                      backgroundColor: palette.canvas,
+                      borderColor: palette.borderSubtle,
+                      color: palette.fgPrimary,
+                    },
+                  ]}
+                />
+                {spaceError ? (
+                  <Text style={[styles.spaceErrorText, { color: palette.dangerInk }]}>
+                    {spaceError}
+                  </Text>
+                ) : null}
+                <Pressable
+                  onPress={() => void handleCreateSpace()}
+                  disabled={creatingSpace || connectionState !== 'online'}
+                  accessibilityLabel="Create Space"
+                  style={[
+                    styles.createSpaceBtn,
+                    {
+                      backgroundColor:
+                        connectionState === 'online' ? palette.danger : palette.surface2,
+                      opacity: connectionState === 'online' ? 1 : 0.55,
+                    },
+                  ]}
+                >
+                  {creatingSpace ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Text style={styles.createSpaceBtnText}>Create Space</Text>
+                  )}
+                </Pressable>
+              </View>
+            ) : null}
+
+            {museSpaces.length === 0 ? (
+              <View
+                style={[
+                  styles.emptyRosterCard,
+                  { backgroundColor: palette.surface, borderColor: palette.borderSubtle },
+                ]}
+              >
+                <Text style={[styles.emptyRosterTitle, { color: palette.fgPrimary }]}>
+                  No Pinned Spaces yet
+                </Text>
+                <Text style={[styles.emptyRosterBody, { color: palette.fgSecondary }]}>
+                  Tap “+ New Space” above to build a live metrics & checklist dashboard synced with
+                  M Muse on desktop.
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.rosterList}>
+                {museSpaces.map((sp) => (
+                  <Pressable
+                    key={sp.id}
+                    onPress={() =>
+                      router.push({ pathname: '/spaces/[spaceId]', params: { spaceId: sp.id } })
+                    }
+                    accessibilityLabel={`Open Space ${sp.title}`}
+                    style={({ pressed }) => [
+                      styles.channelRow,
+                      {
+                        backgroundColor: palette.surface,
+                        borderColor: palette.borderSubtle,
+                        opacity: pressed ? 0.84 : 1,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.museThreadIcon,
+                        {
+                          backgroundColor: sp.pinned ? palette.dangerSubtle : palette.surface2,
+                          borderColor: sp.pinned ? palette.dangerBorder : palette.borderSubtle,
+                        },
+                      ]}
+                    >
+                      {sp.pinned ? (
+                        <Pin size={14} color={palette.dangerInk} />
+                      ) : (
+                        <LayoutGrid size={14} color={palette.fgPrimary} />
+                      )}
+                    </View>
+                    <View style={styles.channelBody}>
+                      <Text
+                        style={[styles.channelName, { color: palette.fgPrimary }]}
+                        numberOfLines={1}
+                      >
+                        {sp.title}
+                      </Text>
+                      <Text
+                        style={[styles.channelPreview, { color: palette.fgSecondary }]}
+                        numberOfLines={1}
+                      >
+                        {sp.description ||
+                          `${sp.widgets.length} ${sp.widgets.length === 1 ? 'widget' : 'widgets'}`}
+                      </Text>
+                    </View>
+                    {sp.badgeCount > 0 ? (
+                      <View
+                        style={[
+                          styles.spaceBadge,
+                          {
+                            backgroundColor: palette.dangerSubtle,
+                            borderColor: palette.dangerBorder,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.spaceBadgeText, { color: palette.dangerInk }]}>
+                          {sp.badgeCount}
+                        </Text>
+                      </View>
+                    ) : null}
+                    <ChevronRight size={16} color={palette.fgMuted} />
+                  </Pressable>
+                ))}
+              </View>
+            )}
+
             {/* Recent M Muse Conversations */}
             <View style={styles.sectionHeader}>
               <Text style={[styles.sectionTitle, { color: palette.fgMuted }]}>
@@ -571,7 +770,40 @@ export default function TeamHomeScreen() {
               <Text style={[styles.sectionTitle, { color: palette.fgMuted }]}>
                 YOUR TEAM · {minions.length} {minions.length === 1 ? 'BOT' : 'BOTS'}
               </Text>
-              <Text style={[styles.sectionMeta, { color: palette.fgMuted }]}>TAP TO CHAT</Text>
+              <View style={styles.teamHeaderActions}>
+                <Pressable
+                  onPress={() => router.push('/apps')}
+                  accessibilityLabel="Connected Apps"
+                  style={({ pressed }) => [
+                    styles.headerActionPill,
+                    {
+                      backgroundColor: palette.surface,
+                      borderColor: palette.borderStrong,
+                      opacity: pressed ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  <Plug size={11.5} color={palette.fgPrimary} />
+                  <Text style={[styles.headerActionPillText, { color: palette.fgPrimary }]}>
+                    Apps{connectedApps.length > 0 ? ` (${connectedApps.length})` : ''}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => router.push('/hire-bot')}
+                  accessibilityLabel="Hire a new bot"
+                  style={({ pressed }) => [
+                    styles.headerActionPill,
+                    {
+                      backgroundColor: palette.danger,
+                      borderColor: palette.danger,
+                      opacity: pressed ? 0.84 : 1,
+                    },
+                  ]}
+                >
+                  <UserPlus size={11.5} color="#FFFFFF" />
+                  <Text style={[styles.headerActionPillText, { color: '#FFFFFF' }]}>+ Hire</Text>
+                </Pressable>
+              </View>
             </View>
 
             {minions.length === 0 ? (
@@ -585,8 +817,8 @@ export default function TeamHomeScreen() {
                   No bots synced yet
                 </Text>
                 <Text style={[styles.emptyRosterBody, { color: palette.fgSecondary }]}>
-                  Tap “M BOTS ⇄” at top-left to switch to M Muse and hire a bot, or pull down to
-                  refresh once connected.
+                  Tap “+ Hire” above to create your first bot, or pull down to refresh once
+                  connected.
                 </Text>
               </View>
             ) : (
@@ -600,6 +832,9 @@ export default function TeamHomeScreen() {
                     monoAvatars={monoAvatars}
                     onPress={() =>
                       router.push({ pathname: '/chat/[minionId]', params: { minionId: m.id } })
+                    }
+                    onPressProfile={() =>
+                      router.push({ pathname: '/bot/[minionId]', params: { minionId: m.id } })
                     }
                   />
                 ))}
@@ -879,5 +1114,66 @@ const styles = StyleSheet.create({
   emptyRosterBody: {
     fontSize: 13,
     lineHeight: 18,
+  },
+  teamHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  headerActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  headerActionPillText: {
+    fontFamily: MONO_FONT,
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  newSpaceCard: {
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 13,
+    gap: 10,
+  },
+  newSpaceLabel: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  newSpaceInput: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+  },
+  spaceErrorText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  createSpaceBtn: {
+    borderRadius: 999,
+    paddingVertical: 11,
+    alignItems: 'center',
+  },
+  createSpaceBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  spaceBadge: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  spaceBadgeText: {
+    fontFamily: MONO_FONT,
+    fontSize: 10,
+    fontWeight: '700',
   },
 });

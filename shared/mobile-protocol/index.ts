@@ -192,6 +192,20 @@ export const INBOX_MOBILE_RPC_METHODS = [
   'approvals.decide',
 ] as const;
 
+export const MANAGE_MOBILE_RPC_METHODS = [
+  'roles.list',
+  'roles.create',
+  'minions.create',
+  'minions.profile.get',
+  'minions.update',
+  'minions.instructions.set',
+  'minions.memory.set',
+  'apps.list',
+  'apps.permission.set',
+  'muse.spaces.toggle_pin',
+  'muse.spaces.delete',
+] as const;
+
 export const INBOX_MOBILE_EVENTS = [
   'approval.requested',
   'approval.resolved',
@@ -202,6 +216,7 @@ export type ChatMobileRpcMethod = (typeof CHAT_MOBILE_RPC_METHODS)[number];
 export type ChatMobileEventName = (typeof CHAT_MOBILE_EVENTS)[number];
 export type InboxMobileRpcMethod = (typeof INBOX_MOBILE_RPC_METHODS)[number];
 export type InboxMobileEventName = (typeof INBOX_MOBILE_EVENTS)[number];
+export type ManageMobileRpcMethod = (typeof MANAGE_MOBILE_RPC_METHODS)[number];
 
 export type MuseMobileRpcMethod = (typeof MUSE_MOBILE_RPC_METHODS)[number];
 export type MuseMobileEventName = (typeof MUSE_MOBILE_EVENTS)[number];
@@ -213,6 +228,7 @@ export type MobileRpcMethod =
   | 'workspace.summary'
   | ChatMobileRpcMethod
   | InboxMobileRpcMethod
+  | ManageMobileRpcMethod
   | MuseMobileRpcMethod;
 
 export type MobileEventName =
@@ -542,6 +558,126 @@ export interface MobileApprovalEventPayload {
 export interface MobileBriefingUpdatedPayload {
   kind: string;
   run?: MobileAutomationRun | null;
+}
+
+// ---- Bucket M.05: Hire / Create Bots, Bot Management, Connected Apps (#4) & M Muse Spaces ----
+
+export interface MobileRoleSummary {
+  id: string;
+  name: string;
+  purpose: string;
+  instructions: string;
+  tone: string;
+  builtin: boolean;
+}
+
+export interface MobileSafeProviderAccount {
+  id: string;
+  providerId: string;
+  name: string;
+  enabled: boolean;
+  isDefault: boolean;
+  autoEligible: boolean;
+}
+
+export interface MobilePairedComputerOption {
+  id: string;
+  name: string;
+  platform: string;
+  isLocal: boolean;
+}
+
+export type MobileAppAccessMode = 'off' | 'read_only' | 'ask_to_act';
+
+export interface MobileConnectedAppSummary {
+  id: string;
+  kind: 'composio' | 'mcp_http' | 'mcp_stdio' | string;
+  slug: string;
+  name: string;
+  category: string;
+  iconKey: string;
+  status: 'connected' | 'needs_auth' | 'error' | 'disabled' | string;
+  toolCount: number;
+  lastTestedAt: number | null;
+  lastError: string | null;
+}
+
+export interface MobileMinionAppPermission {
+  minionId: string;
+  appId: string;
+  accessMode: 'read_only' | 'ask_to_act' | string;
+  updatedAt: number;
+}
+
+export interface MobileMinionDetail {
+  id: string;
+  name: string;
+  roleId: string;
+  characterId: string;
+  paletteId: string;
+  pinned: boolean;
+  permissionLevel: string;
+  modelSelectionMode: 'fixed' | 'auto' | string;
+  providerId: string | null;
+  providerAccountId: string | null;
+  modelId: string | null;
+  assignedComputerId: string | null;
+  computerAssignmentMode: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileMinionProfileResult {
+  minion: MobileMinionDetail;
+  instructions: string;
+  memory: string;
+  runLog: string;
+  roles: MobileRoleSummary[];
+  accounts: MobileSafeProviderAccount[];
+  computers: MobilePairedComputerOption[];
+  apps: MobileConnectedAppSummary[];
+  appPermissions: MobileMinionAppPermission[];
+}
+
+export interface MobileMuseSpaceMetric {
+  label: string;
+  value: string;
+  tone: string;
+}
+
+export interface MobileMuseSpaceWidgetItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  done: boolean | null;
+  targetKind: string | null;
+  targetId: string | null;
+}
+
+export interface MobileMuseSpaceWidget {
+  id: string;
+  spaceId: string;
+  widgetOrder: number;
+  widgetKind: string;
+  title: string;
+  metrics: MobileMuseSpaceMetric[];
+  items: MobileMuseSpaceWidgetItem[];
+  emptyText: string;
+}
+
+export interface MobileMuseSpace {
+  id: string;
+  title: string;
+  description: string;
+  iconKey: string;
+  templateKind: string;
+  pinned: boolean;
+  sortOrder: number;
+  badgeCount: number;
+  widgets: MobileMuseSpaceWidget[];
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface PairCompleteResult {

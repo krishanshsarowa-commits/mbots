@@ -12,6 +12,7 @@ import {
   MOBILE_WS_PATH,
   normalizePairingCode,
   type MobileActionApproval,
+  type MobileAppAccessMode,
   type MobileBriefingSnapshot,
   type MobileChannelMessagePage,
   type MobileChannelSendParams,
@@ -20,22 +21,30 @@ import {
   type MobileChatSendParams,
   type MobileChatSendResult,
   type MobileClientHello,
+  type MobileConnectedAppSummary,
   type MobileEventName,
   type MobileHandshakeError,
   type MobileHealthResponse,
   type MobileHostIdentityResult,
   type MobileMessagePage,
   type MobileMessengerHighRiskApproval,
+  type MobileMinionAppPermission,
+  type MobileMinionDetail,
+  type MobileMinionProfileResult,
   type MobileMinionSummary,
   type MobileMuseHeartbeat,
   type MobileMuseHeartbeatRun,
+  type MobileMuseSpace,
+  type MobilePairedComputerOption,
   type MobilePairingScope,
   type MobilePingResult,
   type MobilePlatform,
+  type MobileRoleSummary,
   type MobileRouteKind,
   type MobileRpcMethod,
   type MobileRpcRequest,
   type MobileRpcResponse,
+  type MobileSafeProviderAccount,
   type MobileServerEvent,
   type MobileServerHello,
   type MobileThreadSummary,
@@ -212,6 +221,17 @@ export interface MobileApprovalsInboxResult {
 export interface MobileHeartbeatsListResult {
   heartbeats: MobileMuseHeartbeat[];
   unreadRuns: MobileMuseHeartbeatRun[];
+}
+
+export interface MobileRolesAndOptionsResult {
+  roles: MobileRoleSummary[];
+  accounts: MobileSafeProviderAccount[];
+  computers: MobilePairedComputerOption[];
+}
+
+export interface MobileConnectedAppsResult {
+  apps: MobileConnectedAppSummary[];
+  permissions: MobileMinionAppPermission[];
 }
 
 export interface MusePulseOverviewResult {
@@ -610,6 +630,131 @@ export class MbotsGatewayClient {
     timeoutMs = 6000,
   ): Promise<{ acknowledged: boolean; runId: string }> {
     return this.rpc('muse.heartbeats.acknowledge', { runId }, timeoutMs);
+  }
+
+  // ---- Bucket M.05: Hire / Create Bots, Bot Management, Connected Apps (#4) & M Muse Spaces ----
+
+  async listRoles(timeoutMs = 6000): Promise<MobileRolesAndOptionsResult> {
+    return this.rpc('roles.list', {}, timeoutMs);
+  }
+
+  async createRole(
+    params: { name: string; purpose: string; instructions: string; tone?: string },
+    timeoutMs = 8000,
+  ): Promise<{ role: MobileRoleSummary }> {
+    return this.rpc('roles.create', params, timeoutMs);
+  }
+
+  async createMinion(
+    params: {
+      name: string;
+      roleId: string;
+      characterId: string;
+      paletteId: string;
+      instructions?: string;
+      permissionLevel?: string;
+      modelSelectionMode?: 'auto' | 'fixed';
+      providerAccountId?: string | null;
+      modelId?: string | null;
+      assignedComputerId?: string | null;
+      pinned?: boolean;
+    },
+    timeoutMs = 10000,
+  ): Promise<{ minion: MobileMinionDetail }> {
+    return this.rpc('minions.create', params as Record<string, unknown>, timeoutMs);
+  }
+
+  async getMinionProfile(
+    minionId: string,
+    timeoutMs = 8000,
+  ): Promise<MobileMinionProfileResult> {
+    return this.rpc('minions.profile.get', { minionId }, timeoutMs);
+  }
+
+  async updateMinion(
+    params: {
+      minionId: string;
+      name?: string;
+      roleId?: string;
+      characterId?: string;
+      paletteId?: string;
+      permissionLevel?: string;
+      pinned?: boolean;
+      modelSelectionMode?: 'auto' | 'fixed';
+      providerAccountId?: string | null;
+      modelId?: string | null;
+      assignedComputerId?: string | null;
+    },
+    timeoutMs = 10000,
+  ): Promise<{ minion: MobileMinionDetail }> {
+    return this.rpc('minions.update', params as Record<string, unknown>, timeoutMs);
+  }
+
+  async setMinionInstructions(
+    minionId: string,
+    content: string,
+    timeoutMs = 8000,
+  ): Promise<{ saved: boolean; minionId: string }> {
+    return this.rpc('minions.instructions.set', { minionId, content }, timeoutMs);
+  }
+
+  async setMinionMemory(
+    minionId: string,
+    content: string,
+    timeoutMs = 8000,
+  ): Promise<{ saved: boolean; minionId: string }> {
+    return this.rpc('minions.memory.set', { minionId, content }, timeoutMs);
+  }
+
+  async listConnectedApps(timeoutMs = 8000): Promise<MobileConnectedAppsResult> {
+    return this.rpc('apps.list', {}, timeoutMs);
+  }
+
+  async setAppPermission(
+    minionId: string,
+    appId: string,
+    accessMode: MobileAppAccessMode,
+    timeoutMs = 8000,
+  ): Promise<{
+    minionId: string;
+    appId: string;
+    accessMode: MobileAppAccessMode;
+    permission: MobileMinionAppPermission | null;
+  }> {
+    return this.rpc('apps.permission.set', { minionId, appId, accessMode }, timeoutMs);
+  }
+
+  async listMuseSpaces(timeoutMs = 8000): Promise<{ spaces: MobileMuseSpace[] }> {
+    return this.rpc('muse.spaces.list', {}, timeoutMs);
+  }
+
+  async createMuseSpace(
+    prompt: string,
+    timeoutMs = 10000,
+  ): Promise<{ space: MobileMuseSpace }> {
+    return this.rpc('muse.spaces.create', { prompt }, timeoutMs);
+  }
+
+  async toggleMuseChecklist(
+    widgetId: string,
+    itemId: string,
+    timeoutMs = 8000,
+  ): Promise<{ space: MobileMuseSpace }> {
+    return this.rpc('muse.spaces.toggle_checklist', { widgetId, itemId }, timeoutMs);
+  }
+
+  async toggleMuseSpacePin(
+    spaceId: string,
+    timeoutMs = 8000,
+  ): Promise<{ space: MobileMuseSpace }> {
+    return this.rpc('muse.spaces.toggle_pin', { spaceId }, timeoutMs);
+  }
+
+  async deleteMuseSpace(
+    spaceId: string,
+    timeoutMs = 8000,
+  ): Promise<{ deleted: boolean; spaceId: string }> {
+    return this.rpc('muse.spaces.delete', { spaceId }, timeoutMs);
   }
 
   async rpc<TResult = unknown>(

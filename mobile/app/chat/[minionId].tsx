@@ -16,6 +16,7 @@ import {
   ChevronDown,
   Clock,
   MessageSquarePlus,
+  SlidersHorizontal,
   X,
 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -193,6 +194,20 @@ export default function BotChatScreen() {
             <ChevronDown size={13} color={palette.fgMuted} />
           </Pressable>
         </View>
+
+        <Pressable
+          onPress={() =>
+            router.push({ pathname: '/bot/[minionId]', params: { minionId } })
+          }
+          hitSlop={8}
+          accessibilityLabel="Bot profile and settings"
+          style={[
+            styles.backBtn,
+            { backgroundColor: palette.surface2, borderColor: palette.borderSubtle },
+          ]}
+        >
+          <SlidersHorizontal size={16} color={palette.fgPrimary} />
+        </Pressable>
 
         <View
           style={[
