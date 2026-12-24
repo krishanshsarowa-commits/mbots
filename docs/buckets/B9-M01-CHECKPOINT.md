@@ -1,7 +1,7 @@
 # Bucket M.01 Owner Checkpoint — Desktop Mobile Bridge, Pairing & Phone Access UI
 
-- **Status:** Ready for owner review (awaiting explicit approval before planning/building Bucket M.02)
-- **Branch:** `b9-m01-mobile-gateway`
+- **Status:** Approved by owner (2026-12-24)
+- **Branch:** `b9-m01-mobile-gateway` (`1d9da75`; superseded as base for M.02+ by approved `mu-05-mobile-companion-api` `c6381fd`, schema v28)
 - **Approved Plan:** [B9-M01-PLAN.md](B9-M01-PLAN.md)
 - **Charter:** [B9-MOBILE-CHARTER.md](../B9-MOBILE-CHARTER.md)
 - **New Desktop Dependencies:** **`0` new Rust crates · `0` new npm packages**

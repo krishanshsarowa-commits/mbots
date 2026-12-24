@@ -1,0 +1,51 @@
+{
+  "expo": {
+    "name": "M Bots",
+    "slug": "mbots-mobile",
+    "version": "0.2.0",
+    "scheme": "mbots-mobile",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "splash": {
+      "backgroundColor": "#090909"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.mbots.mobile"
+    },
+    "android": {
+      "package": "com.mbots.mobile",
+      "versionCode": 2,
+      "adaptiveIcon": {
+        "backgroundColor": "#090909",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "permissions": [
+        "CAMERA",
+        "INTERNET",
+        "ACCESS_NETWORK_STATE",
+        "VIBRATE"
+      ],
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "M Bots uses the camera only to scan the desktop pairing QR code."
+        }
+      ],
+      "expo-secure-store",
+      "expo-sqlite",
+      "./plugins/withMbotsAndroidConfig"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

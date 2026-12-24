@@ -1,0 +1,127 @@
+import { describe, expect, it } from 'vitest';
+import { InMemoryOfflineCache, type PairedComputerRecord } from './offlineDb';
+import { TokenVault } from './tokenVault';
+
+function sampleComputer(id: string, name: string, isHome = false): PairedComputerRecord {
+  return {
+    hostDeviceId: id,
+    displayName: name,
+    hostFingerprint: 'A1B2-C3D4-E5F6-0102',
+    hostPlatform: 'windows',
+    scope: 'full_control',
+    activeRouteKind: 'lan',
+    wsUrl: 'ws://192.168.1.50:48164/ws/mobile',
+    availableRoutes: [
+      { routeKind: 'lan', enabled: true, endpoint: 'ws://192.168.1.50:48164/ws/mobile' },
+    ],
+    isHome,
+    status: 'paired',
+    pairedAt: Date.now(),
+    lastSeenAt: Date.now(),
+    lastSyncedAt: Date.now(),
+    revokedReason: '',
+  };
+}
+
+describe('Offline SQLite Cache & Keystore TokenVault (D-M4, D-M5)', () => {
+  it('auto-promotes first paired computer as Home and supports multi-computer switching', () => {
+    const cache = new InMemoryOfflineCache();
+    cache.upsertComputer(sampleComputer('pc-home', 'Home Studio PC', false));
+    expect(cache.listComputers()[0]?.isHome).toBe(true);
+
+    cache.upsertComputer(sampleComputer('pc-office', 'Office Desktop', false));
+    expect(cache.listComputers().map((c) => [c.hostDeviceId, c.isHome])).toEqual([
+      ['pc-home', true],
+      ['pc-office', false],
+    ]);
+
+    cache.setHomeComputer('pc-office');
+    expect(cache.listComputers()[0]?.hostDeviceId).toBe('pc-office');
+    expect(cache.listComputers()[0]?.isHome).toBe(true);
+
+    cache.deleteComputer('pc-office');
+    expect(cache.listComputers()).toHaveLength(1);
+    expect(cache.listComputers()[0]?.isHome).toBe(true);
+  });
+
+  it('caches minions & M Muse pulse offline without storing device tokens', () => {
+    const cache = new InMemoryOfflineCache();
+    cache.upsertComputer(sampleComputer('pc-1', 'Main PC', true));
+    cache.replaceMinions(
+      'pc-1',
+      [
+        {
+          id: 'm2',
+          name: 'Penny',
+          roleId: 'cfo',
+          characterId: 'kip',
+          paletteId: 'mint',
+          pinned: false,
+          permissionLevel: 'ask',
+          assignedComputerId: null,
+          computerAssignmentMode: 'pinned',
+        },
+        {
+          id: 'm1',
+          name: 'Bramble',
+          roleId: 'sales',
+          characterId: 'bramble',
+          paletteId: 'sky',
+          pinned: true,
+          permissionLevel: 'ask',
+          assignedComputerId: null,
+          computerAssignmentMode: 'auto',
+        },
+      ],
+      1700000000000,
+    );
+    expect(cache.listMinions('pc-1').map((m) => m.name)).toEqual(['Bramble', 'Penny']);
+
+    cache.saveMusePulse({
+      hostDeviceId: 'pc-1',
+      museNamespaceVersion: 'muse-v1',
+      teamCount: 2,
+      pendingApprovalsCount: 1,
+      pendingProposalsCount: 1,
+      openDealsCount: 3,
+      openDealsValueMinor: 4200000,
+      spacesCount: 2,
+      unreadHeartbeatsCount: 1,
+      channelsCount: 1,
+      pairedComputersCount: 1,
+      updatedAt: 1700000000000,
+    });
+    expect(cache.getMusePulse('pc-1')?.pendingApprovalsCount).toBe(1);
+
+    cache.clearWorkspaceCache();
+    expect(cache.listMinions('pc-1')).toHaveLength(0);
+    expect(cache.getMusePulse('pc-1')).toBeNull();
+    // Clearing cache must preserve paired computers!
+    expect(cache.listComputers()).toHaveLength(1);
+  });
+
+  it('stores device tokens strictly in TokenVault and wipes them on delete', async () => {
+    const store = new Map<string, string>();
+    const vault = new TokenVault({
+      async getItemAsync(k) {
+        return store.get(k) ?? null;
+      },
+      async setItemAsync(k, v) {
+        store.set(k, v);
+      },
+      async deleteItemAsync(k) {
+        store.delete(k);
+      },
+    });
+
+    const id1 = await vault.getOrCreatePhoneId();
+    const id2 = await vault.getOrCreatePhoneId();
+    expect(id1).toBe(id2);
+    expect(id1.startsWith('mphone-')).toBe(true);
+
+    await vault.saveDeviceToken('pc:home/1', 'secret-token-xyz');
+    expect(await vault.getDeviceToken('pc:home/1')).toBe('secret-token-xyz');
+    await vault.deleteDeviceToken('pc:home/1');
+    expect(await vault.getDeviceToken('pc:home/1')).toBeNull();
+  });
+});

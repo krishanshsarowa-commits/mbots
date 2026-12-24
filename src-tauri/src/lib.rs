@@ -29,6 +29,9 @@ mod usage;
 mod usage_dashboard;
 mod workspace;
 
+#[doc(hidden)]
+pub use mobile_gateway::run_mobile_gateway_test_harness;
+
 use browser::{
     BrowserManager, BrowserUiEvent, DetectedBrowser, MinionBrowserStatus, WorkflowReplayResult,
     BROWSER_EVENT_NAME,

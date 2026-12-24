@@ -591,6 +591,27 @@ struct ActivePhoneSession {
     writer: Arc<Mutex<TcpStream>>,
     cipher: Arc<Mutex<SessionCipher>>,
     revoked: Arc<AtomicBool>,
+    pair_completed: Arc<AtomicBool>,
+}
+
+/// Encrypts and writes an RFC 6455 binary WebSocket frame atomically under a fixed
+/// `(cipher -> writer)` lock order so concurrent `broadcast_event` pushes and RPC replies
+/// can never invert monotonic E2EE sequence numbers on the wire.
+fn send_encrypted_ws_frame(
+    cipher: &Mutex<SessionCipher>,
+    writer: &Mutex<TcpStream>,
+    plaintext: &[u8],
+) -> bool {
+    let Ok(mut c) = cipher.lock() else {
+        return false;
+    };
+    let Ok(mut w) = writer.lock() else {
+        return false;
+    };
+    let Ok(enc_body) = c.encrypt_frame_body(plaintext) else {
+        return false;
+    };
+    write_ws_frame(&mut w, 0x2, &enc_body, false).is_ok()
 }
 
 struct ServerHandle {
@@ -661,9 +682,9 @@ impl MobileGatewayRuntime {
         Self::new_loopback_for_test_with_workspace(db, workspace, secrets)
     }
 
-    /// Broadcasts an encrypted `kind: "event"` frame over every active, non-revoked paired phone
+    /// Broadcasts an encrypted `kind: "event"` frame over every active, paired, non-revoked phone
     /// WebSocket channel (`muse.delta`, `muse.task.updated`, `muse.heartbeat`, `muse.approval.requested`).
-    /// No-op when Phone Access is OFF or no phone is connected.
+    /// No-op when Phone Access is OFF or no paired phone is connected.
     pub fn broadcast_event(&self, event_name: &str, payload: JsonValue) {
         let envelope = json!({
             "kind": "event",
@@ -679,16 +700,15 @@ impl MobileGatewayRuntime {
                 return;
             };
             map.values()
-                .filter(|s| !s.revoked.load(Ordering::Acquire))
+                .filter(|s| {
+                    !s.revoked.load(Ordering::Acquire)
+                        && s.pair_completed.load(Ordering::Acquire)
+                })
                 .map(|s| (Arc::clone(&s.writer), Arc::clone(&s.cipher)))
                 .collect()
         };
         for (writer, cipher) in targets {
-            if let (Ok(mut c), Ok(mut w)) = (cipher.lock(), writer.lock()) {
-                if let Ok(enc_body) = c.encrypt_frame_body(&bytes) {
-                    let _ = write_ws_frame(&mut w, 0x2, &enc_body, false);
-                }
-            }
+            let _ = send_encrypted_ws_frame(&cipher, &writer, &bytes);
         }
     }
 
@@ -1242,6 +1262,115 @@ impl MobileGatewayRuntime {
         self.notify_changed();
         self.get_overview()
     }
+}
+
+/// Ephemeral loopback harness used strictly by `examples/mobile_gateway_harness.rs` to verify
+/// cross-language TypeScript (`mobile/`) <-> Rust (`mobile_gateway.rs`) E2EE interoperability.
+#[doc(hidden)]
+pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
+    use std::io::BufRead;
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "mbots-mobile-e2ee-harness-{}",
+        new_id("h").unwrap_or_else(|_| now_ms().to_string())
+    ));
+    std::fs::create_dir_all(&temp_root).map_err(|e| format!("Failed creating temp dir: {e}"))?;
+
+    let db = Arc::new(Database::open(&temp_root.join("mbots.db"))?);
+    let workspace = Arc::new(WorkspaceRoot::new(temp_root.join("MBots"))?);
+    let broker = Arc::new(ApprovalBroker::new());
+    let secrets = Arc::new(SecretStore::new(temp_root.clone()));
+
+    // Seed canary secrets that MUST NEVER appear in any mobile wire payload.
+    secrets.set("composio_api_key", "sk-CANARY-M02-COMPOSIO-998877")?;
+    secrets.set("muse_messenger:telegram_bot_token", "777:CANARY-M02-TG-TOKEN")?;
+    secrets.set("muse_voice:openai_realtime_api_key", "sk-CANARY-M02-VOICE-5544")?;
+
+    // Seed realistic minions, a CRM deal, and a pinned Space.
+    let now = now_ms();
+    {
+        let conn = db.lock_conn()?;
+        conn.execute(
+            "INSERT INTO minions
+             (id, name, role_id, character_id, palette_id, folder, permission_level, pinned_at, created_at, updated_at)
+             VALUES
+             ('bot-sales', 'Bramble', 'sales', 'bramble', 'sky', 'bramble', 'ask', ?1, ?1, ?1),
+             ('bot-cfo', 'Penny', 'cfo', 'kip', 'mint', 'penny', 'ask', ?1, ?1, ?1),
+             ('bot-ops', 'Mochi', 'ops', 'mochi', 'lilac', 'mochi', 'autonomous', NULL, ?1, ?1)",
+            params![now],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO crm_stages
+             (id, name, normalized_name, sort_order, default_probability, outcome, is_default, created_at, updated_at)
+             VALUES ('stg-h1', 'Proposal', 'proposal', 1, 60, 'open', 1, ?1, ?1)",
+            params![now],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO crm_deals
+             (id, title, normalized_title, stage_id, amount_minor, currency, stage_position, archived, created_at, updated_at)
+             VALUES ('deal-h1', 'Northstar Enterprise', 'northstar enterprise', 'stg-h1', 4500000, 'USD', 0, 0, ?1, ?1)",
+            params![now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let _ = muse_spaces::create_muse_space_from_prompt(&db, "Track open sales deals")?;
+
+    let mut rt = MobileGatewayRuntime::new(
+        Arc::clone(&db),
+        Arc::clone(&workspace),
+        Arc::clone(&broker),
+        Arc::clone(&secrets),
+    );
+    rt.bind_host_override = Some("127.0.0.1".into());
+    let ov = rt.update_config(UpdateMobileGatewayConfigInput {
+        enabled: Some(true),
+        port: Some(0),
+        active_route_kind: Some("lan".into()),
+        relay_url: None,
+    })?;
+    let port = ov
+        .bound_port
+        .ok_or_else(|| "Harness gateway failed to bind port.".to_string())?;
+    let inv = rt.create_pairing_invite(Some("lan".into()), Some("full_control".into()), None)?;
+    let local = db.ensure_local_device_identity(&secrets)?;
+
+    let ready_line = json!({
+        "port": port,
+        "wsUrl": format!("ws://127.0.0.1:{port}/ws/mobile"),
+        "pairingCode": inv.pairing_code,
+        "pairingUri": inv.pairing_uri,
+        "inviteId": inv.id,
+        "hostDeviceId": local.device_id,
+        "hostDisplayName": local.display_name,
+        "hostFingerprint": local.fingerprint,
+    });
+    println!("{ready_line}");
+    let _ = std::io::stdout().flush();
+
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed == "quit" {
+            break;
+        } else if trimmed == "broadcast" {
+            rt.broadcast_event(
+                "muse.heartbeat",
+                json!({ "heartbeatId": "hb-live-1", "headline": "Northstar Enterprise ready for follow-up" }),
+            );
+            println!("{{\"ack\":\"broadcast\"}}");
+            let _ = std::io::stdout().flush();
+        } else if let Some(phone_id) = trimmed.strip_prefix("revoke ") {
+            let res = rt.revoke_paired_phone(phone_id.trim(), Some("Owner revoked from desktop test".into()));
+            println!("{}", json!({ "ack": "revoke", "ok": res.is_ok() }));
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(&temp_root);
+    Ok(())
 }
 
 // ---- Connection Handling, E2EE Handshake & Encrypted RPC Dispatch ----
@@ -1848,6 +1977,7 @@ fn handle_connection(
     )));
     let writer_arc = Arc::new(Mutex::new(write_stream));
     let revoked_flag = Arc::new(AtomicBool::new(false));
+    let pair_completed_flag = Arc::new(AtomicBool::new(auth.mode == "session"));
     let session_id = new_id("msess").unwrap_or_else(|_| format!("msess-{}", now_ms()));
 
     // Register active session (replacing any older live socket for this phone_id).
@@ -1859,6 +1989,7 @@ fn handle_connection(
                 writer: Arc::clone(&writer_arc),
                 cipher: Arc::clone(&cipher),
                 revoked: Arc::clone(&revoked_flag),
+                pair_completed: Arc::clone(&pair_completed_flag),
             },
         ) {
             prev.revoked.store(true, Ordering::Release);
@@ -1961,21 +2092,12 @@ fn handle_connection(
                     };
 
                 if let Ok(resp_bytes) = serde_json::to_vec(&response_json) {
-                    let enc_resp = {
-                        let Ok(mut c) = cipher.lock() else {
-                            break;
-                        };
-                        match c.encrypt_frame_body(&resp_bytes) {
-                            Ok(b) => b,
-                            Err(_) => break,
-                        }
-                    };
-                    let Ok(mut w) = writer_arc.lock() else {
-                        break;
-                    };
-                    if write_ws_frame(&mut w, 0x2, &enc_resp, false).is_err() {
+                    if !send_encrypted_ws_frame(&cipher, &writer_arc, &resp_bytes) {
                         break;
                     }
+                }
+                if pair_completed && !pair_completed_flag.load(Ordering::Acquire) {
+                    pair_completed_flag.store(true, Ordering::Release);
                 }
 
                 // Emit any encrypted push events generated by this RPC (muse.delta, muse.task.updated, muse.approval.requested).
@@ -1988,19 +2110,7 @@ fn handle_connection(
                     let Ok(ev_bytes) = serde_json::to_vec(&envelope) else {
                         continue;
                     };
-                    let enc_ev = {
-                        let Ok(mut c) = cipher.lock() else {
-                            break;
-                        };
-                        match c.encrypt_frame_body(&ev_bytes) {
-                            Ok(b) => b,
-                            Err(_) => break,
-                        }
-                    };
-                    let Ok(mut w) = writer_arc.lock() else {
-                        break;
-                    };
-                    if write_ws_frame(&mut w, 0x2, &enc_ev, false).is_err() {
+                    if !send_encrypted_ws_frame(&cipher, &writer_arc, &ev_bytes) {
                         break;
                     }
                 }
@@ -2371,6 +2481,9 @@ fn dispatch_encrypted_rpc(
                 "channelsCount": channels_count,
                 "pendingApprovalsCount": pending_approvals_count,
                 "pairedComputersCount": paired_computers_count,
+                "museNamespaceVersion": MUSE_MOBILE_NAMESPACE_VERSION,
+                "museRpcMethods": MUSE_MOBILE_RPC_METHODS,
+                "museEvents": MUSE_MOBILE_EVENTS,
             }))
         }
 
@@ -2750,6 +2863,47 @@ fn dispatch_encrypted_rpc(
                         &format!("mobile:{}", hello.phone_id),
                     ) {
                         Ok(appr) => {
+                            let approved = appr.status == "approved";
+                            let mut underlying_result: Option<JsonValue> = None;
+                            let mut push_events: Vec<(String, JsonValue)> = Vec::new();
+
+                            // Execute or resolve the real underlying target so approving a high-risk
+                            // messenger alert from M Bots Mobile actually releases/declines the action.
+                            if appr.target_kind == "muse_proposal" {
+                                if let Ok(prop_res) = muse::resolve_muse_proposal(
+                                    db,
+                                    workspace,
+                                    &appr.target_id,
+                                    decision,
+                                ) {
+                                    push_events.push((
+                                        "muse.task.updated".to_string(),
+                                        json!({ "task": prop_res.task }),
+                                    ));
+                                    underlying_result = Some(json!(prop_res));
+                                }
+                            } else if appr.target_kind == "action_approval" {
+                                let delivered = broker
+                                    .decide(&appr.target_id, approved, note.clone())
+                                    .unwrap_or(false);
+                                if let Ok(card) = db.get_action_approval(&appr.target_id) {
+                                    if !delivered && card.status == "pending" {
+                                        let next_status = if approved { "approved" } else { "declined" };
+                                        let _ = db.update_action_approval_status(
+                                            &appr.target_id,
+                                            next_status,
+                                            if approved { None } else { note.as_deref() },
+                                            None,
+                                            true,
+                                            !approved,
+                                        );
+                                    }
+                                    if let Ok(updated_card) = db.get_action_approval(&appr.target_id) {
+                                        underlying_result = Some(json!(updated_card));
+                                    }
+                                }
+                            }
+
                             let _ = db.log_mobile_activity(
                                 "high_risk_approval_resolved",
                                 Some(&hello.phone_id),
@@ -2762,11 +2916,19 @@ fn dispatch_encrypted_rpc(
                             if let Some(cb) = on_change {
                                 cb();
                             }
-                            ok(json!({
+                            let mut res_body = json!({
                                 "targetKind": "messenger_high_risk",
                                 "targetId": appr.id,
                                 "approval": appr,
-                            }))
+                            });
+                            if let Some(u) = underlying_result {
+                                res_body["result"] = u;
+                            }
+                            if push_events.is_empty() {
+                                ok(res_body)
+                            } else {
+                                ok_with_events(res_body, push_events)
+                            }
                         }
                         Err(e) => err("invalid_request", &e),
                     }
@@ -3805,6 +3967,181 @@ mod tests {
         let log = db.list_mobile_activity_log(50).unwrap();
         assert!(log.iter().any(|e| e.event_kind == "scope_denied"));
         assert!(log.iter().any(|e| e.event_kind == "high_risk_approval_resolved"));
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn b9_m02_concurrent_broadcast_and_rpc_preserve_e2ee_order_and_execute_high_risk_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("MBots")).unwrap());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+
+        let rt = Arc::new(MobileGatewayRuntime::new_loopback_for_test_with_workspace(
+            Arc::clone(&db),
+            Arc::clone(&workspace),
+            Arc::clone(&secrets),
+        ));
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        let port = ov.bound_port.unwrap();
+
+        // 1. Pre-pairing socket MUST NOT receive broadcast_event frames before `pair.complete`!
+        let inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("full_control".into()), None)
+            .unwrap();
+        let code = normalize_pairing_code(inv.pairing_code.as_deref().unwrap());
+        let mut client =
+            ws_connect_and_handshake(port, "pair", "phone-m02-race", "lan", &code, Some(&inv.id))
+                .expect("pair handshake");
+
+        // Broadcast BEFORE pair.complete -> must be ignored for this pre-pair socket.
+        rt.broadcast_event(
+            "muse.heartbeat",
+            json!({ "heartbeatId": "pre-pair", "headline": "should not arrive yet" }),
+        );
+        thread::sleep(Duration::from_millis(30));
+
+        // First decrypted frame MUST be the `pair.complete` rpc_response (not a leaked broadcast)!
+        let pair_resp = client.rpc("m02-pair", "pair.complete", json!({}));
+        assert_eq!(pair_resp["kind"], "rpc_response");
+        assert_eq!(pair_resp["ok"], true);
+
+        // `workspace.summary` now advertises `museNamespaceVersion` consistently with TS types.
+        let summary = client.rpc("m02-sum", "workspace.summary", json!({}));
+        assert_eq!(summary["ok"], true);
+        assert_eq!(summary["result"]["museNamespaceVersion"], "muse-v1");
+
+        // 2. Hammer concurrent `broadcast_event` calls while firing `ping` RPCs:
+        //    every single frame MUST decrypt in strict monotonic sequence order!
+        let rt_bg = Arc::clone(&rt);
+        let bg = thread::spawn(move || {
+            for i in 0..20 {
+                rt_bg.broadcast_event("muse.heartbeat", json!({ "heartbeatId": format!("hb-{i}") }));
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let mut rpc_responses = 0usize;
+        let mut broadcast_events = 0usize;
+        for i in 0..20 {
+            let req = json!({
+                "kind": "rpc_request",
+                "id": format!("ping-{i}"),
+                "method": "ping",
+                "params": {},
+            });
+            let enc = client
+                .cipher
+                .encrypt_frame_body(&serde_json::to_vec(&req).unwrap())
+                .unwrap();
+            write_ws_frame(&mut client.writer, 0x2, &enc, true).unwrap();
+        }
+        bg.join().unwrap();
+
+        while rpc_responses < 20 || broadcast_events < 20 {
+            let (op, enc) = read_ws_frame(&mut client.reader, false)
+                .expect("read frame during concurrent stress")
+                .expect("expected binary frame");
+            assert_eq!(op, 0x2);
+            let pt = client
+                .cipher
+                .decrypt_frame_body(&enc)
+                .expect("strict monotonic E2EE sequence order must hold under concurrency");
+            let env: JsonValue = serde_json::from_slice(&pt).unwrap();
+            if env["kind"] == "rpc_response" {
+                rpc_responses += 1;
+            } else if env["kind"] == "event" && env["event"] == "muse.heartbeat" {
+                broadcast_events += 1;
+            }
+        }
+        assert_eq!(rpc_responses, 20);
+        assert_eq!(broadcast_events, 20);
+
+        // 3. Resolving a `messenger_high_risk` approval backed by a real `action_approvals` row
+        //    AND one backed by a real `muse_proposal` MUST resolve the underlying targets!
+        let now = now_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, pinned_at, created_at, updated_at)
+                 VALUES ('bot-fin', 'Penny', 'cfo', 'kip', 'mint', 'penny', 'ask', ?1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO action_approvals
+                 (id, minion_id, minion_name, thread_id, app_id, app_name, tool_name, action_title,
+                  risk_level, summary_fields_json, arguments_json, status, created_at)
+                 VALUES ('appr-real-pay', 'bot-fin', 'Penny', NULL, NULL, 'Stripe', 'pay_invoice',
+                         'Wire $9,200 invoice', 'money', '[]', '{}', 'pending', ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let high_action = muse_messengers::dispatch_messenger_approval_challenge(
+            &db,
+            muse_messengers::DispatchMessengerApprovalInput {
+                platform: "telegram".into(),
+                target_kind: "action_approval".into(),
+                target_id: "appr-real-pay".into(),
+                risk_level: "money".into(),
+                summary: "Wire $9,200 invoice payment".into(),
+            },
+        )
+        .unwrap();
+        let resolved_action = client.rpc(
+            "m02-appr-1",
+            "muse.approvals.resolve",
+            json!({
+                "targetKind": "messenger_high_risk",
+                "targetId": high_action.approval.id,
+                "decision": "approve",
+            }),
+        );
+        assert_eq!(resolved_action["ok"], true);
+        assert_eq!(resolved_action["result"]["approval"]["status"], "approved");
+        assert_eq!(resolved_action["result"]["result"]["status"], "approved");
+        assert_eq!(
+            db.get_action_approval("appr-real-pay").unwrap().status,
+            "approved"
+        );
+
+        // High-risk messenger approval backed by a real `muse_proposal` -> approves and hires bot!
+        let hire_msg = muse::send_muse_message(&db, None, "Hire a Sales bot").unwrap();
+        let prop_task_id = hire_msg.task.unwrap().id;
+        let high_prop = muse_messengers::dispatch_messenger_approval_challenge(
+            &db,
+            muse_messengers::DispatchMessengerApprovalInput {
+                platform: "whatsapp".into(),
+                target_kind: "muse_proposal".into(),
+                target_id: prop_task_id.clone(),
+                risk_level: "destructive".into(),
+                summary: "Delete and replace sales bot".into(),
+            },
+        )
+        .unwrap();
+        let bots_before = db.list_minions().unwrap().len();
+        let resolved_prop = client.rpc(
+            "m02-appr-2",
+            "muse.approvals.resolve",
+            json!({
+                "targetKind": "messenger_high_risk",
+                "targetId": high_prop.approval.id,
+                "decision": "approve",
+            }),
+        );
+        assert_eq!(resolved_prop["ok"], true);
+        assert_eq!(resolved_prop["result"]["approval"]["status"], "approved");
+        assert_eq!(db.list_minions().unwrap().len(), bots_before + 1);
 
         rt.shutdown();
     }
