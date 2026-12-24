@@ -21,6 +21,8 @@ interface HarnessReadyInfo {
   hostDeviceId: string;
   hostDisplayName: string;
   hostFingerprint: string;
+  seededThreadId?: string;
+  seededChannelId?: string;
 }
 
 const HARNESS_EXE = path.resolve(
@@ -110,8 +112,123 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
     expect(muse.overview.pulse.openDealsCount).toBe(1);
     expect(muse.overview.pulse.spacesCount).toBe(1);
 
+    // 4b. Bucket M.03 Live Team Chat (threads, streaming deltas, attachment, clientMessageId dedup)
+    const threadsRes = await client.listThreads('bot-sales');
+    expect(threadsRes.threads.length).toBeGreaterThanOrEqual(1);
+    const activeThreadId = ready.seededThreadId ?? threadsRes.threads[0]!.id;
+    const starterMsgs = await client.listMessages(activeThreadId);
+    expect(starterMsgs.messages.length).toBeGreaterThanOrEqual(2);
+
+    const newThreadRes = await client.createThread('bot-sales', 'Mobile Follow-up');
+    expect(newThreadRes.thread.title).toBe('Mobile Follow-up');
+
+    const chatDonePromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('Did not receive chat.done')), 6000);
+      const off = client.onEvent((ev, payload) => {
+        if (ev === 'chat.done') {
+          clearTimeout(t);
+          off();
+          resolve(payload as Record<string, unknown>);
+        }
+      });
+    });
+    const chatSend1 = await client.sendChatMessage({
+      threadId: newThreadRes.thread.id,
+      content: 'Send Northstar pricing recap',
+      clientMessageId: 'live-outbox-chat-1',
+      attachments: [
+        {
+          name: 'pricing-notes.txt',
+          mimeType: 'text/plain',
+          dataBase64: Buffer.from('Tier A: $45,000').toString('base64'),
+        },
+      ],
+    });
+    expect(chatSend1.userMessage.content).toContain('pricing-notes.txt');
+    const chatDone = await chatDonePromise;
+    expect((chatDone.message as { content?: string })?.content).toContain('Bramble received');
+
+    // Re-sending identical `clientMessageId` MUST deduplicate cleanly!
+    const chatSendDup = await client.sendChatMessage({
+      threadId: newThreadRes.thread.id,
+      content: 'Send Northstar pricing recap',
+      clientMessageId: 'live-outbox-chat-1',
+    });
+    expect(chatSendDup.deduplicated).toBe(true);
+
+    // 4c. Bucket M.03 Live Group Channels (list, messages, @mention streaming + handoff + dedup)
+    const channelsRes = await client.listChannels();
+    expect(channelsRes.channels.length).toBeGreaterThanOrEqual(1);
+    const execChannel = channelsRes.channels.find((c) => c.name === 'Executive Room')!;
+    expect(execChannel.members.length).toBe(3);
+
+    const chMsgsBefore = await client.listChannelMessages(execChannel.id);
+    expect(chMsgsBefore.messages.length).toBeGreaterThanOrEqual(1);
+
+    const channelHandoffDone = new Promise<{ sawHandoff: boolean; doneCount: number }>((resolve, reject) => {
+      let sawHandoff = false;
+      let doneCount = 0;
+      const t = setTimeout(() => reject(new Error('Did not receive channel handoff & done')), 6000);
+      const off = client.onEvent((ev) => {
+        if (ev === 'channel.handoff') sawHandoff = true;
+        if (ev === 'channel.done') {
+          doneCount += 1;
+          if (doneCount >= 2) {
+            clearTimeout(t);
+            off();
+            resolve({ sawHandoff, doneCount });
+          }
+        }
+      });
+    });
+    const chSend = await client.sendChannelMessage({
+      channelId: execChannel.id,
+      content: '@Bramble and @Penny align on Q4 revenue target',
+      clientMessageId: 'live-outbox-ch-1',
+    });
+    expect(chSend.targetMinionIds.length).toBe(2);
+    const chResult = await channelHandoffDone;
+    expect(chResult.sawHandoff).toBe(true);
+    expect(chResult.doneCount).toBe(2);
+
+    const chSendDup = await client.sendChannelMessage({
+      channelId: execChannel.id,
+      content: '@Bramble and @Penny align on Q4 revenue target',
+      clientMessageId: 'live-outbox-ch-1',
+    });
+    expect(chSendDup.deduplicated).toBe(true);
+
+    // 4d. Bucket M.03 Live M Muse Chat + Hire Bot Proposal Approval -> hires real 4th bot!
+    const museSend = await client.sendMuseMessage({
+      content: 'Hire a Marketing bot for weekly customer updates',
+      clientMessageId: 'live-outbox-muse-1',
+    });
+    expect(museSend.task?.proposalKind).toBe('hire_bot');
+    expect(museSend.task?.proposalStatus).toBe('pending');
+    const museSendDup = await client.sendMuseMessage({
+      content: 'Hire a Marketing bot for weekly customer updates',
+      clientMessageId: 'live-outbox-muse-1',
+    });
+    expect(museSendDup.deduplicated).toBe(true);
+
+    const resolvedHire = await client.resolveMuseProposal(museSend.task!.id, 'approve');
+    expect(resolvedHire.task.proposalStatus).toBe('approved');
+    const summaryAfterHire = await client.getWorkspaceSummary();
+    expect(summaryAfterHire.minions.length).toBe(4);
+
     // Verify ZERO desktop canary secrets leaked across ANY mobile payload!
-    const allWire = JSON.stringify({ health, session, pairResult, identity, summary, muse });
+    const allWire = JSON.stringify({
+      health,
+      session,
+      pairResult,
+      identity,
+      summary,
+      muse,
+      chatSend1,
+      chSend,
+      museSend,
+      resolvedHire,
+    });
     expect(allWire).not.toContain('sk-CANARY-M02-COMPOSIO-998877');
     expect(allWire).not.toContain('777:CANARY-M02-TG-TOKEN');
     expect(allWire).not.toContain('sk-CANARY-M02-VOICE-5544');

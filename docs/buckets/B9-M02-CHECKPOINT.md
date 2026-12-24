@@ -1,6 +1,6 @@
 # Bucket M.02 Owner Checkpoint — Expo Mobile Shell, Nothing OS Theme, QR Pairing & Offline Store
 
-- **Status:** Ready for owner review (awaiting explicit approval before planning/building Bucket M.03)
+- **Status:** Approved by owner (2026-12-24)
 - **Branch:** `b9-m02-mobile-shell` (branched from `mu-05-mobile-companion-api` at `c6381fd`, schema v28 — **zero schema bump**)
 - **Approved Plan:** [B9-M02-PLAN.md](file:///C:/AI%20database/Mbot/docs/buckets/B9-M02-PLAN.md)
 - **Charter:** [B9-MOBILE-CHARTER.md](file:///C:/AI%20database/Mbot/docs/B9-MOBILE-CHARTER.md)

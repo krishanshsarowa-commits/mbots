@@ -5,24 +5,40 @@
  * - Defaults to the Home computer (`D-M4`).
  * - Coordinates live E2EE WebSocket sessions (`MbotsGatewayClient`) with multi-route fallback
  *   (LAN -> Tailscale -> Cloudflare; Relay unlocks in M.07).
+ * - Streams 1-on-1 bot chat, Group Channels, and M Muse live over encrypted frames.
+ * - Queues offline chat/channel/muse sends in SQLite (`outbound_queue`) and flushes strictly FIFO
+ *   on reconnect with `clientMessageId` dedup (`D-M4`). Proposals/approvals are NEVER queued offline.
  * - Immediately wipes Keystore credentials on `session.revoked` push event (`D-M5`).
  */
 
 import { Platform } from 'react-native';
 import { create } from 'zustand';
 import type {
+  MobileAttachmentInput,
+  MobileChannelMessage,
+  MobileChannelStreamPayload,
+  MobileChannelSummary,
+  MobileChatMessage,
+  MobileChatStreamPayload,
   MobileMinionSummary,
   MobileRouteKind,
+  MobileThreadSummary,
 } from '../../../shared/mobile-protocol';
+import type { BotExpression } from '../minions/sprites';
 import {
   GatewayClientError,
   MbotsGatewayClient,
+  type MobileMuseMessage,
+  type MobileMuseProposalResolveResult,
+  type MobileMuseTask,
+  type MobileMuseThread,
   type MusePulseOverviewResult,
 } from '../net/gatewayClient';
 import {
   getOfflineCache,
   type AvailableRouteRecord,
   type CachedMusePulse,
+  type OutboundQueueItem,
   type PairedComputerRecord,
 } from '../storage/offlineDb';
 import { defaultTokenVault } from '../storage/tokenVault';
@@ -38,6 +54,26 @@ export interface PairComputerInput {
   inviteId?: string;
 }
 
+export interface StreamingChatBubble {
+  messageId: string;
+  minionId: string;
+  content: string;
+}
+
+export interface StreamingChannelBubble {
+  messageId: string;
+  minionId: string | null;
+  minionName: string;
+  handoffFromName: string | null;
+  content: string;
+}
+
+export interface SendActionResult {
+  queued: boolean;
+  clientMessageId: string;
+  threadId?: string;
+}
+
 interface MobileAppState {
   hydrated: boolean;
   phoneId: string | null;
@@ -48,7 +84,25 @@ interface MobileAppState {
   computers: PairedComputerRecord[];
   activeHostDeviceId: string | null;
   minions: MobileMinionSummary[];
+  channels: MobileChannelSummary[];
   musePulse: CachedMusePulse | null;
+
+  // Bucket M.03: Conversations, live streaming & FIFO offline outbox
+  minionExpressions: Record<string, BotExpression>;
+  threadsByMinion: Record<string, MobileThreadSummary[]>;
+  messagesByThread: Record<string, MobileChatMessage[]>;
+  streamingChatByThread: Record<string, StreamingChatBubble>;
+
+  channelMessagesById: Record<string, MobileChannelMessage[]>;
+  streamingChannelById: Record<string, StreamingChannelBubble>;
+
+  museThreads: MobileMuseThread[];
+  museMessagesByThread: Record<string, MobileMuseMessage[]>;
+  museTasks: MobileMuseTask[];
+  museSending: boolean;
+
+  outbox: OutboundQueueItem[];
+  flushingOutbox: boolean;
 
   connectionState: ConnectionState;
   activeRouteKind: MobileRouteKind | null;
@@ -69,16 +123,69 @@ interface MobileAppState {
   setAvatarStyle: (style: AvatarStyleMode) => void;
   setPhoneDisplayName: (name: string) => void;
   disconnectNow: () => void;
+
+  // Bucket M.03 actions
+  loadMinionThreads: (minionId: string) => Promise<MobileThreadSummary[]>;
+  createMinionThread: (minionId: string, title?: string) => Promise<MobileThreadSummary>;
+  loadThreadMessages: (threadId: string) => Promise<MobileChatMessage[]>;
+  sendChatMessage: (
+    threadId: string,
+    minionId: string,
+    content: string,
+    attachments?: MobileAttachmentInput[],
+  ) => Promise<SendActionResult>;
+  stopChat: (threadId: string) => Promise<void>;
+
+  loadChannelMessages: (channelId: string) => Promise<MobileChannelMessage[]>;
+  sendChannelMessage: (
+    channelId: string,
+    content: string,
+    attachments?: MobileAttachmentInput[],
+  ) => Promise<SendActionResult>;
+  stopChannel: (channelId: string) => Promise<void>;
+
+  loadMuseData: (threadId?: string | null) => Promise<void>;
+  loadMuseMessages: (threadId: string) => Promise<MobileMuseMessage[]>;
+  sendMuseMessage: (threadId: string | null, content: string) => Promise<SendActionResult>;
+  stopMuseTask: (taskId: string) => Promise<void>;
+  resolveMuseProposal: (
+    taskId: string,
+    decision: 'approve' | 'decline',
+  ) => Promise<MobileMuseProposalResolveResult>;
+
+  flushOutbox: () => Promise<void>;
+  dismissOutboxItem: (clientMessageId: string) => void;
 }
 
 const gatewayClient = new MbotsGatewayClient();
+const APP_VERSION = '0.3.0';
+let outboxCounter = 0;
+
+function makeClientMessageId(): string {
+  outboxCounter += 1;
+  const rand = Math.floor(Math.random() * 0xffffff)
+    .toString(16)
+    .padStart(6, '0');
+  return `mmsg-${Date.now()}-${outboxCounter}-${rand}`;
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (err instanceof GatewayClientError) {
+    return (
+      err.code === 'not_connected' ||
+      err.code === 'timeout' ||
+      err.code === 'send_failed' ||
+      err.code === 'disconnected'
+    );
+  }
+  return false;
+}
 
 function pickInitialComputer(
   computers: PairedComputerRecord[],
   preferredId: string | null,
 ): PairedComputerRecord | null {
   if (computers.length === 0) return null;
-  // Default to Home computer on launch (D-M4); fall back to saved active or newest paired.
   const home = computers.find((c) => c.isHome);
   if (home) return home;
   if (preferredId) {
@@ -97,7 +204,6 @@ function buildRouteCandidates(computer: PairedComputerRecord): Array<{
   const add = (routeKind: MobileRouteKind, wsUrl: string) => {
     const clean = wsUrl.trim();
     if (!clean || routeKind === 'relay') return;
-    // Skip any malformed or port-0 endpoints so native Android OkHttp never throws.
     try {
       const u = new URL(clean);
       if (u.port) {
@@ -113,7 +219,6 @@ function buildRouteCandidates(computer: PairedComputerRecord): Array<{
     ordered.push({ routeKind, wsUrl: clean });
   };
 
-  // Prefer last active route first, then LAN -> Tailscale -> Cloudflare waterfall.
   add(computer.activeRouteKind, computer.wsUrl);
   const priority: MobileRouteKind[] = ['lan', 'tailscale', 'cloudflare'];
   for (const rk of priority) {
@@ -151,18 +256,33 @@ function mapMusePulse(
   };
 }
 
+function parseExpression(raw: unknown): BotExpression {
+  switch (raw) {
+    case 'thinking':
+    case 'working':
+    case 'waiting':
+    case 'success':
+    case 'error':
+    case 'sleeping':
+      return raw;
+    default:
+      return 'idle';
+  }
+}
+
 export const useMobileStore = create<MobileAppState>((set, get) => {
   gatewayClient.onEvent((eventName, payload) => {
+    const activeId = get().activeHostDeviceId;
+    const cache = getOfflineCache();
+
     if (eventName === 'session.revoked') {
-      const hostId = get().activeHostDeviceId;
       const reason =
         typeof (payload as { reason?: string })?.reason === 'string'
           ? (payload as { reason: string }).reason
           : 'Access revoked from desktop.';
-      if (hostId) {
-        const cache = getOfflineCache();
-        cache.markComputerRevoked(hostId, reason);
-        void defaultTokenVault.deleteDeviceToken(hostId);
+      if (activeId) {
+        cache.markComputerRevoked(activeId, reason);
+        void defaultTokenVault.deleteDeviceToken(activeId);
         set({
           computers: cache.listComputers(),
           connectionState: 'revoked',
@@ -170,12 +290,162 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           lastPingMs: null,
         });
       }
-    } else if (
+      return;
+    }
+
+    if (eventName === 'chat.status') {
+      const ev = payload as MobileChatStreamPayload;
+      if (ev?.minionId) {
+        set((s) => ({
+          minionExpressions: {
+            ...s.minionExpressions,
+            [ev.minionId]: parseExpression(ev.expression),
+          },
+        }));
+      }
+      return;
+    }
+
+    if (eventName === 'chat.delta') {
+      const ev = payload as MobileChatStreamPayload;
+      if (!ev?.threadId) return;
+      set((s) => {
+        const prev = s.streamingChatByThread[ev.threadId];
+        const nextText = ev.replace
+          ? (ev.delta ?? '')
+          : `${prev && prev.messageId === ev.messageId ? prev.content : ''}${ev.delta ?? ''}`;
+        return {
+          streamingChatByThread: {
+            ...s.streamingChatByThread,
+            [ev.threadId]: {
+              messageId: ev.messageId,
+              minionId: ev.minionId,
+              content: nextText,
+            },
+          },
+          minionExpressions: ev.minionId
+            ? { ...s.minionExpressions, [ev.minionId]: parseExpression(ev.expression ?? 'working') }
+            : s.minionExpressions,
+        };
+      });
+      return;
+    }
+
+    if (eventName === 'chat.done' || eventName === 'chat.error') {
+      const ev = payload as MobileChatStreamPayload;
+      if (!ev?.threadId) return;
+      if (activeId && ev.message) {
+        cache.upsertMessages(activeId, [ev.message]);
+      }
+      set((s) => {
+        const nextStream = { ...s.streamingChatByThread };
+        delete nextStream[ev.threadId];
+        const nextMessages =
+          activeId && ev.message
+            ? {
+                ...s.messagesByThread,
+                [ev.threadId]: cache.listMessages(activeId, ev.threadId),
+              }
+            : s.messagesByThread;
+        return {
+          streamingChatByThread: nextStream,
+          messagesByThread: nextMessages,
+          minionExpressions: ev.minionId
+            ? {
+                ...s.minionExpressions,
+                [ev.minionId]: eventName === 'chat.error' ? 'error' : 'idle',
+              }
+            : s.minionExpressions,
+        };
+      });
+      return;
+    }
+
+    if (eventName === 'channel.handoff') {
+      const ev = payload as MobileChannelStreamPayload;
+      if (!ev?.channelId) return;
+      set((s) => ({
+        streamingChannelById: {
+          ...s.streamingChannelById,
+          [ev.channelId]: {
+            messageId: ev.messageId ?? `stream-${Date.now()}`,
+            minionId: ev.minionId ?? null,
+            minionName: ev.minionName ?? ev.message?.senderName ?? 'Teammate',
+            handoffFromName: ev.handoffFromName ?? ev.message?.handoffFromName ?? null,
+            content: '',
+          },
+        },
+      }));
+      return;
+    }
+
+    if (eventName === 'channel.delta') {
+      const ev = payload as MobileChannelStreamPayload;
+      if (!ev?.channelId) return;
+      set((s) => {
+        const prev = s.streamingChannelById[ev.channelId];
+        const sameMsg = prev && ev.messageId && prev.messageId === ev.messageId;
+        const matchedBot = ev.minionId
+          ? s.minions.find((m) => m.id === ev.minionId)
+          : undefined;
+        const nextText = ev.replace
+          ? (ev.delta ?? '')
+          : `${sameMsg ? prev.content : ''}${ev.delta ?? ''}`;
+        return {
+          streamingChannelById: {
+            ...s.streamingChannelById,
+            [ev.channelId]: {
+              messageId: ev.messageId ?? prev?.messageId ?? `stream-${Date.now()}`,
+              minionId: ev.minionId ?? prev?.minionId ?? null,
+              minionName:
+                ev.minionName ?? matchedBot?.name ?? (sameMsg ? prev.minionName : 'Teammate'),
+              handoffFromName: sameMsg ? prev.handoffFromName : ev.handoffFromName ?? null,
+              content: nextText,
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    if (eventName === 'channel.done' || eventName === 'channel.error') {
+      const ev = payload as MobileChannelStreamPayload;
+      if (!ev?.channelId) return;
+      if (activeId && ev.message) {
+        cache.upsertChannelMessages(activeId, [ev.message]);
+      }
+      set((s) => {
+        const nextStream = { ...s.streamingChannelById };
+        delete nextStream[ev.channelId];
+        const nextMsgs =
+          activeId && ev.message
+            ? {
+                ...s.channelMessagesById,
+                [ev.channelId]: cache.listChannelMessages(activeId, ev.channelId),
+              }
+            : s.channelMessagesById;
+        return {
+          streamingChannelById: nextStream,
+          channelMessagesById: nextMsgs,
+        };
+      });
+      return;
+    }
+
+    if (eventName === 'muse.task.updated') {
+      const task = (payload as { task?: MobileMuseTask })?.task;
+      if (activeId && task) {
+        cache.upsertMuseTasks(activeId, [task]);
+        set({ museTasks: cache.listMuseTasks(activeId) });
+      }
+      return;
+    }
+
+    if (
       eventName === 'host.status_changed' ||
       eventName === 'muse.heartbeat' ||
       eventName === 'muse.approval.requested'
     ) {
-      // Quietly refresh cached workspace & M Muse pulse when live push arrives.
       if (gatewayClient.connected) {
         void get().refreshActiveComputer();
       }
@@ -204,6 +474,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       set({
         connectionState: 'offline',
         lastPingMs: null,
+        streamingChatByThread: {},
+        streamingChannelById: {},
+        minionExpressions: {},
       });
     }
   });
@@ -218,7 +491,21 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     computers: [],
     activeHostDeviceId: null,
     minions: [],
+    channels: [],
     musePulse: null,
+
+    minionExpressions: {},
+    threadsByMinion: {},
+    messagesByThread: {},
+    streamingChatByThread: {},
+    channelMessagesById: {},
+    streamingChannelById: {},
+    museThreads: [],
+    museMessagesByThread: {},
+    museTasks: [],
+    museSending: false,
+    outbox: [],
+    flushingOutbox: false,
 
     connectionState: 'idle',
     activeRouteKind: null,
@@ -234,7 +521,11 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const initial = pickInitialComputer(computers, prefs.activeHostDeviceId);
       const activeId = initial?.hostDeviceId ?? null;
       const minions = activeId ? cache.listMinions(activeId) : [];
+      const channels = activeId ? cache.listChannels(activeId) : [];
       const musePulse = activeId ? cache.getMusePulse(activeId) : null;
+      const museThreads = activeId ? cache.listMuseThreads(activeId) : [];
+      const museTasks = activeId ? cache.listMuseTasks(activeId) : [];
+      const outbox = activeId ? cache.listOutbox(activeId) : [];
 
       set({
         hydrated: true,
@@ -244,7 +535,11 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         computers,
         activeHostDeviceId: activeId,
         minions,
+        channels,
         musePulse,
+        museThreads,
+        museTasks,
+        outbox,
         connectionState:
           initial?.status === 'revoked'
             ? 'revoked'
@@ -278,15 +573,15 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           displayName: get().phoneDisplayName,
           platform: Platform.OS === 'ios' ? 'ios' : 'android',
           osVersion: `${Platform.OS} ${String(Platform.Version)}`,
-          appVersion: '0.2.0',
+          appVersion: APP_VERSION,
         });
 
-        // Save long-lived device token strictly in Android Keystore / iOS Keychain!
         await defaultTokenVault.saveDeviceToken(pairResult.hostDeviceId, pairResult.deviceToken);
 
-        const [identity, summary, museOv, pingRes] = await Promise.all([
+        const [identity, summary, channelsRes, museOv, pingRes] = await Promise.all([
           gatewayClient.getHostIdentity().catch(() => null),
           gatewayClient.getWorkspaceSummary().catch(() => null),
+          gatewayClient.listChannels().catch(() => null),
           gatewayClient.getMuseOverview().catch(() => null),
           gatewayClient.ping().catch(() => null),
         ]);
@@ -330,11 +625,19 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
         const minions = summary?.minions ?? [];
         cache.replaceMinions(record.hostDeviceId, minions, now);
+        const channels = channelsRes?.channels ?? [];
+        cache.replaceChannels(record.hostDeviceId, channels);
+        if (museOv?.overview?.threads) {
+          cache.replaceMuseThreads(record.hostDeviceId, museOv.overview.threads);
+        }
+        if (museOv?.overview?.recentTasks) {
+          cache.upsertMuseTasks(record.hostDeviceId, museOv.overview.recentTasks);
+        }
 
         const pulse = mapMusePulse(
           record.hostDeviceId,
           museOv,
-          summary?.channelsCount ?? 0,
+          channels.length || summary?.channelsCount || 0,
           summary?.pairedComputersCount ?? identity?.pairedComputersCount ?? 0,
           minions.length,
           summary?.pendingApprovalsCount ?? 0,
@@ -345,13 +648,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           computers: cache.listComputers(),
           activeHostDeviceId: record.hostDeviceId,
           minions: cache.listMinions(record.hostDeviceId),
+          channels: cache.listChannels(record.hostDeviceId),
           musePulse: pulse,
+          museThreads: cache.listMuseThreads(record.hostDeviceId),
+          museTasks: cache.listMuseTasks(record.hostDeviceId),
+          outbox: cache.listOutbox(record.hostDeviceId),
           connectionState: 'online',
           activeRouteKind: session.routeKind,
           lastPingMs: pingRes?.latencyMs ?? null,
           connectionError: null,
         });
 
+        void get().flushOutbox();
         return record;
       } catch (err) {
         const message =
@@ -407,7 +715,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
             displayName: get().phoneDisplayName,
             platform: Platform.OS === 'ios' ? 'ios' : 'android',
             osVersion: `${Platform.OS} ${String(Platform.Version)}`,
-            appVersion: '0.2.0',
+            appVersion: APP_VERSION,
             timeoutMs: 4500,
           });
 
@@ -417,6 +725,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
             connectionError: null,
           });
           await get().refreshActiveComputer();
+          await get().flushOutbox();
           return;
         } catch (err) {
           lastErr = err instanceof Error ? err : new Error(String(err));
@@ -467,9 +776,10 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
       set({ syncing: true });
       try {
-        const [identity, summary, museOv, pingRes] = await Promise.all([
+        const [identity, summary, channelsRes, museOv, pingRes] = await Promise.all([
           gatewayClient.getHostIdentity().catch(() => null),
           gatewayClient.getWorkspaceSummary(),
+          gatewayClient.listChannels().catch(() => null),
           gatewayClient.getMuseOverview().catch(() => null),
           gatewayClient.ping().catch(() => null),
         ]);
@@ -493,10 +803,19 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           });
         }
         cache.replaceMinions(activeId, summary.minions, now);
+        if (channelsRes) {
+          cache.replaceChannels(activeId, channelsRes.channels);
+        }
+        if (museOv?.overview?.threads) {
+          cache.replaceMuseThreads(activeId, museOv.overview.threads);
+        }
+        if (museOv?.overview?.recentTasks) {
+          cache.upsertMuseTasks(activeId, museOv.overview.recentTasks);
+        }
         const pulse = mapMusePulse(
           activeId,
           museOv,
-          summary.channelsCount,
+          channelsRes?.channels.length ?? summary.channelsCount,
           summary.pairedComputersCount,
           summary.minions.length,
           summary.pendingApprovalsCount,
@@ -506,7 +825,11 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         set({
           computers: cache.listComputers(),
           minions: cache.listMinions(activeId),
+          channels: cache.listChannels(activeId),
           musePulse: pulse,
+          museThreads: cache.listMuseThreads(activeId),
+          museTasks: cache.listMuseTasks(activeId),
+          outbox: cache.listOutbox(activeId),
           lastPingMs: pingRes?.latencyMs ?? get().lastPingMs,
           connectionState: 'online',
           connectionError: null,
@@ -547,7 +870,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       set({
         activeHostDeviceId: hostDeviceId,
         minions: cache.listMinions(hostDeviceId),
+        channels: cache.listChannels(hostDeviceId),
         musePulse: cache.getMusePulse(hostDeviceId),
+        museThreads: cache.listMuseThreads(hostDeviceId),
+        museTasks: cache.listMuseTasks(hostDeviceId),
+        outbox: cache.listOutbox(hostDeviceId),
+        threadsByMinion: {},
+        messagesByThread: {},
+        channelMessagesById: {},
+        museMessagesByThread: {},
+        streamingChatByThread: {},
+        streamingChannelById: {},
+        minionExpressions: {},
         connectionState: comp?.status === 'revoked' ? 'revoked' : 'offline',
         activeRouteKind: comp?.activeRouteKind ?? null,
         lastPingMs: null,
@@ -579,7 +913,15 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         computers: remaining,
         activeHostDeviceId: nextId,
         minions: nextId ? cache.listMinions(nextId) : [],
+        channels: nextId ? cache.listChannels(nextId) : [],
         musePulse: nextId ? cache.getMusePulse(nextId) : null,
+        museThreads: nextId ? cache.listMuseThreads(nextId) : [],
+        museTasks: nextId ? cache.listMuseTasks(nextId) : [],
+        outbox: nextId ? cache.listOutbox(nextId) : [],
+        threadsByMinion: {},
+        messagesByThread: {},
+        channelMessagesById: {},
+        museMessagesByThread: {},
         connectionState: next ? (next.status === 'revoked' ? 'revoked' : 'offline') : 'idle',
         activeRouteKind: next?.activeRouteKind ?? null,
         lastPingMs: null,
@@ -593,7 +935,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     clearOfflineCache: () => {
       const cache = getOfflineCache();
       cache.clearWorkspaceCache();
-      set({ minions: [], musePulse: null });
+      set({
+        minions: [],
+        channels: [],
+        musePulse: null,
+        threadsByMinion: {},
+        messagesByThread: {},
+        channelMessagesById: {},
+        museThreads: [],
+        museMessagesByThread: {},
+        museTasks: [],
+        outbox: [],
+      });
     },
 
     setThemePreference: (pref) => {
@@ -617,7 +970,506 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       set({
         connectionState: get().activeHostDeviceId ? 'offline' : 'idle',
         lastPingMs: null,
+        streamingChatByThread: {},
+        streamingChannelById: {},
+        minionExpressions: {},
       });
+    },
+
+    // ---- Bucket M.03: 1-on-1 Bot Chat ----
+
+    loadMinionThreads: async (minionId) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) return [];
+      const cache = getOfflineCache();
+      const cached = cache.listThreads(activeId, minionId);
+      set((s) => ({ threadsByMinion: { ...s.threadsByMinion, [minionId]: cached } }));
+
+      if (!gatewayClient.connected) return cached;
+      try {
+        const res = await gatewayClient.listThreads(minionId);
+        cache.replaceThreads(activeId, minionId, res.threads);
+        const updated = cache.listThreads(activeId, minionId);
+        set((s) => ({ threadsByMinion: { ...s.threadsByMinion, [minionId]: updated } }));
+        return updated;
+      } catch {
+        return cached;
+      }
+    },
+
+    createMinionThread: async (minionId, title) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId || !gatewayClient.connected) {
+        throw new GatewayClientError('not_connected', 'Connect to desktop to start a new thread.');
+      }
+      const res = await gatewayClient.createThread(minionId, title);
+      const cache = getOfflineCache();
+      const list = await gatewayClient.listThreads(minionId);
+      cache.replaceThreads(activeId, minionId, list.threads);
+      set((s) => ({
+        threadsByMinion: {
+          ...s.threadsByMinion,
+          [minionId]: cache.listThreads(activeId, minionId),
+        },
+      }));
+      return res.thread;
+    },
+
+    loadThreadMessages: async (threadId) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) return [];
+      const cache = getOfflineCache();
+      const cached = cache.listMessages(activeId, threadId);
+      set((s) => ({ messagesByThread: { ...s.messagesByThread, [threadId]: cached } }));
+
+      if (!gatewayClient.connected) return cached;
+      try {
+        const page = await gatewayClient.listMessages(threadId, { limit: 60 });
+        cache.upsertMessages(activeId, page.messages);
+        const updated = cache.listMessages(activeId, threadId);
+        set((s) => ({ messagesByThread: { ...s.messagesByThread, [threadId]: updated } }));
+        return updated;
+      } catch {
+        return cached;
+      }
+    },
+
+    sendChatMessage: async (threadId, minionId, content, attachments = []) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) {
+        throw new GatewayClientError('not_connected', 'No paired computer selected.');
+      }
+      const cache = getOfflineCache();
+      const clientMessageId = makeClientMessageId();
+      const clean = content.trim();
+
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        cache.enqueueOutbox({
+          clientMessageId,
+          hostDeviceId: activeId,
+          targetKind: 'chat',
+          targetId: threadId,
+          content: clean,
+          attachments,
+          status: 'queued',
+          errorText: null,
+          createdAt: Date.now(),
+        });
+        set({ outbox: cache.listOutbox(activeId) });
+        return { queued: true, clientMessageId, threadId };
+      }
+
+      try {
+        const ack = await gatewayClient.sendChatMessage({
+          threadId,
+          content: clean,
+          clientMessageId,
+          attachments: attachments.length > 0 ? attachments : undefined,
+        });
+        cache.upsertMessages(activeId, [ack.userMessage]);
+        set((s) => ({
+          messagesByThread: {
+            ...s.messagesByThread,
+            [threadId]: cache.listMessages(activeId, threadId),
+          },
+          streamingChatByThread: {
+            ...s.streamingChatByThread,
+            [threadId]: {
+              messageId: ack.assistantMessage.id,
+              minionId,
+              content: '',
+            },
+          },
+          minionExpressions: {
+            ...s.minionExpressions,
+            [minionId]: 'thinking',
+          },
+        }));
+        return { queued: false, clientMessageId, threadId };
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          cache.enqueueOutbox({
+            clientMessageId,
+            hostDeviceId: activeId,
+            targetKind: 'chat',
+            targetId: threadId,
+            content: clean,
+            attachments,
+            status: 'queued',
+            errorText: null,
+            createdAt: Date.now(),
+          });
+          set({ outbox: cache.listOutbox(activeId) });
+          return { queued: true, clientMessageId, threadId };
+        }
+        throw err;
+      }
+    },
+
+    stopChat: async (threadId) => {
+      if (!gatewayClient.connected) return;
+      try {
+        await gatewayClient.stopChat(threadId);
+      } catch {
+        // Ignore stop error if turn already completed
+      }
+    },
+
+    // ---- Bucket M.03: Group Channels ----
+
+    loadChannelMessages: async (channelId) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) return [];
+      const cache = getOfflineCache();
+      const cached = cache.listChannelMessages(activeId, channelId);
+      set((s) => ({ channelMessagesById: { ...s.channelMessagesById, [channelId]: cached } }));
+
+      if (!gatewayClient.connected) return cached;
+      try {
+        const page = await gatewayClient.listChannelMessages(channelId, { limit: 60 });
+        cache.upsertChannelMessages(activeId, page.messages);
+        const updated = cache.listChannelMessages(activeId, channelId);
+        set((s) => ({
+          channelMessagesById: { ...s.channelMessagesById, [channelId]: updated },
+        }));
+        return updated;
+      } catch {
+        return cached;
+      }
+    },
+
+    sendChannelMessage: async (channelId, content, attachments = []) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) {
+        throw new GatewayClientError('not_connected', 'No paired computer selected.');
+      }
+      const cache = getOfflineCache();
+      const clientMessageId = makeClientMessageId();
+      const clean = content.trim();
+
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        cache.enqueueOutbox({
+          clientMessageId,
+          hostDeviceId: activeId,
+          targetKind: 'channel',
+          targetId: channelId,
+          content: clean,
+          attachments,
+          status: 'queued',
+          errorText: null,
+          createdAt: Date.now(),
+        });
+        set({ outbox: cache.listOutbox(activeId) });
+        return { queued: true, clientMessageId };
+      }
+
+      try {
+        const ack = await gatewayClient.sendChannelMessage({
+          channelId,
+          content: clean,
+          clientMessageId,
+          attachments: attachments.length > 0 ? attachments : undefined,
+        });
+        cache.upsertChannelMessages(activeId, [ack.userMessage]);
+        set((s) => ({
+          channelMessagesById: {
+            ...s.channelMessagesById,
+            [channelId]: cache.listChannelMessages(activeId, channelId),
+          },
+        }));
+        return { queued: false, clientMessageId };
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          cache.enqueueOutbox({
+            clientMessageId,
+            hostDeviceId: activeId,
+            targetKind: 'channel',
+            targetId: channelId,
+            content: clean,
+            attachments,
+            status: 'queued',
+            errorText: null,
+            createdAt: Date.now(),
+          });
+          set({ outbox: cache.listOutbox(activeId) });
+          return { queued: true, clientMessageId };
+        }
+        throw err;
+      }
+    },
+
+    stopChannel: async (channelId) => {
+      if (!gatewayClient.connected) return;
+      try {
+        await gatewayClient.stopChannel(channelId);
+      } catch {
+        // Ignore if channel turn already ended
+      }
+    },
+
+    // ---- Bucket M.03: M Muse Bot Chat & Live Proposal Cards ----
+
+    loadMuseData: async (threadId) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) return;
+      const cache = getOfflineCache();
+      const cachedThreads = cache.listMuseThreads(activeId);
+      const cachedTasks = cache.listMuseTasks(activeId);
+      const targetTid = threadId ?? cachedThreads[0]?.id ?? null;
+
+      set((s) => ({
+        museThreads: cachedThreads,
+        museTasks: cachedTasks,
+        museMessagesByThread: targetTid
+          ? {
+              ...s.museMessagesByThread,
+              [targetTid]: cache.listMuseMessages(activeId, targetTid),
+            }
+          : s.museMessagesByThread,
+      }));
+
+      if (!gatewayClient.connected) return;
+      try {
+        const ov = await gatewayClient.getMuseOverview();
+        cache.replaceMuseThreads(activeId, ov.overview.threads);
+        cache.upsertMuseTasks(activeId, ov.overview.recentTasks);
+        const resolvedTid = threadId ?? ov.overview.threads[0]?.id ?? null;
+        if (resolvedTid) {
+          const msgRes = await gatewayClient.listMuseMessages(resolvedTid);
+          cache.upsertMuseMessages(activeId, msgRes.messages);
+        }
+        set((s) => ({
+          museThreads: cache.listMuseThreads(activeId),
+          museTasks: cache.listMuseTasks(activeId),
+          museMessagesByThread: resolvedTid
+            ? {
+                ...s.museMessagesByThread,
+                [resolvedTid]: cache.listMuseMessages(activeId, resolvedTid),
+              }
+            : s.museMessagesByThread,
+        }));
+      } catch {
+        // Keep cached data on error
+      }
+    },
+
+    loadMuseMessages: async (threadId) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) return [];
+      const cache = getOfflineCache();
+      const cached = cache.listMuseMessages(activeId, threadId);
+      set((s) => ({
+        museMessagesByThread: { ...s.museMessagesByThread, [threadId]: cached },
+      }));
+
+      if (!gatewayClient.connected) return cached;
+      try {
+        const res = await gatewayClient.listMuseMessages(threadId);
+        cache.upsertMuseMessages(activeId, res.messages);
+        const updated = cache.listMuseMessages(activeId, threadId);
+        set((s) => ({
+          museMessagesByThread: { ...s.museMessagesByThread, [threadId]: updated },
+        }));
+        return updated;
+      } catch {
+        return cached;
+      }
+    },
+
+    sendMuseMessage: async (threadId, content) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) {
+        throw new GatewayClientError('not_connected', 'No paired computer selected.');
+      }
+      const cache = getOfflineCache();
+      const clientMessageId = makeClientMessageId();
+      const clean = content.trim();
+
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        cache.enqueueOutbox({
+          clientMessageId,
+          hostDeviceId: activeId,
+          targetKind: 'muse',
+          targetId: threadId ?? '',
+          content: clean,
+          attachments: [],
+          status: 'queued',
+          errorText: null,
+          createdAt: Date.now(),
+        });
+        set({ outbox: cache.listOutbox(activeId) });
+        return { queued: true, clientMessageId, threadId: threadId ?? undefined };
+      }
+
+      set({ museSending: true });
+      try {
+        const res = await gatewayClient.sendMuseMessage({
+          threadId: threadId ?? undefined,
+          content: clean,
+          clientMessageId,
+        });
+        const existingThreads = cache
+          .listMuseThreads(activeId)
+          .filter((t) => t.id !== res.thread.id);
+        cache.replaceMuseThreads(activeId, [res.thread, ...existingThreads]);
+        cache.upsertMuseMessages(activeId, [res.userMessage, res.assistantMessage]);
+        if (res.task) {
+          cache.upsertMuseTasks(activeId, [res.task]);
+        }
+        set((s) => ({
+          museSending: false,
+          museThreads: cache.listMuseThreads(activeId),
+          museTasks: cache.listMuseTasks(activeId),
+          museMessagesByThread: {
+            ...s.museMessagesByThread,
+            [res.thread.id]: cache.listMuseMessages(activeId, res.thread.id),
+          },
+        }));
+        return { queued: false, clientMessageId, threadId: res.thread.id };
+      } catch (err) {
+        set({ museSending: false });
+        if (isTransientNetworkError(err)) {
+          cache.enqueueOutbox({
+            clientMessageId,
+            hostDeviceId: activeId,
+            targetKind: 'muse',
+            targetId: threadId ?? '',
+            content: clean,
+            attachments: [],
+            status: 'queued',
+            errorText: null,
+            createdAt: Date.now(),
+          });
+          set({ outbox: cache.listOutbox(activeId) });
+          return { queued: true, clientMessageId, threadId: threadId ?? undefined };
+        }
+        throw err;
+      }
+    },
+
+    stopMuseTask: async (taskId) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId || !gatewayClient.connected) return;
+      const res = await gatewayClient.stopMuseTask(taskId);
+      const cache = getOfflineCache();
+      cache.upsertMuseTasks(activeId, [res.task]);
+      set({ museTasks: cache.listMuseTasks(activeId) });
+    },
+
+    resolveMuseProposal: async (taskId, decision) => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId || !gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Approvals and proposals require a live desktop connection and cannot be queued offline.',
+        );
+      }
+      const res = await gatewayClient.resolveMuseProposal(taskId, decision);
+      const cache = getOfflineCache();
+      cache.upsertMuseTasks(activeId, [res.task]);
+      set({ museTasks: cache.listMuseTasks(activeId) });
+      // Refresh workspace & pulse so newly hired bots appear immediately on Team Home!
+      void get().refreshActiveComputer();
+      return res;
+    },
+
+    // ---- Bucket M.03: Strictly Sequential FIFO Outbox Flush on Reconnect ----
+
+    flushOutbox: async () => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId || !gatewayClient.connected || get().flushingOutbox) return;
+      const cache = getOfflineCache();
+      const pending = cache.listOutbox(activeId).filter((o) => o.status !== 'failed');
+      if (pending.length === 0) return;
+
+      set({ flushingOutbox: true });
+      try {
+        for (const item of pending) {
+          if (!gatewayClient.connected) break;
+          cache.updateOutboxStatus(item.clientMessageId, 'sending', null);
+          set({ outbox: cache.listOutbox(activeId) });
+
+          try {
+            if (item.targetKind === 'chat') {
+              const ack = await gatewayClient.sendChatMessage({
+                threadId: item.targetId,
+                content: item.content,
+                clientMessageId: item.clientMessageId,
+                attachments: item.attachments.length > 0 ? item.attachments : undefined,
+              });
+              cache.upsertMessages(activeId, [ack.userMessage]);
+              cache.removeOutboxItem(item.clientMessageId);
+              set((s) => ({
+                outbox: cache.listOutbox(activeId),
+                messagesByThread: {
+                  ...s.messagesByThread,
+                  [item.targetId]: cache.listMessages(activeId, item.targetId),
+                },
+              }));
+            } else if (item.targetKind === 'channel') {
+              const ack = await gatewayClient.sendChannelMessage({
+                channelId: item.targetId,
+                content: item.content,
+                clientMessageId: item.clientMessageId,
+                attachments: item.attachments.length > 0 ? item.attachments : undefined,
+              });
+              cache.upsertChannelMessages(activeId, [ack.userMessage]);
+              cache.removeOutboxItem(item.clientMessageId);
+              set((s) => ({
+                outbox: cache.listOutbox(activeId),
+                channelMessagesById: {
+                  ...s.channelMessagesById,
+                  [item.targetId]: cache.listChannelMessages(activeId, item.targetId),
+                },
+              }));
+            } else if (item.targetKind === 'muse') {
+              const res = await gatewayClient.sendMuseMessage({
+                threadId: item.targetId || undefined,
+                content: item.content,
+                clientMessageId: item.clientMessageId,
+              });
+              const existingThreads = cache
+                .listMuseThreads(activeId)
+                .filter((t) => t.id !== res.thread.id);
+              cache.replaceMuseThreads(activeId, [res.thread, ...existingThreads]);
+              cache.upsertMuseMessages(activeId, [res.userMessage, res.assistantMessage]);
+              if (res.task) {
+                cache.upsertMuseTasks(activeId, [res.task]);
+              }
+              cache.removeOutboxItem(item.clientMessageId);
+              set((s) => ({
+                outbox: cache.listOutbox(activeId),
+                museThreads: cache.listMuseThreads(activeId),
+                museTasks: cache.listMuseTasks(activeId),
+                museMessagesByThread: {
+                  ...s.museMessagesByThread,
+                  [res.thread.id]: cache.listMuseMessages(activeId, res.thread.id),
+                },
+              }));
+            }
+          } catch (err) {
+            if (isTransientNetworkError(err)) {
+              cache.updateOutboxStatus(item.clientMessageId, 'queued', null);
+              set({ outbox: cache.listOutbox(activeId) });
+              break;
+            }
+            const errMsg = err instanceof Error ? err.message : 'Failed to deliver queued message.';
+            cache.updateOutboxStatus(item.clientMessageId, 'failed', errMsg);
+            set({ outbox: cache.listOutbox(activeId) });
+          }
+        }
+      } finally {
+        set({ flushingOutbox: false });
+      }
+    },
+
+    dismissOutboxItem: (clientMessageId) => {
+      const activeId = get().activeHostDeviceId;
+      const cache = getOfflineCache();
+      cache.removeOutboxItem(clientMessageId);
+      if (activeId) {
+        set({ outbox: cache.listOutbox(activeId) });
+      }
     },
   };
 });

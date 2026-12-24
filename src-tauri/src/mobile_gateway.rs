@@ -620,6 +620,141 @@ struct ServerHandle {
     thread_handle: Option<thread::JoinHandle<()>>,
 }
 
+pub struct MobileChatBridge {
+    pub send_chat: Arc<dyn Fn(String, String) -> Result<JsonValue, String> + Send + Sync>,
+    pub stop_chat: Arc<dyn Fn(String) -> Result<bool, String> + Send + Sync>,
+    pub send_channel: Arc<dyn Fn(String, String) -> Result<JsonValue, String> + Send + Sync>,
+    pub stop_channel: Arc<dyn Fn(String) -> Result<bool, String> + Send + Sync>,
+}
+
+const MAX_IDEMPOTENCY_ENTRIES: usize = 500;
+const MAX_MOBILE_ATTACHMENTS: usize = 3;
+const MAX_MOBILE_ATTACHMENT_BYTES: usize = 1536 * 1024; // 1.5 MiB decoded per file
+
+fn decode_standard_base64(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trimmed_len = clean
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'=')
+        .count();
+    let body = &clean[..clean.len().saturating_sub(trimmed_len)];
+    let mut vals = Vec::with_capacity(body.len());
+    for &b in body {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("Invalid base64 attachment data.".into()),
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 == 1 {
+        return Err("Invalid base64 attachment length.".into());
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    for chunk in vals.chunks(4) {
+        let n0 = chunk[0] as u32;
+        let n1 = chunk[1] as u32;
+        out.push(((n0 << 2) | (n1 >> 4)) as u8);
+        if chunk.len() > 2 {
+            let n2 = chunk[2] as u32;
+            out.push((((n1 & 0x0f) << 4) | (n2 >> 2)) as u8);
+            if chunk.len() > 3 {
+                let n3 = chunk[3] as u32;
+                out.push((((n2 & 0x03) << 6) | n3) as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("file")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment.bin".into()
+    } else {
+        trimmed.chars().take(72).collect()
+    }
+}
+
+fn save_mobile_attachments(
+    workspace: &WorkspaceRoot,
+    folder_segment: &str,
+    attachments_val: Option<&JsonValue>,
+) -> Result<String, String> {
+    let Some(items) = attachments_val.and_then(JsonValue::as_array) else {
+        return Ok(String::new());
+    };
+    if items.is_empty() {
+        return Ok(String::new());
+    }
+    if items.len() > MAX_MOBILE_ATTACHMENTS {
+        return Err(format!(
+            "Attach at most {MAX_MOBILE_ATTACHMENTS} files per message."
+        ));
+    }
+    let safe_folder = sanitize_attachment_filename(folder_segment);
+    let attach_dir = workspace
+        .canonical_root()?
+        .join(&safe_folder)
+        .join("attachments");
+    std::fs::create_dir_all(&attach_dir)
+        .map_err(|e| format!("Could not prepare attachments folder: {e}"))?;
+
+    let ts = now_ms();
+    let mut notes = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let name = sanitize_attachment_filename(
+            item.get("name").and_then(JsonValue::as_str).unwrap_or("attachment"),
+        );
+        let mime = item
+            .get("mimeType")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("application/octet-stream");
+        let b64 = item
+            .get("dataBase64")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let bytes = decode_standard_base64(b64)?;
+        if bytes.len() > MAX_MOBILE_ATTACHMENT_BYTES {
+            return Err(format!("Attachment '{name}' exceeds 1.5 MB limit."));
+        }
+        let dest = attach_dir.join(format!("mobile-{ts}-{idx}-{name}"));
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| format!("Could not save attachment '{name}': {e}"))?;
+        notes.push(format!(
+            "[Attached from phone: {name} ({mime}, {} bytes) saved at {}]",
+            bytes.len(),
+            dest.to_string_lossy()
+        ));
+    }
+    Ok(notes.join("\n"))
+}
+
 pub struct MobileGatewayRuntime {
     db: Arc<Database>,
     workspace: Arc<WorkspaceRoot>,
@@ -629,6 +764,8 @@ pub struct MobileGatewayRuntime {
     active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
     active_connections: Arc<AtomicUsize>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    chat_bridge: Arc<Mutex<Option<MobileChatBridge>>>,
+    idempotency_cache: Arc<Mutex<HashMap<String, JsonValue>>>,
     /// Optional bind host override for isolated loopback tests (`127.0.0.1` vs `0.0.0.0`).
     bind_host_override: Option<String>,
 }
@@ -649,7 +786,15 @@ impl MobileGatewayRuntime {
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             active_connections: Arc::new(AtomicUsize::new(0)),
             on_change: Mutex::new(None),
+            chat_bridge: Arc::new(Mutex::new(None)),
+            idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
             bind_host_override: None,
+        }
+    }
+
+    pub fn set_chat_bridge(&self, bridge: MobileChatBridge) {
+        if let Ok(mut guard) = self.chat_bridge.lock() {
+            *guard = Some(bridge);
         }
     }
 
@@ -668,6 +813,8 @@ impl MobileGatewayRuntime {
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             active_connections: Arc::new(AtomicUsize::new(0)),
             on_change: Mutex::new(None),
+            chat_bridge: Arc::new(Mutex::new(None)),
+            idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
             bind_host_override: Some("127.0.0.1".into()),
         }
     }
@@ -794,6 +941,8 @@ impl MobileGatewayRuntime {
         let t_secrets = Arc::clone(&self.secrets);
         let t_sessions = Arc::clone(&self.active_sessions);
         let t_conn_count = Arc::clone(&self.active_connections);
+        let t_chat_bridge = Arc::clone(&self.chat_bridge);
+        let t_idempotency = Arc::clone(&self.idempotency_cache);
         let t_on_change = self
             .on_change
             .lock()
@@ -821,6 +970,8 @@ impl MobileGatewayRuntime {
                             let c_sessions = Arc::clone(&t_sessions);
                             let c_count = Arc::clone(&t_conn_count);
                             let c_stop = Arc::clone(&t_stop);
+                            let c_bridge = Arc::clone(&t_chat_bridge);
+                            let c_idem = Arc::clone(&t_idempotency);
                             let c_cb = t_on_change.clone();
                             c_count.fetch_add(1, Ordering::AcqRel);
                             let _ = thread::Builder::new()
@@ -835,6 +986,8 @@ impl MobileGatewayRuntime {
                                         c_secrets,
                                         c_sessions,
                                         c_stop,
+                                        c_bridge,
+                                        c_idem,
                                         c_cb,
                                     );
                                     c_count.fetch_sub(1, Ordering::AcqRel);
@@ -1317,13 +1470,371 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
     }
     let _ = muse_spaces::create_muse_space_from_prompt(&db, "Track open sales deals")?;
 
-    let mut rt = MobileGatewayRuntime::new(
+    // Seed Bramble's main thread + starter message & "Executive Room" Group Channel for M.03 testing.
+    let bramble_thread = db.create_thread("bot-sales", "Q4 Pipeline")?;
+    {
+        let (_, starter_a) = db.begin_turn(
+            &bramble_thread.id,
+            "Give me a quick pulse on our active deals.",
+            "claude",
+            Some("claude-sonnet-4"),
+        )?;
+        let _ = db.finalize_message_with_routing(
+            &starter_a.id,
+            "Northstar Enterprise ($45,000) is in Proposal stage. Ready whenever you want me to send the revised pricing deck.",
+            None,
+            &[],
+            "completed",
+            Some("claude"),
+            Some("claude-sonnet-4"),
+            None,
+            None,
+        )?;
+    }
+    let exec_channel = db.create_channel(
+        "Executive Room",
+        "Sales, Finance, and Operations leadership sync",
+        &[
+            "bot-sales".to_string(),
+            "bot-cfo".to_string(),
+            "bot-ops".to_string(),
+        ],
+    )?;
+    if let Ok(bramble) = db.get_minion("bot-sales") {
+        if let Ok(cmsg) = db.begin_channel_minion_message(
+            &exec_channel.id,
+            &bramble,
+            "Sales Lead",
+            None,
+            Some("claude"),
+            Some("claude-sonnet-4"),
+        ) {
+            let _ = db.finalize_channel_message_with_routing(
+                &cmsg.id,
+                "Morning team — Northstar Enterprise is ready for final pricing sign-off. Tag @Penny or @Mochi if you need finance or ops numbers.",
+                None,
+                &[],
+                "completed",
+                Some("claude"),
+                Some("claude-sonnet-4"),
+                None,
+                None,
+            );
+        }
+    }
+
+    let mut rt_raw = MobileGatewayRuntime::new(
         Arc::clone(&db),
         Arc::clone(&workspace),
         Arc::clone(&broker),
         Arc::clone(&secrets),
     );
-    rt.bind_host_override = Some("127.0.0.1".into());
+    rt_raw.bind_host_override = Some("127.0.0.1".into());
+    let rt = Arc::new(rt_raw);
+
+    // Deterministic streaming bridge for cross-language TS <-> Rust & live Android emulator tests.
+    {
+        let cancelled_runs: Arc<Mutex<std::collections::HashSet<String>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let db_c = Arc::clone(&db);
+        let rt_c = Arc::clone(&rt);
+        let cancel_c = Arc::clone(&cancelled_runs);
+
+        let cancel_stop = Arc::clone(&cancelled_runs);
+
+        let db_ch = Arc::clone(&db);
+        let rt_ch = Arc::clone(&rt);
+        let cancel_ch = Arc::clone(&cancelled_runs);
+
+        let cancel_ch_stop = Arc::clone(&cancelled_runs);
+
+        rt.set_chat_bridge(MobileChatBridge {
+            send_chat: Arc::new(move |thread_id, content| {
+                if let Ok(mut set) = cancel_c.lock() {
+                    set.remove(&thread_id);
+                }
+                let thread_rec = db_c.get_thread(&thread_id)?;
+                let minion = db_c.get_minion(&thread_rec.minion_id)?;
+                let (user_message, assistant_message) = db_c.begin_turn(
+                    &thread_id,
+                    &content,
+                    "claude",
+                    Some("claude-sonnet-4"),
+                )?;
+                let ack = json!({
+                    "userMessage": user_message,
+                    "assistantMessage": assistant_message,
+                    "providerId": "claude",
+                    "modelId": "claude-sonnet-4",
+                });
+
+                let db_bg = Arc::clone(&db_c);
+                let rt_bg = Arc::clone(&rt_c);
+                let cancel_bg = Arc::clone(&cancel_c);
+                let aid = assistant_message.id.clone();
+                let mid = minion.id.clone();
+                let mname = minion.name.clone();
+                let tid = thread_id.clone();
+                let prompt = content.clone();
+
+                thread::spawn(move || {
+                    rt_bg.broadcast_event(
+                        "chat.status",
+                        json!({
+                            "threadId": tid,
+                            "minionId": mid,
+                            "messageId": aid,
+                            "expression": "thinking",
+                        }),
+                    );
+                    thread::sleep(Duration::from_millis(45));
+                    let snippet: String = prompt.chars().take(80).collect();
+                    let chunks = [
+                        format!("{mname} received your note: \"{snippet}\". "),
+                        "I checked the live workspace and queued the follow-up. ".to_string(),
+                        "All metrics are on track.".to_string(),
+                    ];
+                    let mut full = String::new();
+                    for chunk in &chunks {
+                        if cancel_bg.lock().ok().is_some_and(|s| s.contains(&tid)) {
+                            let finalized = db_bg
+                                .finalize_message_with_routing(
+                                    &aid,
+                                    &full,
+                                    None,
+                                    &[],
+                                    "stopped",
+                                    Some("claude"),
+                                    Some("claude-sonnet-4"),
+                                    None,
+                                    None,
+                                )
+                                .ok();
+                            rt_bg.broadcast_event(
+                                "chat.done",
+                                json!({
+                                    "threadId": tid,
+                                    "minionId": mid,
+                                    "messageId": aid,
+                                    "expression": "idle",
+                                    "message": finalized,
+                                }),
+                            );
+                            return;
+                        }
+                        full.push_str(chunk);
+                        rt_bg.broadcast_event(
+                            "chat.delta",
+                            json!({
+                                "threadId": tid,
+                                "minionId": mid,
+                                "messageId": aid,
+                                "delta": chunk,
+                                "expression": "working",
+                            }),
+                        );
+                        thread::sleep(Duration::from_millis(35));
+                    }
+                    let finalized = db_bg
+                        .finalize_message_with_routing(
+                            &aid,
+                            &full,
+                            None,
+                            &[],
+                            "completed",
+                            Some("claude"),
+                            Some("claude-sonnet-4"),
+                            None,
+                            None,
+                        )
+                        .ok();
+                    rt_bg.broadcast_event(
+                        "chat.done",
+                        json!({
+                            "threadId": tid,
+                            "minionId": mid,
+                            "messageId": aid,
+                            "expression": "idle",
+                            "message": finalized,
+                        }),
+                    );
+                });
+
+                Ok(ack)
+            }),
+            stop_chat: Arc::new(move |thread_id| {
+                if let Ok(mut set) = cancel_stop.lock() {
+                    set.insert(thread_id);
+                }
+                Ok(true)
+            }),
+            send_channel: Arc::new(move |channel_id, content| {
+                let key = format!("channel:{channel_id}");
+                if let Ok(mut set) = cancel_ch.lock() {
+                    set.remove(&key);
+                }
+                let channel = db_ch.get_channel(&channel_id)?;
+                let all_minions = db_ch.list_minions()?;
+                let members: Vec<crate::db::Minion> = channel
+                    .member_ids
+                    .iter()
+                    .filter_map(|id| all_minions.iter().find(|m| &m.id == id).cloned())
+                    .collect();
+                if members.is_empty() {
+                    return Err("Channel has no members.".into());
+                }
+                let lower = content.to_ascii_lowercase();
+                let mut targets: Vec<crate::db::Minion> = members
+                    .iter()
+                    .filter(|m| lower.contains(&format!("@{}", m.name.to_ascii_lowercase())))
+                    .cloned()
+                    .collect();
+                if targets.is_empty() {
+                    targets.push(members[0].clone());
+                    if members.len() > 1 {
+                        targets.push(members[1].clone());
+                    }
+                }
+                let target_ids: Vec<String> = targets.iter().map(|m| m.id.clone()).collect();
+                let user_message = db_ch.insert_channel_user_message(&channel_id, &content)?;
+                let ack = json!({
+                    "userMessage": user_message,
+                    "targetMinionIds": target_ids,
+                });
+
+                let db_bg = Arc::clone(&db_ch);
+                let rt_bg = Arc::clone(&rt_ch);
+                let cancel_bg = Arc::clone(&cancel_ch);
+                let cid = channel_id.clone();
+                let turn_id = new_id("turn").unwrap_or_else(|_| now_ms().to_string());
+
+                thread::spawn(move || {
+                    let mut prev_sender: Option<(String, String)> = None;
+                    for (idx, bot) in targets.iter().enumerate() {
+                        if cancel_bg.lock().ok().is_some_and(|s| s.contains(&key)) {
+                            return;
+                        }
+                        let handoff_pair = if idx > 0 {
+                            prev_sender
+                                .as_ref()
+                                .map(|(id, name)| (id.as_str(), name.as_str()))
+                        } else {
+                            None
+                        };
+                        let role_label = match bot.role_id.as_str() {
+                            "sales" => "Sales Lead",
+                            "cfo" => "Finance",
+                            "ops" => "Operations",
+                            other => other,
+                        };
+                        let Ok(started) = db_bg.begin_channel_minion_message(
+                            &cid,
+                            bot,
+                            role_label,
+                            handoff_pair,
+                            Some("claude"),
+                            Some("claude-sonnet-4"),
+                        ) else {
+                            continue;
+                        };
+                        if let Some((_, from_name)) = handoff_pair {
+                            rt_bg.broadcast_event(
+                                "channel.handoff",
+                                json!({
+                                    "channelId": cid,
+                                    "turnId": turn_id,
+                                    "messageId": started.id,
+                                    "minionId": bot.id,
+                                    "minionName": bot.name,
+                                    "handoffFromName": from_name,
+                                    "message": started,
+                                }),
+                            );
+                        }
+                        rt_bg.broadcast_event(
+                            "chat.status",
+                            json!({
+                                "threadId": format!("channel:{cid}"),
+                                "minionId": bot.id,
+                                "messageId": started.id,
+                                "expression": "working",
+                            }),
+                        );
+                        thread::sleep(Duration::from_millis(35));
+                        let reply = if idx == 0 {
+                            format!(
+                                "{} ({}) here — confirmed on \"{}\".",
+                                bot.name,
+                                role_label,
+                                content.chars().take(60).collect::<String>()
+                            )
+                        } else {
+                            format!(
+                                "{} ({}) picking up the handoff — numbers verified and ready for your approval.",
+                                bot.name, role_label
+                            )
+                        };
+                        rt_bg.broadcast_event(
+                            "channel.delta",
+                            json!({
+                                "channelId": cid,
+                                "turnId": turn_id,
+                                "messageId": started.id,
+                                "minionId": bot.id,
+                                "minionName": bot.name,
+                                "delta": reply,
+                            }),
+                        );
+                        thread::sleep(Duration::from_millis(35));
+                        let finalized = db_bg
+                            .finalize_channel_message_with_routing(
+                                &started.id,
+                                &reply,
+                                None,
+                                &[],
+                                "completed",
+                                Some("claude"),
+                                Some("claude-sonnet-4"),
+                                None,
+                                None,
+                            )
+                            .ok();
+                        rt_bg.broadcast_event(
+                            "channel.done",
+                            json!({
+                                "channelId": cid,
+                                "turnId": turn_id,
+                                "messageId": started.id,
+                                "minionId": bot.id,
+                                "minionName": bot.name,
+                                "message": finalized,
+                            }),
+                        );
+                        rt_bg.broadcast_event(
+                            "chat.status",
+                            json!({
+                                "threadId": format!("channel:{cid}"),
+                                "minionId": bot.id,
+                                "messageId": started.id,
+                                "expression": "idle",
+                            }),
+                        );
+                        prev_sender = Some((bot.id.clone(), bot.name.clone()));
+                    }
+                });
+
+                Ok(ack)
+            }),
+            stop_channel: Arc::new(move |channel_id| {
+                let key = format!("channel:{channel_id}");
+                if let Ok(mut set) = cancel_ch_stop.lock() {
+                    set.insert(key);
+                }
+                Ok(true)
+            }),
+        });
+    }
+
     let ov = rt.update_config(UpdateMobileGatewayConfigInput {
         enabled: Some(true),
         port: Some(0),
@@ -1345,6 +1856,8 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
         "hostDeviceId": local.device_id,
         "hostDisplayName": local.display_name,
         "hostFingerprint": local.fingerprint,
+        "seededThreadId": bramble_thread.id,
+        "seededChannelId": exec_channel.id,
     });
     println!("{ready_line}");
     let _ = std::io::stdout().flush();
@@ -1775,6 +2288,8 @@ fn handle_connection(
     secrets: Arc<SecretStore>,
     active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
     stop_flag: Arc<AtomicBool>,
+    chat_bridge: Arc<Mutex<Option<MobileChatBridge>>>,
+    idempotency_cache: Arc<Mutex<HashMap<String, JsonValue>>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let remote_addr = peer_addr.to_string();
@@ -2083,6 +2598,8 @@ fn handle_connection(
                             &workspace,
                             &broker,
                             &secrets,
+                            &chat_bridge,
+                            &idempotency_cache,
                             on_change.as_ref(),
                         ),
                         _ => (
@@ -2200,6 +2717,8 @@ fn dispatch_encrypted_rpc(
     workspace: &WorkspaceRoot,
     broker: &ApprovalBroker,
     secrets: &SecretStore,
+    chat_bridge: &Mutex<Option<MobileChatBridge>>,
+    idempotency_cache: &Mutex<HashMap<String, JsonValue>>,
     on_change: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> (JsonValue, Vec<(String, JsonValue)>) {
     let ok = |result: JsonValue| -> (JsonValue, Vec<(String, JsonValue)>) {
@@ -2498,6 +3017,392 @@ fn dispatch_encrypted_rpc(
             }))
         }
 
+        // ---- Bucket M.03: Team Chat & Group Channels E2EE RPCs (`chat.*` & `channels.*`) ----
+
+        "chat.threads.list" => {
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            match db.list_threads(minion_id) {
+                Ok(mut threads) => {
+                    if threads.is_empty() {
+                        if let Ok(main_thread) = db.create_thread(minion_id, "Main") {
+                            threads.push(main_thread);
+                        }
+                    }
+                    ok(json!({ "minionId": minion_id, "threads": threads }))
+                }
+                Err(e) => err("internal_error", &e),
+            }
+        }
+
+        "chat.threads.create" => {
+            if let Some(denied) = require_full_control("chat.threads.create") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let title = req
+                .params
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("New conversation");
+            match db.create_thread(minion_id, title) {
+                Ok(thread) => ok(json!({ "thread": thread })),
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "chat.messages.list" => {
+            let Some(thread_id) = req
+                .params
+                .get("threadId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "threadId is required.");
+            };
+            let limit = req
+                .params
+                .get("limit")
+                .and_then(JsonValue::as_u64)
+                .map(|n| (n as usize).clamp(1, 100))
+                .unwrap_or(50);
+            let before_id = req
+                .params
+                .get("beforeId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match db.list_messages(thread_id, limit, before_id) {
+                Ok(page) => ok(json!(page)),
+                Err(e) => err("internal_error", &e),
+            }
+        }
+
+        "chat.send" => {
+            if let Some(denied) = require_full_control("chat.send") {
+                return denied;
+            }
+            let Some(thread_id) = req
+                .params
+                .get("threadId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "threadId is required.");
+            };
+            let raw_content = req
+                .params
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let client_msg_id = req
+                .params
+                .get("clientMessageId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(cid) = client_msg_id {
+                let key = format!("{}:chat.send:{cid}", hello.phone_id);
+                if let Ok(guard) = idempotency_cache.lock() {
+                    if let Some(cached) = guard.get(&key) {
+                        let mut dup = cached.clone();
+                        if let Some(obj) = dup.as_object_mut() {
+                            obj.insert("deduplicated".into(), json!(true));
+                        }
+                        return ok(dup);
+                    }
+                }
+            }
+
+            let thread_rec = match db.get_thread(thread_id) {
+                Ok(t) => t,
+                Err(e) => return err("invalid_request", &e),
+            };
+            let minion_folder = db
+                .get_minion(&thread_rec.minion_id)
+                .map(|m| m.folder)
+                .unwrap_or_else(|_| thread_rec.minion_id.clone());
+            let attach_notes = match save_mobile_attachments(
+                workspace,
+                &minion_folder,
+                req.params.get("attachments"),
+            ) {
+                Ok(n) => n,
+                Err(e) => return err("invalid_request", &e),
+            };
+            let final_content = match (raw_content.is_empty(), attach_notes.is_empty()) {
+                (true, true) => return err("invalid_request", "Message content is required."),
+                (true, false) => attach_notes,
+                (false, true) => raw_content.to_string(),
+                (false, false) => format!("{raw_content}\n\n{attach_notes}"),
+            };
+
+            let send_fn = chat_bridge
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|b| Arc::clone(&b.send_chat)));
+            let Some(send_fn) = send_fn else {
+                return err(
+                    "invalid_state",
+                    "Desktop chat engine is not ready yet. Reopen M Bots Desktop and try again.",
+                );
+            };
+            match send_fn(thread_id.to_string(), final_content) {
+                Ok(ack) => {
+                    if let Some(cid) = client_msg_id {
+                        let key = format!("{}:chat.send:{cid}", hello.phone_id);
+                        if let Ok(mut guard) = idempotency_cache.lock() {
+                            if guard.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                                guard.clear();
+                            }
+                            guard.insert(key, ack.clone());
+                        }
+                    }
+                    let _ = db.log_mobile_activity(
+                        "chat_send",
+                        Some(&hello.phone_id),
+                        &hello.display_name,
+                        &hello.route_kind,
+                        remote_addr,
+                        "allowed",
+                        "Sent 1-on-1 bot chat message from phone.",
+                    );
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(ack)
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "chat.stop" => {
+            if let Some(denied) = require_full_control("chat.stop") {
+                return denied;
+            }
+            let Some(thread_id) = req
+                .params
+                .get("threadId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "threadId is required.");
+            };
+            let stop_fn = chat_bridge
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|b| Arc::clone(&b.stop_chat)));
+            let stopped = stop_fn
+                .and_then(|f| f(thread_id.to_string()).ok())
+                .unwrap_or(false);
+            ok(json!({ "stopped": stopped, "threadId": thread_id }))
+        }
+
+        "channels.list" => {
+            let channels = match db.list_channels() {
+                Ok(c) => c,
+                Err(e) => return err("internal_error", &e),
+            };
+            let minions = db.list_minions().unwrap_or_default();
+            let enriched: Vec<JsonValue> = channels
+                .into_iter()
+                .map(|ch| {
+                    let members: Vec<JsonValue> = ch
+                        .member_ids
+                        .iter()
+                        .filter_map(|mid| minions.iter().find(|m| &m.id == mid))
+                        .map(|m| {
+                            json!({
+                                "id": m.id,
+                                "name": m.name,
+                                "roleId": m.role_id,
+                                "characterId": m.character_id,
+                                "paletteId": m.palette_id,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "id": ch.id,
+                        "name": ch.name,
+                        "description": ch.description,
+                        "memberIds": ch.member_ids,
+                        "members": members,
+                        "lastMessagePreview": ch.last_message_preview,
+                        "lastMessageAt": ch.last_message_at,
+                        "createdAt": ch.created_at,
+                        "updatedAt": ch.updated_at,
+                    })
+                })
+                .collect();
+            ok(json!({ "channels": enriched }))
+        }
+
+        "channels.messages.list" => {
+            let Some(channel_id) = req
+                .params
+                .get("channelId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "channelId is required.");
+            };
+            let limit = req
+                .params
+                .get("limit")
+                .and_then(JsonValue::as_u64)
+                .map(|n| (n as usize).clamp(1, 100))
+                .unwrap_or(50);
+            let before_id = req
+                .params
+                .get("beforeId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match db.list_channel_messages(channel_id, limit, before_id) {
+                Ok(page) => ok(json!(page)),
+                Err(e) => err("internal_error", &e),
+            }
+        }
+
+        "channels.send" => {
+            if let Some(denied) = require_full_control("channels.send") {
+                return denied;
+            }
+            let Some(channel_id) = req
+                .params
+                .get("channelId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "channelId is required.");
+            };
+            let raw_content = req
+                .params
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let client_msg_id = req
+                .params
+                .get("clientMessageId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(cid) = client_msg_id {
+                let key = format!("{}:channels.send:{cid}", hello.phone_id);
+                if let Ok(guard) = idempotency_cache.lock() {
+                    if let Some(cached) = guard.get(&key) {
+                        let mut dup = cached.clone();
+                        if let Some(obj) = dup.as_object_mut() {
+                            obj.insert("deduplicated".into(), json!(true));
+                        }
+                        return ok(dup);
+                    }
+                }
+            }
+
+            let attach_notes = match save_mobile_attachments(
+                workspace,
+                &format!("_channel_{channel_id}"),
+                req.params.get("attachments"),
+            ) {
+                Ok(n) => n,
+                Err(e) => return err("invalid_request", &e),
+            };
+            let final_content = match (raw_content.is_empty(), attach_notes.is_empty()) {
+                (true, true) => return err("invalid_request", "Message content is required."),
+                (true, false) => attach_notes,
+                (false, true) => raw_content.to_string(),
+                (false, false) => format!("{raw_content}\n\n{attach_notes}"),
+            };
+
+            let send_fn = chat_bridge
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|b| Arc::clone(&b.send_channel)));
+            let Some(send_fn) = send_fn else {
+                return err(
+                    "invalid_state",
+                    "Desktop channel engine is not ready yet. Reopen M Bots Desktop and try again.",
+                );
+            };
+            match send_fn(channel_id.to_string(), final_content) {
+                Ok(ack) => {
+                    if let Some(cid) = client_msg_id {
+                        let key = format!("{}:channels.send:{cid}", hello.phone_id);
+                        if let Ok(mut guard) = idempotency_cache.lock() {
+                            if guard.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                                guard.clear();
+                            }
+                            guard.insert(key, ack.clone());
+                        }
+                    }
+                    let _ = db.log_mobile_activity(
+                        "channel_send",
+                        Some(&hello.phone_id),
+                        &hello.display_name,
+                        &hello.route_kind,
+                        remote_addr,
+                        "allowed",
+                        "Sent Group Channel message from phone.",
+                    );
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(ack)
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "channels.stop" => {
+            if let Some(denied) = require_full_control("channels.stop") {
+                return denied;
+            }
+            let Some(channel_id) = req
+                .params
+                .get("channelId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "channelId is required.");
+            };
+            let stop_fn = chat_bridge
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|b| Arc::clone(&b.stop_channel)));
+            let stopped = stop_fn
+                .and_then(|f| f(channel_id.to_string()).ok())
+                .unwrap_or(false);
+            ok(json!({ "stopped": stopped, "channelId": channel_id }))
+        }
+
         // ---- Bucket MU.05: M Muse Companion API (`muse-v1` over `mbots-mobile-v1`) ----
         // Strictly ZERO provider keys, OAuth tokens, browser cookies, Telegram/WhatsApp tokens,
         // or Voice cloud keys are ever returned across any `muse.*` endpoint.
@@ -2602,6 +3507,24 @@ fn dispatch_encrypted_rpc(
                 .and_then(JsonValue::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let client_msg_id = req
+                .params
+                .get("clientMessageId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(cid) = client_msg_id {
+                let key = format!("{}:muse.send:{cid}", hello.phone_id);
+                if let Ok(guard) = idempotency_cache.lock() {
+                    if let Some(cached) = guard.get(&key) {
+                        let mut dup = cached.clone();
+                        if let Some(obj) = dup.as_object_mut() {
+                            obj.insert("deduplicated".into(), json!(true));
+                        }
+                        return ok(dup);
+                    }
+                }
+            }
             let Some(content) = req
                 .params
                 .get("content")
@@ -2613,6 +3536,16 @@ fn dispatch_encrypted_rpc(
             };
             match muse::send_muse_message(db, thread_id, content) {
                 Ok(sent) => {
+                    let result_val = json!(sent);
+                    if let Some(cid) = client_msg_id {
+                        let key = format!("{}:muse.send:{cid}", hello.phone_id);
+                        if let Ok(mut guard) = idempotency_cache.lock() {
+                            if guard.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                                guard.clear();
+                            }
+                            guard.insert(key, result_val.clone());
+                        }
+                    }
                     let mut events = vec![(
                         "muse.delta".to_string(),
                         json!({
@@ -2649,7 +3582,7 @@ fn dispatch_encrypted_rpc(
                     if let Some(cb) = on_change {
                         cb();
                     }
-                    ok_with_events(json!(sent), events)
+                    ok_with_events(result_val, events)
                 }
                 Err(e) => err("invalid_request", &e),
             }
@@ -4153,6 +5086,316 @@ mod tests {
         assert_eq!(resolved_prop["ok"], true);
         assert_eq!(resolved_prop["result"]["approval"]["status"], "approved");
         assert_eq!(db.list_minions().unwrap().len(), bots_before + 1);
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn b9_m03_chat_channels_streaming_scope_lock_attachments_and_client_id_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("MBots")).unwrap());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+
+        let canary = "sk-CANARY-M03-CHAT-SECRET-112233";
+        secrets.set("composio_api_key", canary).unwrap();
+
+        let now = now_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, pinned_at, created_at, updated_at)
+                 VALUES
+                 ('bot-sales', 'Bramble', 'sales', 'bramble', 'sky', 'bramble', 'ask', ?1, ?1, ?1),
+                 ('bot-cfo', 'Penny', 'cfo', 'kip', 'mint', 'penny', 'ask', ?1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let channel = db
+            .create_channel(
+                "Executive Room",
+                "Leadership sync",
+                &["bot-sales".into(), "bot-cfo".into()],
+            )
+            .unwrap();
+
+        let rt = Arc::new(MobileGatewayRuntime::new_loopback_for_test_with_workspace(
+            Arc::clone(&db),
+            Arc::clone(&workspace),
+            Arc::clone(&secrets),
+        ));
+
+        let chat_send_calls = Arc::new(AtomicUsize::new(0));
+        let channel_send_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let db_c = Arc::clone(&db);
+            let rt_c = Arc::clone(&rt);
+            let cnt_c = Arc::clone(&chat_send_calls);
+            let db_ch = Arc::clone(&db);
+            let rt_ch = Arc::clone(&rt);
+            let cnt_ch = Arc::clone(&channel_send_calls);
+            rt.set_chat_bridge(MobileChatBridge {
+                send_chat: Arc::new(move |thread_id, content| {
+                    cnt_c.fetch_add(1, Ordering::AcqRel);
+                    let (u, a) =
+                        db_c.begin_turn(&thread_id, &content, "claude", Some("claude-sonnet-4"))?;
+                    let done = db_c.finalize_message_with_routing(
+                        &a.id,
+                        &format!("Echo: {content}"),
+                        None,
+                        &[],
+                        "completed",
+                        Some("claude"),
+                        Some("claude-sonnet-4"),
+                        None,
+                        None,
+                    )?;
+                    let rt_ev = Arc::clone(&rt_c);
+                    let tid = thread_id.clone();
+                    let aid = a.id.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(15));
+                        rt_ev.broadcast_event(
+                            "chat.done",
+                            json!({
+                                "threadId": tid,
+                                "minionId": "bot-sales",
+                                "messageId": aid,
+                                "expression": "idle",
+                                "message": done,
+                            }),
+                        );
+                    });
+                    Ok(json!({
+                        "userMessage": u,
+                        "assistantMessage": a,
+                        "providerId": "claude",
+                        "modelId": "claude-sonnet-4",
+                    }))
+                }),
+                stop_chat: Arc::new(|_| Ok(true)),
+                send_channel: Arc::new(move |channel_id, content| {
+                    cnt_ch.fetch_add(1, Ordering::AcqRel);
+                    let u = db_ch.insert_channel_user_message(&channel_id, &content)?;
+                    let bot = db_ch.get_minion("bot-cfo")?;
+                    let m = db_ch.begin_channel_minion_message(
+                        &channel_id,
+                        &bot,
+                        "Finance",
+                        None,
+                        Some("claude"),
+                        Some("claude-sonnet-4"),
+                    )?;
+                    let done = db_ch.finalize_channel_message_with_routing(
+                        &m.id,
+                        "Penny verified Q4 budget.",
+                        None,
+                        &[],
+                        "completed",
+                        Some("claude"),
+                        Some("claude-sonnet-4"),
+                        None,
+                        None,
+                    )?;
+                    let rt_ev = Arc::clone(&rt_ch);
+                    let cid = channel_id.clone();
+                    let mid = m.id.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(15));
+                        rt_ev.broadcast_event(
+                            "channel.done",
+                            json!({
+                                "channelId": cid,
+                                "messageId": mid,
+                                "minionId": "bot-cfo",
+                                "message": done,
+                            }),
+                        );
+                    });
+                    Ok(json!({
+                        "userMessage": u,
+                        "targetMinionIds": ["bot-cfo"],
+                    }))
+                }),
+                stop_channel: Arc::new(|_| Ok(true)),
+            });
+        }
+
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        let port = ov.bound_port.unwrap();
+
+        // 1. Read-only phone can list threads/channels/messages, but gets `scope_denied` on all sends/creates/stops.
+        let ro_inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("read_only".into()), None)
+            .unwrap();
+        let ro_code = normalize_pairing_code(ro_inv.pairing_code.as_deref().unwrap());
+        let mut ro =
+            ws_connect_and_handshake(port, "pair", "phone-m03-ro", "lan", &ro_code, Some(&ro_inv.id))
+                .expect("pair read_only");
+        assert_eq!(ro.rpc("ro0", "pair.complete", json!({}))["ok"], true);
+        let ro_threads = ro.rpc("ro1", "chat.threads.list", json!({ "minionId": "bot-sales" }));
+        assert_eq!(ro_threads["ok"], true);
+        let thread_id = ro_threads["result"]["threads"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            ro.rpc("ro2", "channels.list", json!({}))["result"]["channels"][0]["id"],
+            channel.id
+        );
+        for (idx, (method, params)) in [
+            ("chat.threads.create", json!({ "minionId": "bot-sales", "title": "Nope" })),
+            ("chat.send", json!({ "threadId": thread_id, "content": "Hi" })),
+            ("chat.stop", json!({ "threadId": thread_id })),
+            ("channels.send", json!({ "channelId": channel.id, "content": "Hi" })),
+            ("channels.stop", json!({ "channelId": channel.id })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = ro.rpc(&format!("ro-deny-{idx}"), method, params);
+            assert_eq!(res["ok"], false, "{method} should be denied for read_only");
+            assert_eq!(res["error"]["code"], "scope_denied");
+        }
+
+        // 2. Full-control phone creates a thread, sends with safe attachment, verifies clientMessageId dedup!
+        let fc_inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("full_control".into()), None)
+            .unwrap();
+        let fc_code = normalize_pairing_code(fc_inv.pairing_code.as_deref().unwrap());
+        let mut fc =
+            ws_connect_and_handshake(port, "pair", "phone-m03-fc", "lan", &fc_code, Some(&fc_inv.id))
+                .expect("pair full_control");
+        assert_eq!(fc.rpc("fc0", "pair.complete", json!({}))["ok"], true);
+
+        let created = fc.rpc(
+            "fc1",
+            "chat.threads.create",
+            json!({ "minionId": "bot-sales", "title": "Mobile Deals" }),
+        );
+        assert_eq!(created["ok"], true);
+        let new_tid = created["result"]["thread"]["id"].as_str().unwrap().to_string();
+
+        // Attachment with path traversal gets safely sanitized into bot workspace `attachments/`.
+        let send1 = fc.rpc(
+            "fc2",
+            "chat.send",
+            json!({
+                "threadId": new_tid,
+                "content": "Review this Q4 note",
+                "clientMessageId": "outbox-101",
+                "attachments": [{
+                    "name": "../../etc/q4-note.txt",
+                    "mimeType": "text/plain",
+                    "dataBase64": "SGVsbG8gTSBCb3Rz"
+                }]
+            }),
+        );
+        assert_eq!(send1["ok"], true);
+        assert_eq!(chat_send_calls.load(Ordering::Acquire), 1);
+        let saved_msg = send1["result"]["userMessage"]["content"].as_str().unwrap();
+        assert!(saved_msg.contains("q4-note.txt"));
+        assert!(!saved_msg.contains(".."));
+
+        // Drain async `chat.done` push event before next RPC.
+        let (_op, enc_ev) = read_ws_frame(&mut fc.reader, false).unwrap().unwrap();
+        let ev: JsonValue =
+            serde_json::from_slice(&fc.cipher.decrypt_frame_body(&enc_ev).unwrap()).unwrap();
+        assert_eq!(ev["event"], "chat.done");
+
+        // Retrying the SAME `clientMessageId` MUST deduplicate and NOT invoke send_chat twice!
+        let send1_dup = fc.rpc(
+            "fc3",
+            "chat.send",
+            json!({
+                "threadId": new_tid,
+                "content": "Review this Q4 note",
+                "clientMessageId": "outbox-101",
+            }),
+        );
+        assert_eq!(send1_dup["ok"], true);
+        assert_eq!(send1_dup["result"]["deduplicated"], true);
+        assert_eq!(chat_send_calls.load(Ordering::Acquire), 1);
+
+        // Channels send + clientMessageId dedup
+        let ch_send = fc.rpc(
+            "fc4",
+            "channels.send",
+            json!({
+                "channelId": channel.id,
+                "content": "@Penny confirm Q4 budget",
+                "clientMessageId": "outbox-ch-1",
+            }),
+        );
+        assert_eq!(ch_send["ok"], true);
+        assert_eq!(channel_send_calls.load(Ordering::Acquire), 1);
+        let (_cop, enc_cev) = read_ws_frame(&mut fc.reader, false).unwrap().unwrap();
+        let cev: JsonValue =
+            serde_json::from_slice(&fc.cipher.decrypt_frame_body(&enc_cev).unwrap()).unwrap();
+        assert_eq!(cev["event"], "channel.done");
+
+        let ch_dup = fc.rpc(
+            "fc5",
+            "channels.send",
+            json!({
+                "channelId": channel.id,
+                "content": "@Penny confirm Q4 budget",
+                "clientMessageId": "outbox-ch-1",
+            }),
+        );
+        assert_eq!(ch_dup["ok"], true);
+        assert_eq!(ch_dup["result"]["deduplicated"], true);
+        assert_eq!(channel_send_calls.load(Ordering::Acquire), 1);
+
+        // `muse.send` clientMessageId dedup
+        let m1 = fc.rpc(
+            "fc6",
+            "muse.send",
+            json!({ "content": "Give me a business status check", "clientMessageId": "outbox-muse-1" }),
+        );
+        assert_eq!(m1["ok"], true);
+        let (_mop, enc_mev) = read_ws_frame(&mut fc.reader, false).unwrap().unwrap();
+        let _ = fc.cipher.decrypt_frame_body(&enc_mev).unwrap();
+        let m1_dup = fc.rpc(
+            "fc7",
+            "muse.send",
+            json!({ "content": "Give me a business status check", "clientMessageId": "outbox-muse-1" }),
+        );
+        assert_eq!(m1_dup["ok"], true);
+        assert_eq!(m1_dup["result"]["deduplicated"], true);
+
+        // Over-limit attachments (> 3 files) rejected cleanly.
+        let too_many = fc.rpc(
+            "fc8",
+            "chat.send",
+            json!({
+                "threadId": new_tid,
+                "content": "Too many files",
+                "attachments": [
+                    { "name": "a.txt", "mimeType": "text/plain", "dataBase64": "QQ==" },
+                    { "name": "b.txt", "mimeType": "text/plain", "dataBase64": "Qg==" },
+                    { "name": "c.txt", "mimeType": "text/plain", "dataBase64": "Qw==" },
+                    { "name": "d.txt", "mimeType": "text/plain", "dataBase64": "RA==" },
+                ]
+            }),
+        );
+        assert_eq!(too_many["ok"], false);
+        assert_eq!(too_many["error"]["code"], "invalid_request");
+
+        // Zero secret canary leaked across any chat/channel/muse response.
+        let msgs = fc.rpc("fc9", "chat.messages.list", json!({ "threadId": new_tid }));
+        let cmsgs = fc.rpc("fc10", "channels.messages.list", json!({ "channelId": channel.id }));
+        let all = format!("{created}{send1}{ch_send}{m1}{msgs}{cmsgs}");
+        assert!(!all.contains(canary), "Secret canary must never leak!");
 
         rt.shutdown();
     }

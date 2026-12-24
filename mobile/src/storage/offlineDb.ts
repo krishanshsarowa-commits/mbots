@@ -1,20 +1,36 @@
 /**
  * Offline-First SQLite Cache (`expo-sqlite`, WAL mode) for M Bots Mobile (D-M4).
  *
- * Stores ONLY non-secret metadata:
+ * Stores ONLY non-secret metadata and cached conversations:
  * - Paired computers (device ID, verified host fingerprint, routes, Home flag, status)
- * - Cached minion roster (names, roles, pixel character/palette, pin/computer assignment)
- * - Cached M Muse pulse counters (approvals, proposals, open deals, Spaces, Heartbeats)
+ * - Cached minion roster, 1-on-1 threads & messages
+ * - Cached Group Channels & channel messages
+ * - Cached M Muse pulse, threads, messages & live tasks/proposals
+ * - Strictly FIFO `outbound_queue` with `clientMessageId` idempotency (chat/channel/muse ONLY;
+ *   approvals and proposals are NEVER queued offline per D-M4)
  * - UI preferences (theme, Colour/Mono pixel avatar mode, active computer ID, phone label)
  *
  * Long-lived `deviceToken` secrets NEVER touch SQLite — they stay strictly in `tokenVault.ts`.
  */
 
 import type {
+  MobileAttachmentInput,
+  MobileChannelMemberSummary,
+  MobileChannelMessage,
+  MobileChannelSummary,
+  MobileChatMessage,
   MobileMinionSummary,
   MobilePairingScope,
   MobileRouteKind,
+  MobileThreadSummary,
 } from '../../../shared/mobile-protocol';
+import type {
+  MobileMuseCitation,
+  MobileMuseMessage,
+  MobileMuseTask,
+  MobileMuseTaskStep,
+  MobileMuseThread,
+} from '../net/gatewayClient';
 import type { AvatarStyleMode, ThemePreference } from '../theme/tokens';
 
 export interface AvailableRouteRecord {
@@ -53,6 +69,21 @@ export interface CachedMusePulse {
   channelsCount: number;
   pairedComputersCount: number;
   updatedAt: number;
+}
+
+export type OutboxTargetKind = 'chat' | 'channel' | 'muse';
+
+export interface OutboundQueueItem {
+  clientMessageId: string;
+  hostDeviceId: string;
+  targetKind: OutboxTargetKind;
+  /** `threadId` for chat, `channelId` for channel, `museThreadId` (or `''` for new thread) for muse. */
+  targetId: string;
+  content: string;
+  attachments: MobileAttachmentInput[];
+  status: 'queued' | 'sending' | 'failed';
+  errorText: string | null;
+  createdAt: number;
 }
 
 export interface AppPreferences {
@@ -124,6 +155,150 @@ CREATE TABLE IF NOT EXISTS cached_muse_pulse (
   FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS cached_threads (
+  host_device_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  minion_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  is_main INTEGER NOT NULL DEFAULT 0,
+  message_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (host_device_id, thread_id),
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cached_threads_minion ON cached_threads(host_device_id, minion_id, is_main DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS cached_messages (
+  host_device_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  thinking TEXT,
+  status TEXT NOT NULL DEFAULT 'completed',
+  provider_id TEXT,
+  model_id TEXT,
+  error_text TEXT,
+  created_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  PRIMARY KEY (host_device_id, message_id),
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cached_messages_thread ON cached_messages(host_device_id, thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS cached_channels (
+  host_device_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  member_ids_json TEXT NOT NULL DEFAULT '[]',
+  members_json TEXT NOT NULL DEFAULT '[]',
+  last_message_preview TEXT,
+  last_message_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (host_device_id, channel_id),
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cached_channels_host ON cached_channels(host_device_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS cached_channel_messages (
+  host_device_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  sender_type TEXT NOT NULL,
+  sender_minion_id TEXT,
+  sender_name TEXT NOT NULL,
+  sender_role_name TEXT,
+  sender_character_id TEXT,
+  sender_palette_id TEXT,
+  handoff_from_minion_id TEXT,
+  handoff_from_name TEXT,
+  content TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'completed',
+  provider_id TEXT,
+  model_id TEXT,
+  error_text TEXT,
+  created_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  PRIMARY KEY (host_device_id, message_id),
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cached_channel_msgs ON cached_channel_messages(host_device_id, channel_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS cached_muse_threads (
+  host_device_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
+  last_message_preview TEXT NOT NULL DEFAULT '',
+  last_message_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (host_device_id, thread_id),
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS cached_muse_messages (
+  host_device_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  task_id TEXT,
+  mode TEXT NOT NULL DEFAULT 'direct',
+  status TEXT NOT NULL DEFAULT 'completed',
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  PRIMARY KEY (host_device_id, message_id),
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cached_muse_msgs ON cached_muse_messages(host_device_id, thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS cached_muse_tasks (
+  host_device_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  message_id TEXT,
+  title TEXT NOT NULL,
+  goal_text TEXT NOT NULL DEFAULT '',
+  execution_mode TEXT NOT NULL DEFAULT 'direct',
+  status TEXT NOT NULL DEFAULT 'completed',
+  has_side_effect_risk INTEGER NOT NULL DEFAULT 0,
+  summary_text TEXT NOT NULL DEFAULT '',
+  proposal_kind TEXT,
+  proposal_payload_json TEXT NOT NULL DEFAULT '{}',
+  proposal_status TEXT,
+  steps_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  PRIMARY KEY (host_device_id, task_id),
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS outbound_queue (
+  client_message_id TEXT PRIMARY KEY NOT NULL,
+  host_device_id TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  content TEXT NOT NULL,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'queued',
+  error_text TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbound_queue_fifo ON outbound_queue(host_device_id, created_at ASC);
+
 CREATE TABLE IF NOT EXISTS app_preferences (
   key TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL
@@ -136,13 +311,51 @@ export interface OfflineCacheRepository {
   setHomeComputer(hostDeviceId: string): void;
   markComputerRevoked(hostDeviceId: string, reason: string): void;
   deleteComputer(hostDeviceId: string): void;
+
   listMinions(hostDeviceId: string): MobileMinionSummary[];
   replaceMinions(hostDeviceId: string, minions: MobileMinionSummary[], syncedAt: number): void;
+
   getMusePulse(hostDeviceId: string): CachedMusePulse | null;
   saveMusePulse(pulse: CachedMusePulse): void;
+
+  // Bucket M.03: Threads, Messages, Channels, M Muse & FIFO Outbox
+  listThreads(hostDeviceId: string, minionId: string): MobileThreadSummary[];
+  replaceThreads(hostDeviceId: string, minionId: string, threads: MobileThreadSummary[]): void;
+  listMessages(hostDeviceId: string, threadId: string): MobileChatMessage[];
+  upsertMessages(hostDeviceId: string, messages: MobileChatMessage[]): void;
+
+  listChannels(hostDeviceId: string): MobileChannelSummary[];
+  replaceChannels(hostDeviceId: string, channels: MobileChannelSummary[]): void;
+  listChannelMessages(hostDeviceId: string, channelId: string): MobileChannelMessage[];
+  upsertChannelMessages(hostDeviceId: string, messages: MobileChannelMessage[]): void;
+
+  listMuseThreads(hostDeviceId: string): MobileMuseThread[];
+  replaceMuseThreads(hostDeviceId: string, threads: MobileMuseThread[]): void;
+  listMuseMessages(hostDeviceId: string, threadId: string): MobileMuseMessage[];
+  upsertMuseMessages(hostDeviceId: string, messages: MobileMuseMessage[]): void;
+  listMuseTasks(hostDeviceId: string): MobileMuseTask[];
+  upsertMuseTasks(hostDeviceId: string, tasks: MobileMuseTask[]): void;
+
+  listOutbox(hostDeviceId: string): OutboundQueueItem[];
+  enqueueOutbox(item: OutboundQueueItem): void;
+  updateOutboxStatus(
+    clientMessageId: string,
+    status: OutboundQueueItem['status'],
+    errorText?: string | null,
+  ): void;
+  removeOutboxItem(clientMessageId: string): void;
+
   clearWorkspaceCache(): void;
   getPreferences(): AppPreferences;
   setPreference(key: string, value: string): void;
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  try {
+    return JSON.parse(String(raw ?? '')) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 export class SqliteOfflineCache implements OfflineCacheRepository {
@@ -161,30 +374,22 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
        FROM paired_computers
        ORDER BY is_home DESC, paired_at DESC`,
     );
-    return rows.map((r) => {
-      let routes: AvailableRouteRecord[] = [];
-      try {
-        routes = JSON.parse(String(r.available_routes_json ?? '[]')) as AvailableRouteRecord[];
-      } catch {
-        routes = [];
-      }
-      return {
-        hostDeviceId: String(r.host_device_id),
-        displayName: String(r.display_name),
-        hostFingerprint: String(r.host_fingerprint),
-        hostPlatform: String(r.host_platform ?? 'windows'),
-        scope: r.scope === 'read_only' ? 'read_only' : 'full_control',
-        activeRouteKind: (r.active_route_kind as MobileRouteKind) ?? 'lan',
-        wsUrl: String(r.ws_url),
-        availableRoutes: routes,
-        isHome: Number(r.is_home ?? 0) !== 0,
-        status: r.status === 'revoked' ? 'revoked' : 'paired',
-        pairedAt: Number(r.paired_at ?? 0),
-        lastSeenAt: r.last_seen_at != null ? Number(r.last_seen_at) : null,
-        lastSyncedAt: r.last_synced_at != null ? Number(r.last_synced_at) : null,
-        revokedReason: String(r.revoked_reason ?? ''),
-      };
-    });
+    return rows.map((r) => ({
+      hostDeviceId: String(r.host_device_id),
+      displayName: String(r.display_name),
+      hostFingerprint: String(r.host_fingerprint),
+      hostPlatform: String(r.host_platform ?? 'windows'),
+      scope: r.scope === 'read_only' ? 'read_only' : 'full_control',
+      activeRouteKind: (r.active_route_kind as MobileRouteKind) ?? 'lan',
+      wsUrl: String(r.ws_url),
+      availableRoutes: safeJsonParse<AvailableRouteRecord[]>(r.available_routes_json, []),
+      isHome: Number(r.is_home ?? 0) !== 0,
+      status: r.status === 'revoked' ? 'revoked' : 'paired',
+      pairedAt: Number(r.paired_at ?? 0),
+      lastSeenAt: r.last_seen_at != null ? Number(r.last_seen_at) : null,
+      lastSyncedAt: r.last_synced_at != null ? Number(r.last_synced_at) : null,
+      revokedReason: String(r.revoked_reason ?? ''),
+    }));
   }
 
   upsertComputer(record: PairedComputerRecord): void {
@@ -249,6 +454,14 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
   }
 
   deleteComputer(hostDeviceId: string): void {
+    this.db.runSync('DELETE FROM outbound_queue WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_muse_tasks WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_muse_messages WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_muse_threads WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_channel_messages WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_channels WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_messages WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_threads WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM cached_minions WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM cached_muse_pulse WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM paired_computers WHERE host_device_id = ?', [hostDeviceId]);
@@ -377,7 +590,458 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
     );
   }
 
+  listThreads(hostDeviceId: string, minionId: string): MobileThreadSummary[] {
+    const rows = this.db.getAllSync<Record<string, unknown>>(
+      `SELECT thread_id, minion_id, title, is_main, message_count, created_at, updated_at
+       FROM cached_threads
+       WHERE host_device_id = ? AND minion_id = ?
+       ORDER BY is_main DESC, updated_at DESC`,
+      [hostDeviceId, minionId],
+    );
+    return rows.map((r) => ({
+      id: String(r.thread_id),
+      minionId: String(r.minion_id),
+      title: String(r.title),
+      isMain: Number(r.is_main ?? 0) !== 0,
+      messageCount: Number(r.message_count ?? 0),
+      createdAt: Number(r.created_at ?? 0),
+      updatedAt: Number(r.updated_at ?? 0),
+    }));
+  }
+
+  replaceThreads(hostDeviceId: string, minionId: string, threads: MobileThreadSummary[]): void {
+    this.db.runSync('DELETE FROM cached_threads WHERE host_device_id = ? AND minion_id = ?', [
+      hostDeviceId,
+      minionId,
+    ]);
+    for (const t of threads) {
+      this.db.runSync(
+        `INSERT INTO cached_threads (
+           host_device_id, thread_id, minion_id, title, is_main, message_count, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          hostDeviceId,
+          t.id,
+          t.minionId,
+          t.title,
+          t.isMain ? 1 : 0,
+          t.messageCount ?? 0,
+          t.createdAt,
+          t.updatedAt,
+        ],
+      );
+    }
+  }
+
+  listMessages(hostDeviceId: string, threadId: string): MobileChatMessage[] {
+    const rows = this.db.getAllSync<Record<string, unknown>>(
+      `SELECT message_id, thread_id, role, content, thinking, status,
+              provider_id, model_id, error_text, created_at, completed_at
+       FROM cached_messages
+       WHERE host_device_id = ? AND thread_id = ?
+       ORDER BY created_at ASC`,
+      [hostDeviceId, threadId],
+    );
+    return rows.map((r) => ({
+      id: String(r.message_id),
+      threadId: String(r.thread_id),
+      role: String(r.role),
+      content: String(r.content ?? ''),
+      thinking: r.thinking != null ? String(r.thinking) : null,
+      status: String(r.status ?? 'completed'),
+      providerId: r.provider_id != null ? String(r.provider_id) : null,
+      modelId: r.model_id != null ? String(r.model_id) : null,
+      errorText: r.error_text != null ? String(r.error_text) : null,
+      createdAt: Number(r.created_at ?? 0),
+      completedAt: r.completed_at != null ? Number(r.completed_at) : null,
+    }));
+  }
+
+  upsertMessages(hostDeviceId: string, messages: MobileChatMessage[]): void {
+    for (const m of messages) {
+      this.db.runSync(
+        `INSERT INTO cached_messages (
+           host_device_id, message_id, thread_id, role, content, thinking, status,
+           provider_id, model_id, error_text, created_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(host_device_id, message_id) DO UPDATE SET
+           content = excluded.content,
+           thinking = excluded.thinking,
+           status = excluded.status,
+           provider_id = excluded.provider_id,
+           model_id = excluded.model_id,
+           error_text = excluded.error_text,
+           completed_at = excluded.completed_at`,
+        [
+          hostDeviceId,
+          m.id,
+          m.threadId,
+          m.role,
+          m.content,
+          m.thinking ?? null,
+          m.status,
+          m.providerId ?? null,
+          m.modelId ?? null,
+          m.errorText ?? null,
+          m.createdAt,
+          m.completedAt ?? null,
+        ],
+      );
+    }
+  }
+
+  listChannels(hostDeviceId: string): MobileChannelSummary[] {
+    const rows = this.db.getAllSync<Record<string, unknown>>(
+      `SELECT channel_id, name, description, member_ids_json, members_json,
+              last_message_preview, last_message_at, created_at, updated_at
+       FROM cached_channels
+       WHERE host_device_id = ?
+       ORDER BY COALESCE(last_message_at, updated_at) DESC, name ASC`,
+      [hostDeviceId],
+    );
+    return rows.map((r) => ({
+      id: String(r.channel_id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      memberIds: safeJsonParse<string[]>(r.member_ids_json, []),
+      members: safeJsonParse<MobileChannelMemberSummary[]>(r.members_json, []),
+      lastMessagePreview: r.last_message_preview != null ? String(r.last_message_preview) : null,
+      lastMessageAt: r.last_message_at != null ? Number(r.last_message_at) : null,
+      createdAt: Number(r.created_at ?? 0),
+      updatedAt: Number(r.updated_at ?? 0),
+    }));
+  }
+
+  replaceChannels(hostDeviceId: string, channels: MobileChannelSummary[]): void {
+    this.db.runSync('DELETE FROM cached_channels WHERE host_device_id = ?', [hostDeviceId]);
+    for (const ch of channels) {
+      this.db.runSync(
+        `INSERT INTO cached_channels (
+           host_device_id, channel_id, name, description, member_ids_json, members_json,
+           last_message_preview, last_message_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          hostDeviceId,
+          ch.id,
+          ch.name,
+          ch.description ?? '',
+          JSON.stringify(ch.memberIds ?? []),
+          JSON.stringify(ch.members ?? []),
+          ch.lastMessagePreview ?? null,
+          ch.lastMessageAt ?? null,
+          ch.createdAt,
+          ch.updatedAt,
+        ],
+      );
+    }
+  }
+
+  listChannelMessages(hostDeviceId: string, channelId: string): MobileChannelMessage[] {
+    const rows = this.db.getAllSync<Record<string, unknown>>(
+      `SELECT message_id, channel_id, sender_type, sender_minion_id, sender_name,
+              sender_role_name, sender_character_id, sender_palette_id,
+              handoff_from_minion_id, handoff_from_name, content, status,
+              provider_id, model_id, error_text, created_at, completed_at
+       FROM cached_channel_messages
+       WHERE host_device_id = ? AND channel_id = ?
+       ORDER BY created_at ASC`,
+      [hostDeviceId, channelId],
+    );
+    return rows.map((r) => ({
+      id: String(r.message_id),
+      channelId: String(r.channel_id),
+      senderType: String(r.sender_type),
+      senderMinionId: r.sender_minion_id != null ? String(r.sender_minion_id) : null,
+      senderName: String(r.sender_name),
+      senderRoleName: r.sender_role_name != null ? String(r.sender_role_name) : null,
+      senderCharacterId: r.sender_character_id != null ? String(r.sender_character_id) : null,
+      senderPaletteId: r.sender_palette_id != null ? String(r.sender_palette_id) : null,
+      handoffFromMinionId:
+        r.handoff_from_minion_id != null ? String(r.handoff_from_minion_id) : null,
+      handoffFromName: r.handoff_from_name != null ? String(r.handoff_from_name) : null,
+      content: String(r.content ?? ''),
+      status: String(r.status ?? 'completed'),
+      providerId: r.provider_id != null ? String(r.provider_id) : null,
+      modelId: r.model_id != null ? String(r.model_id) : null,
+      errorText: r.error_text != null ? String(r.error_text) : null,
+      createdAt: Number(r.created_at ?? 0),
+      completedAt: r.completed_at != null ? Number(r.completed_at) : null,
+    }));
+  }
+
+  upsertChannelMessages(hostDeviceId: string, messages: MobileChannelMessage[]): void {
+    for (const m of messages) {
+      this.db.runSync(
+        `INSERT INTO cached_channel_messages (
+           host_device_id, message_id, channel_id, sender_type, sender_minion_id, sender_name,
+           sender_role_name, sender_character_id, sender_palette_id,
+           handoff_from_minion_id, handoff_from_name, content, status,
+           provider_id, model_id, error_text, created_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(host_device_id, message_id) DO UPDATE SET
+           content = excluded.content,
+           status = excluded.status,
+           handoff_from_minion_id = excluded.handoff_from_minion_id,
+           handoff_from_name = excluded.handoff_from_name,
+           provider_id = excluded.provider_id,
+           model_id = excluded.model_id,
+           error_text = excluded.error_text,
+           completed_at = excluded.completed_at`,
+        [
+          hostDeviceId,
+          m.id,
+          m.channelId,
+          m.senderType,
+          m.senderMinionId ?? null,
+          m.senderName,
+          m.senderRoleName ?? null,
+          m.senderCharacterId ?? null,
+          m.senderPaletteId ?? null,
+          m.handoffFromMinionId ?? null,
+          m.handoffFromName ?? null,
+          m.content,
+          m.status,
+          m.providerId ?? null,
+          m.modelId ?? null,
+          m.errorText ?? null,
+          m.createdAt,
+          m.completedAt ?? null,
+        ],
+      );
+    }
+  }
+
+  listMuseThreads(hostDeviceId: string): MobileMuseThread[] {
+    const rows = this.db.getAllSync<Record<string, unknown>>(
+      `SELECT thread_id, title, pinned, archived, last_message_preview, last_message_at, created_at, updated_at
+       FROM cached_muse_threads
+       WHERE host_device_id = ?
+       ORDER BY pinned DESC, updated_at DESC`,
+      [hostDeviceId],
+    );
+    return rows.map((r) => ({
+      id: String(r.thread_id),
+      title: String(r.title),
+      pinned: Number(r.pinned ?? 0) !== 0,
+      archived: Number(r.archived ?? 0) !== 0,
+      lastMessagePreview: String(r.last_message_preview ?? ''),
+      lastMessageAt: r.last_message_at != null ? Number(r.last_message_at) : null,
+      createdAt: Number(r.created_at ?? 0),
+      updatedAt: Number(r.updated_at ?? 0),
+    }));
+  }
+
+  replaceMuseThreads(hostDeviceId: string, threads: MobileMuseThread[]): void {
+    this.db.runSync('DELETE FROM cached_muse_threads WHERE host_device_id = ?', [hostDeviceId]);
+    for (const t of threads) {
+      this.db.runSync(
+        `INSERT INTO cached_muse_threads (
+           host_device_id, thread_id, title, pinned, archived, last_message_preview, last_message_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          hostDeviceId,
+          t.id,
+          t.title,
+          t.pinned ? 1 : 0,
+          t.archived ? 1 : 0,
+          t.lastMessagePreview ?? '',
+          t.lastMessageAt ?? null,
+          t.createdAt,
+          t.updatedAt,
+        ],
+      );
+    }
+  }
+
+  listMuseMessages(hostDeviceId: string, threadId: string): MobileMuseMessage[] {
+    const rows = this.db.getAllSync<Record<string, unknown>>(
+      `SELECT message_id, thread_id, role, content, task_id, mode, status, citations_json, created_at, completed_at
+       FROM cached_muse_messages
+       WHERE host_device_id = ? AND thread_id = ?
+       ORDER BY created_at ASC`,
+      [hostDeviceId, threadId],
+    );
+    return rows.map((r) => ({
+      id: String(r.message_id),
+      threadId: String(r.thread_id),
+      role: String(r.role),
+      content: String(r.content ?? ''),
+      taskId: r.task_id != null ? String(r.task_id) : null,
+      mode: String(r.mode ?? 'direct'),
+      status: String(r.status ?? 'completed'),
+      citations: safeJsonParse<MobileMuseCitation[]>(r.citations_json, []),
+      createdAt: Number(r.created_at ?? 0),
+      completedAt: r.completed_at != null ? Number(r.completed_at) : null,
+    }));
+  }
+
+  upsertMuseMessages(hostDeviceId: string, messages: MobileMuseMessage[]): void {
+    for (const m of messages) {
+      this.db.runSync(
+        `INSERT INTO cached_muse_messages (
+           host_device_id, message_id, thread_id, role, content, task_id, mode, status, citations_json, created_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(host_device_id, message_id) DO UPDATE SET
+           content = excluded.content,
+           task_id = excluded.task_id,
+           mode = excluded.mode,
+           status = excluded.status,
+           citations_json = excluded.citations_json,
+           completed_at = excluded.completed_at`,
+        [
+          hostDeviceId,
+          m.id,
+          m.threadId,
+          m.role,
+          m.content,
+          m.taskId ?? null,
+          m.mode,
+          m.status,
+          JSON.stringify(m.citations ?? []),
+          m.createdAt,
+          m.completedAt ?? null,
+        ],
+      );
+    }
+  }
+
+  listMuseTasks(hostDeviceId: string): MobileMuseTask[] {
+    const rows = this.db.getAllSync<Record<string, unknown>>(
+      `SELECT task_id, thread_id, message_id, title, goal_text, execution_mode, status,
+              has_side_effect_risk, summary_text, proposal_kind, proposal_payload_json,
+              proposal_status, steps_json, created_at, updated_at, completed_at
+       FROM cached_muse_tasks
+       WHERE host_device_id = ?
+       ORDER BY updated_at DESC`,
+      [hostDeviceId],
+    );
+    return rows.map((r) => ({
+      id: String(r.task_id),
+      threadId: String(r.thread_id),
+      messageId: r.message_id != null ? String(r.message_id) : null,
+      title: String(r.title),
+      goalText: String(r.goal_text ?? ''),
+      executionMode: String(r.execution_mode ?? 'direct'),
+      status: String(r.status ?? 'completed'),
+      hasSideEffectRisk: Number(r.has_side_effect_risk ?? 0) !== 0,
+      summaryText: String(r.summary_text ?? ''),
+      proposalKind: r.proposal_kind != null ? String(r.proposal_kind) : null,
+      proposalPayload: safeJsonParse<Record<string, unknown>>(r.proposal_payload_json, {}),
+      proposalStatus: r.proposal_status != null ? String(r.proposal_status) : null,
+      steps: safeJsonParse<MobileMuseTaskStep[]>(r.steps_json, []),
+      createdAt: Number(r.created_at ?? 0),
+      updatedAt: Number(r.updated_at ?? 0),
+      completedAt: r.completed_at != null ? Number(r.completed_at) : null,
+    }));
+  }
+
+  upsertMuseTasks(hostDeviceId: string, tasks: MobileMuseTask[]): void {
+    for (const t of tasks) {
+      this.db.runSync(
+        `INSERT INTO cached_muse_tasks (
+           host_device_id, task_id, thread_id, message_id, title, goal_text, execution_mode, status,
+           has_side_effect_risk, summary_text, proposal_kind, proposal_payload_json,
+           proposal_status, steps_json, created_at, updated_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(host_device_id, task_id) DO UPDATE SET
+           status = excluded.status,
+           summary_text = excluded.summary_text,
+           proposal_status = excluded.proposal_status,
+           steps_json = excluded.steps_json,
+           updated_at = excluded.updated_at,
+           completed_at = excluded.completed_at`,
+        [
+          hostDeviceId,
+          t.id,
+          t.threadId,
+          t.messageId ?? null,
+          t.title,
+          t.goalText ?? '',
+          t.executionMode ?? 'direct',
+          t.status,
+          t.hasSideEffectRisk ? 1 : 0,
+          t.summaryText ?? '',
+          t.proposalKind ?? null,
+          JSON.stringify(t.proposalPayload ?? {}),
+          t.proposalStatus ?? null,
+          JSON.stringify(t.steps ?? []),
+          t.createdAt,
+          t.updatedAt,
+          t.completedAt ?? null,
+        ],
+      );
+    }
+  }
+
+  listOutbox(hostDeviceId: string): OutboundQueueItem[] {
+    const rows = this.db.getAllSync<Record<string, unknown>>(
+      `SELECT client_message_id, host_device_id, target_kind, target_id, content,
+              attachments_json, status, error_text, created_at
+       FROM outbound_queue
+       WHERE host_device_id = ?
+       ORDER BY created_at ASC, rowid ASC`,
+      [hostDeviceId],
+    );
+    return rows.map((r) => ({
+      clientMessageId: String(r.client_message_id),
+      hostDeviceId: String(r.host_device_id),
+      targetKind: (r.target_kind as OutboxTargetKind) ?? 'chat',
+      targetId: String(r.target_id ?? ''),
+      content: String(r.content ?? ''),
+      attachments: safeJsonParse<MobileAttachmentInput[]>(r.attachments_json, []),
+      status:
+        r.status === 'sending' || r.status === 'failed'
+          ? (r.status as OutboundQueueItem['status'])
+          : 'queued',
+      errorText: r.error_text != null ? String(r.error_text) : null,
+      createdAt: Number(r.created_at ?? 0),
+    }));
+  }
+
+  enqueueOutbox(item: OutboundQueueItem): void {
+    this.db.runSync(
+      `INSERT OR IGNORE INTO outbound_queue (
+         client_message_id, host_device_id, target_kind, target_id, content,
+         attachments_json, status, error_text, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        item.clientMessageId,
+        item.hostDeviceId,
+        item.targetKind,
+        item.targetId,
+        item.content,
+        JSON.stringify(item.attachments ?? []),
+        item.status,
+        item.errorText ?? null,
+        item.createdAt,
+      ],
+    );
+  }
+
+  updateOutboxStatus(
+    clientMessageId: string,
+    status: OutboundQueueItem['status'],
+    errorText: string | null = null,
+  ): void {
+    this.db.runSync(
+      'UPDATE outbound_queue SET status = ?, error_text = ? WHERE client_message_id = ?',
+      [status, errorText, clientMessageId],
+    );
+  }
+
+  removeOutboxItem(clientMessageId: string): void {
+    this.db.runSync('DELETE FROM outbound_queue WHERE client_message_id = ?', [clientMessageId]);
+  }
+
   clearWorkspaceCache(): void {
+    this.db.runSync('DELETE FROM outbound_queue', []);
+    this.db.runSync('DELETE FROM cached_muse_tasks', []);
+    this.db.runSync('DELETE FROM cached_muse_messages', []);
+    this.db.runSync('DELETE FROM cached_muse_threads', []);
+    this.db.runSync('DELETE FROM cached_channel_messages', []);
+    this.db.runSync('DELETE FROM cached_channels', []);
+    this.db.runSync('DELETE FROM cached_messages', []);
+    this.db.runSync('DELETE FROM cached_threads', []);
     this.db.runSync('DELETE FROM cached_minions', []);
     this.db.runSync('DELETE FROM cached_muse_pulse', []);
   }
@@ -415,6 +1079,14 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
   private computers = new Map<string, PairedComputerRecord>();
   private minions = new Map<string, MobileMinionSummary[]>();
   private pulses = new Map<string, CachedMusePulse>();
+  private threads = new Map<string, MobileThreadSummary[]>(); // key: `${host}:${minion}`
+  private messages = new Map<string, Map<string, MobileChatMessage>>(); // key: `${host}:${thread}`
+  private channels = new Map<string, MobileChannelSummary[]>(); // key: host
+  private channelMessages = new Map<string, Map<string, MobileChannelMessage>>(); // key: `${host}:${channel}`
+  private museThreads = new Map<string, MobileMuseThread[]>(); // key: host
+  private museMessages = new Map<string, Map<string, MobileMuseMessage>>(); // key: `${host}:${thread}`
+  private museTasks = new Map<string, Map<string, MobileMuseTask>>(); // key: host
+  private outbox: OutboundQueueItem[] = [];
   private prefs = new Map<string, string>();
 
   listComputers(): PairedComputerRecord[] {
@@ -453,6 +1125,22 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.computers.delete(hostDeviceId);
     this.minions.delete(hostDeviceId);
     this.pulses.delete(hostDeviceId);
+    this.channels.delete(hostDeviceId);
+    this.museThreads.delete(hostDeviceId);
+    this.museTasks.delete(hostDeviceId);
+    for (const k of [...this.threads.keys()]) {
+      if (k.startsWith(`${hostDeviceId}:`)) this.threads.delete(k);
+    }
+    for (const k of [...this.messages.keys()]) {
+      if (k.startsWith(`${hostDeviceId}:`)) this.messages.delete(k);
+    }
+    for (const k of [...this.channelMessages.keys()]) {
+      if (k.startsWith(`${hostDeviceId}:`)) this.channelMessages.delete(k);
+    }
+    for (const k of [...this.museMessages.keys()]) {
+      if (k.startsWith(`${hostDeviceId}:`)) this.museMessages.delete(k);
+    }
+    this.outbox = this.outbox.filter((o) => o.hostDeviceId !== hostDeviceId);
     const list = this.listComputers();
     if (list.length > 0 && !list.some((c) => c.isHome)) {
       this.setHomeComputer(list[0]!.hostDeviceId);
@@ -486,9 +1174,146 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.pulses.set(pulse.hostDeviceId, { ...pulse });
   }
 
+  listThreads(hostDeviceId: string, minionId: string): MobileThreadSummary[] {
+    return [...(this.threads.get(`${hostDeviceId}:${minionId}`) ?? [])].sort((a, b) => {
+      if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+  }
+
+  replaceThreads(hostDeviceId: string, minionId: string, threads: MobileThreadSummary[]): void {
+    this.threads.set(`${hostDeviceId}:${minionId}`, [...threads]);
+  }
+
+  listMessages(hostDeviceId: string, threadId: string): MobileChatMessage[] {
+    const map = this.messages.get(`${hostDeviceId}:${threadId}`);
+    if (!map) return [];
+    return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  upsertMessages(hostDeviceId: string, messages: MobileChatMessage[]): void {
+    for (const m of messages) {
+      const key = `${hostDeviceId}:${m.threadId}`;
+      let map = this.messages.get(key);
+      if (!map) {
+        map = new Map();
+        this.messages.set(key, map);
+      }
+      map.set(m.id, { ...m });
+    }
+  }
+
+  listChannels(hostDeviceId: string): MobileChannelSummary[] {
+    return [...(this.channels.get(hostDeviceId) ?? [])].sort(
+      (a, b) => (b.lastMessageAt ?? b.updatedAt) - (a.lastMessageAt ?? a.updatedAt),
+    );
+  }
+
+  replaceChannels(hostDeviceId: string, channels: MobileChannelSummary[]): void {
+    this.channels.set(hostDeviceId, [...channels]);
+  }
+
+  listChannelMessages(hostDeviceId: string, channelId: string): MobileChannelMessage[] {
+    const map = this.channelMessages.get(`${hostDeviceId}:${channelId}`);
+    if (!map) return [];
+    return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  upsertChannelMessages(hostDeviceId: string, messages: MobileChannelMessage[]): void {
+    for (const m of messages) {
+      const key = `${hostDeviceId}:${m.channelId}`;
+      let map = this.channelMessages.get(key);
+      if (!map) {
+        map = new Map();
+        this.channelMessages.set(key, map);
+      }
+      map.set(m.id, { ...m });
+    }
+  }
+
+  listMuseThreads(hostDeviceId: string): MobileMuseThread[] {
+    return [...(this.museThreads.get(hostDeviceId) ?? [])].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+  }
+
+  replaceMuseThreads(hostDeviceId: string, threads: MobileMuseThread[]): void {
+    this.museThreads.set(hostDeviceId, [...threads]);
+  }
+
+  listMuseMessages(hostDeviceId: string, threadId: string): MobileMuseMessage[] {
+    const map = this.museMessages.get(`${hostDeviceId}:${threadId}`);
+    if (!map) return [];
+    return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  upsertMuseMessages(hostDeviceId: string, messages: MobileMuseMessage[]): void {
+    for (const m of messages) {
+      const key = `${hostDeviceId}:${m.threadId}`;
+      let map = this.museMessages.get(key);
+      if (!map) {
+        map = new Map();
+        this.museMessages.set(key, map);
+      }
+      map.set(m.id, { ...m });
+    }
+  }
+
+  listMuseTasks(hostDeviceId: string): MobileMuseTask[] {
+    const map = this.museTasks.get(hostDeviceId);
+    if (!map) return [];
+    return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  upsertMuseTasks(hostDeviceId: string, tasks: MobileMuseTask[]): void {
+    let map = this.museTasks.get(hostDeviceId);
+    if (!map) {
+      map = new Map();
+      this.museTasks.set(hostDeviceId, map);
+    }
+    for (const t of tasks) {
+      map.set(t.id, { ...t });
+    }
+  }
+
+  listOutbox(hostDeviceId: string): OutboundQueueItem[] {
+    return this.outbox
+      .filter((o) => o.hostDeviceId === hostDeviceId)
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  enqueueOutbox(item: OutboundQueueItem): void {
+    if (this.outbox.some((o) => o.clientMessageId === item.clientMessageId)) return;
+    this.outbox.push({ ...item, attachments: [...item.attachments] });
+  }
+
+  updateOutboxStatus(
+    clientMessageId: string,
+    status: OutboundQueueItem['status'],
+    errorText: string | null = null,
+  ): void {
+    const idx = this.outbox.findIndex((o) => o.clientMessageId === clientMessageId);
+    if (idx >= 0) {
+      this.outbox[idx] = { ...this.outbox[idx]!, status, errorText };
+    }
+  }
+
+  removeOutboxItem(clientMessageId: string): void {
+    this.outbox = this.outbox.filter((o) => o.clientMessageId !== clientMessageId);
+  }
+
   clearWorkspaceCache(): void {
     this.minions.clear();
     this.pulses.clear();
+    this.threads.clear();
+    this.messages.clear();
+    this.channels.clear();
+    this.channelMessages.clear();
+    this.museThreads.clear();
+    this.museMessages.clear();
+    this.museTasks.clear();
+    this.outbox = [];
   }
 
   getPreferences(): AppPreferences {

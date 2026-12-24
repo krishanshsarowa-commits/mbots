@@ -719,20 +719,20 @@ fn stop_channel_generation(
     Ok(stopped)
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn send_channel_message(
+fn send_channel_message_core(
     channel_id: String,
     content: String,
     detected_default: Option<String>,
-    app: tauri::AppHandle,
-    db: tauri::State<'_, Arc<Database>>,
-    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
-    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
-    runtime: tauri::State<'_, Arc<ChatRuntime>>,
-    secrets: tauri::State<'_, Arc<SecretStore>>,
-    broker: tauri::State<'_, Arc<ApprovalBroker>>,
-    browser: tauri::State<'_, Arc<BrowserManager>>,
+    app: Option<tauri::AppHandle>,
+    mobile: Option<Arc<mobile_gateway::MobileGatewayRuntime>>,
+    db: Arc<Database>,
+    workspace: Arc<WorkspaceRoot>,
+    accounts_root: Arc<ProviderAccountsRoot>,
+    runtime: Arc<ChatRuntime>,
+    secrets: Arc<SecretStore>,
+    broker: Arc<ApprovalBroker>,
+    browser: Arc<BrowserManager>,
 ) -> Result<SendChannelMessageAck, String> {
     let trimmed = content.trim();
     if trimmed.len() > 128 * 1024 || trimmed.contains('\0') {
@@ -753,7 +753,6 @@ fn send_channel_message(
     }
 
     let reservation = runtime
-        .inner()
         .reserve(&format!("channel:{channel_id}"))
         .map_err(|_| "Teammates are still replying in this channel.".to_string())?;
     let initial = pick_initial_channel_responders(trimmed, &members);
@@ -762,30 +761,26 @@ fn send_channel_message(
         .insert_channel_user_message(&channel_id, trimmed)
         .map_err(team_error)?;
 
-    let db_arc = Arc::clone(db.inner());
-    let ws_arc = Arc::clone(workspace.inner());
-    let accounts_arc = Arc::clone(accounts_root.inner());
-    let secrets_arc = Arc::clone(secrets.inner());
-    let broker_arc = Arc::clone(broker.inner());
-    let browser_arc = Arc::clone(browser.inner());
-    let app_handle = app.clone();
-    let approval_app = app.clone();
     let user_msg_clone = user_message.clone();
+    let approval_app = app.clone();
+    let app_handle = app;
 
     thread::spawn(move || {
         let hooks = ActionRuntimeHooks {
-            secrets: secrets_arc,
-            broker: broker_arc,
-            browser: Some(browser_arc),
+            secrets,
+            broker,
+            browser: Some(browser),
             fallback_fence: None,
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
-                let _ = approval_app.emit(ACTIONS_EVENT_NAME, ev);
+                if let Some(ref a) = approval_app {
+                    let _ = a.emit(ACTIONS_EVENT_NAME, ev);
+                }
             }),
         };
         run_channel_turn(
-            &db_arc,
-            &ws_arc,
-            Some(&accounts_arc),
+            &db,
+            &workspace,
+            Some(&accounts_root),
             &reservation,
             &channel,
             &user_msg_clone,
@@ -793,7 +788,103 @@ fn send_channel_message(
             detected_default.as_deref(),
             Some(&hooks),
             &|ev| {
-                let _ = app_handle.emit(CHANNEL_EVENT_NAME, ev);
+                if let Some(ref a) = app_handle {
+                    let _ = a.emit(CHANNEL_EVENT_NAME, &ev);
+                }
+                if let Some(ref mg) = mobile {
+                    match ev.kind.as_str() {
+                        "start" => {
+                            if let Some(ref msg) = ev.message {
+                                if msg.handoff_from_name.is_some() {
+                                    mg.broadcast_event(
+                                        "channel.handoff",
+                                        serde_json::json!({
+                                            "channelId": ev.channel_id,
+                                            "turnId": ev.turn_id,
+                                            "messageId": ev.message_id,
+                                            "minionId": ev.minion_id,
+                                            "minionName": msg.sender_name,
+                                            "handoffFromName": msg.handoff_from_name,
+                                            "message": msg,
+                                        }),
+                                    );
+                                }
+                            }
+                            if let Some(ref mid) = ev.minion_id {
+                                mg.broadcast_event(
+                                    "chat.status",
+                                    serde_json::json!({
+                                        "threadId": format!("channel:{}", ev.channel_id),
+                                        "minionId": mid,
+                                        "messageId": ev.message_id.clone().unwrap_or_default(),
+                                        "expression": "working",
+                                    }),
+                                );
+                            }
+                        }
+                        "delta" | "snapshot" => {
+                            mg.broadcast_event(
+                                "channel.delta",
+                                serde_json::json!({
+                                    "channelId": ev.channel_id,
+                                    "turnId": ev.turn_id,
+                                    "messageId": ev.message_id,
+                                    "minionId": ev.minion_id,
+                                    "delta": ev.delta,
+                                    "replace": ev.kind == "snapshot",
+                                }),
+                            );
+                        }
+                        "done" => {
+                            mg.broadcast_event(
+                                "channel.done",
+                                serde_json::json!({
+                                    "channelId": ev.channel_id,
+                                    "turnId": ev.turn_id,
+                                    "messageId": ev.message_id,
+                                    "minionId": ev.minion_id,
+                                    "message": ev.message,
+                                }),
+                            );
+                            if let Some(ref mid) = ev.minion_id {
+                                mg.broadcast_event(
+                                    "chat.status",
+                                    serde_json::json!({
+                                        "threadId": format!("channel:{}", ev.channel_id),
+                                        "minionId": mid,
+                                        "messageId": ev.message_id.clone().unwrap_or_default(),
+                                        "expression": "idle",
+                                    }),
+                                );
+                            }
+                        }
+                        "error" => {
+                            mg.broadcast_event(
+                                "channel.error",
+                                serde_json::json!({
+                                    "channelId": ev.channel_id,
+                                    "turnId": ev.turn_id,
+                                    "messageId": ev.message_id,
+                                    "minionId": ev.minion_id,
+                                    "message": ev.message,
+                                    "error": ev.error,
+                                }),
+                            );
+                            if let Some(ref mid) = ev.minion_id {
+                                mg.broadcast_event(
+                                    "chat.status",
+                                    serde_json::json!({
+                                        "threadId": format!("channel:{}", ev.channel_id),
+                                        "minionId": mid,
+                                        "messageId": ev.message_id.clone().unwrap_or_default(),
+                                        "expression": "error",
+                                    }),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             },
         );
     });
@@ -802,6 +893,38 @@ fn send_channel_message(
         user_message,
         target_minion_ids,
     })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn send_channel_message(
+    channel_id: String,
+    content: String,
+    detected_default: Option<String>,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+    broker: tauri::State<'_, Arc<ApprovalBroker>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
+) -> Result<SendChannelMessageAck, String> {
+    send_channel_message_core(
+        channel_id,
+        content,
+        detected_default,
+        Some(app),
+        Some(Arc::clone(mobile.inner())),
+        Arc::clone(db.inner()),
+        Arc::clone(workspace.inner()),
+        Arc::clone(accounts_root.inner()),
+        Arc::clone(runtime.inner()),
+        Arc::clone(secrets.inner()),
+        Arc::clone(broker.inner()),
+        Arc::clone(browser.inner()),
+    )
 }
 
 #[tauri::command]
@@ -1336,20 +1459,20 @@ async fn hire_architect_team(
         .map_err(|_| "Could not save your team. Check the names and available space, then try again.".into())
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn send_message(
+fn send_message_core(
     thread_id: String,
     content: String,
     detected_default: Option<String>,
-    app: tauri::AppHandle,
-    db: tauri::State<'_, Arc<Database>>,
-    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
-    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
-    runtime: tauri::State<'_, Arc<ChatRuntime>>,
-    secrets: tauri::State<'_, Arc<SecretStore>>,
-    broker: tauri::State<'_, Arc<ApprovalBroker>>,
-    browser: tauri::State<'_, Arc<BrowserManager>>,
+    app: Option<tauri::AppHandle>,
+    mobile: Option<Arc<mobile_gateway::MobileGatewayRuntime>>,
+    db: Arc<Database>,
+    workspace: Arc<WorkspaceRoot>,
+    accounts_root: Arc<ProviderAccountsRoot>,
+    runtime: Arc<ChatRuntime>,
+    secrets: Arc<SecretStore>,
+    broker: Arc<ApprovalBroker>,
+    browser: Arc<BrowserManager>,
 ) -> Result<SendMessageAck, String> {
     let trimmed = content.trim();
     if trimmed.len() > 128 * 1024 || trimmed.contains('\0') {
@@ -1358,7 +1481,7 @@ fn send_message(
     if trimmed.is_empty() {
         return Err("Please write a message first.".to_string());
     }
-    let reservation = runtime.inner().reserve(&thread_id)?;
+    let reservation = runtime.reserve(&thread_id)?;
     let thread_record = db.get_thread(&thread_id).map_err(team_error)?;
     let minion = db
         .get_minion(&thread_record.minion_id)
@@ -1369,7 +1492,7 @@ fn send_message(
         .is_empty();
     let plan = routing::plan_minion_turn(
         &db,
-        Some(accounts_root.inner()),
+        Some(&accounts_root),
         &minion,
         &minion.role_id,
         routing::TurnKind::Chat,
@@ -1401,20 +1524,32 @@ fn send_message(
         )
         .map_err(|_| "Could not save your message. Check available space and try again.")?;
 
-    let db_arc = Arc::clone(db.inner());
-    let ws_arc = Arc::clone(workspace.inner());
-    let accounts_arc = Arc::clone(accounts_root.inner());
-    let secrets_arc = Arc::clone(secrets.inner());
-    let broker_arc = Arc::clone(broker.inner());
-    let browser_arc = Arc::clone(browser.inner());
-    let app_handle = app.clone();
+    let db_arc = db;
+    let ws_arc = workspace;
+    let accounts_arc = accounts_root;
+    let secrets_arc = secrets;
+    let broker_arc = broker;
+    let browser_arc = browser;
     let approval_app = app.clone();
+    let app_handle = app;
 
     let minion_id = minion.id.clone();
     let thread_title = thread_record.title.clone();
     let assistant_id = assistant_message.id.clone();
     let prompt_text = trimmed.to_string();
     let turn_started_at = db::now_unix_ms();
+
+    if let Some(ref mg) = mobile {
+        mg.broadcast_event(
+            "chat.status",
+            serde_json::json!({
+                "threadId": thread_id,
+                "minionId": minion_id,
+                "messageId": assistant_id,
+                "expression": "thinking",
+            }),
+        );
+    }
 
     thread::spawn(move || {
         let fence = routing::FallbackFence::new();
@@ -1424,8 +1559,81 @@ fn send_message(
             browser: Some(browser_arc),
             fallback_fence: Some(fence.clone()),
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
-                let _ = approval_app.emit(ACTIONS_EVENT_NAME, ev);
+                if let Some(ref a) = approval_app {
+                    let _ = a.emit(ACTIONS_EVENT_NAME, ev);
+                }
             }),
+        };
+
+        let emit_chat_ev = |ev: ChatStreamEvent| {
+            if let Some(ref a) = app_handle {
+                let _ = a.emit(CHAT_EVENT_NAME, &ev);
+            }
+            if let Some(ref mg) = mobile {
+                match ev.kind.as_str() {
+                    "delta" | "snapshot" => {
+                        mg.broadcast_event(
+                            "chat.delta",
+                            serde_json::json!({
+                                "threadId": ev.thread_id,
+                                "minionId": ev.minion_id,
+                                "messageId": ev.message_id,
+                                "delta": ev.delta,
+                                "replace": ev.kind == "snapshot",
+                                "expression": "working",
+                            }),
+                        );
+                    }
+                    "thinking" => {
+                        mg.broadcast_event(
+                            "chat.status",
+                            serde_json::json!({
+                                "threadId": ev.thread_id,
+                                "minionId": ev.minion_id,
+                                "messageId": ev.message_id,
+                                "expression": "thinking",
+                            }),
+                        );
+                    }
+                    "tool" => {
+                        mg.broadcast_event(
+                            "chat.status",
+                            serde_json::json!({
+                                "threadId": ev.thread_id,
+                                "minionId": ev.minion_id,
+                                "messageId": ev.message_id,
+                                "expression": "working",
+                            }),
+                        );
+                    }
+                    "done" => {
+                        mg.broadcast_event(
+                            "chat.done",
+                            serde_json::json!({
+                                "threadId": ev.thread_id,
+                                "minionId": ev.minion_id,
+                                "messageId": ev.message_id,
+                                "expression": "idle",
+                                "message": ev.message,
+                            }),
+                        );
+                    }
+                    "error" => {
+                        mg.broadcast_event(
+                            "chat.error",
+                            serde_json::json!({
+                                "threadId": ev.thread_id,
+                                "minionId": ev.minion_id,
+                                "messageId": ev.message_id,
+                                "expression": "error",
+                                "message": ev.message,
+                                "error": ev.error,
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
         };
 
         let run_candidate = |cand: &routing::PlannedCandidate,
@@ -1474,69 +1682,59 @@ fn send_message(
                         );
                     }
                     ParsedCliEvent::TextDelta(delta) => {
-                        let _ = app_handle.emit(
-                            CHAT_EVENT_NAME,
-                            ChatStreamEvent {
-                                kind: "delta".into(),
-                                thread_id: thread_id.clone(),
-                                minion_id: minion_id.clone(),
-                                message_id: assistant_id.clone(),
-                                delta: Some(delta),
-                                tool_event: None,
-                                message: None,
-                                error: None,
-                            },
-                        );
+                        emit_chat_ev(ChatStreamEvent {
+                            kind: "delta".into(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: Some(delta),
+                            tool_event: None,
+                            message: None,
+                            error: None,
+                        });
                     }
                     ParsedCliEvent::TextSnapshot(delta) => {
-                        let _ = app_handle.emit(
-                            CHAT_EVENT_NAME,
-                            ChatStreamEvent {
-                                kind: "snapshot".into(),
-                                thread_id: thread_id.clone(),
-                                minion_id: minion_id.clone(),
-                                message_id: assistant_id.clone(),
-                                delta: Some(delta),
-                                tool_event: None,
-                                message: None,
-                                error: None,
-                            },
-                        );
+                        emit_chat_ev(ChatStreamEvent {
+                            kind: "snapshot".into(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: Some(delta),
+                            tool_event: None,
+                            message: None,
+                            error: None,
+                        });
                     }
                     ParsedCliEvent::ThinkingDelta(delta) => {
-                        let _ = app_handle.emit(
-                            CHAT_EVENT_NAME,
-                            ChatStreamEvent {
-                                kind: "thinking".to_string(),
-                                thread_id: thread_id.clone(),
-                                minion_id: minion_id.clone(),
-                                message_id: assistant_id.clone(),
-                                delta: Some(delta),
-                                tool_event: None,
-                                message: None,
-                                error: None,
-                            },
-                        );
+                        emit_chat_ev(ChatStreamEvent {
+                            kind: "thinking".to_string(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: Some(delta),
+                            tool_event: None,
+                            message: None,
+                            error: None,
+                        });
                     }
                     ParsedCliEvent::ToolUpdate(te) => {
-                        let _ = app_handle.emit(
-                            CHAT_EVENT_NAME,
-                            ChatStreamEvent {
-                                kind: "tool".to_string(),
-                                thread_id: thread_id.clone(),
-                                minion_id: minion_id.clone(),
-                                message_id: assistant_id.clone(),
-                                delta: None,
-                                tool_event: Some(te),
-                                message: None,
-                                error: None,
-                            },
-                        );
+                        emit_chat_ev(ChatStreamEvent {
+                            kind: "tool".to_string(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: None,
+                            tool_event: Some(te),
+                            message: None,
+                            error: None,
+                        });
                     }
                     ParsedCliEvent::Error(_) => {}
                 },
                 &|del_ev| {
-                    let _ = app_handle.emit(TEAM_DELEGATION_EVENT_NAME, del_ev);
+                    if let Some(ref a) = app_handle {
+                        let _ = a.emit(TEAM_DELEGATION_EVENT_NAME, del_ev);
+                    }
                 },
             )
         };
@@ -1568,19 +1766,16 @@ fn send_message(
                             plan.primary.resolved.account_id.as_deref(),
                             plan.primary.resolved.model.as_deref(),
                         );
-                        let _ = app_handle.emit(
-                            CHAT_EVENT_NAME,
-                            ChatStreamEvent {
-                                kind: "snapshot".into(),
-                                thread_id: thread_id.clone(),
-                                minion_id: minion_id.clone(),
-                                message_id: assistant_id.clone(),
-                                delta: Some(String::new()),
-                                tool_event: None,
-                                message: None,
-                                error: None,
-                            },
-                        );
+                        emit_chat_ev(ChatStreamEvent {
+                            kind: "snapshot".into(),
+                            thread_id: thread_id.clone(),
+                            minion_id: minion_id.clone(),
+                            message_id: assistant_id.clone(),
+                            delta: Some(String::new()),
+                            tool_event: None,
+                            message: None,
+                            error: None,
+                        });
                         active_provider = fb.resolved.provider;
                         active_model = fb.resolved.model.clone();
                         active_account_id = fb.resolved.account_id.clone();
@@ -1708,36 +1903,30 @@ fn send_message(
                 match finalized {
                     Ok(msg) => {
                         let kind = if msg.status == "error" { "error" } else { "done" };
-                        let _ = app_handle.emit(
-                            CHAT_EVENT_NAME,
-                            ChatStreamEvent {
-                                kind: kind.to_string(),
-                                thread_id,
-                                minion_id,
-                                message_id: assistant_id,
-                                delta: None,
-                                tool_event: None,
-                                error: msg.error_text.clone(),
-                                message: Some(msg),
-                            },
-                        );
+                        emit_chat_ev(ChatStreamEvent {
+                            kind: kind.to_string(),
+                            thread_id,
+                            minion_id,
+                            message_id: assistant_id,
+                            delta: None,
+                            tool_event: None,
+                            error: msg.error_text.clone(),
+                            message: Some(msg),
+                        });
                     }
                     Err(_) => {
                         let err = "Could not save this reply. Check available space and try again."
                             .to_string();
-                        let _ = app_handle.emit(
-                            CHAT_EVENT_NAME,
-                            ChatStreamEvent {
-                                kind: "error".to_string(),
-                                thread_id,
-                                minion_id,
-                                message_id: assistant_id,
-                                delta: None,
-                                tool_event: None,
-                                message: None,
-                                error: Some(err),
-                            },
-                        );
+                        emit_chat_ev(ChatStreamEvent {
+                            kind: "error".to_string(),
+                            thread_id,
+                            minion_id,
+                            message_id: assistant_id,
+                            delta: None,
+                            tool_event: None,
+                            message: None,
+                            error: Some(err),
+                        });
                     }
                 }
             }
@@ -1768,19 +1957,16 @@ fn send_message(
                         summary: format!("Error: {err}"),
                     },
                 );
-                let _ = app_handle.emit(
-                    CHAT_EVENT_NAME,
-                    ChatStreamEvent {
-                        kind: "error".to_string(),
-                        thread_id,
-                        minion_id,
-                        message_id: assistant_id,
-                        delta: None,
-                        tool_event: None,
-                        message: finalized.ok(),
-                        error: Some(err),
-                    },
-                );
+                emit_chat_ev(ChatStreamEvent {
+                    kind: "error".to_string(),
+                    thread_id,
+                    minion_id,
+                    message_id: assistant_id,
+                    delta: None,
+                    tool_event: None,
+                    message: finalized.ok(),
+                    error: Some(err),
+                });
             }
         }
     });
@@ -1791,6 +1977,38 @@ fn send_message(
         provider_id: primary_provider.as_str().to_string(),
         model_id: primary_model,
     })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn send_message(
+    thread_id: String,
+    content: String,
+    detected_default: Option<String>,
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Arc<Database>>,
+    workspace: tauri::State<'_, Arc<WorkspaceRoot>>,
+    accounts_root: tauri::State<'_, Arc<ProviderAccountsRoot>>,
+    runtime: tauri::State<'_, Arc<ChatRuntime>>,
+    secrets: tauri::State<'_, Arc<SecretStore>>,
+    broker: tauri::State<'_, Arc<ApprovalBroker>>,
+    browser: tauri::State<'_, Arc<BrowserManager>>,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
+) -> Result<SendMessageAck, String> {
+    send_message_core(
+        thread_id,
+        content,
+        detected_default,
+        Some(app),
+        Some(Arc::clone(mobile.inner())),
+        Arc::clone(db.inner()),
+        Arc::clone(workspace.inner()),
+        Arc::clone(accounts_root.inner()),
+        Arc::clone(runtime.inner()),
+        Arc::clone(secrets.inner()),
+        Arc::clone(broker.inner()),
+        Arc::clone(browser.inner()),
+    )
 }
 
 // A discovery response must never overwrite a newer endpoint or its credentials.
@@ -4269,6 +4487,81 @@ pub fn run(started_at: Instant) {
             mobile_arc.set_change_listener(Arc::new(move || {
                 let _ = app_handle_mobile.emit(mobile_gateway::MOBILE_EVENT_NAME, true);
             }));
+            {
+                let app_chat = app.handle().clone();
+                let db_chat = Arc::clone(&db_arc);
+                let ws_chat = Arc::clone(&ws_arc);
+                let acct_chat = Arc::clone(&accounts_root_arc);
+                let rt_chat = Arc::clone(&runtime_arc);
+                let sec_chat = Arc::clone(&secrets_arc);
+                let brk_chat = Arc::clone(&broker_arc);
+                let brw_chat = Arc::clone(&browser_arc);
+                let mob_chat = Arc::clone(&mobile_arc);
+
+                let rt_stop = Arc::clone(&runtime_arc);
+                let brk_stop = Arc::clone(&broker_arc);
+
+                let app_chan = app.handle().clone();
+                let db_chan = Arc::clone(&db_arc);
+                let ws_chan = Arc::clone(&ws_arc);
+                let acct_chan = Arc::clone(&accounts_root_arc);
+                let rt_chan = Arc::clone(&runtime_arc);
+                let sec_chan = Arc::clone(&secrets_arc);
+                let brk_chan = Arc::clone(&broker_arc);
+                let brw_chan = Arc::clone(&browser_arc);
+                let mob_chan = Arc::clone(&mobile_arc);
+
+                let rt_cstop = Arc::clone(&runtime_arc);
+                let brk_cstop = Arc::clone(&broker_arc);
+
+                mobile_arc.set_chat_bridge(mobile_gateway::MobileChatBridge {
+                    send_chat: Arc::new(move |thread_id, content| {
+                        let ack = send_message_core(
+                            thread_id,
+                            content,
+                            None,
+                            Some(app_chat.clone()),
+                            Some(Arc::clone(&mob_chat)),
+                            Arc::clone(&db_chat),
+                            Arc::clone(&ws_chat),
+                            Arc::clone(&acct_chat),
+                            Arc::clone(&rt_chat),
+                            Arc::clone(&sec_chat),
+                            Arc::clone(&brk_chat),
+                            Arc::clone(&brw_chat),
+                        )?;
+                        serde_json::to_value(ack).map_err(|e| e.to_string())
+                    }),
+                    stop_chat: Arc::new(move |thread_id| {
+                        let stopped = rt_stop.cancel_thread(&thread_id);
+                        brk_stop.cancel_run(&thread_id);
+                        Ok(stopped)
+                    }),
+                    send_channel: Arc::new(move |channel_id, content| {
+                        let ack = send_channel_message_core(
+                            channel_id,
+                            content,
+                            None,
+                            Some(app_chan.clone()),
+                            Some(Arc::clone(&mob_chan)),
+                            Arc::clone(&db_chan),
+                            Arc::clone(&ws_chan),
+                            Arc::clone(&acct_chan),
+                            Arc::clone(&rt_chan),
+                            Arc::clone(&sec_chan),
+                            Arc::clone(&brk_chan),
+                            Arc::clone(&brw_chan),
+                        )?;
+                        serde_json::to_value(ack).map_err(|e| e.to_string())
+                    }),
+                    stop_channel: Arc::new(move |channel_id| {
+                        let key = format!("channel:{channel_id}");
+                        let stopped = rt_cstop.cancel_thread(&key);
+                        brk_cstop.cancel_run(&key);
+                        Ok(stopped)
+                    }),
+                });
+            }
             // Strictly binds zero sockets when Phone Access is OFF (the default).
             let _ = mobile_arc.start_if_enabled();
 

@@ -124,4 +124,114 @@ describe('Offline SQLite Cache & Keystore TokenVault (D-M4, D-M5)', () => {
     await vault.deleteDeviceToken('pc:home/1');
     expect(await vault.getDeviceToken('pc:home/1')).toBeNull();
   });
+
+  it('caches threads, messages, channels, M Muse items, and enforces FIFO outbox dedup (M.03)', () => {
+    const cache = new InMemoryOfflineCache();
+    cache.upsertComputer(sampleComputer('pc-1', 'Main PC', true));
+
+    cache.replaceThreads('pc-1', 'bot-sales', [
+      {
+        id: 'th-2',
+        minionId: 'bot-sales',
+        title: 'Deals',
+        isMain: false,
+        messageCount: 1,
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+      {
+        id: 'th-1',
+        minionId: 'bot-sales',
+        title: 'Main',
+        isMain: true,
+        messageCount: 3,
+        createdAt: 500,
+        updatedAt: 1500,
+      },
+    ]);
+    expect(cache.listThreads('pc-1', 'bot-sales').map((t) => t.id)).toEqual(['th-1', 'th-2']);
+
+    cache.upsertMessages('pc-1', [
+      {
+        id: 'msg-2',
+        threadId: 'th-1',
+        role: 'assistant',
+        content: 'Pipeline is up 14%',
+        status: 'completed',
+        createdAt: 200,
+      },
+      {
+        id: 'msg-1',
+        threadId: 'th-1',
+        role: 'user',
+        content: 'Status?',
+        status: 'completed',
+        createdAt: 100,
+      },
+    ]);
+    expect(cache.listMessages('pc-1', 'th-1').map((m) => m.id)).toEqual(['msg-1', 'msg-2']);
+
+    cache.replaceChannels('pc-1', [
+      {
+        id: 'ch-1',
+        name: 'Executive Room',
+        description: 'Leadership',
+        memberIds: ['bot-sales', 'bot-cfo'],
+        members: [],
+        lastMessagePreview: 'Ready',
+        lastMessageAt: 500,
+        createdAt: 100,
+        updatedAt: 500,
+      },
+    ]);
+    expect(cache.listChannels('pc-1')[0]?.name).toBe('Executive Room');
+
+    // Outbox FIFO ordering & idempotency by clientMessageId
+    cache.enqueueOutbox({
+      clientMessageId: 'cid-2',
+      hostDeviceId: 'pc-1',
+      targetKind: 'chat',
+      targetId: 'th-1',
+      content: 'Second',
+      attachments: [],
+      status: 'queued',
+      errorText: null,
+      createdAt: 2000,
+    });
+    cache.enqueueOutbox({
+      clientMessageId: 'cid-1',
+      hostDeviceId: 'pc-1',
+      targetKind: 'channel',
+      targetId: 'ch-1',
+      content: 'First',
+      attachments: [],
+      status: 'queued',
+      errorText: null,
+      createdAt: 1000,
+    });
+    // Duplicate enqueue with identical clientMessageId is ignored cleanly
+    cache.enqueueOutbox({
+      clientMessageId: 'cid-1',
+      hostDeviceId: 'pc-1',
+      targetKind: 'channel',
+      targetId: 'ch-1',
+      content: 'Duplicate attempt',
+      attachments: [],
+      status: 'queued',
+      errorText: null,
+      createdAt: 9999,
+    });
+    expect(cache.listOutbox('pc-1').map((o) => o.clientMessageId)).toEqual(['cid-1', 'cid-2']);
+
+    cache.updateOutboxStatus('cid-1', 'sending');
+    expect(cache.listOutbox('pc-1')[0]?.status).toBe('sending');
+
+    cache.removeOutboxItem('cid-1');
+    expect(cache.listOutbox('pc-1').map((o) => o.clientMessageId)).toEqual(['cid-2']);
+
+    cache.clearWorkspaceCache();
+    expect(cache.listOutbox('pc-1')).toHaveLength(0);
+    expect(cache.listChannels('pc-1')).toHaveLength(0);
+    expect(cache.listMessages('pc-1', 'th-1')).toHaveLength(0);
+  });
 });

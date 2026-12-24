@@ -11,11 +11,19 @@ import {
   MOBILE_PROTOCOL_VERSION,
   MOBILE_WS_PATH,
   normalizePairingCode,
+  type MobileChannelMessagePage,
+  type MobileChannelSendParams,
+  type MobileChannelSendResult,
+  type MobileChannelSummary,
+  type MobileChatSendParams,
+  type MobileChatSendResult,
   type MobileClientHello,
   type MobileEventName,
   type MobileHandshakeError,
   type MobileHealthResponse,
   type MobileHostIdentityResult,
+  type MobileMessagePage,
+  type MobileMinionSummary,
   type MobilePairingScope,
   type MobilePingResult,
   type MobilePlatform,
@@ -25,7 +33,9 @@ import {
   type MobileRpcResponse,
   type MobileServerEvent,
   type MobileServerHello,
+  type MobileThreadSummary,
   type MobileWorkspaceSummaryResult,
+  type MuseSendParams,
   type PairCompleteResult,
 } from '../../../shared/mobile-protocol';
 import {
@@ -105,6 +115,88 @@ export interface ConnectSessionOptions {
   WebSocketCtor?: WebSocketConstructor;
 }
 
+export interface MobileMuseCitation {
+  kind: string;
+  id: string | null;
+  label: string;
+  detail: string;
+}
+
+export interface MobileMuseThread {
+  id: string;
+  title: string;
+  pinned: boolean;
+  archived: boolean;
+  lastMessagePreview: string;
+  lastMessageAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileMuseMessage {
+  id: string;
+  threadId: string;
+  role: 'user' | 'assistant' | string;
+  content: string;
+  taskId: string | null;
+  mode: string;
+  status: string;
+  providerId?: string | null;
+  modelId?: string | null;
+  citations: MobileMuseCitation[];
+  createdAt: number;
+  completedAt: number | null;
+}
+
+export interface MobileMuseTaskStep {
+  id: string;
+  taskId: string;
+  stepOrder: number;
+  kind: string;
+  title: string;
+  detail: string;
+  minionId: string | null;
+  minionName: string;
+  computerName: string;
+  status: string;
+  startedAt: number | null;
+  completedAt: number | null;
+}
+
+export interface MobileMuseTask {
+  id: string;
+  threadId: string;
+  messageId: string | null;
+  title: string;
+  goalText: string;
+  executionMode: string;
+  status: string;
+  hasSideEffectRisk: boolean;
+  summaryText: string;
+  proposalKind: string | null;
+  proposalPayload: Record<string, unknown>;
+  proposalStatus: string | null;
+  steps: MobileMuseTaskStep[];
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface MobileMuseSendResult {
+  thread: MobileMuseThread;
+  userMessage: MobileMuseMessage;
+  assistantMessage: MobileMuseMessage;
+  task: MobileMuseTask | null;
+  deduplicated?: boolean;
+}
+
+export interface MobileMuseProposalResolveResult {
+  task: MobileMuseTask;
+  createdMinion: MobileMinionSummary | null;
+  createdAutomationId: string | null;
+  note: string;
+}
+
 export interface MusePulseOverviewResult {
   namespace: string;
   scope: MobilePairingScope;
@@ -124,20 +216,8 @@ export interface MusePulseOverviewResult {
       spacesCount: number;
       unreadHeartbeatsCount: number;
     };
-    threads: Array<{
-      id: string;
-      title: string;
-      pinned: boolean;
-      lastMessagePreview: string;
-      updatedAt: number;
-    }>;
-    recentTasks: Array<{
-      id: string;
-      title: string;
-      status: string;
-      proposalKind: string | null;
-      proposalStatus: string | null;
-    }>;
+    threads: MobileMuseThread[];
+    recentTasks: MobileMuseTask[];
     spaces: Array<{
       id: string;
       title: string;
@@ -347,6 +427,129 @@ export class MbotsGatewayClient {
 
   async getMuseOverview(timeoutMs = 6000): Promise<MusePulseOverviewResult> {
     return this.rpc<MusePulseOverviewResult>('muse.overview', {}, timeoutMs);
+  }
+
+  // ---- Bucket M.03: Team Chat, Group Channels & M Muse Chat RPCs ----
+
+  async listThreads(
+    minionId: string,
+    timeoutMs = 6000,
+  ): Promise<{ minionId: string; threads: MobileThreadSummary[] }> {
+    return this.rpc('chat.threads.list', { minionId }, timeoutMs);
+  }
+
+  async createThread(
+    minionId: string,
+    title?: string,
+    timeoutMs = 6000,
+  ): Promise<{ thread: MobileThreadSummary }> {
+    return this.rpc('chat.threads.create', { minionId, title }, timeoutMs);
+  }
+
+  async listMessages(
+    threadId: string,
+    opts?: { limit?: number; beforeId?: string },
+    timeoutMs = 8000,
+  ): Promise<MobileMessagePage> {
+    return this.rpc(
+      'chat.messages.list',
+      {
+        threadId,
+        limit: opts?.limit ?? 50,
+        beforeId: opts?.beforeId,
+      },
+      timeoutMs,
+    );
+  }
+
+  async sendChatMessage(
+    params: MobileChatSendParams,
+    timeoutMs = 15000,
+  ): Promise<MobileChatSendResult> {
+    return this.rpc('chat.send', params as unknown as Record<string, unknown>, timeoutMs);
+  }
+
+  async stopChat(
+    threadId: string,
+    timeoutMs = 6000,
+  ): Promise<{ stopped: boolean; threadId: string }> {
+    return this.rpc('chat.stop', { threadId }, timeoutMs);
+  }
+
+  async listChannels(
+    timeoutMs = 6000,
+  ): Promise<{ channels: MobileChannelSummary[] }> {
+    return this.rpc('channels.list', {}, timeoutMs);
+  }
+
+  async listChannelMessages(
+    channelId: string,
+    opts?: { limit?: number; beforeId?: string },
+    timeoutMs = 8000,
+  ): Promise<MobileChannelMessagePage> {
+    return this.rpc(
+      'channels.messages.list',
+      {
+        channelId,
+        limit: opts?.limit ?? 50,
+        beforeId: opts?.beforeId,
+      },
+      timeoutMs,
+    );
+  }
+
+  async sendChannelMessage(
+    params: MobileChannelSendParams,
+    timeoutMs = 15000,
+  ): Promise<MobileChannelSendResult> {
+    return this.rpc('channels.send', params as unknown as Record<string, unknown>, timeoutMs);
+  }
+
+  async stopChannel(
+    channelId: string,
+    timeoutMs = 6000,
+  ): Promise<{ stopped: boolean; channelId: string }> {
+    return this.rpc('channels.stop', { channelId }, timeoutMs);
+  }
+
+  async listMuseThreads(timeoutMs = 6000): Promise<{ threads: MobileMuseThread[] }> {
+    return this.rpc('muse.threads.list', {}, timeoutMs);
+  }
+
+  async listMuseMessages(
+    threadId: string,
+    timeoutMs = 8000,
+  ): Promise<{ threadId: string; messages: MobileMuseMessage[] }> {
+    return this.rpc('muse.messages.list', { threadId }, timeoutMs);
+  }
+
+  async listMuseTasks(
+    limit = 25,
+    timeoutMs = 6000,
+  ): Promise<{ tasks: MobileMuseTask[] }> {
+    return this.rpc('muse.tasks.list', { limit }, timeoutMs);
+  }
+
+  async sendMuseMessage(
+    params: MuseSendParams,
+    timeoutMs = 15000,
+  ): Promise<MobileMuseSendResult> {
+    return this.rpc('muse.send', params as unknown as Record<string, unknown>, timeoutMs);
+  }
+
+  async stopMuseTask(
+    taskId: string,
+    timeoutMs = 6000,
+  ): Promise<{ task: MobileMuseTask }> {
+    return this.rpc('muse.tasks.stop', { taskId }, timeoutMs);
+  }
+
+  async resolveMuseProposal(
+    taskId: string,
+    decision: 'approve' | 'decline',
+    timeoutMs = 12000,
+  ): Promise<MobileMuseProposalResolveResult> {
+    return this.rpc('muse.proposals.resolve', { taskId, decision }, timeoutMs);
   }
 
   async rpc<TResult = unknown>(

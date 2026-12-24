@@ -2,7 +2,7 @@
   "expo": {
     "name": "M Bots",
     "slug": "mbots-mobile",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "scheme": "mbots-mobile",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -17,7 +17,7 @@
     },
     "android": {
       "package": "com.mbots.mobile",
-      "versionCode": 2,
+      "versionCode": 3,
       "adaptiveIcon": {
         "backgroundColor": "#090909",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -26,6 +26,7 @@
       },
       "permissions": [
         "CAMERA",
+        "RECORD_AUDIO",
         "INTERNET",
         "ACCESS_NETWORK_STATE",
         "VIBRATE"
@@ -42,7 +43,14 @@
       ],
       "expo-secure-store",
       "expo-sqlite",
-      "./plugins/withMbotsAndroidConfig"
+      "./plugins/withMbotsAndroidConfig",
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "M Bots uses the microphone to dictate messages to your AI team.",
+          "speechRecognitionPermission": "M Bots uses on-device speech recognition for voice dictation."
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

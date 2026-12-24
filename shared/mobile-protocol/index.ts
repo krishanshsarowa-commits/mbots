@@ -162,6 +162,32 @@ export const MUSE_MOBILE_EVENTS = [
   'muse.approval.requested',
 ] as const;
 
+export const CHAT_MOBILE_RPC_METHODS = [
+  'chat.threads.list',
+  'chat.threads.create',
+  'chat.messages.list',
+  'chat.send',
+  'chat.stop',
+  'channels.list',
+  'channels.messages.list',
+  'channels.send',
+  'channels.stop',
+] as const;
+
+export const CHAT_MOBILE_EVENTS = [
+  'chat.delta',
+  'chat.done',
+  'chat.error',
+  'chat.status',
+  'channel.delta',
+  'channel.done',
+  'channel.error',
+  'channel.handoff',
+] as const;
+
+export type ChatMobileRpcMethod = (typeof CHAT_MOBILE_RPC_METHODS)[number];
+export type ChatMobileEventName = (typeof CHAT_MOBILE_EVENTS)[number];
+
 export type MuseMobileRpcMethod = (typeof MUSE_MOBILE_RPC_METHODS)[number];
 export type MuseMobileEventName = (typeof MUSE_MOBILE_EVENTS)[number];
 
@@ -170,11 +196,13 @@ export type MobileRpcMethod =
   | 'ping'
   | 'host.identity'
   | 'workspace.summary'
+  | ChatMobileRpcMethod
   | MuseMobileRpcMethod;
 
 export type MobileEventName =
   | 'session.revoked'
   | 'host.status_changed'
+  | ChatMobileEventName
   | MuseMobileEventName;
 
 export type MuseApprovalTargetKind =
@@ -185,6 +213,141 @@ export type MuseApprovalTargetKind =
 export interface MuseSendParams {
   threadId?: string | null;
   content: string;
+  clientMessageId?: string;
+}
+
+export interface MobileAttachmentInput {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface MobileThreadSummary {
+  id: string;
+  minionId: string;
+  title: string;
+  isMain: boolean;
+  messageCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileChatMessage {
+  id: string;
+  threadId: string;
+  role: 'user' | 'assistant' | string;
+  content: string;
+  thinking?: string | null;
+  status: string;
+  providerId?: string | null;
+  modelId?: string | null;
+  errorText?: string | null;
+  createdAt: number;
+  completedAt?: number | null;
+}
+
+export interface MobileMessagePage {
+  messages: MobileChatMessage[];
+  hasMore: boolean;
+  nextBeforeId: string | null;
+}
+
+export interface MobileChannelMemberSummary {
+  id: string;
+  name: string;
+  roleId: string;
+  characterId: string;
+  paletteId: string;
+}
+
+export interface MobileChannelSummary {
+  id: string;
+  name: string;
+  description: string;
+  memberIds: string[];
+  members: MobileChannelMemberSummary[];
+  lastMessagePreview: string | null;
+  lastMessageAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileChannelMessage {
+  id: string;
+  channelId: string;
+  senderType: 'user' | 'minion' | string;
+  senderMinionId: string | null;
+  senderName: string;
+  senderRoleName: string | null;
+  senderCharacterId: string | null;
+  senderPaletteId: string | null;
+  handoffFromMinionId: string | null;
+  handoffFromName: string | null;
+  content: string;
+  status: string;
+  providerId?: string | null;
+  modelId?: string | null;
+  errorText?: string | null;
+  createdAt: number;
+  completedAt?: number | null;
+}
+
+export interface MobileChannelMessagePage {
+  messages: MobileChannelMessage[];
+  hasMore: boolean;
+  nextBeforeId: string | null;
+}
+
+export interface MobileChatSendParams {
+  threadId: string;
+  content: string;
+  clientMessageId?: string;
+  attachments?: MobileAttachmentInput[];
+}
+
+export interface MobileChannelSendParams {
+  channelId: string;
+  content: string;
+  clientMessageId?: string;
+  attachments?: MobileAttachmentInput[];
+}
+
+export interface MobileChatSendResult {
+  userMessage: MobileChatMessage;
+  assistantMessage: MobileChatMessage;
+  providerId: string;
+  modelId: string | null;
+  deduplicated?: boolean;
+}
+
+export interface MobileChannelSendResult {
+  userMessage: MobileChannelMessage;
+  targetMinionIds: string[];
+  deduplicated?: boolean;
+}
+
+export interface MobileChatStreamPayload {
+  threadId: string;
+  minionId: string;
+  messageId: string;
+  delta?: string | null;
+  replace?: boolean;
+  expression?: 'idle' | 'thinking' | 'working' | 'waiting' | 'success' | 'error';
+  message?: MobileChatMessage | null;
+  error?: string | null;
+}
+
+export interface MobileChannelStreamPayload {
+  channelId: string;
+  turnId?: string;
+  messageId?: string | null;
+  minionId?: string | null;
+  minionName?: string | null;
+  handoffFromName?: string | null;
+  delta?: string | null;
+  replace?: boolean;
+  message?: MobileChannelMessage | null;
+  error?: string | null;
 }
 
 export interface MuseMessagesListParams {

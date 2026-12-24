@@ -21,7 +21,7 @@ Write-Output "TARGET_ARCH=$Arch"
 
 Push-Location (Join-Path $repoRoot 'mobile\android')
 try {
-    & .\gradlew.bat assembleRelease --no-daemon "-PreactNativeArchitectures=$Arch"
+    & .\gradlew.bat assembleRelease --no-daemon --max-workers=2 "-PreactNativeArchitectures=$Arch"
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

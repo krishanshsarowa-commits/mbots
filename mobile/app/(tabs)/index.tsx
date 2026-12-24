@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
-  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -11,15 +10,16 @@ import {
 import { useRouter } from 'expo-router';
 import {
   AlertTriangle,
+  ChevronRight,
+  Clock,
   Monitor,
   Palette,
   QrCode,
   RefreshCw,
   ShieldCheck,
-  X,
 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type { MobileMinionSummary } from '../../../shared/mobile-protocol';
+import { AvatarGroup } from '../../src/components/AvatarGroup';
 import { MinionAvatar } from '../../src/components/MinionAvatar';
 import { MinionRow } from '../../src/components/MinionRow';
 import { MusePulseCard } from '../../src/components/MusePulseCard';
@@ -47,6 +47,9 @@ export default function TeamHomeScreen() {
   const computers = useMobileStore((s) => s.computers);
   const activeHostDeviceId = useMobileStore((s) => s.activeHostDeviceId);
   const minions = useMobileStore((s) => s.minions);
+  const channels = useMobileStore((s) => s.channels);
+  const minionExpressions = useMobileStore((s) => s.minionExpressions);
+  const outbox = useMobileStore((s) => s.outbox);
   const musePulse = useMobileStore((s) => s.musePulse);
   const connectionState = useMobileStore((s) => s.connectionState);
   const activeRouteKind = useMobileStore((s) => s.activeRouteKind);
@@ -57,9 +60,7 @@ export default function TeamHomeScreen() {
   const setAvatarStyle = useMobileStore((s) => s.setAvatarStyle);
   const refreshActiveComputer = useMobileStore((s) => s.refreshActiveComputer);
   const connectActiveComputer = useMobileStore((s) => s.connectActiveComputer);
-
-  const [museModalOpen, setMuseModalOpen] = useState(false);
-  const [selectedMinion, setSelectedMinion] = useState<MobileMinionSummary | null>(null);
+  const flushOutbox = useMobileStore((s) => s.flushOutbox);
 
   const activeComputer =
     computers.find((c) => c.hostDeviceId === activeHostDeviceId) ?? computers[0] ?? null;
@@ -282,22 +283,101 @@ export default function TeamHomeScreen() {
           </View>
         ) : null}
 
+        {/* Queued Offline Outbox Banner */}
+        {outbox.length > 0 ? (
+          <View
+            style={[
+              styles.alertBanner,
+              { backgroundColor: palette.surface, borderColor: palette.borderStrong },
+            ]}
+          >
+            <Clock size={15} color={palette.danger} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[styles.alertTitle, { color: palette.fgPrimary }]}>
+                {outbox.length} queued {outbox.length === 1 ? 'message' : 'messages'}
+              </Text>
+              <Text style={[styles.alertBody, { color: palette.fgMuted }]}>
+                {connectionState === 'online'
+                  ? 'Delivering to desktop in order…'
+                  : 'Will send automatically in FIFO order once reconnected.'}
+              </Text>
+            </View>
+            {connectionState === 'online' ? (
+              <Pressable
+                onPress={() => void flushOutbox()}
+                style={[styles.inlineBtn, { backgroundColor: palette.accent }]}
+              >
+                <Text style={[styles.inlineBtnDarkText, { color: palette.accentFg }]}>Send</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
         {/* Pinned M Muse Bot Section */}
         <MusePulseCard
           pulse={musePulse}
           online={connectionState === 'online'}
           palette={palette}
-          onPress={() => setMuseModalOpen(true)}
+          onPress={() => router.push('/muse')}
         />
+
+        {/* Group Channels Section */}
+        {channels.length > 0 ? (
+          <>
+            <View style={styles.sectionHeader}>
+              <Text style={[styles.sectionTitle, { color: palette.fgMuted }]}>
+                GROUP CHANNELS · {channels.length}
+              </Text>
+              <Text style={[styles.sectionMeta, { color: palette.fgMuted }]}>@MENTION READY</Text>
+            </View>
+
+            <View style={styles.rosterList}>
+              {channels.map((ch) => (
+                <Pressable
+                  key={ch.id}
+                  onPress={() =>
+                    router.push({ pathname: '/channel/[channelId]', params: { channelId: ch.id } })
+                  }
+                  style={({ pressed }) => [
+                    styles.channelRow,
+                    {
+                      backgroundColor: palette.surface,
+                      borderColor: palette.borderSubtle,
+                      opacity: pressed ? 0.84 : 1,
+                    },
+                  ]}
+                >
+                  <AvatarGroup
+                    members={ch.members}
+                    size={30}
+                    mono={monoAvatars}
+                    palette={palette}
+                  />
+                  <View style={styles.channelBody}>
+                    <Text style={[styles.channelName, { color: palette.fgPrimary }]} numberOfLines={1}>
+                      # {ch.name}
+                    </Text>
+                    <Text style={[styles.channelPreview, { color: palette.fgSecondary }]} numberOfLines={1}>
+                      {ch.lastMessagePreview ||
+                        ch.members.map((m) => m.name).join(', ') ||
+                        ch.description}
+                    </Text>
+                  </View>
+                  <ChevronRight size={16} color={palette.fgMuted} />
+                </Pressable>
+              ))}
+            </View>
+          </>
+        ) : null}
 
         {/* Minion Team Roster */}
         <View style={styles.sectionHeader}>
           <Text style={[styles.sectionTitle, { color: palette.fgMuted }]}>
             YOUR TEAM · {minions.length} {minions.length === 1 ? 'BOT' : 'BOTS'}
           </Text>
-          {musePulse && musePulse.channelsCount > 0 ? (
+          {channels.length > 0 ? (
             <Text style={[styles.sectionMeta, { color: palette.fgMuted }]}>
-              {musePulse.channelsCount} CHANNELS
+              TAP TO CHAT
             </Text>
           ) : null}
         </View>
@@ -313,8 +393,7 @@ export default function TeamHomeScreen() {
               No bots synced yet
             </Text>
             <Text style={[styles.emptyRosterBody, { color: palette.fgSecondary }]}>
-              Hire bots on M Bots Desktop (or pull down to refresh once connected). Hiring directly
-              from your phone arrives in Bucket M.05.
+              Ask M Muse above to hire a specialist bot, or pull down to refresh once connected.
             </Text>
           </View>
         ) : (
@@ -323,175 +402,17 @@ export default function TeamHomeScreen() {
               <MinionRow
                 key={m.id}
                 minion={m}
+                expression={minionExpressions[m.id] ?? 'idle'}
                 palette={palette}
                 monoAvatars={monoAvatars}
-                onPress={() => setSelectedMinion(m)}
+                onPress={() =>
+                  router.push({ pathname: '/chat/[minionId]', params: { minionId: m.id } })
+                }
               />
             ))}
           </View>
         )}
       </ScrollView>
-
-      {/* M Muse Pulse Preview Modal */}
-      <Modal
-        visible={museModalOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setMuseModalOpen(false)}
-      >
-        <View style={styles.modalOverlay}>
-          <View
-            style={[
-              styles.modalCard,
-              { backgroundColor: palette.surface, borderColor: palette.borderStrong },
-            ]}
-          >
-            <View style={styles.modalHeader}>
-              <View style={styles.brandRow}>
-                <View style={[styles.brandDot, { backgroundColor: palette.danger }]} />
-                <Text style={[styles.brandTitle, { color: palette.fgPrimary }]}>M MUSE PULSE</Text>
-              </View>
-              <Pressable onPress={() => setMuseModalOpen(false)} hitSlop={10}>
-                <X size={20} color={palette.fgPrimary} />
-              </Pressable>
-            </View>
-
-            <Text style={[styles.modalBody, { color: palette.fgSecondary }]}>
-              Live snapshot synced over end-to-end encryption from {activeComputer.displayName} (
-              {musePulse?.museNamespaceVersion ?? 'muse-v1'}).
-            </Text>
-
-            <View
-              style={[
-                styles.detailTable,
-                { backgroundColor: palette.surface2, borderColor: palette.borderSubtle },
-              ]}
-            >
-              <DetailLine
-                label="Pending approvals"
-                value={String(musePulse?.pendingApprovalsCount ?? 0)}
-                palette={palette}
-              />
-              <DetailLine
-                label="Pending hire/schedule proposals"
-                value={String(musePulse?.pendingProposalsCount ?? 0)}
-                palette={palette}
-              />
-              <DetailLine
-                label="Open CRM deals"
-                value={String(musePulse?.openDealsCount ?? 0)}
-                palette={palette}
-              />
-              <DetailLine
-                label="Pinned Spaces"
-                value={String(musePulse?.spacesCount ?? 0)}
-                palette={palette}
-              />
-              <DetailLine
-                label="Unread Heartbeats"
-                value={String(musePulse?.unreadHeartbeatsCount ?? 0)}
-                palette={palette}
-              />
-            </View>
-
-            <Text style={[styles.modalNote, { color: palette.fgMuted }]}>
-              Next buckets unlock interactive M Muse chat & proposals (M.03), high-risk approval
-              cards & Heartbeat alerts (M.04), and live Pinned Spaces (M.05).
-            </Text>
-          </View>
-        </View>
-      </Modal>
-
-      {/* Minion Preview Modal */}
-      <Modal
-        visible={selectedMinion !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setSelectedMinion(null)}
-      >
-        <View style={styles.modalOverlay}>
-          {selectedMinion ? (
-            <View
-              style={[
-                styles.modalCard,
-                { backgroundColor: palette.surface, borderColor: palette.borderStrong },
-              ]}
-            >
-              <View style={styles.modalHeader}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                  <MinionAvatar
-                    characterId={selectedMinion.characterId}
-                    paletteId={selectedMinion.paletteId}
-                    size={48}
-                    mono={monoAvatars}
-                    wellColor={palette.botWell}
-                  />
-                  <View>
-                    <Text style={[styles.modalName, { color: palette.fgPrimary }]}>
-                      {selectedMinion.name}
-                    </Text>
-                    <Text style={[styles.modalSub, { color: palette.fgSecondary }]}>
-                      Role: {selectedMinion.roleId}
-                    </Text>
-                  </View>
-                </View>
-                <Pressable onPress={() => setSelectedMinion(null)} hitSlop={10}>
-                  <X size={20} color={palette.fgPrimary} />
-                </Pressable>
-              </View>
-
-              <View
-                style={[
-                  styles.detailTable,
-                  { backgroundColor: palette.surface2, borderColor: palette.borderSubtle },
-                ]}
-              >
-                <DetailLine
-                  label="Permission mode"
-                  value={selectedMinion.permissionLevel}
-                  palette={palette}
-                />
-                <DetailLine
-                  label="Computer assignment"
-                  value={
-                    selectedMinion.computerAssignmentMode === 'auto'
-                      ? 'Auto (eligible computers)'
-                      : selectedMinion.assignedComputerId ?? activeComputer.displayName
-                  }
-                  palette={palette}
-                />
-                <DetailLine
-                  label="Pinned"
-                  value={selectedMinion.pinned ? 'Yes' : 'No'}
-                  palette={palette}
-                />
-              </View>
-
-              <Text style={[styles.modalNote, { color: palette.fgMuted }]}>
-                Cached offline in your phone database. Live 1-on-1 streaming chat, voice dictation,
-                and offline message outbox unlock in Bucket M.03.
-              </Text>
-            </View>
-          ) : null}
-        </View>
-      </Modal>
-    </View>
-  );
-}
-
-function DetailLine({
-  label,
-  value,
-  palette,
-}: {
-  label: string;
-  value: string;
-  palette: ReturnType<typeof useNothingTheme>['palette'];
-}) {
-  return (
-    <View style={styles.detailLine}>
-      <Text style={[styles.detailLabel, { color: palette.fgSecondary }]}>{label}</Text>
-      <Text style={[styles.detailValue, { color: palette.fgPrimary }]}>{value}</Text>
     </View>
   );
 }
@@ -688,6 +609,27 @@ const styles = StyleSheet.create({
   },
   rosterList: {
     gap: 9,
+  },
+  channelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+  },
+  channelBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  channelName: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  channelPreview: {
+    fontSize: 12.5,
   },
   emptyRosterCard: {
     borderWidth: 1,

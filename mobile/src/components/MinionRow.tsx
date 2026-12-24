@@ -2,11 +2,13 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { ChevronRight, Pin } from 'lucide-react-native';
 import type { MobileMinionSummary } from '../../../shared/mobile-protocol';
+import type { BotExpression } from '../minions/sprites';
 import { MONO_FONT, type NothingPalette } from '../theme/tokens';
 import { MinionAvatar } from './MinionAvatar';
 
 export interface MinionRowProps {
   minion: MobileMinionSummary;
+  expression?: BotExpression;
   palette: NothingPalette;
   monoAvatars: boolean;
   onPress: () => void;
@@ -43,13 +45,27 @@ function formatPermission(level: string): string {
   }
 }
 
-export function MinionRow({ minion, palette, monoAvatars, onPress }: MinionRowProps) {
+export function MinionRow({
+  minion,
+  expression = 'idle',
+  palette,
+  monoAvatars,
+  onPress,
+}: MinionRowProps) {
   const computerLabel =
     minion.computerAssignmentMode === 'auto'
       ? 'Auto computer'
       : minion.assignedComputerId
         ? 'Assigned peer'
         : 'Host PC';
+  const activityLabel =
+    expression === 'thinking'
+      ? 'Thinking…'
+      : expression === 'working'
+        ? 'Working…'
+        : expression === 'error'
+          ? 'Error'
+          : null;
 
   return (
     <Pressable
@@ -58,7 +74,10 @@ export function MinionRow({ minion, palette, monoAvatars, onPress }: MinionRowPr
         styles.row,
         {
           backgroundColor: palette.surface,
-          borderColor: palette.borderSubtle,
+          borderColor:
+            expression === 'thinking' || expression === 'working'
+              ? palette.borderStrong
+              : palette.borderSubtle,
           opacity: pressed ? 0.84 : 1,
         },
       ]}
@@ -66,7 +85,7 @@ export function MinionRow({ minion, palette, monoAvatars, onPress }: MinionRowPr
       <MinionAvatar
         characterId={minion.characterId}
         paletteId={minion.paletteId}
-        expression="idle"
+        expression={expression}
         size={44}
         mono={monoAvatars}
         wellColor={palette.botWell}
@@ -78,6 +97,28 @@ export function MinionRow({ minion, palette, monoAvatars, onPress }: MinionRowPr
             {minion.name}
           </Text>
           {minion.pinned ? <Pin size={12} color={palette.fgMuted} /> : null}
+          {activityLabel ? (
+            <View
+              style={[
+                styles.liveBadge,
+                {
+                  backgroundColor:
+                    expression === 'error' ? palette.dangerSubtle : palette.subtle,
+                  borderColor:
+                    expression === 'error' ? palette.dangerBorder : palette.borderStrong,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.liveBadgeText,
+                  { color: expression === 'error' ? palette.dangerInk : palette.fgPrimary },
+                ]}
+              >
+                {activityLabel}
+              </Text>
+            </View>
+          ) : null}
         </View>
         <Text style={[styles.meta, { color: palette.fgSecondary }]} numberOfLines={1}>
           {formatRoleLabel(minion.roleId)} · {computerLabel}
@@ -143,5 +184,16 @@ const styles = StyleSheet.create({
     fontFamily: MONO_FONT,
     fontSize: 10,
     fontWeight: '600',
+  },
+  liveBadge: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  liveBadgeText: {
+    fontFamily: MONO_FONT,
+    fontSize: 9.5,
+    fontWeight: '700',
   },
 });

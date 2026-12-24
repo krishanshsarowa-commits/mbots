@@ -41,6 +41,9 @@ export default function RootLayout() {
         }}
       >
         <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="chat/[minionId]" />
+        <Stack.Screen name="channel/[channelId]" />
+        <Stack.Screen name="muse/index" />
         <Stack.Screen
           name="pair"
           options={{
