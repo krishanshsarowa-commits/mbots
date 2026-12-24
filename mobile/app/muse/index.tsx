@@ -23,6 +23,7 @@ import {
 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ChatComposer } from '../../src/components/ChatComposer';
+import { RichText } from '../../src/components/RichText';
 import type { MobileMuseTask } from '../../src/net/gatewayClient';
 import { useMobileStore } from '../../src/store/mobileStore';
 import { MONO_FONT } from '../../src/theme/tokens';
@@ -291,14 +292,13 @@ export default function MuseChatScreen() {
                     </View>
                   ) : null}
 
-                  <Text
+                  <RichText
+                    text={msg.content}
                     style={[
                       styles.bubbleText,
                       { color: isUser ? palette.accentFg : palette.fgPrimary },
                     ]}
-                  >
-                    {msg.content}
-                  </Text>
+                  />
 
                   {msg.citations && msg.citations.length > 0 ? (
                     <View style={styles.citationsRow}>

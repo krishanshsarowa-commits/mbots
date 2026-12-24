@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import * as Linking from 'expo-linking';
+import * as Notifications from 'expo-notifications';
 import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -27,7 +28,21 @@ export default function RootLayout() {
 
     void Linking.getInitialURL().then(handleUrl);
     const sub = Linking.addEventListener('url', (ev) => handleUrl(ev.url));
-    return () => sub.remove();
+    const notifSub = Notifications.addNotificationResponseReceivedListener((response) => {
+      const data = response.notification.request.content.data as
+        | { route?: string; segment?: string }
+        | undefined;
+      if (data?.route === '/(tabs)/inbox') {
+        router.push({
+          pathname: '/(tabs)/inbox',
+          params: data.segment ? { segment: data.segment } : undefined,
+        });
+      }
+    });
+    return () => {
+      sub.remove();
+      notifSub.remove();
+    };
   }, [router]);
 
   return (

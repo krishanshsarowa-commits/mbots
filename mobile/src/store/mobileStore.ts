@@ -15,6 +15,7 @@ import { Platform } from 'react-native';
 import { create } from 'zustand';
 import type {
   MobileAttachmentInput,
+  MobileBriefingSnapshot,
   MobileChannelMessage,
   MobileChannelStreamPayload,
   MobileChannelSummary,
@@ -23,11 +24,14 @@ import type {
   MobileMinionSummary,
   MobileRouteKind,
   MobileThreadSummary,
+  MuseApprovalTargetKind,
 } from '../../../shared/mobile-protocol';
 import type { BotExpression } from '../minions/sprites';
 import {
   GatewayClientError,
   MbotsGatewayClient,
+  type MobileApprovalsInboxResult,
+  type MobileHeartbeatsListResult,
   type MobileMuseMessage,
   type MobileMuseProposalResolveResult,
   type MobileMuseTask,
@@ -35,11 +39,19 @@ import {
   type MusePulseOverviewResult,
 } from '../net/gatewayClient';
 import {
+  formatAlertForEvent,
+  initializeLocalNotifications,
+  requestAlertPermissions,
+  sendLocalAlert,
+  syncForegroundAlertService,
+} from '../notifications/alertsService';
+import {
   getOfflineCache,
   type AvailableRouteRecord,
   type CachedMusePulse,
   type OutboundQueueItem,
   type PairedComputerRecord,
+  type WorkspaceAreaMode,
 } from '../storage/offlineDb';
 import { defaultTokenVault } from '../storage/tokenVault';
 import type { AvatarStyleMode, ThemePreference } from '../theme/tokens';
@@ -80,12 +92,19 @@ interface MobileAppState {
   phoneDisplayName: string;
   themePreference: ThemePreference;
   avatarStyle: AvatarStyleMode;
+  workspaceMode: WorkspaceAreaMode;
+  backgroundAlertsEnabled: boolean;
 
   computers: PairedComputerRecord[];
   activeHostDeviceId: string | null;
   minions: MobileMinionSummary[];
   channels: MobileChannelSummary[];
   musePulse: CachedMusePulse | null;
+
+  // Bucket M.04: Unified Approvals Inbox, Briefing & Heartbeats
+  approvalsInbox: MobileApprovalsInboxResult;
+  briefing: MobileBriefingSnapshot | null;
+  heartbeats: MobileHeartbeatsListResult;
 
   // Bucket M.03: Conversations, live streaming & FIFO offline outbox
   minionExpressions: Record<string, BotExpression>;
@@ -121,8 +140,21 @@ interface MobileAppState {
   clearOfflineCache: () => void;
   setThemePreference: (pref: ThemePreference) => void;
   setAvatarStyle: (style: AvatarStyleMode) => void;
+  setWorkspaceMode: (mode: WorkspaceAreaMode) => void;
+  setBackgroundAlertsEnabled: (enabled: boolean) => Promise<boolean>;
   setPhoneDisplayName: (name: string) => void;
   disconnectNow: () => void;
+
+  // Bucket M.04 actions
+  loadInboxData: () => Promise<void>;
+  decideApproval: (params: {
+    targetKind: MuseApprovalTargetKind;
+    targetId: string;
+    decision: 'approve' | 'decline';
+    note?: string;
+  }) => Promise<void>;
+  acknowledgeBriefing: (runIds?: string[]) => Promise<void>;
+  acknowledgeHeartbeat: (runId: string) => Promise<void>;
 
   // Bucket M.03 actions
   loadMinionThreads: (minionId: string) => Promise<MobileThreadSummary[]>;
@@ -158,8 +190,35 @@ interface MobileAppState {
 }
 
 const gatewayClient = new MbotsGatewayClient();
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.4.0';
 let outboxCounter = 0;
+
+const EMPTY_APPROVALS: MobileApprovalsInboxResult = {
+  actionApprovals: [],
+  pendingProposals: [],
+  highRiskMessengerLocks: [],
+};
+
+const EMPTY_HEARTBEATS: MobileHeartbeatsListResult = {
+  heartbeats: [],
+  unreadRuns: [],
+};
+
+export function computeInboxBadgeCount(
+  approvals: MobileApprovalsInboxResult,
+  briefing: MobileBriefingSnapshot | null,
+  heartbeats: MobileHeartbeatsListResult,
+): number {
+  const pendingApprovals =
+    approvals.actionApprovals.length +
+    approvals.pendingProposals.length +
+    approvals.highRiskMessengerLocks.length;
+  const unreadHeartbeats = heartbeats.unreadRuns.filter((r) => r.unread).length;
+  const unreadBriefingRuns = (briefing?.runs ?? []).filter(
+    (r) => r.acknowledgedAt == null && r.status !== 'running' && r.status !== 'needs_approval',
+  ).length;
+  return pendingApprovals + unreadHeartbeats + unreadBriefingRuns;
+}
 
 function makeClientMessageId(): string {
   outboxCounter += 1;
@@ -442,10 +501,22 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     }
 
     if (
-      eventName === 'host.status_changed' ||
+      eventName === 'approval.requested' ||
+      eventName === 'muse.approval.requested' ||
       eventName === 'muse.heartbeat' ||
-      eventName === 'muse.approval.requested'
+      eventName === 'briefing.updated'
     ) {
+      const formatted = formatAlertForEvent(eventName, payload);
+      if (formatted) {
+        void sendLocalAlert(formatted);
+      }
+      if (gatewayClient.connected) {
+        void get().refreshActiveComputer();
+      }
+      return;
+    }
+
+    if (eventName === 'approval.resolved' || eventName === 'host.status_changed') {
       if (gatewayClient.connected) {
         void get().refreshActiveComputer();
       }
@@ -471,6 +542,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       return;
     }
     if (get().activeHostDeviceId) {
+      const comp = get().computers.find((c) => c.hostDeviceId === get().activeHostDeviceId);
       set({
         connectionState: 'offline',
         lastPingMs: null,
@@ -478,6 +550,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         streamingChannelById: {},
         minionExpressions: {},
       });
+      if (get().backgroundAlertsEnabled) {
+        void syncForegroundAlertService({
+          enabled: true,
+          hostName: comp?.displayName ?? 'M Bots Desktop',
+          connected: false,
+          pendingCount: computeInboxBadgeCount(
+            get().approvalsInbox,
+            get().briefing,
+            get().heartbeats,
+          ),
+        });
+      }
     }
   });
 
@@ -487,12 +571,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     phoneDisplayName: Platform.OS === 'ios' ? 'My iPhone' : 'My Android Phone',
     themePreference: 'dark',
     avatarStyle: 'colour',
+    workspaceMode: 'mbots',
+    backgroundAlertsEnabled: false,
 
     computers: [],
     activeHostDeviceId: null,
     minions: [],
     channels: [],
     musePulse: null,
+    approvalsInbox: EMPTY_APPROVALS,
+    briefing: null,
+    heartbeats: EMPTY_HEARTBEATS,
 
     minionExpressions: {},
     threadsByMinion: {},
@@ -526,11 +615,16 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const museThreads = activeId ? cache.listMuseThreads(activeId) : [];
       const museTasks = activeId ? cache.listMuseTasks(activeId) : [];
       const outbox = activeId ? cache.listOutbox(activeId) : [];
+      const approvalsInbox = (activeId ? cache.getApprovalsInbox(activeId) : null) ?? EMPTY_APPROVALS;
+      const briefing = activeId ? cache.getBriefing(activeId) : null;
+      const heartbeats = (activeId ? cache.getHeartbeats(activeId) : null) ?? EMPTY_HEARTBEATS;
 
       set({
         hydrated: true,
         themePreference: prefs.themePreference,
         avatarStyle: prefs.avatarStyle,
+        workspaceMode: prefs.workspaceMode,
+        backgroundAlertsEnabled: prefs.backgroundAlertsEnabled,
         phoneDisplayName: prefs.phoneDisplayName,
         computers,
         activeHostDeviceId: activeId,
@@ -540,6 +634,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         museThreads,
         museTasks,
         outbox,
+        approvalsInbox,
+        briefing,
+        heartbeats,
         connectionState:
           initial?.status === 'revoked'
             ? 'revoked'
@@ -549,8 +646,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         connectionError: initial?.status === 'revoked' ? initial.revokedReason : null,
       });
 
+      void initializeLocalNotifications();
       const phoneId = await defaultTokenVault.getOrCreatePhoneId();
       set({ phoneId });
+
+      if (prefs.backgroundAlertsEnabled && initial) {
+        void syncForegroundAlertService({
+          enabled: true,
+          hostName: initial.displayName,
+          connected: false,
+          pendingCount: computeInboxBadgeCount(approvalsInbox, briefing, heartbeats),
+        });
+      }
 
       if (initial && initial.status === 'paired') {
         void get().connectActiveComputer();
@@ -578,13 +685,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
         await defaultTokenVault.saveDeviceToken(pairResult.hostDeviceId, pairResult.deviceToken);
 
-        const [identity, summary, channelsRes, museOv, pingRes] = await Promise.all([
-          gatewayClient.getHostIdentity().catch(() => null),
-          gatewayClient.getWorkspaceSummary().catch(() => null),
-          gatewayClient.listChannels().catch(() => null),
-          gatewayClient.getMuseOverview().catch(() => null),
-          gatewayClient.ping().catch(() => null),
-        ]);
+        const [identity, summary, channelsRes, museOv, approvalsRes, briefingRes, heartbeatsRes, pingRes] =
+          await Promise.all([
+            gatewayClient.getHostIdentity().catch(() => null),
+            gatewayClient.getWorkspaceSummary().catch(() => null),
+            gatewayClient.listChannels().catch(() => null),
+            gatewayClient.getMuseOverview().catch(() => null),
+            gatewayClient.listApprovals().catch(() => null),
+            gatewayClient.getBriefing(24).catch(() => null),
+            gatewayClient.listHeartbeats().catch(() => null),
+            gatewayClient.ping().catch(() => null),
+          ]);
 
         const availableRoutes: AvailableRouteRecord[] =
           identity?.availableRoutes?.map((r) => ({
@@ -633,6 +744,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         if (museOv?.overview?.recentTasks) {
           cache.upsertMuseTasks(record.hostDeviceId, museOv.overview.recentTasks);
         }
+        const nextApprovals = approvalsRes ?? EMPTY_APPROVALS;
+        const nextBriefing = briefingRes?.briefing ?? null;
+        const nextHeartbeats = heartbeatsRes ?? EMPTY_HEARTBEATS;
+        cache.saveApprovalsInbox(record.hostDeviceId, nextApprovals);
+        if (nextBriefing) cache.saveBriefing(record.hostDeviceId, nextBriefing);
+        cache.saveHeartbeats(record.hostDeviceId, nextHeartbeats);
 
         const pulse = mapMusePulse(
           record.hostDeviceId,
@@ -652,12 +769,24 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           musePulse: pulse,
           museThreads: cache.listMuseThreads(record.hostDeviceId),
           museTasks: cache.listMuseTasks(record.hostDeviceId),
+          approvalsInbox: nextApprovals,
+          briefing: nextBriefing,
+          heartbeats: nextHeartbeats,
           outbox: cache.listOutbox(record.hostDeviceId),
           connectionState: 'online',
           activeRouteKind: session.routeKind,
           lastPingMs: pingRes?.latencyMs ?? null,
           connectionError: null,
         });
+
+        if (get().backgroundAlertsEnabled) {
+          void syncForegroundAlertService({
+            enabled: true,
+            hostName: record.displayName,
+            connected: true,
+            pendingCount: computeInboxBadgeCount(nextApprovals, nextBriefing, nextHeartbeats),
+          });
+        }
 
         void get().flushOutbox();
         return record;
@@ -776,21 +905,34 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
       set({ syncing: true });
       try {
-        const [identity, summary, channelsRes, museOv, pingRes] = await Promise.all([
+        const [
+          identity,
+          summary,
+          channelsRes,
+          museOv,
+          approvalsRes,
+          briefingRes,
+          heartbeatsRes,
+          pingRes,
+        ] = await Promise.all([
           gatewayClient.getHostIdentity().catch(() => null),
           gatewayClient.getWorkspaceSummary(),
           gatewayClient.listChannels().catch(() => null),
           gatewayClient.getMuseOverview().catch(() => null),
+          gatewayClient.listApprovals().catch(() => null),
+          gatewayClient.getBriefing(24).catch(() => null),
+          gatewayClient.listHeartbeats().catch(() => null),
           gatewayClient.ping().catch(() => null),
         ]);
 
         const cache = getOfflineCache();
         const existing = cache.listComputers().find((c) => c.hostDeviceId === activeId);
         const now = Date.now();
+        const hostName = identity?.hostDisplayName || summary.hostDisplayName || existing?.displayName || 'M Bots Desktop';
         if (existing) {
           cache.upsertComputer({
             ...existing,
-            displayName: identity?.hostDisplayName || summary.hostDisplayName || existing.displayName,
+            displayName: hostName,
             hostPlatform: identity?.hostPlatform || existing.hostPlatform,
             availableRoutes:
               identity?.availableRoutes?.map((r) => ({
@@ -812,6 +954,13 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         if (museOv?.overview?.recentTasks) {
           cache.upsertMuseTasks(activeId, museOv.overview.recentTasks);
         }
+        const nextApprovals = approvalsRes ?? get().approvalsInbox;
+        const nextBriefing = briefingRes?.briefing ?? get().briefing;
+        const nextHeartbeats = heartbeatsRes ?? get().heartbeats;
+        if (approvalsRes) cache.saveApprovalsInbox(activeId, approvalsRes);
+        if (briefingRes?.briefing) cache.saveBriefing(activeId, briefingRes.briefing);
+        if (heartbeatsRes) cache.saveHeartbeats(activeId, heartbeatsRes);
+
         const pulse = mapMusePulse(
           activeId,
           museOv,
@@ -829,12 +978,24 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           musePulse: pulse,
           museThreads: cache.listMuseThreads(activeId),
           museTasks: cache.listMuseTasks(activeId),
+          approvalsInbox: nextApprovals,
+          briefing: nextBriefing,
+          heartbeats: nextHeartbeats,
           outbox: cache.listOutbox(activeId),
           lastPingMs: pingRes?.latencyMs ?? get().lastPingMs,
           connectionState: 'online',
           connectionError: null,
           syncing: false,
         });
+
+        if (get().backgroundAlertsEnabled) {
+          void syncForegroundAlertService({
+            enabled: true,
+            hostName,
+            connected: true,
+            pendingCount: computeInboxBadgeCount(nextApprovals, nextBriefing, nextHeartbeats),
+          });
+        }
       } catch (err) {
         set({
           syncing: false,
@@ -874,6 +1035,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         musePulse: cache.getMusePulse(hostDeviceId),
         museThreads: cache.listMuseThreads(hostDeviceId),
         museTasks: cache.listMuseTasks(hostDeviceId),
+        approvalsInbox: cache.getApprovalsInbox(hostDeviceId) ?? EMPTY_APPROVALS,
+        briefing: cache.getBriefing(hostDeviceId),
+        heartbeats: cache.getHeartbeats(hostDeviceId) ?? EMPTY_HEARTBEATS,
         outbox: cache.listOutbox(hostDeviceId),
         threadsByMinion: {},
         messagesByThread: {},
@@ -917,6 +1081,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         musePulse: nextId ? cache.getMusePulse(nextId) : null,
         museThreads: nextId ? cache.listMuseThreads(nextId) : [],
         museTasks: nextId ? cache.listMuseTasks(nextId) : [],
+        approvalsInbox: (nextId ? cache.getApprovalsInbox(nextId) : null) ?? EMPTY_APPROVALS,
+        briefing: nextId ? cache.getBriefing(nextId) : null,
+        heartbeats: (nextId ? cache.getHeartbeats(nextId) : null) ?? EMPTY_HEARTBEATS,
         outbox: nextId ? cache.listOutbox(nextId) : [],
         threadsByMinion: {},
         messagesByThread: {},
@@ -945,6 +1112,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         museThreads: [],
         museMessagesByThread: {},
         museTasks: [],
+        approvalsInbox: EMPTY_APPROVALS,
+        briefing: null,
+        heartbeats: EMPTY_HEARTBEATS,
         outbox: [],
       });
     },
@@ -957,6 +1127,33 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     setAvatarStyle: (style) => {
       getOfflineCache().setPreference('avatar_style', style);
       set({ avatarStyle: style });
+    },
+
+    setWorkspaceMode: (mode) => {
+      getOfflineCache().setPreference('workspace_mode', mode);
+      set({ workspaceMode: mode });
+    },
+
+    setBackgroundAlertsEnabled: async (enabled) => {
+      if (enabled) {
+        await requestAlertPermissions();
+      }
+      getOfflineCache().setPreference('background_alerts_enabled', enabled ? '1' : '0');
+      set({ backgroundAlertsEnabled: enabled });
+      const activeComp = get().computers.find(
+        (c) => c.hostDeviceId === get().activeHostDeviceId,
+      );
+      await syncForegroundAlertService({
+        enabled,
+        hostName: activeComp?.displayName ?? 'M Bots Desktop',
+        connected: get().connectionState === 'online',
+        pendingCount: computeInboxBadgeCount(
+          get().approvalsInbox,
+          get().briefing,
+          get().heartbeats,
+        ),
+      });
+      return enabled;
     },
 
     setPhoneDisplayName: (name) => {
@@ -1470,6 +1667,64 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       if (activeId) {
         set({ outbox: cache.listOutbox(activeId) });
       }
+    },
+
+    // ---- Bucket M.04: Unified Approvals Inbox, Briefing & Heartbeats ----
+
+    loadInboxData: async () => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) return;
+      const cache = getOfflineCache();
+      set({
+        approvalsInbox: cache.getApprovalsInbox(activeId) ?? EMPTY_APPROVALS,
+        briefing: cache.getBriefing(activeId),
+        heartbeats: cache.getHeartbeats(activeId) ?? EMPTY_HEARTBEATS,
+      });
+
+      if (!gatewayClient.connected) return;
+      const [approvalsRes, briefingRes, heartbeatsRes] = await Promise.all([
+        gatewayClient.listApprovals().catch(() => null),
+        gatewayClient.getBriefing(24).catch(() => null),
+        gatewayClient.listHeartbeats().catch(() => null),
+      ]);
+      const nextApprovals = approvalsRes ?? get().approvalsInbox;
+      const nextBriefing = briefingRes?.briefing ?? get().briefing;
+      const nextHeartbeats = heartbeatsRes ?? get().heartbeats;
+      if (approvalsRes) cache.saveApprovalsInbox(activeId, approvalsRes);
+      if (briefingRes?.briefing) cache.saveBriefing(activeId, briefingRes.briefing);
+      if (heartbeatsRes) cache.saveHeartbeats(activeId, heartbeatsRes);
+      set({
+        approvalsInbox: nextApprovals,
+        briefing: nextBriefing,
+        heartbeats: nextHeartbeats,
+      });
+    },
+
+    decideApproval: async ({ targetKind, targetId, decision, note }) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Approvals require a live connection to desktop and are never queued offline.',
+        );
+      }
+      await gatewayClient.decideApproval({ targetKind, targetId, decision, note });
+      await get().refreshActiveComputer();
+    },
+
+    acknowledgeBriefing: async (runIds) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError('not_connected', 'Reconnect to desktop to mark briefing read.');
+      }
+      await gatewayClient.acknowledgeBriefing(runIds);
+      await get().loadInboxData();
+    },
+
+    acknowledgeHeartbeat: async (runId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError('not_connected', 'Reconnect to desktop to acknowledge alert.');
+      }
+      await gatewayClient.acknowledgeHeartbeat(runId);
+      await get().refreshActiveComputer();
     },
   };
 });

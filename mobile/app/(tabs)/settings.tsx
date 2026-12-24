@@ -1,20 +1,26 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Alert,
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { Lock, ShieldCheck, Smartphone, Trash2 } from 'lucide-react-native';
+import { Bell, Lock, ShieldCheck, Smartphone, Trash2 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   MOBILE_PROTOCOL_VERSION,
   MUSE_MOBILE_NAMESPACE_VERSION,
 } from '../../../shared/mobile-protocol';
 import { MinionAvatar } from '../../src/components/MinionAvatar';
+import {
+  getAlertPermissionStatus,
+  requestAlertPermissions,
+  sendLocalAlert,
+} from '../../src/notifications/alertsService';
 import { useMobileStore } from '../../src/store/mobileStore';
 import {
   MONO_FONT,
@@ -40,6 +46,7 @@ export default function SettingsScreen() {
 
   const themePreference = useMobileStore((s) => s.themePreference);
   const avatarStyle = useMobileStore((s) => s.avatarStyle);
+  const backgroundAlertsEnabled = useMobileStore((s) => s.backgroundAlertsEnabled);
   const phoneDisplayName = useMobileStore((s) => s.phoneDisplayName);
   const phoneId = useMobileStore((s) => s.phoneId);
   const minionsCount = useMobileStore((s) => s.minions.length);
@@ -47,10 +54,47 @@ export default function SettingsScreen() {
 
   const setThemePreference = useMobileStore((s) => s.setThemePreference);
   const setAvatarStyle = useMobileStore((s) => s.setAvatarStyle);
+  const setBackgroundAlertsEnabled = useMobileStore((s) => s.setBackgroundAlertsEnabled);
   const setPhoneDisplayName = useMobileStore((s) => s.setPhoneDisplayName);
   const clearOfflineCache = useMobileStore((s) => s.clearOfflineCache);
 
   const [nameDraft, setNameDraft] = useState(phoneDisplayName);
+  const [alertPerm, setAlertPerm] = useState<'granted' | 'denied' | 'undetermined'>('undetermined');
+  const [alertFeedback, setAlertFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    void getAlertPermissionStatus().then(setAlertPerm);
+  }, []);
+
+  const handleToggleBackgroundAlerts = async (next: boolean) => {
+    setAlertFeedback(null);
+    await setBackgroundAlertsEnabled(next);
+    const updatedPerm = await getAlertPermissionStatus();
+    setAlertPerm(updatedPerm);
+    setAlertFeedback(
+      next
+        ? 'Background zero-cloud alerts enabled (live status notification active).'
+        : 'Background foreground service stopped.',
+    );
+  };
+
+  const handleSendTestAlert = async () => {
+    setAlertFeedback(null);
+    const granted = await requestAlertPermissions();
+    setAlertPerm(granted ? 'granted' : 'denied');
+    if (!granted) {
+      setAlertFeedback('Allow Android notifications to receive local zero-cloud alerts.');
+      return;
+    }
+    const ok = await sendLocalAlert({
+      channel: 'approvals',
+      title: 'M Bots · Zero-Cloud Alert Test',
+      body: 'Direct encrypted notifications are working — tap to open Inbox.',
+      route: '/(tabs)/inbox',
+      tabSegment: 'approvals',
+    });
+    setAlertFeedback(ok ? 'Sent local Android alert notification.' : 'Could not trigger local alert.');
+  };
 
   const handleSaveName = () => {
     setPhoneDisplayName(nameDraft);
@@ -165,6 +209,57 @@ export default function SettingsScreen() {
         </View>
       </View>
 
+      {/* Zero-Cloud Alerts (#6, D-M5) */}
+      <View
+        style={[
+          styles.sectionCard,
+          { backgroundColor: palette.surface, borderColor: palette.borderSubtle },
+        ]}
+      >
+        <View style={styles.cardHeaderRow}>
+          <Bell size={15} color={palette.fgPrimary} />
+          <Text style={[styles.cardEyebrow, { color: palette.fgMuted }]}>
+            ZERO-CLOUD ALERTS (#6)
+          </Text>
+        </View>
+        <View style={styles.toggleRow}>
+          <View style={{ flex: 1, gap: 3 }}>
+            <Text style={[styles.toggleTitle, { color: palette.fgPrimary }]}>
+              Background Alerts Service
+            </Text>
+            <Text style={[styles.bodyText, { color: palette.fgSecondary }]}>
+              Opt-in Android live status notification keeps direct E2EE alerts running without any
+              cloud push servers.
+            </Text>
+          </View>
+          <Switch
+            value={backgroundAlertsEnabled}
+            onValueChange={(val) => void handleToggleBackgroundAlerts(val)}
+            trackColor={{ false: palette.surface2, true: palette.danger }}
+            thumbColor="#FFFFFF"
+            accessibilityLabel="Toggle Background Alerts Service"
+          />
+        </View>
+        <Text style={[styles.monoSub, { color: palette.fgMuted }]}>
+          Android Notification Permission: {alertPerm.toUpperCase()}
+        </Text>
+        {alertFeedback ? (
+          <Text style={[styles.bodyText, { color: palette.fgPrimary }]}>{alertFeedback}</Text>
+        ) : null}
+        <Pressable
+          onPress={() => void handleSendTestAlert()}
+          style={[
+            styles.outlineBtn,
+            { backgroundColor: palette.surface2, borderColor: palette.borderStrong },
+          ]}
+        >
+          <Bell size={14} color={palette.fgPrimary} />
+          <Text style={[styles.outlineBtnText, { color: palette.fgPrimary }]}>
+            Send Test Local Alert
+          </Text>
+        </Pressable>
+      </View>
+
       {/* Phone Identity */}
       <View
         style={[
@@ -260,7 +355,7 @@ export default function SettingsScreen() {
         <View style={styles.protoRow}>
           <Lock size={12} color={palette.fgMuted} />
           <Text style={[styles.monoSub, { color: palette.fgMuted }]}>
-            {MOBILE_PROTOCOL_VERSION} · {MUSE_MOBILE_NAMESPACE_VERSION} · v0.2.0
+            {MOBILE_PROTOCOL_VERSION} · {MUSE_MOBILE_NAMESPACE_VERSION} · v0.4.0
           </Text>
         </View>
       </View>
@@ -315,6 +410,16 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     fontWeight: '700',
     letterSpacing: 0.9,
+  },
+  toggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  toggleTitle: {
+    fontSize: 14,
+    fontWeight: '600',
   },
   segmentRow: {
     flexDirection: 'row',

@@ -1,6 +1,6 @@
 # Bucket M.03 Checkpoint — Team Chat, Group Channels, M Muse Bot Chat, Offline Outbox & Voice Dictation (`#7`)
 
-- **Status:** Awaiting Owner Review & Approval
+- **Status:** Approved by owner (2026-12-24)
 - **Branch:** `b9-m03-chat-channels-muse-voice` (branched from approved `b9-m02-mobile-shell` at `b2ddd29`)
 - **Charter:** [B9-MOBILE-CHARTER.md](../B9-MOBILE-CHARTER.md)
 - **Approved Plan:** [B9-M03-PLAN.md](./B9-M03-PLAN.md)
@@ -87,4 +87,4 @@
 ---
 
 ## 5. Checkpoint Sign-Off
-- [ ] **Owner approved Bucket M.03** — proceed to present the plan for **Bucket M.04 (Approvals, High-Risk Messenger Locks, Briefings, Activity & Zero-Cloud Alerts `#6`)**.
+- [x] **Owner approved Bucket M.03** — proceed to present the plan for **Bucket M.04 (Approvals, High-Risk Messenger Locks, Briefings, Activity & Zero-Cloud Alerts `#6`)**.

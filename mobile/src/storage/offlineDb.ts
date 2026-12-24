@@ -15,6 +15,7 @@
 
 import type {
   MobileAttachmentInput,
+  MobileBriefingSnapshot,
   MobileChannelMemberSummary,
   MobileChannelMessage,
   MobileChannelSummary,
@@ -25,6 +26,8 @@ import type {
   MobileThreadSummary,
 } from '../../../shared/mobile-protocol';
 import type {
+  MobileApprovalsInboxResult,
+  MobileHeartbeatsListResult,
   MobileMuseCitation,
   MobileMuseMessage,
   MobileMuseTask,
@@ -32,6 +35,8 @@ import type {
   MobileMuseThread,
 } from '../net/gatewayClient';
 import type { AvatarStyleMode, ThemePreference } from '../theme/tokens';
+
+export type WorkspaceAreaMode = 'mbots' | 'muse';
 
 export interface AvailableRouteRecord {
   routeKind: MobileRouteKind;
@@ -91,6 +96,8 @@ export interface AppPreferences {
   avatarStyle: AvatarStyleMode;
   activeHostDeviceId: string | null;
   phoneDisplayName: string;
+  workspaceMode: WorkspaceAreaMode;
+  backgroundAlertsEnabled: boolean;
 }
 
 export interface SqliteDatabaseLike {
@@ -299,6 +306,27 @@ CREATE TABLE IF NOT EXISTS outbound_queue (
 
 CREATE INDEX IF NOT EXISTS idx_outbound_queue_fifo ON outbound_queue(host_device_id, created_at ASC);
 
+CREATE TABLE IF NOT EXISTS cached_approvals (
+  host_device_id TEXT PRIMARY KEY NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS cached_briefing (
+  host_device_id TEXT PRIMARY KEY NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS cached_heartbeats (
+  host_device_id TEXT PRIMARY KEY NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS app_preferences (
   key TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL
@@ -344,6 +372,14 @@ export interface OfflineCacheRepository {
     errorText?: string | null,
   ): void;
   removeOutboxItem(clientMessageId: string): void;
+
+  // Bucket M.04: Cached Inbox (Approvals, Briefing, Heartbeats)
+  getApprovalsInbox(hostDeviceId: string): MobileApprovalsInboxResult | null;
+  saveApprovalsInbox(hostDeviceId: string, inbox: MobileApprovalsInboxResult): void;
+  getBriefing(hostDeviceId: string): MobileBriefingSnapshot | null;
+  saveBriefing(hostDeviceId: string, briefing: MobileBriefingSnapshot): void;
+  getHeartbeats(hostDeviceId: string): MobileHeartbeatsListResult | null;
+  saveHeartbeats(hostDeviceId: string, heartbeats: MobileHeartbeatsListResult): void;
 
   clearWorkspaceCache(): void;
   getPreferences(): AppPreferences;
@@ -454,6 +490,9 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
   }
 
   deleteComputer(hostDeviceId: string): void {
+    this.db.runSync('DELETE FROM cached_heartbeats WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_briefing WHERE host_device_id = ?', [hostDeviceId]);
+    this.db.runSync('DELETE FROM cached_approvals WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM outbound_queue WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM cached_muse_tasks WHERE host_device_id = ?', [hostDeviceId]);
     this.db.runSync('DELETE FROM cached_muse_messages WHERE host_device_id = ?', [hostDeviceId]);
@@ -1033,7 +1072,67 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
     this.db.runSync('DELETE FROM outbound_queue WHERE client_message_id = ?', [clientMessageId]);
   }
 
+  getApprovalsInbox(hostDeviceId: string): MobileApprovalsInboxResult | null {
+    const row = this.db.getFirstSync<{ payload_json: string }>(
+      'SELECT payload_json FROM cached_approvals WHERE host_device_id = ?',
+      [hostDeviceId],
+    );
+    return row ? safeJsonParse<MobileApprovalsInboxResult | null>(row.payload_json, null) : null;
+  }
+
+  saveApprovalsInbox(hostDeviceId: string, inbox: MobileApprovalsInboxResult): void {
+    this.db.runSync(
+      `INSERT INTO cached_approvals (host_device_id, payload_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_device_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [hostDeviceId, JSON.stringify(inbox), Date.now()],
+    );
+  }
+
+  getBriefing(hostDeviceId: string): MobileBriefingSnapshot | null {
+    const row = this.db.getFirstSync<{ payload_json: string }>(
+      'SELECT payload_json FROM cached_briefing WHERE host_device_id = ?',
+      [hostDeviceId],
+    );
+    return row ? safeJsonParse<MobileBriefingSnapshot | null>(row.payload_json, null) : null;
+  }
+
+  saveBriefing(hostDeviceId: string, briefing: MobileBriefingSnapshot): void {
+    this.db.runSync(
+      `INSERT INTO cached_briefing (host_device_id, payload_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_device_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [hostDeviceId, JSON.stringify(briefing), Date.now()],
+    );
+  }
+
+  getHeartbeats(hostDeviceId: string): MobileHeartbeatsListResult | null {
+    const row = this.db.getFirstSync<{ payload_json: string }>(
+      'SELECT payload_json FROM cached_heartbeats WHERE host_device_id = ?',
+      [hostDeviceId],
+    );
+    return row ? safeJsonParse<MobileHeartbeatsListResult | null>(row.payload_json, null) : null;
+  }
+
+  saveHeartbeats(hostDeviceId: string, heartbeats: MobileHeartbeatsListResult): void {
+    this.db.runSync(
+      `INSERT INTO cached_heartbeats (host_device_id, payload_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_device_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [hostDeviceId, JSON.stringify(heartbeats), Date.now()],
+    );
+  }
+
   clearWorkspaceCache(): void {
+    this.db.runSync('DELETE FROM cached_heartbeats', []);
+    this.db.runSync('DELETE FROM cached_briefing', []);
+    this.db.runSync('DELETE FROM cached_approvals', []);
     this.db.runSync('DELETE FROM outbound_queue', []);
     this.db.runSync('DELETE FROM cached_muse_tasks', []);
     this.db.runSync('DELETE FROM cached_muse_messages', []);
@@ -1060,6 +1159,8 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
       avatarStyle,
       activeHostDeviceId: map.get('active_host_device_id') || null,
       phoneDisplayName: map.get('phone_display_name') || 'My Android Phone',
+      workspaceMode: map.get('workspace_mode') === 'muse' ? 'muse' : 'mbots',
+      backgroundAlertsEnabled: map.get('background_alerts_enabled') === '1',
     };
   }
 
@@ -1087,6 +1188,9 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
   private museMessages = new Map<string, Map<string, MobileMuseMessage>>(); // key: `${host}:${thread}`
   private museTasks = new Map<string, Map<string, MobileMuseTask>>(); // key: host
   private outbox: OutboundQueueItem[] = [];
+  private approvals = new Map<string, MobileApprovalsInboxResult>();
+  private briefings = new Map<string, MobileBriefingSnapshot>();
+  private heartbeats = new Map<string, MobileHeartbeatsListResult>();
   private prefs = new Map<string, string>();
 
   listComputers(): PairedComputerRecord[] {
@@ -1128,6 +1232,9 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.channels.delete(hostDeviceId);
     this.museThreads.delete(hostDeviceId);
     this.museTasks.delete(hostDeviceId);
+    this.approvals.delete(hostDeviceId);
+    this.briefings.delete(hostDeviceId);
+    this.heartbeats.delete(hostDeviceId);
     for (const k of [...this.threads.keys()]) {
       if (k.startsWith(`${hostDeviceId}:`)) this.threads.delete(k);
     }
@@ -1303,6 +1410,30 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.outbox = this.outbox.filter((o) => o.clientMessageId !== clientMessageId);
   }
 
+  getApprovalsInbox(hostDeviceId: string): MobileApprovalsInboxResult | null {
+    return this.approvals.get(hostDeviceId) ?? null;
+  }
+
+  saveApprovalsInbox(hostDeviceId: string, inbox: MobileApprovalsInboxResult): void {
+    this.approvals.set(hostDeviceId, { ...inbox });
+  }
+
+  getBriefing(hostDeviceId: string): MobileBriefingSnapshot | null {
+    return this.briefings.get(hostDeviceId) ?? null;
+  }
+
+  saveBriefing(hostDeviceId: string, briefing: MobileBriefingSnapshot): void {
+    this.briefings.set(hostDeviceId, { ...briefing });
+  }
+
+  getHeartbeats(hostDeviceId: string): MobileHeartbeatsListResult | null {
+    return this.heartbeats.get(hostDeviceId) ?? null;
+  }
+
+  saveHeartbeats(hostDeviceId: string, heartbeats: MobileHeartbeatsListResult): void {
+    this.heartbeats.set(hostDeviceId, { ...heartbeats });
+  }
+
   clearWorkspaceCache(): void {
     this.minions.clear();
     this.pulses.clear();
@@ -1313,6 +1444,9 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.museThreads.clear();
     this.museMessages.clear();
     this.museTasks.clear();
+    this.approvals.clear();
+    this.briefings.clear();
+    this.heartbeats.clear();
     this.outbox = [];
   }
 
@@ -1327,6 +1461,8 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
       avatarStyle,
       activeHostDeviceId: this.prefs.get('active_host_device_id') || null,
       phoneDisplayName: this.prefs.get('phone_display_name') || 'My Android Phone',
+      workspaceMode: this.prefs.get('workspace_mode') === 'muse' ? 'muse' : 'mbots',
+      backgroundAlertsEnabled: this.prefs.get('background_alerts_enabled') === '1',
     };
   }
 

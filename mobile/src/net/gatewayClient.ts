@@ -11,6 +11,8 @@ import {
   MOBILE_PROTOCOL_VERSION,
   MOBILE_WS_PATH,
   normalizePairingCode,
+  type MobileActionApproval,
+  type MobileBriefingSnapshot,
   type MobileChannelMessagePage,
   type MobileChannelSendParams,
   type MobileChannelSendResult,
@@ -23,7 +25,10 @@ import {
   type MobileHealthResponse,
   type MobileHostIdentityResult,
   type MobileMessagePage,
+  type MobileMessengerHighRiskApproval,
   type MobileMinionSummary,
+  type MobileMuseHeartbeat,
+  type MobileMuseHeartbeatRun,
   type MobilePairingScope,
   type MobilePingResult,
   type MobilePlatform,
@@ -35,6 +40,7 @@ import {
   type MobileServerHello,
   type MobileThreadSummary,
   type MobileWorkspaceSummaryResult,
+  type MuseApprovalTargetKind,
   type MuseSendParams,
   type PairCompleteResult,
 } from '../../../shared/mobile-protocol';
@@ -195,6 +201,17 @@ export interface MobileMuseProposalResolveResult {
   createdMinion: MobileMinionSummary | null;
   createdAutomationId: string | null;
   note: string;
+}
+
+export interface MobileApprovalsInboxResult {
+  actionApprovals: MobileActionApproval[];
+  pendingProposals: MobileMuseTask[];
+  highRiskMessengerLocks: MobileMessengerHighRiskApproval[];
+}
+
+export interface MobileHeartbeatsListResult {
+  heartbeats: MobileMuseHeartbeat[];
+  unreadRuns: MobileMuseHeartbeatRun[];
 }
 
 export interface MusePulseOverviewResult {
@@ -550,6 +567,49 @@ export class MbotsGatewayClient {
     timeoutMs = 12000,
   ): Promise<MobileMuseProposalResolveResult> {
     return this.rpc('muse.proposals.resolve', { taskId, decision }, timeoutMs);
+  }
+
+  // ---- Bucket M.04: Briefing, Unified Approval Inbox & Heartbeats ----
+
+  async getBriefing(
+    hoursBack = 24,
+    timeoutMs = 8000,
+  ): Promise<{ briefing: MobileBriefingSnapshot }> {
+    return this.rpc('briefing.get', { hoursBack }, timeoutMs);
+  }
+
+  async acknowledgeBriefing(
+    runIds?: string[],
+    timeoutMs = 6000,
+  ): Promise<{ acknowledgedCount: number }> {
+    return this.rpc('briefing.acknowledge', runIds ? { runIds } : {}, timeoutMs);
+  }
+
+  async listApprovals(timeoutMs = 8000): Promise<MobileApprovalsInboxResult> {
+    return this.rpc('approvals.list', {}, timeoutMs);
+  }
+
+  async decideApproval(
+    params: {
+      targetKind: MuseApprovalTargetKind;
+      targetId: string;
+      decision: 'approve' | 'decline';
+      note?: string;
+    },
+    timeoutMs = 12000,
+  ): Promise<Record<string, unknown>> {
+    return this.rpc('approvals.decide', params, timeoutMs);
+  }
+
+  async listHeartbeats(timeoutMs = 8000): Promise<MobileHeartbeatsListResult> {
+    return this.rpc('muse.heartbeats.list', {}, timeoutMs);
+  }
+
+  async acknowledgeHeartbeat(
+    runId: string,
+    timeoutMs = 6000,
+  ): Promise<{ acknowledged: boolean; runId: string }> {
+    return this.rpc('muse.heartbeats.acknowledge', { runId }, timeoutMs);
   }
 
   async rpc<TResult = unknown>(

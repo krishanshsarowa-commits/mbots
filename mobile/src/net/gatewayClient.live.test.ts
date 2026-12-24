@@ -23,6 +23,8 @@ interface HarnessReadyInfo {
   hostFingerprint: string;
   seededThreadId?: string;
   seededChannelId?: string;
+  seededApprovalId?: string;
+  seededMessengerApprovalId?: string;
 }
 
 const HARNESS_EXE = path.resolve(
@@ -216,6 +218,61 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
     const summaryAfterHire = await client.getWorkspaceSummary();
     expect(summaryAfterHire.minions.length).toBe(4);
 
+    // 4e. Bucket M.04 Live Briefing, Unified Approvals (Stripe + Telegram High-Risk), Heartbeats & Push!
+    const briefingBefore = await client.getBriefing(24);
+    expect(briefingBefore.briefing.runs.length).toBeGreaterThanOrEqual(2);
+    expect(briefingBefore.briefing.latestDigest?.automationName).toContain('Briefing');
+
+    const inboxBefore = await client.listApprovals();
+    expect(inboxBefore.actionApprovals.some((a) => a.id === ready.seededApprovalId)).toBe(true);
+    expect(
+      inboxBefore.highRiskMessengerLocks.some((l) => l.id === ready.seededMessengerApprovalId),
+    ).toBe(true);
+
+    // Decide both Stripe action approval & Telegram high-risk lock live over E2EE!
+    await client.decideApproval({
+      targetKind: 'action_approval',
+      targetId: ready.seededApprovalId!,
+      decision: 'approve',
+    });
+    await client.decideApproval({
+      targetKind: 'messenger_high_risk',
+      targetId: ready.seededMessengerApprovalId!,
+      decision: 'decline',
+      note: 'Hold deck deletion',
+    });
+    const inboxAfter = await client.listApprovals();
+    expect(inboxAfter.actionApprovals.some((a) => a.id === ready.seededApprovalId)).toBe(false);
+    expect(
+      inboxAfter.highRiskMessengerLocks.some((l) => l.id === ready.seededMessengerApprovalId),
+    ).toBe(false);
+
+    // Acknowledge briefing & unread heartbeat
+    const ackBrief = await client.acknowledgeBriefing();
+    expect(ackBrief.acknowledgedCount).toBeGreaterThanOrEqual(1);
+
+    const hbsBefore = await client.listHeartbeats();
+    expect(hbsBefore.unreadRuns.some((r) => r.unread)).toBe(true);
+    const unreadHb = hbsBefore.unreadRuns.find((r) => r.unread)!;
+    const ackHb = await client.acknowledgeHeartbeat(unreadHb.id);
+    expect(ackHb.acknowledged).toBe(true);
+
+    // Live `approval.requested` push event from desktop harness
+    const liveApprovalPush = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('Did not receive approval.requested push')), 5000);
+      const off = client.onEvent((ev, payload) => {
+        if (ev === 'approval.requested') {
+          clearTimeout(t);
+          off();
+          resolve(payload as Record<string, unknown>);
+        }
+      });
+    });
+    child.stdin.write('push_approval\n');
+    await nextLine();
+    const pushedAppr = await liveApprovalPush;
+    expect(pushedAppr.summary).toContain('Northstar');
+
     // Verify ZERO desktop canary secrets leaked across ANY mobile payload!
     const allWire = JSON.stringify({
       health,
@@ -228,6 +285,10 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
       chSend,
       museSend,
       resolvedHire,
+      briefingBefore,
+      inboxBefore,
+      hbsBefore,
+      pushedAppr,
     });
     expect(allWire).not.toContain('sk-CANARY-M02-COMPOSIO-998877');
     expect(allWire).not.toContain('777:CANARY-M02-TG-TOKEN');

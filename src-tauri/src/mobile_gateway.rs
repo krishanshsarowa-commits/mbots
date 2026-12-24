@@ -22,6 +22,7 @@ use crate::lan_service::{current_platform_str, detect_lan_ipv4};
 use crate::muse;
 use crate::muse_messengers;
 use crate::muse_spaces;
+use crate::scheduler;
 use crate::secrets::{constant_time_eq, fill_os_random, generate_random_token, SecretStore};
 use crate::usage::{now_ms, sha256_bytes, sha256_hex};
 use crate::workspace::WorkspaceRoot;
@@ -1523,6 +1524,96 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
         }
     }
 
+    // Seed Bucket M.04 realistic Inbox items: Connected App Stripe approval, Telegram high-risk lock,
+    // Morning Briefing run, and an unread M Muse Heartbeat run.
+    let seeded_stripe_approval_id = "appr-harness-stripe";
+    {
+        let conn = db.lock_conn()?;
+        conn.execute(
+            "INSERT INTO action_approvals
+             (id, minion_id, minion_name, minion_role_name, minion_character_id, minion_palette_id,
+              app_id, app_name, app_icon_key, tool_name, action_title, risk_level,
+              summary_fields_json, arguments_json, status, created_at)
+             VALUES
+             (?1, 'bot-cfo', 'Penny', 'CFO', 'kip', 'mint',
+              NULL, 'Stripe', 'credit-card', 'create_vendor_payout', 'Wire $2,400 vendor invoice',
+              'money', ?2, '{}', 'pending', ?3)",
+            params![
+                seeded_stripe_approval_id,
+                json!([
+                    { "label": "Recipient", "value": "Northstar Logistics LLC" },
+                    { "label": "Amount", "value": "$2,400.00 USD" },
+                    { "label": "Invoice", "value": "INV-2026-409" },
+                    { "label": "Source", "value": "Operating Checking" }
+                ])
+                .to_string(),
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO automation_runs
+             (id, automation_id, minion_id, minion_name, minion_role_name, minion_character_id, minion_palette_id,
+              automation_name, trigger_kind, status, provider_id, model_id, used_backup_model,
+              summary_markdown, started_at, completed_at)
+             VALUES
+             ('run-harness-brief-1', NULL, 'bot-sales', 'Bramble', 'Sales Lead', 'bramble', 'sky',
+              'Morning Executive Briefing', 'briefing', 'completed', 'claude', 'claude-sonnet-4', 0,
+              'Northstar Enterprise ($45,000) is ready for final pricing sign-off. Penny flagged 1 Stripe invoice ($2,400) waiting for your approval.',
+              ?1, ?1),
+             ('run-harness-auto-1', NULL, 'bot-ops', 'Mochi', 'Operations', 'mochi', 'lilac',
+              'Overnight Pipeline Hygiene', 'scheduled', 'completed', 'claude', 'claude-sonnet-4', 0,
+              'Synced 12 CRM touchpoints and verified zero overdue deliverables.',
+              ?1, ?1)",
+            params![now - 60_000],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let seeded_messenger_lock = muse_messengers::dispatch_messenger_approval_challenge(
+        &db,
+        muse_messengers::DispatchMessengerApprovalInput {
+            platform: "telegram".into(),
+            target_kind: "action_approval".into(),
+            target_id: "appr-tg-delete-1".into(),
+            risk_level: "destructive".into(),
+            summary: "Delete archived Q3 pricing deck from shared Drive".into(),
+        },
+    )?;
+    // Seed default M Muse Heartbeats (via get_muse_overview) and insert an unread Heartbeat alert.
+    let _ = muse::get_muse_overview(&db);
+    let hb_list = muse_spaces::list_muse_heartbeats(&db).unwrap_or_default();
+    let hb_target = if let Some(first_hb) = hb_list.first() {
+        Some((first_hb.id.clone(), first_hb.name.clone()))
+    } else {
+        muse_spaces::save_muse_heartbeat(
+            &db,
+            muse_spaces::SaveMuseHeartbeatInput {
+                id: None,
+                name: "Sales Pipeline Watch".into(),
+                kind: "stale_deals".into(),
+                description: Some("Watch active deals needing follow-up".into()),
+                interval_minutes: Some(60),
+                quiet_when_calm: Some(true),
+                enabled: Some(true),
+            },
+        )
+        .ok()
+        .map(|h| (h.id, h.name))
+    };
+    if let Some((hb_id, hb_name)) = hb_target {
+        let conn = db.lock_conn()?;
+        conn.execute(
+            "INSERT INTO muse_heartbeat_runs
+             (id, heartbeat_id, heartbeat_name_snapshot, status, headline, detail, action_prompt, target_kind, unread, created_at)
+             VALUES
+             ('mhr-harness-1', ?1, ?2, 'attention', 'Northstar Enterprise follow-up due today',
+              'Bramble drafted the revised pricing deck and is waiting for sign-off before 5 PM.',
+              'Review Northstar Enterprise follow-up with Bramble', 'crm', 1, ?3)",
+            params![hb_id, hb_name, now - 30_000],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
     let mut rt_raw = MobileGatewayRuntime::new(
         Arc::clone(&db),
         Arc::clone(&workspace),
@@ -1858,6 +1949,8 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
         "hostFingerprint": local.fingerprint,
         "seededThreadId": bramble_thread.id,
         "seededChannelId": exec_channel.id,
+        "seededApprovalId": seeded_stripe_approval_id,
+        "seededMessengerApprovalId": seeded_messenger_lock.approval.id,
     });
     println!("{ready_line}");
     let _ = std::io::stdout().flush();
@@ -1873,6 +1966,49 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
                 json!({ "heartbeatId": "hb-live-1", "headline": "Northstar Enterprise ready for follow-up" }),
             );
             println!("{{\"ack\":\"broadcast\"}}");
+            let _ = std::io::stdout().flush();
+        } else if trimmed == "push_approval" {
+            let aid = new_id("appr").unwrap_or_else(|_| format!("appr-{}", now_ms()));
+            let ts = now_ms();
+            if let Ok(conn) = db.lock_conn() {
+                let _ = conn.execute(
+                    "INSERT INTO action_approvals
+                     (id, minion_id, minion_name, minion_role_name, minion_character_id, minion_palette_id,
+                      app_id, app_name, app_icon_key, tool_name, action_title, risk_level,
+                      summary_fields_json, arguments_json, status, created_at)
+                     VALUES
+                     (?1, 'bot-sales', 'Bramble', 'Sales Lead', 'bramble', 'sky',
+                      NULL, 'Gmail', 'mail', 'send_email', 'Send Q4 proposal to Northstar CEO',
+                      'send', ?2, '{}', 'pending', ?3)",
+                    params![
+                        aid,
+                        json!([
+                            { "label": "To", "value": "elena@northstar.io" },
+                            { "label": "Subject", "value": "Updated Q4 Enterprise Proposal ($45k)" }
+                        ])
+                        .to_string(),
+                        ts,
+                    ],
+                );
+            }
+            if let Ok(card) = db.get_action_approval(&aid) {
+                rt.broadcast_event(
+                    "approval.requested",
+                    json!({
+                        "kind": "requested",
+                        "approval": card,
+                        "summary": card.action_title,
+                    }),
+                );
+            }
+            println!("{}", json!({ "ack": "push_approval", "approvalId": aid }));
+            let _ = std::io::stdout().flush();
+        } else if trimmed == "push_briefing" {
+            rt.broadcast_event(
+                "briefing.updated",
+                json!({ "kind": "briefing_updated" }),
+            );
+            println!("{{\"ack\":\"push_briefing\"}}");
             let _ = std::io::stdout().flush();
         } else if let Some(phone_id) = trimmed.strip_prefix("revoke ") {
             let res = rt.revoke_paired_phone(phone_id.trim(), Some("Owner revoked from desktop test".into()));
@@ -2980,7 +3116,10 @@ fn dispatch_encrypted_rpc(
             };
             let minions = db.list_minions().unwrap_or_default();
             let channels_count = db.list_channels().map(|c| c.len()).unwrap_or(0);
-            let pending_approvals_count = db.list_pending_approvals().map(|a| a.len()).unwrap_or(0);
+            let pending_approvals_count = db
+                .list_pending_approvals()
+                .map(|a| a.into_iter().filter(|x| x.status == "pending").count())
+                .unwrap_or(0);
             let paired_computers_count = db
                 .list_paired_computers_raw()
                 .map(|list| list.iter().filter(|c| c.status == "paired").count())
@@ -3478,8 +3617,53 @@ fn dispatch_encrypted_rpc(
             }))
         }
 
-        "muse.approvals.list" => {
-            let action_approvals = db.list_pending_approvals().unwrap_or_default();
+        // ---- Bucket M.04: Briefing & Unified Approvals Inbox (`briefing.*`, `approvals.*`) ----
+
+        "briefing.get" => {
+            let hours_back = req
+                .params
+                .get("hoursBack")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(24)
+                .clamp(1, 168);
+            match scheduler::build_morning_briefing(db, hours_back) {
+                Ok(snapshot) => ok(json!({ "briefing": snapshot })),
+                Err(e) => err("internal_error", &e),
+            }
+        }
+
+        "briefing.acknowledge" => {
+            if let Some(denied) = require_full_control("briefing.acknowledge") {
+                return denied;
+            }
+            let run_ids: Option<Vec<String>> = req
+                .params
+                .get("runIds")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+            match db.acknowledge_briefing_runs(run_ids.as_deref()) {
+                Ok(count) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "acknowledgedCount": count }))
+                }
+                Err(e) => err("internal_error", &e),
+            }
+        }
+
+        "approvals.list" | "muse.approvals.list" => {
+            let action_approvals: Vec<_> = db
+                .list_pending_approvals()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| a.status == "pending")
+                .collect();
             let pending_proposals: Vec<muse::MuseTask> = muse::get_muse_overview(db)
                 .map(|ov| {
                     ov.recent_tasks
@@ -3737,8 +3921,8 @@ fn dispatch_encrypted_rpc(
             }
         }
 
-        "muse.approvals.resolve" => {
-            if let Some(denied) = require_full_control("muse.approvals.resolve") {
+        "approvals.decide" | "muse.approvals.resolve" => {
+            if let Some(denied) = require_full_control(&req.method) {
                 return denied;
             }
             let target_kind = req
@@ -3882,17 +4066,29 @@ fn dispatch_encrypted_rpc(
                         decision.to_ascii_lowercase().as_str(),
                         "approve" | "approved"
                     );
-                    let delivered = match broker.decide(target_id, approved, note) {
+                    let delivered = match broker.decide(target_id, approved, note.clone()) {
                         Ok(d) => d,
                         Err(e) => return err("invalid_request", &e),
                     };
                     match db.get_action_approval(target_id) {
-                        Ok(card) => {
+                        Ok(mut card) => {
                             if !delivered && card.status == "pending" {
-                                return err(
-                                    "invalid_state",
-                                    "This approval request is no longer waiting.",
+                                let next_status = if approved { "approved" } else { "declined" };
+                                let _ = db.update_action_approval_status(
+                                    target_id,
+                                    next_status,
+                                    if approved { None } else { note.as_deref() },
+                                    Some(if approved {
+                                        "Approved from M Bots Mobile."
+                                    } else {
+                                        "Declined from M Bots Mobile."
+                                    }),
+                                    true,
+                                    true,
                                 );
+                                if let Ok(updated) = db.get_action_approval(target_id) {
+                                    card = updated;
+                                }
                             }
                             let _ = db.log_mobile_activity(
                                 "action_approval_resolved",
@@ -3906,11 +4102,24 @@ fn dispatch_encrypted_rpc(
                             if let Some(cb) = on_change {
                                 cb();
                             }
-                            ok(json!({
-                                "targetKind": "action_approval",
-                                "targetId": card.id,
-                                "approval": card,
-                            }))
+                            let ev = vec![(
+                                "approval.resolved".to_string(),
+                                json!({
+                                    "kind": "resolved",
+                                    "targetKind": "action_approval",
+                                    "targetId": card.id,
+                                    "status": card.status,
+                                    "approval": card,
+                                }),
+                            )];
+                            ok_with_events(
+                                json!({
+                                    "targetKind": "action_approval",
+                                    "targetId": card.id,
+                                    "approval": card,
+                                }),
+                                ev,
+                            )
                         }
                         Err(e) => err("invalid_request", &e),
                     }
@@ -5395,6 +5604,153 @@ mod tests {
         let msgs = fc.rpc("fc9", "chat.messages.list", json!({ "threadId": new_tid }));
         let cmsgs = fc.rpc("fc10", "channels.messages.list", json!({ "channelId": channel.id }));
         let all = format!("{created}{send1}{ch_send}{m1}{msgs}{cmsgs}");
+        assert!(!all.contains(canary), "Secret canary must never leak!");
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn b9_m04_briefing_approvals_messenger_locks_heartbeats_and_scope_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("MBots")).unwrap());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+
+        let canary = "sk-CANARY-M04-INBOX-SECRET-778899";
+        secrets.set("composio_api_key", canary).unwrap();
+        secrets
+            .set("muse_messenger:telegram_bot_token", canary)
+            .unwrap();
+
+        let now = now_ms();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO minions
+                 (id, name, role_id, character_id, palette_id, folder, permission_level, pinned_at, created_at, updated_at)
+                 VALUES ('bot-cfo', 'Penny', 'cfo', 'kip', 'mint', 'penny', 'ask', ?1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO action_approvals
+                 (id, minion_id, minion_name, minion_role_name, minion_character_id, minion_palette_id,
+                  app_name, tool_name, action_title, risk_level, summary_fields_json, arguments_json, status, created_at)
+                 VALUES ('appr-m04-1', 'bot-cfo', 'Penny', 'CFO', 'kip', 'mint',
+                         'Stripe', 'wire_invoice', 'Wire $2,400 invoice', 'money',
+                         '[{\"label\":\"Recipient\",\"value\":\"Northstar\"}]', '{}', 'pending', ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO automation_runs
+                 (id, minion_id, minion_name, minion_role_name, minion_character_id, minion_palette_id,
+                  automation_name, trigger_kind, status, summary_markdown, started_at, completed_at)
+                 VALUES ('run-m04-1', 'bot-cfo', 'Penny', 'CFO', 'kip', 'mint',
+                         'Morning Briefing', 'briefing', 'completed', 'All cashflow healthy.', ?1, ?1)",
+                params![now - 10_000],
+            )
+            .unwrap();
+        }
+        let tg_lock = muse_messengers::dispatch_messenger_approval_challenge(
+            &db,
+            muse_messengers::DispatchMessengerApprovalInput {
+                platform: "telegram".into(),
+                target_kind: "action_approval".into(),
+                target_id: "appr-tg-m04".into(),
+                risk_level: "money".into(),
+                summary: "Send $5,000 wire".into(),
+            },
+        )
+        .unwrap();
+
+        let rt = Arc::new(MobileGatewayRuntime::new_loopback_for_test_with_workspace(
+            Arc::clone(&db),
+            Arc::clone(&workspace),
+            Arc::clone(&secrets),
+        ));
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        let port = ov.bound_port.unwrap();
+
+        // 1. Read-only phone can read `briefing.get` and `approvals.list`, but gets `scope_denied` on `briefing.acknowledge` and `approvals.decide`!
+        let ro_inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("read_only".into()), None)
+            .unwrap();
+        let ro_code = normalize_pairing_code(ro_inv.pairing_code.as_deref().unwrap());
+        let mut ro = ws_connect_and_handshake(port, "pair", "phone-m04-ro", "lan", &ro_code, Some(&ro_inv.id))
+            .expect("pair ro");
+        assert_eq!(ro.rpc("ro0", "pair.complete", json!({}))["ok"], true);
+        let ro_brief = ro.rpc("ro1", "briefing.get", json!({ "hoursBack": 24 }));
+        assert_eq!(ro_brief["ok"], true);
+        assert_eq!(ro_brief["result"]["briefing"]["runs"].as_array().unwrap().len(), 1);
+        let ro_appr = ro.rpc("ro2", "approvals.list", json!({}));
+        assert_eq!(ro_appr["ok"], true);
+        assert_eq!(ro_appr["result"]["actionApprovals"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            ro.rpc("ro3", "briefing.acknowledge", json!({}))["error"]["code"],
+            "scope_denied"
+        );
+        assert_eq!(
+            ro.rpc(
+                "ro4",
+                "approvals.decide",
+                json!({ "targetKind": "action_approval", "targetId": "appr-m04-1", "decision": "approve" })
+            )["error"]["code"],
+            "scope_denied"
+        );
+
+        // 2. Full-control phone approves real action_approval, resolves Telegram high-risk lock, and acknowledges briefing!
+        let fc_inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("full_control".into()), None)
+            .unwrap();
+        let fc_code = normalize_pairing_code(fc_inv.pairing_code.as_deref().unwrap());
+        let mut fc = ws_connect_and_handshake(port, "pair", "phone-m04-fc", "lan", &fc_code, Some(&fc_inv.id))
+            .expect("pair fc");
+        assert_eq!(fc.rpc("fc0", "pair.complete", json!({}))["ok"], true);
+
+        let decided = fc.rpc(
+            "fc1",
+            "approvals.decide",
+            json!({
+                "targetKind": "action_approval",
+                "targetId": "appr-m04-1",
+                "decision": "approve"
+            }),
+        );
+        assert_eq!(decided["ok"], true);
+        assert_eq!(decided["result"]["approval"]["status"], "approved");
+        // Drain encrypted `approval.resolved` push event
+        let (_op, enc_ev) = read_ws_frame(&mut fc.reader, false).unwrap().unwrap();
+        let ev: JsonValue =
+            serde_json::from_slice(&fc.cipher.decrypt_frame_body(&enc_ev).unwrap()).unwrap();
+        assert_eq!(ev["event"], "approval.resolved");
+        assert_eq!(db.get_action_approval("appr-m04-1").unwrap().status, "approved");
+
+        let decided_tg = fc.rpc(
+            "fc2",
+            "approvals.decide",
+            json!({
+                "targetKind": "messenger_high_risk",
+                "targetId": tg_lock.approval.id,
+                "decision": "decline",
+                "note": "Hold until Monday"
+            }),
+        );
+        assert_eq!(decided_tg["ok"], true);
+        assert_eq!(decided_tg["result"]["approval"]["status"], "declined");
+
+        let ack_brief = fc.rpc("fc3", "briefing.acknowledge", json!({}));
+        assert_eq!(ack_brief["ok"], true);
+        assert_eq!(ack_brief["result"]["acknowledgedCount"], 1);
+
+        let all = format!("{ro_brief}{ro_appr}{decided}{decided_tg}{ack_brief}");
         assert!(!all.contains(canary), "Secret canary must never leak!");
 
         rt.shutdown();

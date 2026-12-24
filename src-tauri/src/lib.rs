@@ -763,6 +763,7 @@ fn send_channel_message_core(
 
     let user_msg_clone = user_message.clone();
     let approval_app = app.clone();
+    let approval_mobile = mobile.clone();
     let app_handle = app;
 
     thread::spawn(move || {
@@ -773,7 +774,25 @@ fn send_channel_message_core(
             fallback_fence: None,
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
                 if let Some(ref a) = approval_app {
-                    let _ = a.emit(ACTIONS_EVENT_NAME, ev);
+                    let _ = a.emit(ACTIONS_EVENT_NAME, &ev);
+                }
+                if let Some(ref mg) = approval_mobile {
+                    let event_name = if ev.kind == "requested" {
+                        "approval.requested"
+                    } else {
+                        "approval.resolved"
+                    };
+                    mg.broadcast_event(
+                        event_name,
+                        serde_json::json!({
+                            "kind": ev.kind,
+                            "targetKind": "action_approval",
+                            "targetId": ev.approval.id,
+                            "status": ev.approval.status,
+                            "summary": ev.approval.action_title,
+                            "approval": ev.approval,
+                        }),
+                    );
                 }
             }),
         };
@@ -1531,6 +1550,7 @@ fn send_message_core(
     let broker_arc = broker;
     let browser_arc = browser;
     let approval_app = app.clone();
+    let approval_mobile = mobile.clone();
     let app_handle = app;
 
     let minion_id = minion.id.clone();
@@ -1560,7 +1580,25 @@ fn send_message_core(
             fallback_fence: Some(fence.clone()),
             on_approval: Arc::new(move |ev: ActionApprovalEvent| {
                 if let Some(ref a) = approval_app {
-                    let _ = a.emit(ACTIONS_EVENT_NAME, ev);
+                    let _ = a.emit(ACTIONS_EVENT_NAME, &ev);
+                }
+                if let Some(ref mg) = approval_mobile {
+                    let event_name = if ev.kind == "requested" {
+                        "approval.requested"
+                    } else {
+                        "approval.resolved"
+                    };
+                    mg.broadcast_event(
+                        event_name,
+                        serde_json::json!({
+                            "kind": ev.kind,
+                            "targetKind": "action_approval",
+                            "targetId": ev.approval.id,
+                            "status": ev.approval.status,
+                            "summary": ev.approval.action_title,
+                            "approval": ev.approval,
+                        }),
+                    );
                 }
             }),
         };
@@ -2388,12 +2426,23 @@ fn decide_action_approval(
     note: Option<String>,
     db: tauri::State<'_, Arc<Database>>,
     broker: tauri::State<'_, Arc<ApprovalBroker>>,
+    mobile: tauri::State<'_, Arc<mobile_gateway::MobileGatewayRuntime>>,
 ) -> Result<ActionApproval, String> {
     let delivered = broker.decide(&approval_id, approved, note)?;
     let card = db.get_action_approval(&approval_id)?;
     if !delivered && card.status == "pending" {
         return Err("This approval request is no longer waiting.".into());
     }
+    mobile.broadcast_event(
+        "approval.resolved",
+        serde_json::json!({
+            "kind": "resolved",
+            "targetKind": "action_approval",
+            "targetId": card.id,
+            "status": card.status,
+            "approval": card,
+        }),
+    );
     Ok(card)
 }
 
@@ -2711,6 +2760,10 @@ fn build_scheduler_ctx(app: &tauri::AppHandle) -> Result<SchedulerContext, Strin
     let browser = Arc::clone(app.state::<Arc<BrowserManager>>().inner());
     let app_for_approval = app.clone();
     let app_for_auto = app.clone();
+    let mobile_for_approval = app
+        .try_state::<Arc<mobile_gateway::MobileGatewayRuntime>>()
+        .map(|s| Arc::clone(s.inner()));
+    let mobile_for_auto = mobile_for_approval.clone();
     Ok(SchedulerContext {
         db,
         workspace,
@@ -2720,10 +2773,35 @@ fn build_scheduler_ctx(app: &tauri::AppHandle) -> Result<SchedulerContext, Strin
         broker,
         browser,
         on_approval: Arc::new(move |ev: ActionApprovalEvent| {
-            let _ = app_for_approval.emit(ACTIONS_EVENT_NAME, ev);
+            let _ = app_for_approval.emit(ACTIONS_EVENT_NAME, &ev);
+            if let Some(ref mg) = mobile_for_approval {
+                let event_name = if ev.kind == "requested" {
+                    "approval.requested"
+                } else {
+                    "approval.resolved"
+                };
+                mg.broadcast_event(
+                    event_name,
+                    serde_json::json!({
+                        "kind": ev.kind,
+                        "targetKind": "action_approval",
+                        "targetId": ev.approval.id,
+                        "status": ev.approval.status,
+                        "summary": ev.approval.action_title,
+                        "approval": ev.approval,
+                    }),
+                );
+            }
         }),
         on_automation_event: Arc::new(move |ev: AutomationUiEvent| {
-            let _ = app_for_auto.emit(AUTOMATIONS_EVENT_NAME, ev);
+            let _ = app_for_auto.emit(AUTOMATIONS_EVENT_NAME, &ev);
+            if let Some(ref mg) = mobile_for_auto {
+                if ev.kind == "briefing_updated"
+                    || ev.run.as_ref().is_some_and(|r| r.status != "running")
+                {
+                    mg.broadcast_event("briefing.updated", serde_json::json!(ev));
+                }
+            }
         }),
     })
 }
@@ -4584,6 +4662,8 @@ pub fn run(started_at: Instant) {
                     }
                 }
             }));
+            let mobile_for_sched_approval = Arc::clone(&mobile_arc);
+            let mobile_for_sched_auto = Arc::clone(&mobile_arc);
             scheduler_arc.start_background_loop(SchedulerContext {
                 db: Arc::clone(&db_arc),
                 workspace: Arc::clone(&ws_arc),
@@ -4593,10 +4673,31 @@ pub fn run(started_at: Instant) {
                 broker: Arc::clone(&broker_arc),
                 browser: Arc::clone(&browser_arc),
                 on_approval: Arc::new(move |ev: ActionApprovalEvent| {
-                    let _ = app_handle_approval.emit(ACTIONS_EVENT_NAME, ev);
+                    let _ = app_handle_approval.emit(ACTIONS_EVENT_NAME, &ev);
+                    let event_name = if ev.kind == "requested" {
+                        "approval.requested"
+                    } else {
+                        "approval.resolved"
+                    };
+                    mobile_for_sched_approval.broadcast_event(
+                        event_name,
+                        serde_json::json!({
+                            "kind": ev.kind,
+                            "targetKind": "action_approval",
+                            "targetId": ev.approval.id,
+                            "status": ev.approval.status,
+                            "summary": ev.approval.action_title,
+                            "approval": ev.approval,
+                        }),
+                    );
                 }),
                 on_automation_event: Arc::new(move |ev: AutomationUiEvent| {
-                    let _ = app_handle_auto.emit(AUTOMATIONS_EVENT_NAME, ev);
+                    let _ = app_handle_auto.emit(AUTOMATIONS_EVENT_NAME, &ev);
+                    if ev.kind == "briefing_updated"
+                        || ev.run.as_ref().is_some_and(|r| r.status != "running")
+                    {
+                        mobile_for_sched_auto.broadcast_event("briefing.updated", serde_json::json!(ev));
+                    }
                 }),
             });
 

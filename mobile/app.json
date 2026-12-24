@@ -2,7 +2,7 @@
   "expo": {
     "name": "M Bots",
     "slug": "mbots-mobile",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "scheme": "mbots-mobile",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -17,7 +17,7 @@
     },
     "android": {
       "package": "com.mbots.mobile",
-      "versionCode": 3,
+      "versionCode": 4,
       "adaptiveIcon": {
         "backgroundColor": "#090909",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -27,6 +27,9 @@
       "permissions": [
         "CAMERA",
         "RECORD_AUDIO",
+        "POST_NOTIFICATIONS",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_DATA_SYNC",
         "INTERNET",
         "ACCESS_NETWORK_STATE",
         "VIBRATE"
@@ -43,6 +46,13 @@
       ],
       "expo-secure-store",
       "expo-sqlite",
+      [
+        "expo-notifications",
+        {
+          "color": "#D71921",
+          "defaultChannel": "mbots_approvals"
+        }
+      ],
       "./plugins/withMbotsAndroidConfig",
       [
         "expo-speech-recognition",

@@ -185,8 +185,23 @@ export const CHAT_MOBILE_EVENTS = [
   'channel.handoff',
 ] as const;
 
+export const INBOX_MOBILE_RPC_METHODS = [
+  'briefing.get',
+  'briefing.acknowledge',
+  'approvals.list',
+  'approvals.decide',
+] as const;
+
+export const INBOX_MOBILE_EVENTS = [
+  'approval.requested',
+  'approval.resolved',
+  'briefing.updated',
+] as const;
+
 export type ChatMobileRpcMethod = (typeof CHAT_MOBILE_RPC_METHODS)[number];
 export type ChatMobileEventName = (typeof CHAT_MOBILE_EVENTS)[number];
+export type InboxMobileRpcMethod = (typeof INBOX_MOBILE_RPC_METHODS)[number];
+export type InboxMobileEventName = (typeof INBOX_MOBILE_EVENTS)[number];
 
 export type MuseMobileRpcMethod = (typeof MUSE_MOBILE_RPC_METHODS)[number];
 export type MuseMobileEventName = (typeof MUSE_MOBILE_EVENTS)[number];
@@ -197,12 +212,14 @@ export type MobileRpcMethod =
   | 'host.identity'
   | 'workspace.summary'
   | ChatMobileRpcMethod
+  | InboxMobileRpcMethod
   | MuseMobileRpcMethod;
 
 export type MobileEventName =
   | 'session.revoked'
   | 'host.status_changed'
   | ChatMobileEventName
+  | InboxMobileEventName
   | MuseMobileEventName;
 
 export type MuseApprovalTargetKind =
@@ -401,6 +418,130 @@ export interface MuseApprovalRequestedEventPayload {
   riskTier: 'routine' | 'high_risk';
   platform?: 'telegram' | 'whatsapp' | string;
   summary: string;
+}
+
+// ---- Bucket M.04: Briefing, Unified Approval Cards & Heartbeats ----
+
+export interface MobileApprovalSummaryField {
+  label: string;
+  value: string;
+}
+
+export interface MobileActionApproval {
+  id: string;
+  threadId: string | null;
+  channelId: string | null;
+  messageId: string | null;
+  minionId: string | null;
+  minionName: string;
+  minionRoleName: string;
+  minionCharacterId: string;
+  minionPaletteId: string;
+  appId: string | null;
+  appName: string;
+  appIconKey: string;
+  toolName: string;
+  actionTitle: string;
+  riskLevel: 'send' | 'money' | 'write' | string;
+  summaryFields: MobileApprovalSummaryField[];
+  status: string;
+  decisionNote: string | null;
+  resultSummary: string | null;
+  createdAt: number;
+  decidedAt: number | null;
+  completedAt: number | null;
+}
+
+export interface MobileMessengerHighRiskApproval {
+  id: string;
+  platform: 'telegram' | 'whatsapp' | string;
+  targetKind: string;
+  targetId: string;
+  riskTier: string;
+  codeHint: string;
+  summary: string;
+  status: string;
+  expiresAt: number;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+export interface MobileAutomationRun {
+  id: string;
+  automationId: string | null;
+  minionId: string | null;
+  minionName: string;
+  minionRoleName: string;
+  minionCharacterId: string;
+  minionPaletteId: string;
+  automationName: string;
+  triggerKind: 'scheduled' | 'manual' | 'catch_up' | 'briefing' | string;
+  status: 'running' | 'completed' | 'needs_approval' | 'failed' | 'stopped' | string;
+  providerId: string | null;
+  modelId: string | null;
+  usedBackupModel: boolean;
+  backupReason: string | null;
+  summaryMarkdown: string;
+  errorText: string | null;
+  acknowledgedAt: number | null;
+  startedAt: number;
+  completedAt: number | null;
+}
+
+export interface MobileBriefingSnapshot {
+  greeting: string;
+  runs: MobileAutomationRun[];
+  pendingApprovals: MobileActionApproval[];
+  unreadCount: number;
+  completedCount: number;
+  backupUsedCount: number;
+  needsApprovalCount: number;
+  failedCount: number;
+  latestDigest: MobileAutomationRun | null;
+}
+
+export interface MobileMuseHeartbeat {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;
+  intervalMinutes: number;
+  quietWhenCalm: boolean;
+  enabled: boolean;
+  lastRunAt: number | null;
+  lastStatus: string;
+  lastSummary: string;
+  nextRunAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileMuseHeartbeatRun {
+  id: string;
+  heartbeatId: string;
+  heartbeatName: string;
+  status: 'calm' | 'attention' | 'dismissed' | 'error' | string;
+  headline: string;
+  detail: string;
+  actionPrompt: string;
+  targetKind: string | null;
+  unread: boolean;
+  createdAt: number;
+  acknowledgedAt: number | null;
+}
+
+export interface MobileApprovalEventPayload {
+  kind: 'requested' | 'resolved' | string;
+  approval?: MobileActionApproval;
+  targetKind?: MuseApprovalTargetKind;
+  targetId?: string;
+  status?: string;
+  summary?: string;
+}
+
+export interface MobileBriefingUpdatedPayload {
+  kind: string;
+  run?: MobileAutomationRun | null;
 }
 
 export interface PairCompleteResult {

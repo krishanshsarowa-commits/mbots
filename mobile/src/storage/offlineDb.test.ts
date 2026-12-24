@@ -234,4 +234,77 @@ describe('Offline SQLite Cache & Keystore TokenVault (D-M4, D-M5)', () => {
     expect(cache.listChannels('pc-1')).toHaveLength(0);
     expect(cache.listMessages('pc-1', 'th-1')).toHaveLength(0);
   });
+
+  it('caches approvals inbox, briefing, heartbeats, and workspaceMode / backgroundAlerts preferences (M.04)', () => {
+    const cache = new InMemoryOfflineCache();
+    cache.upsertComputer(sampleComputer('pc-1', 'Main PC', true));
+
+    // Defaults: Full M Bots primary area ('mbots'), background foreground service OFF by default
+    expect(cache.getPreferences().workspaceMode).toBe('mbots');
+    expect(cache.getPreferences().backgroundAlertsEnabled).toBe(false);
+
+    cache.setPreference('workspace_mode', 'muse');
+    cache.setPreference('background_alerts_enabled', '1');
+    expect(cache.getPreferences().workspaceMode).toBe('muse');
+    expect(cache.getPreferences().backgroundAlertsEnabled).toBe(true);
+
+    cache.saveApprovalsInbox('pc-1', {
+      actionApprovals: [],
+      pendingProposals: [],
+      highRiskMessengerLocks: [
+        {
+          id: 'mappr-1',
+          platform: 'telegram',
+          targetKind: 'action_approval',
+          targetId: 'appr-1',
+          riskTier: 'high_risk',
+          codeHint: 'AB12',
+          summary: 'Delete Q3 deck',
+          status: 'blocked_desktop_only',
+          expiresAt: Date.now() + 60000,
+          createdAt: Date.now(),
+          resolvedAt: null,
+        },
+      ],
+    });
+    expect(cache.getApprovalsInbox('pc-1')?.highRiskMessengerLocks).toHaveLength(1);
+
+    cache.saveBriefing('pc-1', {
+      greeting: 'Good morning',
+      runs: [],
+      pendingApprovals: [],
+      unreadCount: 2,
+      completedCount: 3,
+      backupUsedCount: 0,
+      needsApprovalCount: 1,
+      failedCount: 0,
+      latestDigest: null,
+    });
+    expect(cache.getBriefing('pc-1')?.completedCount).toBe(3);
+
+    cache.saveHeartbeats('pc-1', {
+      heartbeats: [],
+      unreadRuns: [
+        {
+          id: 'mhr-1',
+          heartbeatId: 'hb-1',
+          heartbeatName: 'Deals Monitor',
+          status: 'attention',
+          headline: 'Northstar waiting',
+          detail: 'Review pricing',
+          actionPrompt: 'Review',
+          targetKind: 'crm',
+          unread: true,
+          createdAt: Date.now(),
+          acknowledgedAt: null,
+        },
+      ],
+    });
+    expect(cache.getHeartbeats('pc-1')?.unreadRuns).toHaveLength(1);
+
+    cache.clearWorkspaceCache();
+    expect(cache.getApprovalsInbox('pc-1')).toBeNull();
+    expect(cache.getBriefing('pc-1')).toBeNull();
+    expect(cache.getHeartbeats('pc-1')).toBeNull();
+  });
 });
