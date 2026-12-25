@@ -29,7 +29,7 @@ Across all 9 agile buckets (`M.01`–`M.09`), every Charter capability, security
 | **M.06** | `68061fe` | Usage Dashboard (`24H/7D/30D/90D`, cost, tokens, `SHARED · N` quota collapse, budget alerts) + Mobile CRM (`#1`: pipeline, deals, contacts, notes, version-pinned follow-up approvals) | Approved |
 | **M.07** | `630cc63` | Self-hostable zero-knowledge E2EE Relay (`relay/`: standalone Node + Dockerfile + Cloudflare Worker), desktop Rust outbound Relay tunnel (`0` new crates), automatic 4-route waterfall (`LAN → Tailscale → Cloudflare → Relay`) | Approved |
 | **M.08** | `e348f30` | Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` Share-to-M-Bots (`#8`) + Pure-Rust CDP Screencast & Remote Browser Live View (`#11`, Take/Release Control, tap/scroll/type/key/URL/nav) | Approved |
-| **M.09** | *(this branch)* | Disconnect-during-approval recovery guard, dynamic `v1.0.0` release polish, zero-warning Kotlin module, desktop 50-bot cold-start verification (`944 ms`), timed 5-minute Android 15 walkthrough, final `v1.0.0` `arm64-v8a` APK (`36.91 MB`) | Pending final sign-off |
+| **M.09** | `9cea75e` | Disconnect-during-approval recovery guard, dynamic `v1.0.0` release polish, zero-warning Kotlin module, desktop 50-bot cold-start verification (`944 ms`), timed 5-minute Android 15 walkthrough, final `v1.0.0` `arm64-v8a` APK (`36.91 MB`) | Approved (2026-12-25) |
 
 ---
 

@@ -3,7 +3,7 @@
 - **Branch:** `b9-m09-acceptance-release-apk` (branched from approved M.08 `e348f30`)
 - **Date:** 2026-12-25
 - **Mobile Release:** **`v1.0.0`** (`com.mbots.mobile`, Android `versionCode: 9`, protocol `mbots-mobile-v1` + `muse-v1`)
-- **Status:** **READY FOR FINAL OWNER SIGN-OFF**
+- **Status:** **APPROVED BY OWNER (2026-12-25)**
 - **Charter:** [B9-MOBILE-CHARTER.md](../B9-MOBILE-CHARTER.md) · **Full Release Readiness Report:** [B9-MOBILE-RELEASE-READINESS.md](../B9-MOBILE-RELEASE-READINESS.md)
 
 ---
@@ -92,4 +92,4 @@ Executed live on `v1.0.0` (`versionCode: 9`) APK against the real compiled Rust 
 
 ## 6. Owner Sign-Off
 
-- [ ] **Owner Review & Final Sign-Off of Bucket M.09 (`v1.0.0`) & Bucket B9 Mobile Release**
+- [x] **Owner Review & Final Sign-Off of Bucket M.09 (`v1.0.0`) & Bucket B9 Mobile Release** *(Approved 2026-12-25)*
