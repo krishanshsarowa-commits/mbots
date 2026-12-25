@@ -48,6 +48,7 @@ import type { BotExpression } from '../minions/sprites';
 import {
   GatewayClientError,
   MbotsGatewayClient,
+  probeGatewayHealth,
   type MobileApprovalsInboxResult,
   type MobileConnectedAppsResult,
   type MobileHeartbeatsListResult,
@@ -58,6 +59,12 @@ import {
   type MobileRolesAndOptionsResult,
   type MusePulseOverviewResult,
 } from '../net/gatewayClient';
+import {
+  buildOrderedRouteCandidates,
+  mergeAvailableRoutes,
+  pickHigherPriorityRoutes,
+  withUpdatedRelayRoute,
+} from '../lib/routeWaterfall';
 import {
   formatAlertForEvent,
   initializeLocalNotifications,
@@ -168,6 +175,12 @@ interface MobileAppState {
   pingActiveComputer: () => Promise<number | null>;
   selectComputer: (hostDeviceId: string) => Promise<void>;
   setHomeComputer: (hostDeviceId: string) => void;
+  updateComputerRelayUrl: (hostDeviceId: string, relayUrl: string) => Promise<void>;
+  probeFastestRoute: () => Promise<{
+    upgraded: boolean;
+    routeKind: MobileRouteKind | null;
+    message: string;
+  }>;
   forgetComputer: (hostDeviceId: string) => Promise<void>;
   clearOfflineCache: () => void;
   setThemePreference: (pref: ThemePreference) => void;
@@ -321,7 +334,7 @@ interface MobileAppState {
 }
 
 const gatewayClient = new MbotsGatewayClient();
-const APP_VERSION = '0.6.0';
+const APP_VERSION = '0.7.0';
 let outboxCounter = 0;
 
 const EMPTY_APPROVALS: MobileApprovalsInboxResult = {
@@ -383,42 +396,6 @@ function pickInitialComputer(
     if (matched) return matched;
   }
   return computers[0] ?? null;
-}
-
-function buildRouteCandidates(computer: PairedComputerRecord): Array<{
-  routeKind: MobileRouteKind;
-  wsUrl: string;
-}> {
-  const ordered: Array<{ routeKind: MobileRouteKind; wsUrl: string }> = [];
-  const seen = new Set<string>();
-  const add = (routeKind: MobileRouteKind, wsUrl: string) => {
-    const clean = wsUrl.trim();
-    if (!clean || routeKind === 'relay') return;
-    try {
-      const u = new URL(clean);
-      if (u.port) {
-        const p = Number(u.port);
-        if (!Number.isInteger(p) || p < 1 || p > 65535) return;
-      }
-    } catch {
-      return;
-    }
-    const key = `${routeKind}|${clean}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    ordered.push({ routeKind, wsUrl: clean });
-  };
-
-  add(computer.activeRouteKind, computer.wsUrl);
-  const priority: MobileRouteKind[] = ['lan', 'tailscale', 'cloudflare'];
-  for (const rk of priority) {
-    for (const r of computer.availableRoutes) {
-      if (r.routeKind === rk && r.enabled && r.endpoint) {
-        add(rk, r.endpoint);
-      }
-    }
-  }
-  return ordered;
 }
 
 function mapMusePulse(
@@ -867,23 +844,20 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           gatewayClient.ping().catch(() => null),
         ]);
 
-        const availableRoutes: AvailableRouteRecord[] =
+        const existing = cache
+          .listComputers()
+          .find((c) => c.hostDeviceId === pairResult.hostDeviceId);
+        const availableRoutes: AvailableRouteRecord[] = mergeAvailableRoutes(
+          existing?.availableRoutes ?? [],
           identity?.availableRoutes?.map((r) => ({
             routeKind: r.routeKind,
             enabled: r.enabled,
             endpoint: r.endpoint,
-          })) ?? [
-            {
-              routeKind: session.routeKind,
-              enabled: true,
-              endpoint: session.wsUrl,
-            },
-          ];
+          })),
+          { routeKind: session.routeKind, wsUrl: session.wsUrl },
+        );
 
         const now = Date.now();
-        const existing = cache
-          .listComputers()
-          .find((c) => c.hostDeviceId === pairResult.hostDeviceId);
         const record: PairedComputerRecord = {
           hostDeviceId: pairResult.hostDeviceId,
           displayName: identity?.hostDisplayName || pairResult.hostDisplayName,
@@ -1012,7 +986,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const phoneId = get().phoneId ?? (await defaultTokenVault.getOrCreatePhoneId());
       set({ phoneId, connectionState: 'connecting', connectionError: null });
 
-      const candidates = buildRouteCandidates(computer);
+      const candidates = buildOrderedRouteCandidates(computer);
       let lastErr: Error | null = null;
 
       for (const candidate of candidates) {
@@ -1028,10 +1002,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
             platform: Platform.OS === 'ios' ? 'ios' : 'android',
             osVersion: `${Platform.OS} ${String(Platform.Version)}`,
             appVersion: APP_VERSION,
-            timeoutMs: 4500,
+            timeoutMs: candidate.connectTimeoutMs,
+          });
+
+          cache.upsertComputer({
+            ...computer,
+            activeRouteKind: session.routeKind,
+            wsUrl: session.wsUrl,
+            lastSeenAt: Date.now(),
           });
 
           set({
+            computers: cache.listComputers(),
             connectionState: 'online',
             activeRouteKind: session.routeKind,
             connectionError: null,
@@ -1128,16 +1110,22 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         const now = Date.now();
         const hostName = identity?.hostDisplayName || summary.hostDisplayName || existing?.displayName || 'M Bots Desktop';
         if (existing) {
+          const liveSess = gatewayClient.session;
           cache.upsertComputer({
             ...existing,
             displayName: hostName,
             hostPlatform: identity?.hostPlatform || existing.hostPlatform,
-            availableRoutes:
+            activeRouteKind: liveSess?.routeKind ?? existing.activeRouteKind,
+            wsUrl: liveSess?.wsUrl ?? existing.wsUrl,
+            availableRoutes: mergeAvailableRoutes(
+              existing.availableRoutes,
               identity?.availableRoutes?.map((r) => ({
                 routeKind: r.routeKind,
                 enabled: r.enabled,
                 endpoint: r.endpoint,
-              })) ?? existing.availableRoutes,
+              })),
+              liveSess ? { routeKind: liveSess.routeKind, wsUrl: liveSess.wsUrl } : undefined,
+            ),
             lastSeenAt: now,
             lastSyncedAt: now,
           });
@@ -1281,6 +1269,140 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const cache = getOfflineCache();
       cache.setHomeComputer(hostDeviceId);
       set({ computers: cache.listComputers() });
+    },
+
+    updateComputerRelayUrl: async (hostDeviceId, relayUrl) => {
+      const cache = getOfflineCache();
+      const comp = cache.listComputers().find((c) => c.hostDeviceId === hostDeviceId);
+      if (!comp) throw new Error('Paired computer not found.');
+      const nextRoutes = withUpdatedRelayRoute(comp.availableRoutes, hostDeviceId, relayUrl);
+      cache.upsertComputer({
+        ...comp,
+        availableRoutes: nextRoutes,
+      });
+      set({ computers: cache.listComputers() });
+      if (
+        get().activeHostDeviceId === hostDeviceId &&
+        get().connectionState === 'offline' &&
+        relayUrl.trim().length > 0
+      ) {
+        await get().connectActiveComputer();
+      }
+    },
+
+    probeFastestRoute: async () => {
+      const activeId = get().activeHostDeviceId;
+      if (!activeId) {
+        return { upgraded: false, routeKind: null, message: 'No computer selected.' };
+      }
+      const cache = getOfflineCache();
+      const computer = cache.listComputers().find((c) => c.hostDeviceId === activeId);
+      if (!computer || computer.status === 'revoked') {
+        return { upgraded: false, routeKind: null, message: 'Computer is not paired.' };
+      }
+
+      // If currently offline, run the full 4-route waterfall (LAN -> Tailscale -> Cloudflare -> Relay).
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        await get().connectActiveComputer();
+        const nextRoute = get().activeRouteKind;
+        const ok = get().connectionState === 'online' && nextRoute !== null;
+        return {
+          upgraded: ok,
+          routeKind: nextRoute,
+          message: ok
+            ? `Connected via ${nextRoute!.toUpperCase()}.`
+            : get().connectionError ?? 'All configured routes are currently unreachable.',
+        };
+      }
+
+      const currentRoute = get().activeRouteKind ?? computer.activeRouteKind;
+      const faster = pickHigherPriorityRoutes(computer, currentRoute);
+      if (faster.length === 0) {
+        const ms = await get().pingActiveComputer();
+        return {
+          upgraded: false,
+          routeKind: currentRoute,
+          message: `Already on fastest route (${currentRoute.toUpperCase()}${ms ? ` · ${ms}ms` : ''}).`,
+        };
+      }
+
+      // Probe higher-priority direct routes WITHOUT dropping the active Relay session first!
+      let reachableCandidate: (typeof faster)[number] | null = null;
+      for (const candidate of faster) {
+        try {
+          const health = await probeGatewayHealth(candidate.wsUrl, candidate.connectTimeoutMs);
+          if (health.hostDeviceId === computer.hostDeviceId) {
+            reachableCandidate = candidate;
+            break;
+          }
+        } catch {
+          // Try next higher-priority candidate
+        }
+      }
+
+      if (!reachableCandidate) {
+        return {
+          upgraded: false,
+          routeKind: currentRoute,
+          message: `Direct routes unreachable — staying securely on ${currentRoute.toUpperCase()}.`,
+        };
+      }
+
+      const token = await defaultTokenVault.getDeviceToken(activeId);
+      if (!token) {
+        return {
+          upgraded: false,
+          routeKind: currentRoute,
+          message: 'Session key missing — staying on active route.',
+        };
+      }
+      const phoneId = get().phoneId ?? (await defaultTokenVault.getOrCreatePhoneId());
+
+      try {
+        const session = await gatewayClient.connectSession({
+          wsUrl: reachableCandidate.wsUrl,
+          routeKind: reachableCandidate.routeKind,
+          deviceToken: token,
+          expectedHostDeviceId: computer.hostDeviceId,
+          expectedHostFingerprint: computer.hostFingerprint,
+          phoneId,
+          displayName: get().phoneDisplayName,
+          platform: Platform.OS === 'ios' ? 'ios' : 'android',
+          osVersion: `${Platform.OS} ${String(Platform.Version)}`,
+          appVersion: APP_VERSION,
+          timeoutMs: 2500,
+        });
+        cache.upsertComputer({
+          ...computer,
+          activeRouteKind: session.routeKind,
+          wsUrl: session.wsUrl,
+          lastSeenAt: Date.now(),
+        });
+        set({
+          computers: cache.listComputers(),
+          connectionState: 'online',
+          activeRouteKind: session.routeKind,
+          connectionError: null,
+        });
+        await get().refreshActiveComputer();
+        await get().flushOutbox();
+        return {
+          upgraded: true,
+          routeKind: session.routeKind,
+          message: `Upgraded to faster route (${session.routeKind.toUpperCase()}).`,
+        };
+      } catch {
+        // Fallback immediately back onto the waterfall so we never leave the user stranded.
+        await get().connectActiveComputer();
+        const fallbackRoute = get().activeRouteKind;
+        return {
+          upgraded: false,
+          routeKind: fallbackRoute,
+          message: fallbackRoute
+            ? `Direct handshake failed — connected via ${fallbackRoute.toUpperCase()}.`
+            : 'Reconnect interrupted — tap Retry to reconnect.',
+        };
+      }
     },
 
     forgetComputer: async (hostDeviceId) => {

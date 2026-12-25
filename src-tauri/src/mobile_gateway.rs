@@ -36,7 +36,7 @@ use serde_json::{json, Value as JsonValue};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -79,6 +79,10 @@ const MAX_MOBILE_ACTIVITY_ROWS: i64 = 2000;
 const SOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_HOST_TOKEN_SECRET_KEY: &str = "mobile_relay_host_token";
+const RELAY_PULL_WAIT_MS: u64 = 3000;
+const RELAY_PULL_TIMEOUT: Duration = Duration::from_secs(6);
+const RELAY_PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn invite_secret_key(invite_id: &str) -> String {
     format!("mobile_invite_code:{invite_id}")
@@ -143,6 +147,104 @@ fn url_encode_component(input: &str) -> String {
             _ => {
                 out.push_str(&format!("%{b:02X}"));
             }
+        }
+    }
+    out
+}
+
+fn is_loopback_relay_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]" | "10.0.2.2")
+}
+
+/// Validates and normalizes a self-hosted Relay URL into `(http_base, phone_ws_url)`.
+/// Public relays require TLS (`https://` or `wss://`); plaintext `http://`/`ws://` is allowed
+/// strictly for loopback hosts (`127.0.0.1`, `localhost`, `[::1]`, `10.0.2.2`).
+pub fn normalize_relay_urls(raw: &str, host_device_id: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Relay URL is empty.".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Relay URL cannot contain spaces or control characters.".into());
+    }
+
+    let (is_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (false, r)
+    } else {
+        return Err("Relay URL must start with https:// or wss://.".into());
+    };
+
+    let without_frag = rest.split('#').next().unwrap_or("");
+    let without_query = without_frag.split('?').next().unwrap_or("");
+    let (authority, raw_path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Enter a valid Relay host (for example https://relay.yourdomain.com).".into());
+    }
+
+    let host_only = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some(end_idx) = after_bracket.find(']') else {
+            return Err("Invalid IPv6 host in Relay URL.".into());
+        };
+        &authority[..=end_idx + 1]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host_only.is_empty() {
+        return Err("Enter a valid Relay host.".into());
+    }
+    if !is_tls && !is_loopback_relay_host(host_only) {
+        return Err(
+            "Public Relay URLs must start with https:// or wss://. Local http:// is only allowed for localhost/127.0.0.1."
+                .into(),
+        );
+    }
+
+    let mut clean_path = raw_path.trim_end_matches('/');
+    for suffix in ["/ws/mobile", "/relay/host/pull", "/relay/host/push", "/relay", "/health"] {
+        if let Some(stripped) = clean_path.strip_suffix(suffix) {
+            clean_path = stripped.trim_end_matches('/');
+        }
+    }
+
+    let http_scheme = if is_tls { "https" } else { "http" };
+    let ws_scheme = if is_tls { "wss" } else { "ws" };
+    let http_base = format!("{http_scheme}://{authority}{clean_path}");
+    let phone_ws_url = format!(
+        "{ws_scheme}://{authority}{clean_path}/ws/mobile?host={}",
+        url_encode_component(host_device_id)
+    );
+    Ok((http_base, phone_ws_url))
+}
+
+fn encode_standard_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
         }
     }
     out
@@ -402,13 +504,12 @@ impl Database {
         }
         if let Some(relay) = input.relay_url {
             let trimmed = relay.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with("wss://")
-                && !trimmed.starts_with("https://")
-            {
-                return Err("Relay URL must start with https:// or wss://.".into());
+            if trimmed.is_empty() {
+                cfg.relay_url = String::new();
+            } else {
+                let (http_base, _) = normalize_relay_urls(trimmed, "validate-host")?;
+                cfg.relay_url = http_base.chars().take(256).collect();
             }
-            cfg.relay_url = trimmed.chars().take(256).collect();
         }
         cfg.updated_at = now_ms();
         let conn = self.lock_conn()?;
@@ -589,39 +690,229 @@ impl Database {
     }
 }
 
-// ---- Active Live Session Registry ----
+// ---- Active Live Session Registry (Unified Direct TCP + Zero-Knowledge E2EE Relay) ----
+
+fn is_loopback_http_url(http_base: &str) -> bool {
+    let rest = http_base
+        .strip_prefix("http://")
+        .or_else(|| http_base.strip_prefix("https://"))
+        .unwrap_or(http_base);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after
+            .find(']')
+            .map(|end| &authority[..=end + 1])
+            .unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    is_loopback_relay_host(host)
+}
+
+fn build_relay_http_agent(timeout: Duration, is_loopback: bool) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .http_status_as_error(false);
+    if is_loopback {
+        builder = builder.proxy(None);
+    }
+    builder.build().new_agent()
+}
+
+fn relay_push_frames(
+    relay_http_base: &str,
+    host_id: &str,
+    host_token: &str,
+    is_loopback: bool,
+    frames: Vec<JsonValue>,
+) -> bool {
+    let url = format!("{}/relay/host/push", relay_http_base.trim_end_matches('/'));
+    let agent = build_relay_http_agent(RELAY_PUSH_TIMEOUT, is_loopback);
+    match agent
+        .post(&url)
+        .header("X-Mbots-Host-Id", host_id)
+        .header("X-Mbots-Host-Token", host_token)
+        .send_json(json!({ "frames": frames }))
+    {
+        Ok(resp) => resp.status().as_u16() == 200,
+        Err(_) => false,
+    }
+}
+
+fn relay_notify_host_close(
+    relay_http_base: &str,
+    host_id: &str,
+    host_token: &str,
+    is_loopback: bool,
+) {
+    let url = format!("{}/relay/host/close", relay_http_base.trim_end_matches('/'));
+    let agent = build_relay_http_agent(Duration::from_secs(2), is_loopback);
+    let _ = agent
+        .post(&url)
+        .header("X-Mbots-Host-Id", host_id)
+        .header("X-Mbots-Host-Token", host_token)
+        .send_json(json!({}));
+}
+
+#[derive(Clone)]
+enum PhoneFrameSink {
+    Direct(Arc<Mutex<TcpStream>>),
+    Relay {
+        conn_id: String,
+        relay_http_base: String,
+        host_id: String,
+        host_token: String,
+        is_loopback: bool,
+        push_lock: Arc<Mutex<()>>,
+    },
+}
+
+impl PhoneFrameSink {
+    fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+
+    fn send_text(&self, text: &str) -> bool {
+        match self {
+            Self::Direct(writer) => {
+                let Ok(mut w) = writer.lock() else {
+                    return false;
+                };
+                write_ws_frame(&mut w, 0x1, text.as_bytes(), false).is_ok()
+            }
+            Self::Relay {
+                conn_id,
+                relay_http_base,
+                host_id,
+                host_token,
+                is_loopback,
+                push_lock,
+            } => {
+                let Ok(_guard) = push_lock.lock() else {
+                    return false;
+                };
+                relay_push_frames(
+                    relay_http_base,
+                    host_id,
+                    host_token,
+                    *is_loopback,
+                    vec![json!({
+                        "connId": conn_id,
+                        "kind": "text",
+                        "text": text,
+                    })],
+                )
+            }
+        }
+    }
+
+    fn send_binary(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Direct(writer) => {
+                let Ok(mut w) = writer.lock() else {
+                    return false;
+                };
+                write_ws_frame(&mut w, 0x2, bytes, false).is_ok()
+            }
+            Self::Relay {
+                conn_id,
+                relay_http_base,
+                host_id,
+                host_token,
+                is_loopback,
+                push_lock,
+            } => {
+                let Ok(_guard) = push_lock.lock() else {
+                    return false;
+                };
+                relay_push_frames(
+                    relay_http_base,
+                    host_id,
+                    host_token,
+                    *is_loopback,
+                    vec![json!({
+                        "connId": conn_id,
+                        "kind": "binary",
+                        "payloadBase64": encode_standard_base64(bytes),
+                    })],
+                )
+            }
+        }
+    }
+
+    fn send_close(&self, code: u16, reason: &str) {
+        match self {
+            Self::Direct(writer) => {
+                if let Ok(mut w) = writer.lock() {
+                    let _ = write_ws_close_frame(&mut w, code, reason);
+                    let _ = w.shutdown(Shutdown::Both);
+                }
+            }
+            Self::Relay {
+                conn_id,
+                relay_http_base,
+                host_id,
+                host_token,
+                is_loopback,
+                push_lock,
+            } => {
+                if let Ok(_guard) = push_lock.lock() {
+                    let _ = relay_push_frames(
+                        relay_http_base,
+                        host_id,
+                        host_token,
+                        *is_loopback,
+                        vec![json!({
+                            "connId": conn_id,
+                            "kind": "close",
+                            "code": code,
+                            "reason": reason,
+                        })],
+                    );
+                }
+            }
+        }
+    }
+}
 
 struct ActivePhoneSession {
     session_id: String,
-    writer: Arc<Mutex<TcpStream>>,
+    sink: PhoneFrameSink,
     cipher: Arc<Mutex<SessionCipher>>,
     revoked: Arc<AtomicBool>,
     pair_completed: Arc<AtomicBool>,
 }
 
-/// Encrypts and writes an RFC 6455 binary WebSocket frame atomically under a fixed
-/// `(cipher -> writer)` lock order so concurrent `broadcast_event` pushes and RPC replies
-/// can never invert monotonic E2EE sequence numbers on the wire.
-fn send_encrypted_ws_frame(
+/// Encrypts and writes an E2EE binary frame atomically under a fixed `(cipher -> sink)` lock
+/// order so concurrent `broadcast_event` pushes and RPC replies can never invert monotonic E2EE
+/// sequence numbers on either direct TCP or relayed connections.
+fn send_encrypted_frame(
     cipher: &Mutex<SessionCipher>,
-    writer: &Mutex<TcpStream>,
+    sink: &PhoneFrameSink,
     plaintext: &[u8],
 ) -> bool {
     let Ok(mut c) = cipher.lock() else {
         return false;
     };
-    let Ok(mut w) = writer.lock() else {
-        return false;
-    };
     let Ok(enc_body) = c.encrypt_frame_body(plaintext) else {
         return false;
     };
-    write_ws_frame(&mut w, 0x2, &enc_body, false).is_ok()
+    sink.send_binary(&enc_body)
 }
 
 struct ServerHandle {
     stop_flag: Arc<AtomicBool>,
     bound_addr: SocketAddr,
+    thread_handle: Option<thread::JoinHandle<()>>,
+}
+
+struct RelayTunnelHandle {
+    relay_http_base: String,
+    host_id: String,
+    host_token: String,
+    is_loopback: bool,
+    stop_flag: Arc<AtomicBool>,
     thread_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -766,6 +1057,8 @@ pub struct MobileGatewayRuntime {
     broker: Arc<ApprovalBroker>,
     secrets: Arc<SecretStore>,
     server: Mutex<Option<ServerHandle>>,
+    relay_tunnel: Mutex<Option<RelayTunnelHandle>>,
+    shared_bound_port: Arc<AtomicU16>,
     active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
     active_connections: Arc<AtomicUsize>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -788,6 +1081,8 @@ impl MobileGatewayRuntime {
             broker,
             secrets,
             server: Mutex::new(None),
+            relay_tunnel: Mutex::new(None),
+            shared_bound_port: Arc::new(AtomicU16::new(DEFAULT_MOBILE_GATEWAY_PORT)),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             active_connections: Arc::new(AtomicUsize::new(0)),
             on_change: Mutex::new(None),
@@ -815,6 +1110,8 @@ impl MobileGatewayRuntime {
             broker: Arc::new(ApprovalBroker::new()),
             secrets,
             server: Mutex::new(None),
+            relay_tunnel: Mutex::new(None),
+            shared_bound_port: Arc::new(AtomicU16::new(DEFAULT_MOBILE_GATEWAY_PORT)),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             active_connections: Arc::new(AtomicUsize::new(0)),
             on_change: Mutex::new(None),
@@ -846,7 +1143,7 @@ impl MobileGatewayRuntime {
         let Ok(bytes) = serde_json::to_vec(&envelope) else {
             return;
         };
-        type SessionPushTarget = (Arc<Mutex<TcpStream>>, Arc<Mutex<SessionCipher>>);
+        type SessionPushTarget = (PhoneFrameSink, Arc<Mutex<SessionCipher>>);
         let targets: Vec<SessionPushTarget> = {
             let Ok(map) = self.active_sessions.lock() else {
                 return;
@@ -856,11 +1153,11 @@ impl MobileGatewayRuntime {
                     !s.revoked.load(Ordering::Acquire)
                         && s.pair_completed.load(Ordering::Acquire)
                 })
-                .map(|s| (Arc::clone(&s.writer), Arc::clone(&s.cipher)))
+                .map(|s| (s.sink.clone(), Arc::clone(&s.cipher)))
                 .collect()
         };
-        for (writer, cipher) in targets {
-            let _ = send_encrypted_ws_frame(&cipher, &writer, &bytes);
+        for (sink, cipher) in targets {
+            let _ = send_encrypted_frame(&cipher, &sink, &bytes);
         }
     }
 
@@ -884,6 +1181,7 @@ impl MobileGatewayRuntime {
         let cfg = self.db.ensure_mobile_gateway_config()?;
         if cfg.enabled {
             self.start_listener(cfg.port)?;
+            self.sync_relay_tunnel(true, &cfg.relay_url);
         }
         Ok(())
     }
@@ -1009,6 +1307,8 @@ impl MobileGatewayRuntime {
             })
             .map_err(|e| format!("Failed to spawn Phone Access listener thread: {e}"))?;
 
+        self.shared_bound_port
+            .store(bound_addr.port(), Ordering::Release);
         *guard = Some(ServerHandle {
             stop_flag,
             bound_addr,
@@ -1017,14 +1317,150 @@ impl MobileGatewayRuntime {
         Ok(bound_addr.port())
     }
 
-    fn stop_listener(&self) {
-        // Close all active phone WebSockets first.
+    fn ensure_relay_host_token(&self) -> Result<String, String> {
+        if let Some(existing) = self.secrets.get(RELAY_HOST_TOKEN_SECRET_KEY)? {
+            if existing.len() >= 32 {
+                return Ok(existing);
+            }
+        }
+        let fresh = generate_random_token()?;
+        self.secrets.set(RELAY_HOST_TOKEN_SECRET_KEY, &fresh)?;
+        Ok(fresh)
+    }
+
+    fn stop_relay_tunnel(&self) {
+        let old_handle = self.relay_tunnel.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut handle) = old_handle {
+            handle.stop_flag.store(true, Ordering::Release);
+            // Notify relay first so any standing long-poll `/relay/host/pull` wakes immediately.
+            relay_notify_host_close(
+                &handle.relay_http_base,
+                &handle.host_id,
+                &handle.host_token,
+                handle.is_loopback,
+            );
+            if let Some(jh) = handle.thread_handle.take() {
+                let _ = jh.join();
+            }
+        }
         if let Ok(mut map) = self.active_sessions.lock() {
-            for (_, sess) in map.drain() {
-                sess.revoked.store(true, Ordering::Release);
-                if let Ok(mut w) = sess.writer.lock() {
-                    let _ = write_ws_close_frame(&mut w, 1001, "Gateway turned off");
-                    let _ = w.shutdown(Shutdown::Both);
+            let relay_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| !s.sink.is_direct())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in relay_keys {
+                if let Some(sess) = map.remove(&key) {
+                    sess.revoked.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Starts, stops, or re-targets the outbound Zero-Knowledge E2EE Relay worker thread.
+    /// Zero-cloud default (D-M2, D-M5): does nothing when `enabled == false` or `relay_url` is empty.
+    fn sync_relay_tunnel(&self, enabled: bool, raw_relay_url: &str) {
+        let local = match self.db.ensure_local_device_identity(&self.secrets) {
+            Ok(l) => l,
+            Err(_) => {
+                self.stop_relay_tunnel();
+                return;
+            }
+        };
+        let desired_base = if enabled && !raw_relay_url.trim().is_empty() {
+            normalize_relay_urls(raw_relay_url, &local.device_id)
+                .ok()
+                .map(|(http_base, _)| http_base)
+        } else {
+            None
+        };
+
+        // Fast path: already connected to the exact desired Relay URL.
+        if let Some(ref target_base) = desired_base {
+            if let Ok(guard) = self.relay_tunnel.lock() {
+                if let Some(existing) = guard.as_ref() {
+                    if existing.relay_http_base == *target_base
+                        && !existing.stop_flag.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Stop any existing relay worker cleanly before starting a new one.
+        self.stop_relay_tunnel();
+
+        let Some(http_base) = desired_base else {
+            return;
+        };
+        let Ok(host_token) = self.ensure_relay_host_token() else {
+            return;
+        };
+
+        let is_loopback = is_loopback_http_url(&http_base);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let t_stop = Arc::clone(&stop_flag);
+        let t_base = http_base.clone();
+        let t_host_id = local.device_id.clone();
+        let t_host_token = host_token.clone();
+        let t_db = Arc::clone(&self.db);
+        let t_workspace = Arc::clone(&self.workspace);
+        let t_broker = Arc::clone(&self.broker);
+        let t_secrets = Arc::clone(&self.secrets);
+        let t_sessions = Arc::clone(&self.active_sessions);
+        let t_conn_count = Arc::clone(&self.active_connections);
+        let t_bound_port = Arc::clone(&self.shared_bound_port);
+        let t_chat_bridge = Arc::clone(&self.chat_bridge);
+        let t_idempotency = Arc::clone(&self.idempotency_cache);
+        let t_on_change = self.on_change.lock().ok().and_then(|g| g.clone());
+
+        if let Ok(jh) = thread::Builder::new()
+            .name("mbots-mobile-relay".into())
+            .spawn(move || {
+                run_relay_host_loop(
+                    t_base,
+                    t_host_id,
+                    t_host_token,
+                    is_loopback,
+                    t_stop,
+                    t_db,
+                    t_workspace,
+                    t_broker,
+                    t_secrets,
+                    t_sessions,
+                    t_conn_count,
+                    t_bound_port,
+                    t_chat_bridge,
+                    t_idempotency,
+                    t_on_change,
+                );
+            })
+        {
+            if let Ok(mut guard) = self.relay_tunnel.lock() {
+                *guard = Some(RelayTunnelHandle {
+                    relay_http_base: http_base,
+                    host_id: local.device_id,
+                    host_token,
+                    is_loopback,
+                    stop_flag,
+                    thread_handle: Some(jh),
+                });
+            }
+        }
+    }
+
+    fn stop_direct_listener_only(&self) {
+        if let Ok(mut map) = self.active_sessions.lock() {
+            let direct_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| s.sink.is_direct())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in direct_keys {
+                if let Some(sess) = map.remove(&key) {
+                    sess.revoked.store(true, Ordering::Release);
+                    sess.sink.send_close(1001, "LAN listener paused");
                 }
             }
         }
@@ -1042,7 +1478,30 @@ impl MobileGatewayRuntime {
         }
     }
 
+    fn stop_listener(&self) {
+        // Close all active phone sessions (both direct and relayed) first.
+        if let Ok(mut map) = self.active_sessions.lock() {
+            for (_, sess) in map.drain() {
+                sess.revoked.store(true, Ordering::Release);
+                sess.sink.send_close(1001, "Gateway turned off");
+            }
+        }
+        if let Ok(mut guard) = self.server.lock() {
+            if let Some(mut handle) = guard.take() {
+                handle.stop_flag.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], handle.bound_addr.port())),
+                    Duration::from_millis(80),
+                );
+                if let Some(jh) = handle.thread_handle.take() {
+                    let _ = jh.join();
+                }
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
+        self.stop_relay_tunnel();
         self.stop_listener();
     }
 
@@ -1109,12 +1568,28 @@ impl MobileGatewayRuntime {
             }
         };
 
-        let relay_info = MobileRouteEndpointInfo {
-            route_kind: "relay".into(),
-            ready: false,
-            ws_url: cfg.relay_url.clone(),
-            detail: "Zero-knowledge self-hostable E2EE Relay arrives in Bucket M.07 (slot reserved)."
-                .into(),
+        let local_device_id = self
+            .db
+            .ensure_local_device_identity(&self.secrets)
+            .map(|l| l.device_id)
+            .unwrap_or_default();
+        let relay_info = if let Ok((http_base, phone_ws_url)) =
+            normalize_relay_urls(&cfg.relay_url, &local_device_id)
+        {
+            MobileRouteEndpointInfo {
+                route_kind: "relay".into(),
+                ready: true,
+                ws_url: phone_ws_url,
+                detail: format!("Self-hosted zero-knowledge E2EE Relay ({http_base})"),
+            }
+        } else {
+            MobileRouteEndpointInfo {
+                route_kind: "relay".into(),
+                ready: false,
+                ws_url: String::new(),
+                detail: "Enter a self-hosted E2EE Relay URL (Cloudflare Worker or Docker) to connect over cellular."
+                    .into(),
+            }
         };
 
         vec![lan_info, ts_info, cf_info, relay_info]
@@ -1170,6 +1645,7 @@ impl MobileGatewayRuntime {
 
         if next.enabled {
             let bound = self.start_listener(next.port)?;
+            self.sync_relay_tunnel(true, &next.relay_url);
             if !prev.enabled {
                 let _ = self.db.log_mobile_activity(
                     "gateway_enabled",
@@ -1182,6 +1658,7 @@ impl MobileGatewayRuntime {
                 );
             }
         } else {
+            self.stop_relay_tunnel();
             self.stop_listener();
             if prev.enabled {
                 let _ = self.db.log_mobile_activity(
@@ -1214,12 +1691,6 @@ impl MobileGatewayRuntime {
         if !is_valid_mobile_route(&route) {
             return Err("Invalid phone access route.".into());
         }
-        if route == "relay" {
-            return Err(
-                "Zero-knowledge E2EE Relay pairing will be unlocked in Bucket M.07. Use LAN, Tailscale, or Cloudflare Tunnel for now."
-                    .into(),
-            );
-        }
         let scope_val = scope
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -1237,6 +1708,7 @@ impl MobileGatewayRuntime {
             })?;
         }
         let bound_port = self.start_listener(cfg.port)?;
+        self.sync_relay_tunnel(true, &cfg.relay_url);
 
         let routes = self.resolve_routes(bound_port, &cfg);
         let target_route = routes
@@ -1381,7 +1853,7 @@ impl MobileGatewayRuntime {
             (name, rk)
         };
 
-        // 3. Push encrypted `session.revoked` event and drop active WebSocket immediately.
+        // 3. Push encrypted `session.revoked` event and drop active session immediately (direct or relayed).
         if let Ok(mut map) = self.active_sessions.lock() {
             if let Some(sess) = map.remove(phone_id) {
                 sess.revoked.store(true, Ordering::Release);
@@ -1395,16 +1867,9 @@ impl MobileGatewayRuntime {
                     }
                 });
                 if let Ok(bytes) = serde_json::to_vec(&event_payload) {
-                    if let (Ok(mut cipher), Ok(mut writer)) =
-                        (sess.cipher.lock(), sess.writer.lock())
-                    {
-                        if let Ok(enc_body) = cipher.encrypt_frame_body(&bytes) {
-                            let _ = write_ws_frame(&mut writer, 0x2, &enc_body, false);
-                        }
-                        let _ = write_ws_close_frame(&mut writer, 1008, "Access revoked");
-                        let _ = writer.shutdown(Shutdown::Both);
-                    }
+                    let _ = send_encrypted_frame(&sess.cipher, &sess.sink, &bytes);
                 }
+                sess.sink.send_close(1008, "Access revoked");
             }
         }
 
@@ -2205,21 +2670,35 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
         });
     }
 
+    let initial_relay_url = std::env::var("MBOTS_HARNESS_RELAY_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let ov = rt.update_config(UpdateMobileGatewayConfigInput {
         enabled: Some(true),
         port: Some(0),
         active_route_kind: Some("lan".into()),
-        relay_url: None,
+        relay_url: initial_relay_url.clone(),
     })?;
     let port = ov
         .bound_port
         .ok_or_else(|| "Harness gateway failed to bind port.".to_string())?;
-    let inv = rt.create_pairing_invite(Some("lan".into()), Some("full_control".into()), None)?;
+    let invite_route = std::env::var("MBOTS_HARNESS_INVITE_ROUTE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_mobile_route(s))
+        .unwrap_or_else(|| "lan".into());
+    let inv = rt.create_pairing_invite(Some(invite_route), Some("full_control".into()), None)?;
     let local = db.ensure_local_device_identity(&secrets)?;
+    let relay_ws_url = initial_relay_url
+        .as_deref()
+        .and_then(|u| normalize_relay_urls(u, &local.device_id).ok())
+        .map(|(_, ws)| ws);
 
     let ready_line = json!({
         "port": port,
         "wsUrl": format!("ws://127.0.0.1:{port}/ws/mobile"),
+        "relayWsUrl": relay_ws_url,
         "pairingCode": inv.pairing_code,
         "pairingUri": inv.pairing_uri,
         "inviteId": inv.id,
@@ -2292,6 +2771,60 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
                 json!({ "kind": "briefing_updated" }),
             );
             println!("{{\"ack\":\"push_briefing\"}}");
+            let _ = std::io::stdout().flush();
+        } else if let Some(relay_arg) = trimmed.strip_prefix("set_relay ") {
+            let url = relay_arg.trim().to_string();
+            let res = rt.update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: None,
+                active_route_kind: None,
+                relay_url: Some(url.clone()),
+            });
+            let relay_ws = res.ok().and_then(|o| {
+                o.routes
+                    .into_iter()
+                    .find(|r| r.route_kind == "relay" && r.ready)
+                    .map(|r| r.ws_url)
+            });
+            println!("{}", json!({ "ack": "set_relay", "relayWsUrl": relay_ws }));
+            let _ = std::io::stdout().flush();
+        } else if trimmed == "clear_relay" {
+            let _ = rt.update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: None,
+                active_route_kind: None,
+                relay_url: Some(String::new()),
+            });
+            println!("{{\"ack\":\"clear_relay\"}}");
+            let _ = std::io::stdout().flush();
+        } else if let Some(route_arg) = trimmed.strip_prefix("create_invite ") {
+            let rk = route_arg.trim().to_string();
+            match rt.create_pairing_invite(Some(rk), Some("full_control".into()), None) {
+                Ok(new_inv) => {
+                    println!(
+                        "{}",
+                        json!({
+                            "ack": "create_invite",
+                            "ok": true,
+                            "inviteId": new_inv.id,
+                            "pairingCode": new_inv.pairing_code,
+                            "pairingUri": new_inv.pairing_uri,
+                            "wsUrl": new_inv.ws_url,
+                        })
+                    );
+                }
+                Err(e) => {
+                    println!("{}", json!({ "ack": "create_invite", "ok": false, "error": e }));
+                }
+            }
+            let _ = std::io::stdout().flush();
+        } else if trimmed == "stop_lan" {
+            rt.stop_direct_listener_only();
+            println!("{{\"ack\":\"stop_lan\"}}");
+            let _ = std::io::stdout().flush();
+        } else if trimmed == "start_lan" {
+            let restarted = rt.start_listener(port).ok();
+            println!("{}", json!({ "ack": "start_lan", "port": restarted }));
             let _ = std::io::stdout().flush();
         } else if let Some(phone_id) = trimmed.strip_prefix("revoke ") {
             let res = rt.revoke_paired_phone(phone_id.trim(), Some("Owner revoked from desktop test".into()));
@@ -2914,6 +3447,7 @@ fn handle_connection(
         MOBILE_FRAME_DOMAIN,
     )));
     let writer_arc = Arc::new(Mutex::new(write_stream));
+    let sink = PhoneFrameSink::Direct(Arc::clone(&writer_arc));
     let revoked_flag = Arc::new(AtomicBool::new(false));
     let pair_completed_flag = Arc::new(AtomicBool::new(auth.mode == "session"));
     let session_id = new_id("msess").unwrap_or_else(|_| format!("msess-{}", now_ms()));
@@ -2924,17 +3458,14 @@ fn handle_connection(
             hello.phone_id.clone(),
             ActivePhoneSession {
                 session_id: session_id.clone(),
-                writer: Arc::clone(&writer_arc),
+                sink: sink.clone(),
                 cipher: Arc::clone(&cipher),
                 revoked: Arc::clone(&revoked_flag),
                 pair_completed: Arc::clone(&pair_completed_flag),
             },
         ) {
             prev.revoked.store(true, Ordering::Release);
-            if let Ok(mut w) = prev.writer.lock() {
-                let _ = write_ws_close_frame(&mut w, 1000, "Replaced by newer connection");
-                let _ = w.shutdown(Shutdown::Both);
-            }
+            prev.sink.send_close(1000, "Replaced by newer connection");
         }
     }
 
@@ -3033,7 +3564,7 @@ fn handle_connection(
                     };
 
                 if let Ok(resp_bytes) = serde_json::to_vec(&response_json) {
-                    if !send_encrypted_ws_frame(&cipher, &writer_arc, &resp_bytes) {
+                    if !send_encrypted_frame(&cipher, &sink, &resp_bytes) {
                         break;
                     }
                 }
@@ -3051,7 +3582,7 @@ fn handle_connection(
                     let Ok(ev_bytes) = serde_json::to_vec(&envelope) else {
                         continue;
                     };
-                    if !send_encrypted_ws_frame(&cipher, &writer_arc, &ev_bytes) {
+                    if !send_encrypted_frame(&cipher, &sink, &ev_bytes) {
                         break;
                     }
                 }
@@ -3121,6 +3652,639 @@ fn handle_connection(
     }
     if let Some(cb) = on_change.as_ref() {
         cb();
+    }
+}
+
+// ---- Outbound Zero-Knowledge E2EE Relay Worker (`mbots-relay-v1` over `ureq` TLS/HTTP) ----
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayPullResponse {
+    ok: bool,
+    #[serde(default)]
+    frames: Vec<RelayInboundFrame>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayInboundFrame {
+    conn_id: String,
+    kind: String,
+    #[serde(default)]
+    remote_hint: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    payload_base64: Option<String>,
+}
+
+struct RelayedActiveSession {
+    session_id: String,
+    hello: MobileClientHello,
+    auth: VerifiedHandshakeAuth,
+    pair_completed: bool,
+    pair_completed_flag: Arc<AtomicBool>,
+    revoked_flag: Arc<AtomicBool>,
+    cipher: Arc<Mutex<SessionCipher>>,
+    sink: PhoneFrameSink,
+    remote_addr: String,
+}
+
+enum RelayedConnState {
+    AwaitingHello {
+        remote_addr: String,
+        sink: PhoneFrameSink,
+    },
+    Active(Box<RelayedActiveSession>),
+}
+
+fn send_relayed_handshake_error(sink: &PhoneFrameSink, code: &str, message: &str) {
+    let payload = MobileHandshakeError {
+        msg_type: "error".into(),
+        code: code.into(),
+        message: message.into(),
+    };
+    if let Ok(text) = serde_json::to_string(&payload) {
+        let _ = sink.send_text(&text);
+    }
+    sink.send_close(1008, message);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_relay_host_loop(
+    relay_http_base: String,
+    host_id: String,
+    host_token: String,
+    is_loopback: bool,
+    stop_flag: Arc<AtomicBool>,
+    db: Arc<Database>,
+    workspace: Arc<WorkspaceRoot>,
+    broker: Arc<ApprovalBroker>,
+    secrets: Arc<SecretStore>,
+    active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
+    active_connections: Arc<AtomicUsize>,
+    shared_bound_port: Arc<AtomicU16>,
+    chat_bridge: Arc<Mutex<Option<MobileChatBridge>>>,
+    idempotency_cache: Arc<Mutex<HashMap<String, JsonValue>>>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let pull_url = format!("{}/relay/host/pull", relay_http_base.trim_end_matches('/'));
+    let pull_agent = build_relay_http_agent(RELAY_PULL_TIMEOUT, is_loopback);
+    let mut conns: HashMap<String, RelayedConnState> = HashMap::new();
+    let mut backoff_ms: u64 = 250;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let resp = pull_agent
+            .post(&pull_url)
+            .header("X-Mbots-Host-Id", &host_id)
+            .header("X-Mbots-Host-Token", &host_token)
+            .send_json(json!({ "waitMs": RELAY_PULL_WAIT_MS }));
+
+        let frames = match resp {
+            Ok(r) if r.status().as_u16() == 200 => {
+                backoff_ms = 250;
+                match r.into_body().read_to_string() {
+                    Ok(body) => match serde_json::from_str::<RelayPullResponse>(&body) {
+                        Ok(parsed) if parsed.ok => parsed.frames,
+                        _ => Vec::new(),
+                    },
+                    Err(_) => Vec::new(),
+                }
+            }
+            _ => {
+                let mut slept = 0u64;
+                while slept < backoff_ms && !stop_flag.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(80));
+                    slept += 80;
+                }
+                backoff_ms = (backoff_ms * 2).min(2000);
+                continue;
+            }
+        };
+
+        for frame in frames {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let conn_id = frame.conn_id;
+            match frame.kind.as_str() {
+                "open" => {
+                    if active_connections.load(Ordering::Acquire) >= MAX_CONCURRENT_PHONES {
+                        let sink = PhoneFrameSink::Relay {
+                            conn_id: conn_id.clone(),
+                            relay_http_base: relay_http_base.clone(),
+                            host_id: host_id.clone(),
+                            host_token: host_token.clone(),
+                            is_loopback,
+                            push_lock: Arc::new(Mutex::new(())),
+                        };
+                        sink.send_close(1013, "Too many concurrent mobile sessions");
+                        continue;
+                    }
+                    let remote_addr = format!(
+                        "relay:{}",
+                        frame.remote_hint.as_deref().unwrap_or("tunnel")
+                    );
+                    let sink = PhoneFrameSink::Relay {
+                        conn_id: conn_id.clone(),
+                        relay_http_base: relay_http_base.clone(),
+                        host_id: host_id.clone(),
+                        host_token: host_token.clone(),
+                        is_loopback,
+                        push_lock: Arc::new(Mutex::new(())),
+                    };
+                    if conns
+                        .insert(conn_id, RelayedConnState::AwaitingHello { remote_addr, sink })
+                        .is_none()
+                    {
+                        active_connections.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                "text" => {
+                    let Some(state) = conns.remove(&conn_id) else {
+                        continue;
+                    };
+                    match state {
+                        RelayedConnState::AwaitingHello { remote_addr, sink } => {
+                            let text = frame.text.unwrap_or_default();
+                            let Ok(hello) = serde_json::from_str::<MobileClientHello>(&text) else {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Invalid ClientHello JSON payload.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            };
+                            if hello.msg_type != "client_hello" {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Expected client_hello message.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            if hello.protocol != MOBILE_PROTOCOL_VERSION {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "unsupported_protocol",
+                                    "Incompatible mobile protocol version. Update M Bots Desktop or Mobile.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            if hello.phone_id.trim().is_empty()
+                                || hello.phone_id.len() > 96
+                                || !is_valid_mobile_platform(&hello.platform)
+                                || !is_valid_mobile_route(&hello.route_kind)
+                            {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Invalid phone metadata.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            let Ok(client_pub_vec) = base64url_decode(&hello.client_ephemeral_pub)
+                            else {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Invalid client ephemeral public key.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            };
+                            let Ok(client_nonce_vec) = base64url_decode(&hello.client_nonce)
+                            else {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Invalid client nonce.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            };
+                            if client_pub_vec.len() != 32 || client_nonce_vec.len() != 16 {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Invalid ephemeral key or nonce length.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            let mut client_pub = [0u8; 32];
+                            client_pub.copy_from_slice(&client_pub_vec);
+
+                            let auth = match verify_client_hello_auth(
+                                &db,
+                                &secrets,
+                                &hello,
+                                &remote_addr,
+                            ) {
+                                Ok(v) => v,
+                                Err((code, msg)) => {
+                                    send_relayed_handshake_error(&sink, &code, &msg);
+                                    if let Some(cb) = on_change.as_ref() {
+                                        cb();
+                                    }
+                                    active_connections.fetch_sub(1, Ordering::AcqRel);
+                                    continue;
+                                }
+                            };
+
+                            let Ok(local) = db.ensure_local_device_identity(&secrets) else {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Host identity unavailable.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            };
+                            let Ok((server_priv, server_pub)) = x25519_keypair() else {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Key generation failed.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            };
+                            let Ok(shared_secret) =
+                                x25519_shared_secret(&server_priv, &client_pub)
+                            else {
+                                send_relayed_handshake_error(
+                                    &sink,
+                                    "invalid_request",
+                                    "Rejected invalid peer key.",
+                                );
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            };
+                            let mut server_nonce_bytes = [0u8; 16];
+                            if fill_os_random(&mut server_nonce_bytes).is_err() {
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            let server_pub_b64 = base64url_encode(&server_pub);
+                            let server_nonce_b64 = base64url_encode(&server_nonce_bytes);
+                            let transcript_hash = compute_handshake_transcript_hash(
+                                &auth.mode,
+                                &hello.phone_id,
+                                &hello.route_kind,
+                                &hello.client_ephemeral_pub,
+                                &hello.client_nonce,
+                                &local.device_id,
+                                &local.fingerprint,
+                                &server_pub_b64,
+                                &server_nonce_b64,
+                            );
+                            let server_proof =
+                                compute_server_proof(&auth.auth_secret, &transcript_hash);
+                            let server_hello = MobileServerHello {
+                                msg_type: "server_hello".into(),
+                                protocol: MOBILE_PROTOCOL_VERSION.into(),
+                                host_device_id: local.device_id.clone(),
+                                host_display_name: local.display_name.clone(),
+                                host_fingerprint: local.fingerprint.clone(),
+                                server_ephemeral_pub: server_pub_b64,
+                                server_nonce: server_nonce_b64,
+                                server_proof,
+                                scope: auth.scope.clone(),
+                                route_kind: hello.route_kind.clone(),
+                            };
+                            let Ok(sh_text) = serde_json::to_string(&server_hello) else {
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            };
+                            if !sink.send_text(&sh_text) {
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+
+                            let cipher = Arc::new(Mutex::new(SessionCipher::derive_with_domain(
+                                SessionRole::Server,
+                                &shared_secret,
+                                &transcript_hash,
+                                MOBILE_HKDF_INFO,
+                                MOBILE_FRAME_DOMAIN,
+                            )));
+                            let revoked_flag = Arc::new(AtomicBool::new(false));
+                            let pair_completed = auth.mode == "session";
+                            let pair_completed_flag = Arc::new(AtomicBool::new(pair_completed));
+                            let session_id = new_id("msess")
+                                .unwrap_or_else(|_| format!("msess-{}", now_ms()));
+
+                            if let Ok(mut map) = active_sessions.lock() {
+                                if let Some(prev) = map.insert(
+                                    hello.phone_id.clone(),
+                                    ActivePhoneSession {
+                                        session_id: session_id.clone(),
+                                        sink: sink.clone(),
+                                        cipher: Arc::clone(&cipher),
+                                        revoked: Arc::clone(&revoked_flag),
+                                        pair_completed: Arc::clone(&pair_completed_flag),
+                                    },
+                                ) {
+                                    prev.revoked.store(true, Ordering::Release);
+                                    prev.sink.send_close(1000, "Replaced by newer connection");
+                                }
+                            }
+
+                            if auth.mode == "session" {
+                                let now = now_ms();
+                                if let Ok(conn) = db.lock_conn() {
+                                    let _ = conn.execute(
+                                        "UPDATE paired_phones
+                                         SET last_seen_at = ?1, last_route_kind = ?2, last_endpoint = ?3,
+                                             os_version = CASE WHEN ?4 <> '' THEN ?4 ELSE os_version END,
+                                             app_version = CASE WHEN ?5 <> '' THEN ?5 ELSE app_version END
+                                         WHERE phone_id = ?6 AND status = 'paired'",
+                                        params![
+                                            now,
+                                            hello.route_kind,
+                                            remote_addr,
+                                            hello.os_version,
+                                            hello.app_version,
+                                            hello.phone_id,
+                                        ],
+                                    );
+                                }
+                                let _ = db.log_mobile_activity(
+                                    "session_reconnected",
+                                    Some(&hello.phone_id),
+                                    &hello.display_name,
+                                    &hello.route_kind,
+                                    &remote_addr,
+                                    "reconnected",
+                                    "Paired phone reconnected over zero-knowledge E2EE Relay.",
+                                );
+                            }
+                            if let Some(cb) = on_change.as_ref() {
+                                cb();
+                            }
+
+                            conns.insert(
+                                conn_id,
+                                RelayedConnState::Active(Box::new(RelayedActiveSession {
+                                    session_id,
+                                    hello,
+                                    auth,
+                                    pair_completed,
+                                    pair_completed_flag,
+                                    revoked_flag,
+                                    cipher,
+                                    sink,
+                                    remote_addr,
+                                })),
+                            );
+                        }
+                        RelayedConnState::Active(active) => {
+                            let RelayedActiveSession {
+                                session_id,
+                                hello,
+                                sink,
+                                remote_addr,
+                                ..
+                            } = *active;
+                            let _ = db.log_mobile_activity(
+                                "plaintext_rejected",
+                                Some(&hello.phone_id),
+                                &hello.display_name,
+                                &hello.route_kind,
+                                &remote_addr,
+                                "denied",
+                                "Rejected unencrypted text frame on active relayed E2EE session.",
+                            );
+                            sink.send_close(1002, "E2EE binary frames required");
+                            if let Ok(mut map) = active_sessions.lock() {
+                                if map
+                                    .get(&hello.phone_id)
+                                    .is_some_and(|s| s.session_id == session_id)
+                                {
+                                    map.remove(&hello.phone_id);
+                                }
+                            }
+                            active_connections.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                "binary" => {
+                    let Some(RelayedConnState::Active(active)) = conns.remove(&conn_id) else {
+                        continue;
+                    };
+                    let RelayedActiveSession {
+                        session_id,
+                        hello,
+                        auth,
+                        mut pair_completed,
+                        pair_completed_flag,
+                        revoked_flag,
+                        cipher,
+                        sink,
+                        remote_addr,
+                    } = *active;
+
+                    if revoked_flag.load(Ordering::Acquire) {
+                        active_connections.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+
+                    let enc_body = match decode_standard_base64(
+                        frame.payload_base64.as_deref().unwrap_or(""),
+                    ) {
+                        Ok(b) => b,
+                        Err(_) => {
+                            sink.send_close(1002, "Invalid relayed frame encoding");
+                            if let Ok(mut map) = active_sessions.lock() {
+                                if map
+                                    .get(&hello.phone_id)
+                                    .is_some_and(|s| s.session_id == session_id)
+                                {
+                                    map.remove(&hello.phone_id);
+                                }
+                            }
+                            active_connections.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                    };
+
+                    let plaintext = {
+                        let Ok(mut c) = cipher.lock() else {
+                            active_connections.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        };
+                        match c.decrypt_frame_body(&enc_body) {
+                            Ok(pt) => pt,
+                            Err(err) => {
+                                let _ = db.log_mobile_activity(
+                                    "frame_rejected",
+                                    Some(&hello.phone_id),
+                                    &hello.display_name,
+                                    &hello.route_kind,
+                                    &remote_addr,
+                                    "denied",
+                                    &err,
+                                );
+                                sink.send_close(1002, "Encrypted frame error");
+                                if let Ok(mut map) = active_sessions.lock() {
+                                    if map
+                                        .get(&hello.phone_id)
+                                        .is_some_and(|s| s.session_id == session_id)
+                                    {
+                                        map.remove(&hello.phone_id);
+                                    }
+                                }
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                        }
+                    };
+
+                    let local_port = shared_bound_port.load(Ordering::Acquire);
+                    let (response_json, push_events) =
+                        match serde_json::from_slice::<MobileRpcRequest>(&plaintext) {
+                            Ok(req) if req.kind == "rpc_request" => dispatch_encrypted_rpc(
+                                &req,
+                                &hello,
+                                &auth,
+                                &mut pair_completed,
+                                &remote_addr,
+                                local_port,
+                                &db,
+                                &workspace,
+                                &broker,
+                                &secrets,
+                                &chat_bridge,
+                                &idempotency_cache,
+                                on_change.as_ref(),
+                            ),
+                            _ => (
+                                json!({
+                                    "kind": "rpc_response",
+                                    "id": "",
+                                    "ok": false,
+                                    "error": { "code": "invalid_request", "message": "Malformed encrypted RPC envelope." }
+                                }),
+                                Vec::new(),
+                            ),
+                        };
+
+                    let mut keep_alive = true;
+                    if let Ok(resp_bytes) = serde_json::to_vec(&response_json) {
+                        if !send_encrypted_frame(&cipher, &sink, &resp_bytes) {
+                            keep_alive = false;
+                        }
+                    }
+                    if pair_completed && !pair_completed_flag.load(Ordering::Acquire) {
+                        pair_completed_flag.store(true, Ordering::Release);
+                    }
+                    if keep_alive {
+                        for (event_name, event_payload) in push_events {
+                            let envelope = json!({
+                                "kind": "event",
+                                "event": event_name,
+                                "payload": event_payload,
+                            });
+                            if let Ok(ev_bytes) = serde_json::to_vec(&envelope) {
+                                if !send_encrypted_frame(&cipher, &sink, &ev_bytes) {
+                                    keep_alive = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if keep_alive && !revoked_flag.load(Ordering::Acquire) {
+                        conns.insert(
+                            conn_id,
+                            RelayedConnState::Active(Box::new(RelayedActiveSession {
+                                session_id,
+                                hello,
+                                auth,
+                                pair_completed,
+                                pair_completed_flag,
+                                revoked_flag,
+                                cipher,
+                                sink,
+                                remote_addr,
+                            })),
+                        );
+                    } else {
+                        if let Ok(mut map) = active_sessions.lock() {
+                            if map
+                                .get(&hello.phone_id)
+                                .is_some_and(|s| s.session_id == session_id)
+                            {
+                                map.remove(&hello.phone_id);
+                            }
+                        }
+                        active_connections.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                "close" => {
+                    if let Some(state) = conns.remove(&conn_id) {
+                        active_connections.fetch_sub(1, Ordering::AcqRel);
+                        if let RelayedConnState::Active(active) = state {
+                            let RelayedActiveSession {
+                                session_id,
+                                hello,
+                                pair_completed,
+                                revoked_flag,
+                                remote_addr,
+                                ..
+                            } = *active;
+                            let was_revoked = revoked_flag.load(Ordering::Acquire);
+                            if let Ok(mut map) = active_sessions.lock() {
+                                if map
+                                    .get(&hello.phone_id)
+                                    .is_some_and(|s| s.session_id == session_id)
+                                {
+                                    map.remove(&hello.phone_id);
+                                }
+                            }
+                            if !was_revoked && pair_completed {
+                                let _ = db.log_mobile_activity(
+                                    "session_disconnected",
+                                    Some(&hello.phone_id),
+                                    &hello.display_name,
+                                    &hello.route_kind,
+                                    &remote_addr,
+                                    "disconnected",
+                                    "Phone disconnected cleanly from Relay.",
+                                );
+                            }
+                            if let Some(cb) = on_change.as_ref() {
+                                cb();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Cleanup any remaining relayed sessions on stop.
+    for (_, state) in conns.drain() {
+        active_connections.fetch_sub(1, Ordering::AcqRel);
+        if let RelayedConnState::Active(active) = state {
+            let RelayedActiveSession {
+                session_id, hello, ..
+            } = *active;
+            if let Ok(mut map) = active_sessions.lock() {
+                if map
+                    .get(&hello.phone_id)
+                    .is_some_and(|s| s.session_id == session_id)
+                {
+                    map.remove(&hello.phone_id);
+                }
+            }
+        }
     }
 }
 
@@ -3451,10 +4615,15 @@ fn dispatch_encrypted_rpc(
                     }));
                 }
             }
+            let (relay_enabled, relay_endpoint) =
+                match normalize_relay_urls(&cfg.relay_url, &local.device_id) {
+                    Ok((_, phone_ws_url)) => (true, phone_ws_url),
+                    Err(_) => (false, String::new()),
+                };
             available_routes.push(json!({
                 "routeKind": "relay",
-                "enabled": false,
-                "endpoint": cfg.relay_url,
+                "enabled": relay_enabled,
+                "endpoint": relay_endpoint,
             }));
 
             ok(json!({
@@ -7456,5 +8625,321 @@ mod tests {
         assert!(!all_wire.contains(canary), "Secret canary leaked on M.06 RPC!");
 
         rt.shutdown();
+    }
+
+    #[test]
+    fn b9_m07_zero_knowledge_relay_e2ee_failover_and_revocation() {
+        use std::collections::VecDeque;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("ws")).unwrap());
+        let broker = Arc::new(ApprovalBroker::default());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+        let canary = "sk-CANARY-M07-RELAY-ZERO-KNOWLEDGE-9911";
+        secrets.set("composio_api_key", canary).unwrap();
+        let _ = service::create_minion_impl(&db, &workspace, "Bramble", "sales", "bramble", "sky", None).unwrap();
+
+        let mut rt = MobileGatewayRuntime::new(db.clone(), workspace, broker, secrets);
+        rt.bind_host_override = Some("127.0.0.1".into());
+
+        // 1. Zero-cloud default: Relay route starts NOT ready and blocks pairing invites when empty.
+        let ov_default = rt.get_overview().unwrap();
+        let relay_default = ov_default
+            .routes
+            .iter()
+            .find(|r| r.route_kind == "relay")
+            .unwrap();
+        assert!(!relay_default.ready);
+        assert!(relay_default.ws_url.is_empty());
+        assert!(rt
+            .create_pairing_invite(Some("relay".into()), Some("full_control".into()), None)
+            .is_err());
+
+        // 2. Public plaintext http:// Relay URL is strictly rejected (TLS enforced).
+        let bad_http = rt.update_config(UpdateMobileGatewayConfigInput {
+            enabled: None,
+            port: None,
+            active_route_kind: None,
+            relay_url: Some("http://relay.example.com".into()),
+        });
+        assert!(bad_http.is_err());
+
+        // 3. Spin up an in-process zero-knowledge mock HTTP Relay server on loopback!
+        let mock_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        mock_listener.set_nonblocking(true).unwrap();
+
+        let to_host: Arc<Mutex<VecDeque<JsonValue>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let from_host: Arc<Mutex<VecDeque<JsonValue>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let observed_by_relay: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let claimed_host_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let host_closed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let mock_stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+
+        let m_to_host = Arc::clone(&to_host);
+        let m_from_host = Arc::clone(&from_host);
+        let m_observed = Arc::clone(&observed_by_relay);
+        let m_claimed = Arc::clone(&claimed_host_id);
+        let m_closed = Arc::clone(&host_closed);
+        let m_stop = Arc::clone(&mock_stop);
+
+        let mock_thread = thread::spawn(move || {
+            while !m_stop.load(Ordering::Acquire) {
+                match mock_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                            continue;
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        let mut content_len: usize = 0;
+                        let mut host_hdr = String::new();
+                        let mut token_hdr = String::new();
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                let vl = v.trim().to_string();
+                                if kl == "content-length" {
+                                    content_len = vl.parse().unwrap_or(0);
+                                } else if kl == "x-mbots-host-id" {
+                                    host_hdr = vl;
+                                } else if kl == "x-mbots-host-token" {
+                                    token_hdr = vl;
+                                }
+                            }
+                        }
+                        let mut body_buf = vec![0u8; content_len];
+                        if content_len > 0 {
+                            let _ = reader.read_exact(&mut body_buf);
+                        }
+                        let body_str = String::from_utf8_lossy(&body_buf).to_string();
+
+                        if path == "/relay/host/pull" {
+                            assert!(!host_hdr.is_empty());
+                            assert!(token_hdr.len() >= 32);
+                            *m_claimed.lock().unwrap() = Some(host_hdr);
+                            let mut out_frames = Vec::new();
+                            let deadline = std::time::Instant::now() + Duration::from_millis(120);
+                            while std::time::Instant::now() < deadline && !m_stop.load(Ordering::Acquire) {
+                                let mut q = m_to_host.lock().unwrap();
+                                while let Some(f) = q.pop_front() {
+                                    out_frames.push(f);
+                                }
+                                drop(q);
+                                if !out_frames.is_empty() {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(15));
+                            }
+                            let resp_json = json!({ "ok": true, "frames": out_frames }).to_string();
+                            let _ = write_http_response(&mut stream, "200 OK", "application/json", &resp_json);
+                        } else if path == "/relay/host/push" {
+                            m_observed.lock().unwrap().push(body_str.clone());
+                            if let Ok(parsed) = serde_json::from_str::<JsonValue>(&body_str) {
+                                if let Some(arr) = parsed["frames"].as_array() {
+                                    let mut q = m_from_host.lock().unwrap();
+                                    for item in arr {
+                                        q.push_back(item.clone());
+                                    }
+                                }
+                            }
+                            let _ = write_http_response(&mut stream, "200 OK", "application/json", r#"{"ok":true,"delivered":1}"#);
+                        } else if path == "/relay/host/close" {
+                            m_closed.store(true, Ordering::Release);
+                            let _ = write_http_response(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#);
+                        } else {
+                            let _ = write_http_response(&mut stream, "404 Not Found", "application/json", r#"{"ok":false}"#);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // 4. Enable Phone Access with our loopback Relay URL -> route becomes ready & host claims room!
+        let relay_http = format!("http://127.0.0.1:{mock_port}");
+        let ov_relay = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("relay".into()),
+                relay_url: Some(relay_http.clone()),
+            })
+            .unwrap();
+        let relay_route = ov_relay.routes.iter().find(|r| r.route_kind == "relay").unwrap();
+        assert!(relay_route.ready);
+        assert!(relay_route.ws_url.starts_with(&format!("ws://127.0.0.1:{mock_port}/ws/mobile?host=")));
+
+        let inv = rt
+            .create_pairing_invite(Some("relay".into()), Some("full_control".into()), Some("Cellular Pixel".into()))
+            .unwrap();
+        let raw_code = normalize_pairing_code(inv.pairing_code.as_deref().unwrap());
+
+        // Wait briefly for desktop's outbound relay loop to claim the room.
+        for _ in 0..40 {
+            if claimed_host_id.lock().unwrap().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            claimed_host_id.lock().unwrap().as_deref(),
+            Some(ov_relay.host_device_id.as_str())
+        );
+
+        let wait_from_host = |q: &Arc<Mutex<VecDeque<JsonValue>>>| -> JsonValue {
+            for _ in 0..120 {
+                if let Some(item) = q.lock().unwrap().pop_front() {
+                    return item;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("Timed out waiting for desktop relay push frame");
+        };
+
+        // 5. Simulate a relayed phone connecting via `open` -> `client_hello` -> `server_hello`!
+        let conn_id = "rc-test-1";
+        to_host.lock().unwrap().push_back(json!({
+            "connId": conn_id,
+            "kind": "open",
+            "remoteHint": "203.0.113.42"
+        }));
+
+        let (c_priv, c_pub) = x25519_keypair().unwrap();
+        let mut c_nonce = [0u8; 16];
+        fill_os_random(&mut c_nonce).unwrap();
+        let c_pub_b64 = base64url_encode(&c_pub);
+        let c_nonce_b64 = base64url_encode(&c_nonce);
+        let auth_proof = compute_client_pair_proof(&raw_code, &c_pub_b64, &c_nonce_b64, "phone-m07-cell", "relay");
+        let client_hello = MobileClientHello {
+            msg_type: "client_hello".into(),
+            protocol: MOBILE_PROTOCOL_VERSION.into(),
+            mode: "pair".into(),
+            client_ephemeral_pub: c_pub_b64.clone(),
+            client_nonce: c_nonce_b64.clone(),
+            phone_id: "phone-m07-cell".into(),
+            display_name: "Pixel Cellular".into(),
+            platform: "android".into(),
+            os_version: "Android 15".into(),
+            app_version: "0.7.0".into(),
+            route_kind: "relay".into(),
+            invite_id: Some(inv.id.clone()),
+            auth_proof,
+        };
+        let hello_text = serde_json::to_string(&client_hello).unwrap();
+        observed_by_relay.lock().unwrap().push(hello_text.clone());
+        to_host.lock().unwrap().push_back(json!({
+            "connId": conn_id,
+            "kind": "text",
+            "text": hello_text
+        }));
+
+        let sh_frame = wait_from_host(&from_host);
+        assert_eq!(sh_frame["kind"], "text");
+        let sh: MobileServerHello = serde_json::from_str(sh_frame["text"].as_str().unwrap()).unwrap();
+        let transcript = compute_handshake_transcript_hash(
+            "pair",
+            "phone-m07-cell",
+            "relay",
+            &c_pub_b64,
+            &c_nonce_b64,
+            &sh.host_device_id,
+            &sh.host_fingerprint,
+            &sh.server_ephemeral_pub,
+            &sh.server_nonce,
+        );
+        assert_eq!(sh.server_proof, compute_server_proof(&raw_code, &transcript));
+        let s_pub_vec = base64url_decode(&sh.server_ephemeral_pub).unwrap();
+        let mut s_pub = [0u8; 32];
+        s_pub.copy_from_slice(&s_pub_vec);
+        let shared = x25519_shared_secret(&c_priv, &s_pub).unwrap();
+        let mut client_cipher = SessionCipher::derive_with_domain(
+            SessionRole::Client,
+            &shared,
+            &transcript,
+            MOBILE_HKDF_INFO,
+            MOBILE_FRAME_DOMAIN,
+        );
+
+        let mut relay_rpc = |id: &str, method: &str, params: JsonValue| -> JsonValue {
+            let req = json!({ "kind": "rpc_request", "id": id, "method": method, "params": params });
+            let enc = client_cipher.encrypt_frame_body(&serde_json::to_vec(&req).unwrap()).unwrap();
+            let b64 = encode_standard_base64(&enc);
+            observed_by_relay.lock().unwrap().push(b64.clone());
+            to_host.lock().unwrap().push_back(json!({
+                "connId": conn_id,
+                "kind": "binary",
+                "payloadBase64": b64
+            }));
+            let resp_frame = wait_from_host(&from_host);
+            assert_eq!(resp_frame["kind"], "binary");
+            let enc_resp = decode_standard_base64(resp_frame["payloadBase64"].as_str().unwrap()).unwrap();
+            let pt = client_cipher.decrypt_frame_body(&enc_resp).unwrap();
+            serde_json::from_slice(&pt).unwrap()
+        };
+
+        // 6. Complete pairing & run E2EE RPCs over Relay!
+        let pair_resp = relay_rpc("m1", "pair.complete", json!({}));
+        assert_eq!(pair_resp["ok"], true);
+        let device_token = pair_resp["result"]["deviceToken"].as_str().unwrap().to_string();
+
+        let id_resp = relay_rpc("m2", "host.identity", json!({}));
+        assert_eq!(id_resp["ok"], true);
+        let routes_arr = id_resp["result"]["availableRoutes"].as_array().unwrap();
+        assert!(routes_arr.iter().any(|r| r["routeKind"] == "relay" && r["enabled"] == true));
+
+        let ws_resp = relay_rpc("m3", "workspace.summary", json!({}));
+        assert_eq!(ws_resp["ok"], true);
+        assert_eq!(ws_resp["result"]["minions"][0]["name"], "Bramble");
+
+        // 7. Broadcast live event over Relay -> arrives encrypted & decrypts cleanly!
+        rt.broadcast_event("muse.heartbeat", json!({ "headline": "Secret boardroom update" }));
+        let ev_frame = wait_from_host(&from_host);
+        assert_eq!(ev_frame["kind"], "binary");
+        let ev_pt = client_cipher
+            .decrypt_frame_body(&decode_standard_base64(ev_frame["payloadBase64"].as_str().unwrap()).unwrap())
+            .unwrap();
+        let ev_json: JsonValue = serde_json::from_slice(&ev_pt).unwrap();
+        assert_eq!(ev_json["event"], "muse.heartbeat");
+        assert_eq!(ev_json["payload"]["headline"], "Secret boardroom update");
+
+        // 8. Instant revocation over Relay delivers encrypted `session.revoked` + `close` frame!
+        let ov_rev = rt.revoke_paired_phone("phone-m07-cell", Some("Revoked while on cellular".into())).unwrap();
+        assert_eq!(ov_rev.paired_phones[0].status, "revoked");
+        let rev_frame = wait_from_host(&from_host);
+        assert_eq!(rev_frame["kind"], "binary");
+        let rev_pt = client_cipher
+            .decrypt_frame_body(&decode_standard_base64(rev_frame["payloadBase64"].as_str().unwrap()).unwrap())
+            .unwrap();
+        let rev_json: JsonValue = serde_json::from_slice(&rev_pt).unwrap();
+        assert_eq!(rev_json["event"], "session.revoked");
+        let close_frame = wait_from_host(&from_host);
+        assert_eq!(close_frame["kind"], "close");
+
+        // 9. ZERO-KNOWLEDGE ASSERTION: Relay saw ZERO plaintext secrets, tokens, pairing codes, or workspace data!
+        let all_relay_seen = observed_by_relay.lock().unwrap().join("\n");
+        assert!(!all_relay_seen.contains(&raw_code), "Pairing code must NEVER be visible to Relay!");
+        assert!(!all_relay_seen.contains(&device_token), "deviceToken must NEVER be visible to Relay!");
+        assert!(!all_relay_seen.contains("Bramble"), "Workspace bot names must NEVER be visible to Relay!");
+        assert!(!all_relay_seen.contains("Secret boardroom update"), "Event payloads must NEVER be visible to Relay!");
+        assert!(!all_relay_seen.contains(canary), "Desktop secrets must NEVER be visible to Relay!");
+
+        // 10. Shutdown cleanly notifies `/relay/host/close`!
+        rt.shutdown();
+        assert!(host_closed.load(Ordering::Acquire), "Expected /relay/host/close on shutdown");
+
+        mock_stop.store(true, Ordering::Release);
+        let _ = mock_thread.join();
     }
 }

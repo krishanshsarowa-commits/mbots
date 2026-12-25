@@ -292,7 +292,11 @@ export function normalizeGatewayWsUrl(raw: string, routeKind: MobileRouteKind = 
   if (s.startsWith('http://')) s = `ws://${s.slice('http://'.length)}`;
   else if (s.startsWith('https://')) s = `wss://${s.slice('https://'.length)}`;
   else if (!s.startsWith('ws://') && !s.startsWith('wss://')) {
-    const scheme = routeKind === 'cloudflare' || routeKind === 'relay' ? 'wss://' : 'ws://';
+    const lower = s.toLowerCase();
+    const isLocal =
+      lower.startsWith('127.0.0.1') || lower.startsWith('localhost') || lower.startsWith('10.0.2.2');
+    const scheme =
+      (routeKind === 'cloudflare' || routeKind === 'relay') && !isLocal ? 'wss://' : 'ws://';
     s = `${scheme}${s}`;
   }
 
@@ -313,15 +317,26 @@ export function normalizeGatewayWsUrl(raw: string, routeKind: MobileRouteKind = 
   }
   if (!parsed.pathname || parsed.pathname === '/') {
     parsed.pathname = MOBILE_WS_PATH;
+  } else if (routeKind === 'relay') {
+    let cleanPath = parsed.pathname.replace(/\/+$/, '');
+    for (const suffix of ['/relay/host/pull', '/relay/host/push', '/relay', '/health']) {
+      if (cleanPath.endsWith(suffix)) {
+        cleanPath = cleanPath.slice(0, -suffix.length).replace(/\/+$/, '');
+      }
+    }
+    parsed.pathname = cleanPath.endsWith(MOBILE_WS_PATH)
+      ? cleanPath
+      : `${cleanPath}${MOBILE_WS_PATH}`;
   }
   return parsed.toString();
 }
 
 export function deriveHealthUrlFromWsUrl(wsUrl: string): string {
   const parsed = new URL(wsUrl);
+  const hostParam = parsed.searchParams.get('host');
   parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
   parsed.pathname = MOBILE_HEALTH_PATH;
-  parsed.search = '';
+  parsed.search = hostParam ? `?host=${encodeURIComponent(hostParam)}` : '';
   return parsed.toString();
 }
 
@@ -342,7 +357,29 @@ export async function probeGatewayHealth(
     if (!resp.ok) {
       throw new GatewayClientError('unreachable', `Gateway health returned HTTP ${resp.status}.`);
     }
-    const body = (await resp.json()) as Partial<MobileHealthResponse>;
+    const body = (await resp.json()) as Partial<MobileHealthResponse> & {
+      ok?: boolean;
+      service?: string;
+      zeroKnowledge?: boolean;
+      hostOnline?: boolean;
+    };
+    // Support self-hosted zero-knowledge E2EE Relay `/health?host=<hostDeviceId>` probes cleanly.
+    if (body.service === 'mbots-e2ee-relay' && body.ok) {
+      if (body.hostDeviceId && body.hostOnline === false) {
+        throw new GatewayClientError(
+          'unreachable',
+          'Relay is reachable, but this desktop host is currently offline on the Relay.',
+        );
+      }
+      return {
+        protocol: MOBILE_PROTOCOL_VERSION,
+        status: 'ok',
+        hostDeviceId: body.hostDeviceId ?? 'relay-host',
+        hostDisplayName: body.hostOnline ? 'Desktop Online via E2EE Relay' : 'E2EE Relay Reachable',
+        fingerprintPrefix: 'E2EE-VERIFIED',
+        routeKind: 'relay',
+      };
+    }
     if (body.protocol !== MOBILE_PROTOCOL_VERSION || body.status !== 'ok' || !body.hostDeviceId) {
       throw new GatewayClientError('invalid_host', 'Host is not running a compatible M Bots gateway.');
     }

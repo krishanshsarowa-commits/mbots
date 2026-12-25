@@ -11,6 +11,11 @@ import {
   probeGatewayHealth,
   type WebSocketConstructor,
 } from './gatewayClient';
+import {
+  buildOrderedRouteCandidates,
+  pickHigherPriorityRoutes,
+} from '../lib/routeWaterfall';
+import { startStandaloneRelay } from '../../../relay/src/server';
 
 interface HarnessReadyInfo {
   port: number;
@@ -551,4 +556,235 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
 
     child.stdin.write('quit\n');
   });
+
+  it('runs live 3-process E2EE Relay failover (Mobile TS <-> Node Relay <-> Rust Desktop) with zero plaintext exposure, direct LAN upgrade, and live revocation', async () => {
+    const relay = await startStandaloneRelay({
+      host: '127.0.0.1',
+      port: 0,
+      recordOpaqueTelemetryForTest: true,
+    });
+    let harness: ChildProcessWithoutNullStreams | null = null;
+    try {
+      harness = spawn(HARNESS_EXE, [], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          MBOTS_HARNESS_RELAY_URL: relay.baseUrl,
+        },
+      });
+      harness.stdin.on('error', () => {
+        // Ignore EPIPE on clean quit
+      });
+      const rl = readline.createInterface({ input: harness.stdout });
+      const nextLine = (): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Relay harness timed out')), 10000);
+          rl.once('line', (line) => {
+            clearTimeout(timer);
+            resolve(line);
+          });
+        });
+
+      const ready = JSON.parse(await nextLine()) as HarnessReadyInfo & { relayWsUrl?: string };
+      expect(ready.relayWsUrl).toBe(relay.wsUrlForHost(ready.hostDeviceId));
+
+      // Wait briefly for desktop's outbound Relay tunnel to claim its room on the standalone Relay.
+      for (let i = 0; i < 40; i += 1) {
+        const room = relay.hub.getRoom(ready.hostDeviceId);
+        if (room?.isHostOnline()) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(relay.hub.getRoom(ready.hostDeviceId)?.isHostOnline()).toBe(true);
+
+      // 1. Pair initially over LAN and confirm desktop advertises ready Relay route automatically!
+      const phoneId = 'mphone-m07-failover';
+      const client = new MbotsGatewayClient();
+      const { pairResult } = await client.connectAndPair({
+        wsUrl: ready.wsUrl,
+        routeKind: 'lan',
+        pairingCode: ready.pairingCode,
+        inviteId: ready.inviteId,
+        phoneId,
+        displayName: 'Pixel Cellular Failover',
+        platform: 'android',
+        osVersion: 'android 35',
+        appVersion: '0.7.0',
+        WebSocketCtor: WebSocket as unknown as WebSocketConstructor,
+      });
+      const identity = await client.getHostIdentity();
+      const advertisedRelay = identity.availableRoutes.find((r) => r.routeKind === 'relay');
+      expect(advertisedRelay?.enabled).toBe(true);
+      expect(advertisedRelay?.endpoint).toBe(ready.relayWsUrl);
+
+      // Build computer route table combining working loopback LAN + advertised Relay.
+      const computerRoutes = {
+        activeRouteKind: 'lan' as const,
+        wsUrl: ready.wsUrl,
+        availableRoutes: [
+          { routeKind: 'lan' as const, enabled: true, endpoint: ready.wsUrl },
+          { routeKind: 'relay' as const, enabled: true, endpoint: advertisedRelay!.endpoint },
+        ],
+      };
+
+      // 2. Simulate walking out onto cellular: kill ONLY the desktop LAN listener!
+      client.disconnect();
+      harness.stdin.write('stop_lan\n');
+      await nextLine();
+
+      // 3. Run the 4-route waterfall (LAN -> Relay): dead LAN fails fast & fails over to Relay < 2s!
+      const failoverStart = Date.now();
+      const candidates = buildOrderedRouteCandidates(computerRoutes);
+      expect(candidates.map((c) => c.routeKind)).toEqual(['lan', 'relay']);
+      let connectedRoute: string | null = null;
+      for (const candidate of candidates) {
+        try {
+          const sess = await client.connectSession({
+            wsUrl: candidate.wsUrl,
+            routeKind: candidate.routeKind,
+            deviceToken: pairResult.deviceToken,
+            expectedHostDeviceId: ready.hostDeviceId,
+            expectedHostFingerprint: ready.hostFingerprint,
+            phoneId,
+            displayName: 'Pixel Cellular Failover',
+            platform: 'android',
+            osVersion: 'android 35',
+            appVersion: '0.7.0',
+            timeoutMs: candidate.connectTimeoutMs,
+            WebSocketCtor: WebSocket as unknown as WebSocketConstructor,
+          });
+          connectedRoute = sess.routeKind;
+          break;
+        } catch {
+          // Try next route in waterfall
+        }
+      }
+      const failoverElapsedMs = Date.now() - failoverStart;
+      expect(connectedRoute).toBe('relay');
+      expect(failoverElapsedMs).toBeLessThan(2000);
+
+      // 4. Live E2EE RPCs (ping, chat.send, usage, crm) & live broadcast over Relay!
+      const pingRelay = await client.ping();
+      expect(pingRelay.result.routeKind).toBe('relay');
+
+      const secretBusinessPrompt = 'Boardroom confidential acquisition $9.4M wire target';
+      const chatRes = await client.sendChatMessage({
+        threadId: ready.seededThreadId!,
+        content: secretBusinessPrompt,
+        clientMessageId: 'm07-relay-chat-1',
+      });
+      expect(chatRes.userMessage.content).toContain(secretBusinessPrompt);
+
+      const usageRes = await client.getUsageDashboard('7d', 'bot');
+      expect(usageRes.dashboard.totals.totalTokens.value).toBeGreaterThan(0);
+
+      const crmRes = await client.getCrmOverview();
+      expect(crmRes.deals.some((d) => d.title === 'Northstar Enterprise')).toBe(true);
+
+      const relayHeartbeat = new Promise<Record<string, unknown>>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('Did not receive relayed heartbeat')), 5000);
+        const off = client.onEvent((ev, payload) => {
+          if (ev === 'muse.heartbeat') {
+            clearTimeout(t);
+            off();
+            resolve(payload as Record<string, unknown>);
+          }
+        });
+      });
+      harness.stdin.write('broadcast\n');
+      await nextLine();
+      const hb = await relayHeartbeat;
+      expect(hb.heartbeatId).toBe('hb-live-1');
+
+      // 5. ZERO-KNOWLEDGE CHECK: inspect EVERY frame seen by the Relay!
+      const allObserved = relay.observedPayloads.join('\n');
+      expect(allObserved.length).toBeGreaterThan(0);
+      expect(allObserved).not.toContain(ready.pairingCode);
+      expect(allObserved).not.toContain(pairResult.deviceToken);
+      expect(allObserved).not.toContain(secretBusinessPrompt);
+      expect(allObserved).not.toContain('Northstar Enterprise');
+      expect(allObserved).not.toContain('Bramble');
+      expect(allObserved).not.toContain('CANARY-M02');
+      expect(allObserved).not.toContain('CANARY-M05');
+
+      // 6. Simulate returning home to Wi-Fi: restart LAN listener & upgrade Relay -> LAN!
+      harness.stdin.write('start_lan\n');
+      await nextLine();
+      const fasterRoutes = pickHigherPriorityRoutes(
+        {
+          ...computerRoutes,
+          activeRouteKind: 'relay',
+          wsUrl: advertisedRelay!.endpoint,
+        },
+        'relay',
+      );
+      expect(fasterRoutes.map((r) => r.routeKind)).toEqual(['lan']);
+      const lanHealth = await probeGatewayHealth(fasterRoutes[0]!.wsUrl, 1500);
+      expect(lanHealth.hostDeviceId).toBe(ready.hostDeviceId);
+
+      // Reconnect onto LAN, then back onto Relay to verify instant revocation over Relay!
+      const upgraded = await client.connectSession({
+        wsUrl: fasterRoutes[0]!.wsUrl,
+        routeKind: 'lan',
+        deviceToken: pairResult.deviceToken,
+        expectedHostDeviceId: ready.hostDeviceId,
+        expectedHostFingerprint: ready.hostFingerprint,
+        phoneId,
+        displayName: 'Pixel Cellular Failover',
+        platform: 'android',
+        osVersion: 'android 35',
+        appVersion: '0.7.0',
+        WebSocketCtor: WebSocket as unknown as WebSocketConstructor,
+      });
+      expect(upgraded.routeKind).toBe('lan');
+
+      // Reconnect over Relay & trigger live desktop revocation -> instant disconnect!
+      const backOnRelay = await client.connectSession({
+        wsUrl: advertisedRelay!.endpoint,
+        routeKind: 'relay',
+        deviceToken: pairResult.deviceToken,
+        expectedHostDeviceId: ready.hostDeviceId,
+        expectedHostFingerprint: ready.hostFingerprint,
+        phoneId,
+        displayName: 'Pixel Cellular Failover',
+        platform: 'android',
+        osVersion: 'android 35',
+        appVersion: '0.7.0',
+        WebSocketCtor: WebSocket as unknown as WebSocketConstructor,
+      });
+      expect(backOnRelay.routeKind).toBe('relay');
+
+      const revokedOverRelay = new Promise<{ sawEvent: boolean; closedRevoked: boolean }>(
+        (resolve, reject) => {
+          let sawEvent = false;
+          const t = setTimeout(() => reject(new Error('Did not receive revocation over Relay')), 5000);
+          client.onEvent((ev) => {
+            if (ev === 'session.revoked') sawEvent = true;
+          });
+          client.onClose(({ revoked }) => {
+            clearTimeout(t);
+            resolve({ sawEvent, closedRevoked: revoked });
+          });
+        },
+      );
+      harness.stdin.write(`revoke ${phoneId}\n`);
+      await nextLine();
+      const revRes = await revokedOverRelay;
+      expect(revRes.sawEvent).toBe(true);
+      expect(revRes.closedRevoked).toBe(true);
+
+      harness.stdin.write('quit\n');
+    } finally {
+      if (harness && !harness.killed) {
+        try {
+          if (harness.stdin.writable && !harness.stdin.destroyed && harness.exitCode === null) {
+            harness.stdin.write('quit\n');
+          }
+        } catch {
+          // Ignore
+        }
+        harness.kill();
+      }
+      await relay.close();
+    }
+  }, 25000);
 });

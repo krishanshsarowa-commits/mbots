@@ -1,0 +1,15 @@
+name = "mbots-e2ee-relay"
+main = "src/worker.ts"
+compatibility_date = "2026-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "MBOTS_RELAY_ROOM", class_name = "MbotsRelayRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_classes = ["MbotsRelayRoom"]
+
+# Optional private access token & wake-ping webhook (BOTH OFF by default):
+# Run `npx wrangler secret put MBOTS_RELAY_ACCESS_TOKEN` or `MBOTS_RELAY_WAKE_WEBHOOK_URL` only if desired.

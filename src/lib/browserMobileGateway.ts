@@ -75,8 +75,69 @@ function createInitialState(): BrowserMobileState {
 
 let state: BrowserMobileState = createInitialState();
 
+function isLoopbackRelayHost(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  return (
+    lower === '127.0.0.1' ||
+    lower === 'localhost' ||
+    lower === '::1' ||
+    lower === '[::1]' ||
+    lower === '10.0.2.2'
+  );
+}
+
+function normalizeBrowserRelayUrl(
+  raw: string,
+  hostDeviceId: string,
+): { httpBase: string; wsUrl: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/\s/.test(trimmed)) {
+    throw new Error('Relay URL cannot contain spaces.');
+  }
+  const lower = trimmed.toLowerCase();
+  const isTls = lower.startsWith('https://') || lower.startsWith('wss://');
+  const isPlain = lower.startsWith('http://') || lower.startsWith('ws://');
+  if (!isTls && !isPlain) {
+    throw new Error('Relay URL must start with https:// or wss://.');
+  }
+  const asHttp = lower.startsWith('wss://')
+    ? `https://${trimmed.slice(6)}`
+    : lower.startsWith('ws://')
+      ? `http://${trimmed.slice(5)}`
+      : trimmed;
+  let parsed: URL;
+  try {
+    parsed = new URL(asHttp);
+  } catch {
+    throw new Error('Enter a valid Relay host (for example https://relay.yourdomain.com).');
+  }
+  if (!isTls && !isLoopbackRelayHost(parsed.hostname)) {
+    throw new Error(
+      'Public Relay URLs must start with https:// or wss://. Local http:// is only allowed for localhost/127.0.0.1.',
+    );
+  }
+  let cleanPath = parsed.pathname.replace(/\/+$/, '');
+  for (const suffix of ['/ws/mobile', '/relay/host/pull', '/relay/host/push', '/relay', '/health']) {
+    if (cleanPath.endsWith(suffix)) {
+      cleanPath = cleanPath.slice(0, -suffix.length).replace(/\/+$/, '');
+    }
+  }
+  const httpScheme = isTls ? 'https:' : 'http:';
+  const wsScheme = isTls ? 'wss:' : 'ws:';
+  const httpBase = `${httpScheme}//${parsed.host}${cleanPath}`;
+  const wsUrl = `${wsScheme}//${parsed.host}${cleanPath}/ws/mobile?host=${encodeURIComponent(hostDeviceId)}`;
+  return { httpBase, wsUrl };
+}
+
 function buildRoutes(): MobileRouteEndpointInfo[] {
   const port = state.port || DEFAULT_MOBILE_GATEWAY_PORT;
+  let relayNorm: { httpBase: string; wsUrl: string } | null = null;
+  try {
+    relayNorm = normalizeBrowserRelayUrl(state.relayUrl, state.hostDeviceId);
+  } catch {
+    relayNorm = null;
+  }
   return [
     {
       routeKind: 'lan',
@@ -102,9 +163,11 @@ function buildRoutes(): MobileRouteEndpointInfo[] {
     },
     {
       routeKind: 'relay',
-      ready: false,
-      wsUrl: state.relayUrl,
-      detail: 'Zero-knowledge self-hostable E2EE Relay arrives in Bucket M.07 (slot reserved).',
+      ready: Boolean(relayNorm),
+      wsUrl: relayNorm?.wsUrl ?? '',
+      detail: relayNorm
+        ? `Self-hosted zero-knowledge E2EE Relay (${relayNorm.httpBase})`
+        : 'Enter a self-hosted E2EE Relay URL (Cloudflare Worker or Docker) to connect over cellular.',
     },
   ];
 }
@@ -219,7 +282,15 @@ export async function browserUpdateMobileGatewayConfig(
     state.port = input.port;
   }
   if (input.activeRouteKind) state.activeRouteKind = input.activeRouteKind;
-  if (typeof input.relayUrl === 'string') state.relayUrl = input.relayUrl.trim();
+  if (typeof input.relayUrl === 'string') {
+    const trimmed = input.relayUrl.trim();
+    if (!trimmed) {
+      state.relayUrl = '';
+    } else {
+      const norm = normalizeBrowserRelayUrl(trimmed, state.hostDeviceId);
+      state.relayUrl = norm?.httpBase ?? '';
+    }
+  }
   state.updatedAt = Date.now();
 
   if (!wasEnabled && state.enabled) {
@@ -252,19 +323,14 @@ export async function browserCreateMobilePairingInvite(input?: {
   label?: string;
 }): Promise<MobilePairingInviteView> {
   const routeKind = input?.routeKind ?? state.activeRouteKind;
-  if (routeKind === 'relay') {
-    throw new Error(
-      'Zero-knowledge E2EE Relay pairing will be unlocked in Bucket M.07. Use LAN, Tailscale, or Cloudflare Tunnel for now.',
-    );
+  const routeInfo = buildRoutes().find((r) => r.routeKind === routeKind);
+  if (!routeInfo || !routeInfo.ready || !routeInfo.wsUrl) {
+    throw new Error(routeInfo?.detail ?? 'Selected route is not ready.');
   }
   if (!state.enabled) {
     state.enabled = true;
     state.activeRouteKind = routeKind;
     state.updatedAt = Date.now();
-  }
-  const routeInfo = buildRoutes().find((r) => r.routeKind === routeKind);
-  if (!routeInfo || !routeInfo.ready || !routeInfo.wsUrl) {
-    throw new Error(routeInfo?.detail ?? 'Selected route is not ready.');
   }
 
   let code = '';

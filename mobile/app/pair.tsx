@@ -41,6 +41,11 @@ const MANUAL_ROUTES: Array<{ kind: MobileRouteKind; label: string; placeholder: 
   { kind: 'lan', label: 'LAN Wi-Fi', placeholder: '192.168.1.42:48164' },
   { kind: 'tailscale', label: 'Tailscale', placeholder: '100.80.12.34:48164' },
   { kind: 'cloudflare', label: 'Cloudflare', placeholder: 'https://mbots.yourdomain.com' },
+  {
+    kind: 'relay',
+    label: 'E2EE Relay',
+    placeholder: 'wss://relay.yourdomain.com/ws/mobile?host=dev-...',
+  },
 ];
 
 export default function PairComputerScreen() {
@@ -400,7 +405,15 @@ export default function PairComputerScreen() {
               })}
             </View>
 
-            <Text style={[styles.fieldLabel, { color: palette.fgMuted }]}>COMPUTER ADDRESS</Text>
+            <Text style={[styles.fieldLabel, { color: palette.fgMuted }]}>
+              {routeKind === 'relay' ? 'SELF-HOSTED RELAY ENDPOINT' : 'COMPUTER ADDRESS'}
+            </Text>
+            {routeKind === 'relay' ? (
+              <Text style={[styles.helperText, { color: palette.fgSecondary }]}>
+                Paste the Relay WebSocket URL from M Bots Desktop → Settings → Phone Access → E2EE
+                Relay (or scan the Relay QR code to auto-fill).
+              </Text>
+            ) : null}
             <View style={styles.probeRow}>
               <TextInput
                 value={hostInput}
@@ -664,13 +677,16 @@ const styles = StyleSheet.create({
   },
   routeRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
   },
   routeChip: {
-    flex: 1,
+    minWidth: '46%',
+    flexGrow: 1,
     borderWidth: 1,
     borderRadius: 999,
     paddingVertical: 9,
+    paddingHorizontal: 10,
     alignItems: 'center',
   },
   routeChipText: {

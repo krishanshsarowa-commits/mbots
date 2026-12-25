@@ -79,7 +79,7 @@ describe('Bucket B9 M.01 — Phone Access desktop view', () => {
     });
   });
 
-  it('blocks invite generation on the reserved Bucket M.07 Relay route cleanly', async () => {
+  it('keeps E2EE Relay off by default until a self-hosted Relay URL is saved, then enables QR pairing', async () => {
     render(<PhoneAccessView />);
 
     await waitFor(() => {
@@ -92,6 +92,28 @@ describe('Bucket B9 M.01 — Phone Access desktop view', () => {
       const genBtn = screen.getByRole('button', { name: /Generate QR & Code/i });
       expect(genBtn).toBeDisabled();
     });
-    expect(screen.getAllByText(/Bucket M\.07/i).length).toBeGreaterThan(0);
+
+    const relayInput = screen.getByTestId('relay-url-input');
+    fireEvent.change(relayInput, { target: { value: 'https://relay.mbots.example' } });
+    fireEvent.click(screen.getByTestId('save-relay-url'));
+
+    await waitFor(() => {
+      const genBtn = screen.getByRole('button', { name: /Generate QR & Code/i });
+      expect(genBtn).not.toBeDisabled();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Generate QR & Code/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('mobile-pairing-code')).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(/wss:\/\/relay\.mbots\.example\/ws\/mobile\?host=/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('clear-relay-url'));
+    await waitFor(() => {
+      const genBtn = screen.getByRole('button', { name: /Generate New Code/i });
+      expect(genBtn).toBeDisabled();
+    });
   });
 });

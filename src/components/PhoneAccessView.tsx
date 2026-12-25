@@ -145,8 +145,10 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [museMethodsOpen, setMuseMethodsOpen] = useState(false);
+  const [relayUrlInput, setRelayUrlInput] = useState('');
 
   const labelInputId = useId();
+  const relayInputId = useId();
   const layerId = useId();
 
   useEffect(() => {
@@ -167,6 +169,10 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
       setSelectedRoute(overview.config.activeRouteKind);
     }
   }, [overview?.config.activeRouteKind]);
+
+  useEffect(() => {
+    setRelayUrlInput(overview?.config.relayUrl ?? '');
+  }, [overview?.config.relayUrl]);
 
   useEffect(() => {
     if (!latestInvite) return;
@@ -275,6 +281,38 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
     setBusyAction(`route:${route}`);
     try {
       await updateConfig({ activeRouteKind: route });
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveRelayUrl = async () => {
+    setBusyAction('relay-save');
+    try {
+      const trimmed = relayUrlInput.trim();
+      await updateConfig({ relayUrl: trimmed });
+      showToast(
+        trimmed
+          ? 'Self-hosted E2EE Relay saved. Ready for cellular failover & QR pairing.'
+          : 'Relay URL cleared. Direct routes only (zero-cloud default).',
+        2800,
+        Boolean(trimmed),
+      );
+    } catch (err) {
+      showToast(formatApiError(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleClearRelayUrl = async () => {
+    setBusyAction('relay-clear');
+    try {
+      await updateConfig({ relayUrl: '' });
+      setRelayUrlInput('');
+      showToast('Relay URL cleared. Direct routes only.');
     } catch (err) {
       showToast(formatApiError(err));
     } finally {
@@ -499,7 +537,6 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
           <div className="grid grid-cols-1 sm:grid-cols-2 min-[1020px]:grid-cols-4 gap-2.5">
             {(overview?.routes ?? []).map((route) => {
               const selected = selectedRoute === route.routeKind;
-              const isRelayReserved = route.routeKind === 'relay';
               return (
                 <button
                   key={route.routeKind}
@@ -524,12 +561,10 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
                         'rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider shrink-0',
                         route.ready
                           ? 'border-fg-primary bg-fg-primary text-canvas'
-                          : isRelayReserved
-                            ? 'border-border-subtle bg-subtle text-fg-muted'
-                            : 'border-border-strong bg-subtle text-fg-secondary',
+                          : 'border-border-strong bg-subtle text-fg-secondary',
                       )}
                     >
-                      {route.ready ? 'Ready' : isRelayReserved ? 'M.07' : 'Setup'}
+                      {route.ready ? 'Ready' : 'Setup'}
                     </span>
                   </div>
                   <p className="text-[11px] leading-snug text-fg-muted break-words">
@@ -539,6 +574,64 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
               );
             })}
           </div>
+
+          {selectedRoute === 'relay' ? (
+            <div
+              data-testid="relay-config-panel"
+              className="rounded-xl border border-border-strong bg-surface p-3.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <label
+                    htmlFor={relayInputId}
+                    className="block font-mono text-[10px] font-semibold uppercase tracking-wider text-fg-primary"
+                  >
+                    Self-Hosted Zero-Knowledge E2EE Relay URL
+                  </label>
+                  <p className="mt-0.5 text-[11px] text-fg-muted">
+                    Zero-cloud default: M Bots never connects to a third-party server. Deploy your own Relay from{' '}
+                    <code className="font-mono text-fg-secondary">relay/</code> (Cloudflare Worker or Docker) for cellular failover.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  id={relayInputId}
+                  data-testid="relay-url-input"
+                  type="url"
+                  value={relayUrlInput}
+                  onChange={(e) => setRelayUrlInput(e.target.value)}
+                  placeholder="https://relay.yourdomain.com"
+                  maxLength={256}
+                  className="flex-1 min-w-[220px] rounded-lg border border-border-subtle bg-canvas px-3 py-1.5 font-mono text-xs text-fg-primary placeholder:text-fg-muted focus:border-fg-primary focus:outline-none"
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  data-testid="save-relay-url"
+                  onClick={() => void handleSaveRelayUrl()}
+                  disabled={busyAction === 'relay-save' || !relayUrlInput.trim()}
+                >
+                  {busyAction === 'relay-save' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : null}
+                  <span>Save Relay URL</span>
+                </Button>
+                {overview?.config.relayUrl ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-testid="clear-relay-url"
+                    onClick={() => void handleClearRelayUrl()}
+                    disabled={busyAction === 'relay-clear'}
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Clear</span>
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
         </div>
 
         {/* Pair a Phone Card */}
@@ -619,11 +712,7 @@ export function PhoneAccessView({ onClose, onOpenComputers }: PhoneAccessViewPro
                   variant="primary"
                   size="sm"
                   onClick={() => void handleCreateInvite()}
-                  disabled={
-                    busyAction === 'invite' ||
-                    !activeRouteInfo?.ready ||
-                    selectedRoute === 'relay'
-                  }
+                  disabled={busyAction === 'invite' || !activeRouteInfo?.ready}
                 >
                   {busyAction === 'invite' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />

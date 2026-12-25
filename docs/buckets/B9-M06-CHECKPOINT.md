@@ -2,7 +2,7 @@
 
 - **Branch:** `b9-m06-usage-crm` (from approved `b9-m05-hire-bots-apps-spaces` at `c365d7a`)
 - **Mobile Version:** `0.6.0` (Android `versionCode: 6`)
-- **Status:** Built & verified — **awaiting owner approval before planning Bucket M.07**
+- **Status:** **Approved by owner (2026-12-25)**
 - **Charter:** [B9-MOBILE-CHARTER.md](../B9-MOBILE-CHARTER.md) · **Plan:** [B9-M06-PLAN.md](B9-M06-PLAN.md)
 
 ---

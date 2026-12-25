@@ -1,4 +1,5 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
+import { AppState } from 'react-native';
 import * as Linking from 'expo-linking';
 import * as Notifications from 'expo-notifications';
 import { Stack, useRouter } from 'expo-router';
@@ -12,10 +13,34 @@ export default function RootLayout() {
   const hydrate = useMobileStore((s) => s.hydrate);
   const { palette, isDark } = useNothingTheme();
   const router = useRouter();
+  const prevAppState = useRef(AppState.currentState);
 
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  // Bucket M.07: on foreground resume, automatically reconnect via 4-route waterfall if offline,
+  // or probe for a faster direct route (e.g. LAN) when currently running over E2EE Relay.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const wasBackground =
+        prevAppState.current === 'background' || prevAppState.current === 'inactive';
+      prevAppState.current = nextState;
+      if (wasBackground && nextState === 'active') {
+        const st = useMobileStore.getState();
+        if (!st.activeHostDeviceId) return;
+        if (st.connectionState === 'offline') {
+          void st.connectActiveComputer();
+        } else if (
+          st.connectionState === 'online' &&
+          (st.activeRouteKind === 'relay' || st.activeRouteKind === 'cloudflare')
+        ) {
+          void st.probeFastestRoute();
+        }
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     const handleUrl = (url: string | null) => {

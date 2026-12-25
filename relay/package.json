@@ -1,0 +1,22 @@
+{
+  "name": "mbots-e2ee-relay",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-knowledge self-hostable E2EE WebSocket relay for M Bots Mobile (standalone Node/Docker + Cloudflare Worker Durable Object).",
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}
