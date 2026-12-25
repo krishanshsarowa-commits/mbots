@@ -1,0 +1,72 @@
+{
+  "timestamp": "2026-12-25T10:54:13.075Z",
+  "platform": "win32",
+  "arch": "x64",
+  "mode": "full",
+  "seeded_minions": 50,
+  "budgets": {
+    "installer_mb": 100,
+    "startup_ms": 2000,
+    "idle_ram_mb": null
+  },
+  "artifacts": [
+    {
+      "name": "M Bots_0.1.0_x64-setup.exe",
+      "relativePath": "src-tauri\\target\\release\\bundle\\nsis\\M Bots_0.1.0_x64-setup.exe",
+      "type": "exe",
+      "bytes": 4404889,
+      "mb": 4.2
+    }
+  ],
+  "startup": {
+    "runs": [
+      761,
+      810,
+      944,
+      1094,
+      1057
+    ],
+    "median_ms": 944
+  },
+  "idle_ram": {
+    "total_mb": 421.05,
+    "processes": [
+      {
+        "pid": 14716,
+        "name": "mbots.exe",
+        "rss_mb": 30.42
+      },
+      {
+        "pid": 16280,
+        "name": "msedgewebview2.exe",
+        "rss_mb": 122.79
+      },
+      {
+        "pid": 17980,
+        "name": "msedgewebview2.exe",
+        "rss_mb": 10.38
+      },
+      {
+        "pid": 11380,
+        "name": "msedgewebview2.exe",
+        "rss_mb": 118.98
+      },
+      {
+        "pid": 2224,
+        "name": "msedgewebview2.exe",
+        "rss_mb": 36.89
+      },
+      {
+        "pid": 16976,
+        "name": "msedgewebview2.exe",
+        "rss_mb": 20.77
+      },
+      {
+        "pid": 33736,
+        "name": "msedgewebview2.exe",
+        "rss_mb": 80.82
+      }
+    ]
+  },
+  "passed": true
+}

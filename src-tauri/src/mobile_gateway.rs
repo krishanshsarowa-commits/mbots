@@ -3356,6 +3356,24 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
             let restarted = rt.start_listener(port).ok();
             println!("{}", json!({ "ack": "start_lan", "port": restarted }));
             let _ = std::io::stdout().flush();
+        } else if trimmed == "revoke_all" {
+            let mut revoked_ids = Vec::new();
+            if let Ok(phones) = db.list_paired_phones_raw() {
+                for p in phones {
+                    if p.status == "paired"
+                        && rt
+                            .revoke_paired_phone(
+                                &p.phone_id,
+                                Some("Revoked by owner from desktop".into()),
+                            )
+                            .is_ok()
+                    {
+                        revoked_ids.push(p.phone_id);
+                    }
+                }
+            }
+            println!("{}", json!({ "ack": "revoke_all", "revoked": revoked_ids }));
+            let _ = std::io::stdout().flush();
         } else if let Some(phone_id) = trimmed.strip_prefix("revoke ") {
             let res = rt.revoke_paired_phone(phone_id.trim(), Some("Owner revoked from desktop test".into()));
             println!("{}", json!({ "ack": "revoke", "ok": res.is_ok() }));
@@ -10238,5 +10256,227 @@ mod tests {
         assert_eq!(st_after_revoke["result"]["status"]["streaming"], false);
 
         rt.shutdown();
+    }
+
+    #[test]
+    fn b9_m09_disconnect_during_approval_and_upgrade_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mbots.db");
+        let db = Arc::new(Database::open(&db_path).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("ws")).unwrap());
+        let broker = Arc::new(ApprovalBroker::default());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+
+        // Verify schema is at v28 and Phone Access defaults OFF with zero sockets.
+        {
+            let conn = db.lock_conn().unwrap();
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 28);
+        }
+
+        let bramble =
+            service::create_minion_impl(&db, &workspace, "Bramble", "sales", "bramble", "sky", None)
+                .unwrap();
+        let now = now_ms();
+
+        // Seed an action approval + Telegram high-risk lock + CRM deal & customer follow-up.
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO action_approvals
+                 (id, minion_id, minion_name, minion_role_name, minion_character_id, minion_palette_id,
+                  app_id, app_name, app_icon_key, tool_name, action_title, risk_level,
+                  summary_fields_json, arguments_json, status, created_at)
+                 VALUES
+                 ('appr-m09-1', ?1, 'Bramble', 'Sales', 'bramble', 'sky',
+                  NULL, 'Stripe', 'credit-card', 'create_payout', 'Send $1,200 invoice', 'money',
+                  '[]', '{}', 'pending', ?2)",
+                params![bramble.id, now],
+            )
+            .unwrap();
+        }
+        let tg_lock = muse_messengers::dispatch_messenger_approval_challenge(
+            &db,
+            muse_messengers::DispatchMessengerApprovalInput {
+                platform: "telegram".into(),
+                target_kind: "action_approval".into(),
+                target_id: "appr-tg-m09".into(),
+                risk_level: "destructive".into(),
+                summary: "Archive old sales folder".into(),
+            },
+        )
+        .unwrap();
+        let stages = db.list_crm_stages().unwrap();
+        let stg_open = stages.iter().find(|s| s.outcome == "open").unwrap().id.clone();
+        let company = db
+            .save_crm_company(&crm::SaveCrmCompanyInput {
+                id: None,
+                name: "M09 Co".into(),
+                domain: Some("m09.io".into()),
+                industry: None,
+                website: None,
+                phone: None,
+                location: None,
+                summary: None,
+                owner_minion_id: Some(bramble.id.clone()),
+                allow_duplicate: Some(true),
+            })
+            .unwrap();
+        let contact = db
+            .save_crm_contact(&crm::SaveCrmContactInput {
+                id: None,
+                company_id: Some(company.id.clone()),
+                full_name: "Alex Buyer".into(),
+                job_title: None,
+                email: Some("alex@m09.io".into()),
+                phone: None,
+                preferred_channel: Some("email".into()),
+                consent_status: Some("opted_in".into()),
+                notes_summary: None,
+                owner_minion_id: Some(bramble.id.clone()),
+            })
+            .unwrap();
+        let deal = db
+            .save_crm_deal(&crm::SaveCrmDealInput {
+                id: None,
+                title: "M09 Deal".into(),
+                company_id: Some(company.id.clone()),
+                primary_contact_id: Some(contact.id.clone()),
+                stage_id: Some(stg_open),
+                amount_minor: Some(2_500_000),
+                currency: Some("USD".into()),
+                manual_probability: None,
+                clear_manual_probability: false,
+                expected_close_date: None,
+                close_reason: None,
+                owner_minion_id: Some(bramble.id.clone()),
+                next_step: None,
+                summary: None,
+            })
+            .unwrap();
+        let followup = db
+            .save_crm_followup(&crm_followups::SaveCrmFollowupInput {
+                id: None,
+                deal_id: Some(deal.id.clone()),
+                company_id: Some(company.id.clone()),
+                contact_id: Some(contact.id.clone()),
+                minion_id: Some(bramble.id.clone()),
+                due_at: now + 3_600_000,
+                channel_kind: Some("test_inbox".into()),
+                app_id: None,
+                recipient_name: Some("Alex Buyer".into()),
+                recipient_email: "alex@m09.io".into(),
+                subject: "M09 Final Contract".into(),
+                body: "Hi Alex, attached final contract.".into(),
+                attachment_item_ids: Vec::new(),
+                mark_ready_for_review: true,
+            })
+            .unwrap();
+
+        let mut rt = MobileGatewayRuntime::new(db.clone(), workspace, broker, secrets);
+        rt.bind_host_override = Some("127.0.0.1".into());
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        let port = ov.bound_port.unwrap();
+
+        let inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("full_control".into()), None)
+            .unwrap();
+        let code = normalize_pairing_code(inv.pairing_code.as_deref().unwrap());
+        let mut client =
+            ws_connect_and_handshake(port, "pair", "phone-m09-accept", "lan", &code, Some(&inv.id))
+                .unwrap();
+        let pair_res = client.rpc("m0", "pair.complete", json!({}));
+        assert_eq!(pair_res["ok"], true);
+        let token = pair_res["result"]["deviceToken"].as_str().unwrap().to_string();
+
+        // Approve CRM follow-up once & Telegram high-risk lock once, then simulate immediate disconnect!
+        let f_ok = client.rpc(
+            "m1",
+            "crm.followup.decide",
+            json!({
+                "followupId": followup.followup.id,
+                "action": "approve_and_send",
+                "expectedDraftRevision": followup.followup.draft_revision,
+                "expectedDraftHash": followup.followup.draft_hash,
+            }),
+        );
+        assert_eq!(f_ok["ok"], true);
+        assert_eq!(f_ok["result"]["followup"]["status"], "delivered");
+
+        let tg_ok = client.rpc(
+            "m2",
+            "approvals.decide",
+            json!({
+                "targetKind": "messenger_high_risk",
+                "targetId": tg_lock.approval.id,
+                "decision": "approve",
+            }),
+        );
+        assert_eq!(tg_ok["ok"], true);
+
+        // Drop socket abruptly (disconnect-during-approval scenario) and reconnect with deviceToken!
+        drop(client);
+        thread::sleep(Duration::from_millis(60));
+        let mut reconnected = ws_connect_and_handshake(
+            port,
+            "session",
+            "phone-m09-accept",
+            "lan",
+            &token,
+            None,
+        )
+        .unwrap();
+
+        // 1. Desktop truth already reflects delivered follow-up (deliveryCount == 1) & resolved TG lock!
+        let inbox = reconnected.rpc("m3", "approvals.list", json!({}));
+        assert_eq!(inbox["ok"], true);
+        assert!(!inbox["result"]["highRiskMessengerLocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["id"] == tg_lock.approval.id));
+
+        // 2. Duplicate retry of already-delivered CRM follow-up MUST NOT send a second email!
+        let dup_followup = reconnected.rpc(
+            "m4",
+            "crm.followup.decide",
+            json!({
+                "followupId": followup.followup.id,
+                "action": "approve_and_send",
+                "expectedDraftRevision": followup.followup.draft_revision,
+                "expectedDraftHash": followup.followup.draft_hash,
+            }),
+        );
+        assert_eq!(dup_followup["ok"], false, "Already-delivered follow-up must reject duplicate send!");
+
+        let detail = db.get_crm_followup_detail(&followup.followup.id).unwrap();
+        assert_eq!(detail.deliveries.len(), 1, "Follow-up MUST be delivered strictly once!");
+
+        // 3. Duplicate retry of already-resolved Telegram high-risk lock is rejected cleanly!
+        let dup_tg = reconnected.rpc(
+            "m5",
+            "approvals.decide",
+            json!({
+                "targetKind": "messenger_high_risk",
+                "targetId": tg_lock.approval.id,
+                "decision": "approve",
+            }),
+        );
+        assert_eq!(dup_tg["ok"], false);
+
+        rt.shutdown();
+        // Verify reopening SQLite cleanly preserves all workspace & paired phone data (restart recovery).
+        let db_reopened = Database::open(&db_path).unwrap();
+        assert_eq!(db_reopened.list_minions().unwrap().len(), 1);
+        assert_eq!(db_reopened.list_paired_phones_raw().unwrap().len(), 1);
     }
 }

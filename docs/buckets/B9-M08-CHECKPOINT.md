@@ -1,6 +1,6 @@
 # Bucket M.08 Checkpoint — Share-to-M-Bots (`#8`) & Remote Browser Live View (`#11`)
 
-- **Status:** Complete — **Awaiting Owner Review & Explicit Approval** before Bucket M.09 planning
+- **Status:** Owner-Approved (2026-12-25)
 - **Branch:** `b9-m08-share-remote-browser` (from approved M.07 `630cc63`, schema v28 — `0` schema bump, `0` new Rust crates, `0` new npm packages, `0` desktop startup JS bytes added)
 - **Mobile Version:** `0.8.0` (Android `versionCode: 8`)
 - **Plan:** [B9-M08-PLAN.md](B9-M08-PLAN.md)

@@ -359,7 +359,8 @@ interface MobileAppState {
 }
 
 const gatewayClient = new MbotsGatewayClient();
-const APP_VERSION = '0.8.0';
+export const MOBILE_APP_VERSION = '1.0.0';
+const APP_VERSION = MOBILE_APP_VERSION;
 let outboxCounter = 0;
 
 const EMPTY_APPROVALS: MobileApprovalsInboxResult = {
@@ -1980,13 +1981,24 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           'Approvals and proposals require a live desktop connection and cannot be queued offline.',
         );
       }
-      const res = await gatewayClient.resolveMuseProposal(taskId, decision);
-      const cache = getOfflineCache();
-      cache.upsertMuseTasks(activeId, [res.task]);
-      set({ museTasks: cache.listMuseTasks(activeId) });
-      // Refresh workspace & pulse so newly hired bots appear immediately on Team Home!
-      void get().refreshActiveComputer();
-      return res;
+      try {
+        const res = await gatewayClient.resolveMuseProposal(taskId, decision);
+        const cache = getOfflineCache();
+        cache.upsertMuseTasks(activeId, [res.task]);
+        set({ museTasks: cache.listMuseTasks(activeId) });
+        // Refresh workspace & pulse so newly hired bots appear immediately on Team Home!
+        void get().refreshActiveComputer();
+        return res;
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          void get().connectActiveComputer();
+          throw new GatewayClientError(
+            'uncertain_approval',
+            'Connection dropped while confirming this proposal. Reconnecting to verify desktop status before trying again — never double-approved.',
+          );
+        }
+        throw err;
+      }
     },
 
     // ---- Bucket M.03: Strictly Sequential FIFO Outbox Flush on Reconnect ----
@@ -2126,8 +2138,19 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           'Approvals require a live connection to desktop and are never queued offline.',
         );
       }
-      await gatewayClient.decideApproval({ targetKind, targetId, decision, note });
-      await get().refreshActiveComputer();
+      try {
+        await gatewayClient.decideApproval({ targetKind, targetId, decision, note });
+        await get().refreshActiveComputer();
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          void get().connectActiveComputer();
+          throw new GatewayClientError(
+            'uncertain_approval',
+            'Connection dropped while confirming this action. Reconnecting to verify desktop status before trying again — never double-approved.',
+          );
+        }
+        throw err;
+      }
     },
 
     acknowledgeBriefing: async (runIds) => {
@@ -2496,9 +2519,20 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           'Follow-up approvals require a live desktop connection and are never queued offline.',
         );
       }
-      const detail = await gatewayClient.decideCrmFollowup(params);
-      await get().loadCrmOverview();
-      return detail;
+      try {
+        const detail = await gatewayClient.decideCrmFollowup(params);
+        await get().loadCrmOverview();
+        return detail;
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          void get().connectActiveComputer();
+          throw new GatewayClientError(
+            'uncertain_approval',
+            'Connection dropped while sending this follow-up approval. Reconnecting to check desktop delivery status — never double-sent.',
+          );
+        }
+        throw err;
+      }
     },
 
     stopCrmFollowup: async (followupId, reason) => {

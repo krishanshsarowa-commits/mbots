@@ -308,6 +308,8 @@ class MbotsShareIntentModule(private val reactCtx: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactCtx) {
   init { MbotsShareIntentHolder.attachReactContext(reactCtx) }
   override fun getName(): String = "MbotsShareIntent"
+  @Deprecated("Overrides deprecated ReactContextBaseJavaModule.invalidate")
+  @Suppress("DEPRECATION")
   override fun invalidate() {
     MbotsShareIntentHolder.attachReactContext(null)
     super.invalidate()
@@ -328,6 +330,7 @@ class MbotsShareIntentModule(private val reactCtx: ReactApplicationContext) :
 }
 
 class MbotsShareIntentPackage : ReactPackage {
+  @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
   override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> =
     listOf(MbotsShareIntentModule(reactContext))
   override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =

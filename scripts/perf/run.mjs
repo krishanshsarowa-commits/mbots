@@ -477,7 +477,12 @@ async function main() {
         ramMeasured ? 'TRACKED' : 'FAIL',
       ]);
     } finally {
-      fs.rmSync(tempRoot, { recursive: true, force: true });
+      try {
+        await sleep(300);
+        fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+      } catch (cleanupErr) {
+        console.warn(`Warning: temp perf directory cleanup skipped (${cleanupErr?.code || cleanupErr})`);
+      }
     }
   }
 

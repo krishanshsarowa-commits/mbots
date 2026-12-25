@@ -21,7 +21,7 @@ import {
   requestAlertPermissions,
   sendLocalAlert,
 } from '../../src/notifications/alertsService';
-import { useMobileStore } from '../../src/store/mobileStore';
+import { MOBILE_APP_VERSION, useMobileStore } from '../../src/store/mobileStore';
 import {
   MONO_FONT,
   type AvatarStyleMode,
@@ -355,7 +355,7 @@ export default function SettingsScreen() {
         <View style={styles.protoRow}>
           <Lock size={12} color={palette.fgMuted} />
           <Text style={[styles.monoSub, { color: palette.fgMuted }]}>
-            {MOBILE_PROTOCOL_VERSION} · {MUSE_MOBILE_NAMESPACE_VERSION} · v0.4.0
+            {MOBILE_PROTOCOL_VERSION} · {MUSE_MOBILE_NAMESPACE_VERSION} · v{MOBILE_APP_VERSION}
           </Text>
         </View>
       </View>

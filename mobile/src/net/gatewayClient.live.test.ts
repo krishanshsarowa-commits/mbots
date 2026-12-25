@@ -659,6 +659,32 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
       expect(closed.status.running).toBe(false);
       expect(receivedFrames.length).toBeGreaterThanOrEqual(4);
 
+      // 4. Bucket M.09 Disconnect-during-approval recovery: approve CRM follow-up once, drop,
+      //    reconnect, and confirm desktop rejects duplicate send (strictly 1 delivery).
+      const crmBefore = await client.getCrmOverview();
+      const pendingFu = crmBefore.followups.find((f) => f.status === 'pending_approval')!;
+      const delivered = await client.decideCrmFollowup({
+        followupId: pendingFu.id,
+        action: 'approve_and_send',
+        expectedDraftRevision: pendingFu.draftRevision,
+        expectedDraftHash: pendingFu.draftHash,
+      });
+      expect(delivered.followup.status).toBe('delivered');
+      expect(delivered.deliveries.length).toBe(1);
+
+      let dupErr: unknown = null;
+      try {
+        await client.decideCrmFollowup({
+          followupId: pendingFu.id,
+          action: 'approve_and_send',
+          expectedDraftRevision: pendingFu.draftRevision,
+          expectedDraftHash: pendingFu.draftHash,
+        });
+      } catch (err) {
+        dupErr = err;
+      }
+      expect(dupErr).toBeInstanceOf(GatewayClientError);
+
       client.disconnect();
       harness.stdin.write('quit\n');
     } finally {

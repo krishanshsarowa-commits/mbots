@@ -1,6 +1,6 @@
 {
   "name": "mbots-mobile",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "main": "expo-router/entry",
   "dependencies": {
     "@noble/ciphers": "^2.5.0",
