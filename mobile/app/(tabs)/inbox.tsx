@@ -8,11 +8,13 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import {
   Bell,
   Check,
   CheckCheck,
+  ChevronRight,
+  Mail,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -36,6 +38,7 @@ function formatShortTime(ts: number): string {
 
 export default function InboxScreen() {
   const params = useLocalSearchParams<{ segment?: string }>();
+  const router = useRouter();
   const insets = useSafeAreaInsets();
   const { palette, monoAvatars } = useNothingTheme();
 
@@ -46,6 +49,7 @@ export default function InboxScreen() {
   const approvalsInbox = useMobileStore((s) => s.approvalsInbox);
   const briefing = useMobileStore((s) => s.briefing);
   const heartbeats = useMobileStore((s) => s.heartbeats);
+  const crmOverview = useMobileStore((s) => s.crmOverview);
 
   const loadInboxData = useMobileStore((s) => s.loadInboxData);
   const refreshActiveComputer = useMobileStore((s) => s.refreshActiveComputer);
@@ -271,7 +275,39 @@ export default function InboxScreen() {
 
         {/* ================= SEGMENT 1: NEEDS YOU (UNIFIED APPROVALS) ================= */}
         {segment === 'approvals' ? (
-          approvalsCount === 0 ? (
+          <>
+            {(crmOverview?.summary.pendingFollowupsCount ?? 0) > 0 ? (
+              <Pressable
+                onPress={() =>
+                  router.push({ pathname: '/crm', params: { tab: 'followups' } })
+                }
+                accessibilityLabel="Review pending CRM follow-ups"
+                style={({ pressed }) => [
+                  styles.guardBanner,
+                  {
+                    backgroundColor: palette.dangerSubtle,
+                    borderColor: palette.dangerBorder,
+                    opacity: pressed ? 0.84 : 1,
+                  },
+                ]}
+              >
+                <Mail size={16} color={palette.dangerInk} />
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.feedbackText, { color: palette.dangerInk }]}>
+                    {crmOverview?.summary.pendingFollowupsCount} CRM customer{' '}
+                    {crmOverview?.summary.pendingFollowupsCount === 1
+                      ? 'follow-up awaits'
+                      : 'follow-ups await'}{' '}
+                    sign-off
+                  </Text>
+                  <Text style={[styles.guardText, { color: palette.fgPrimary }]}>
+                    Inspect recipient, consent, and draft version in Mobile CRM.
+                  </Text>
+                </View>
+                <ChevronRight size={16} color={palette.dangerInk} />
+              </Pressable>
+            ) : null}
+            {approvalsCount === 0 ? (
             <View
               style={[
                 styles.emptyCard,
@@ -616,7 +652,8 @@ export default function InboxScreen() {
                 );
               })}
             </View>
-          )
+            )}
+          </>
         ) : null}
 
         {/* ================= SEGMENT 2: MORNING BRIEFING ================= */}

@@ -13,7 +13,9 @@
 //!   desktop host and are never serialized on any mobile endpoint.
 
 use crate::ApprovalBroker;
-use crate::db::{ConnectedApp, Database, Minion, ModelSelectionMode};
+use crate::crm;
+use crate::crm_followups;
+use crate::db::{ConnectedApp, Database, Minion, ModelSelectionMode, NewQuotaSnapshot, NewUsageRecord};
 use crate::lan_crypto::{
     base64url_decode, base64url_encode, format_device_fingerprint, hex_encode, hmac_sha256,
     x25519_keypair, x25519_shared_secret, SessionCipher, SessionRole, MAX_FRAME_PLAINTEXT_BYTES,
@@ -26,6 +28,7 @@ use crate::scheduler;
 use crate::secrets::{constant_time_eq, fill_os_random, generate_random_token, SecretStore};
 use crate::service;
 use crate::usage::{now_ms, sha256_bytes, sha256_hex};
+use crate::usage_dashboard::{resolve_usage_window, BudgetInput, DashboardFilters, DashboardQuery};
 use crate::workspace::WorkspaceRoot;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -1458,18 +1461,78 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
         conn.execute(
             "INSERT INTO crm_stages
              (id, name, normalized_name, sort_order, default_probability, outcome, is_default, created_at, updated_at)
-             VALUES ('stg-h1', 'Proposal', 'proposal', 1, 60, 'open', 1, ?1, ?1)",
+             VALUES
+             ('stg-h0', 'Qualified', 'qualified', 0, 25, 'open', 0, ?1, ?1),
+             ('stg-h1', 'Proposal', 'proposal', 1, 60, 'open', 1, ?1, ?1),
+             ('stg-h2', 'Negotiation', 'negotiation', 2, 80, 'open', 0, ?1, ?1),
+             ('stg-h3', 'Closed Won', 'closed won', 3, 100, 'won', 0, ?1, ?1),
+             ('stg-h4', 'Closed Lost', 'closed lost', 4, 0, 'lost', 0, ?1, ?1)",
+            params![now],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO crm_companies
+             (id, name, normalized_name, domain, industry, location, summary, owner_minion_id, archived, created_at, updated_at)
+             VALUES
+             ('comp-h1', 'Northstar Systems', 'northstar systems', 'northstar.io', 'Enterprise SaaS', 'Austin, TX',
+              'Annual AI operations expansion candidate.', 'bot-sales', 0, ?1, ?1),
+             ('comp-h2', 'Acme Logistics', 'acme logistics', 'acmelogistics.com', 'Supply Chain', 'Chicago, IL',
+              'Regional dispatch automation prospect.', 'bot-cfo', 0, ?1, ?1)",
+            params![now],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO crm_contacts
+             (id, company_id, full_name, normalized_name, job_title, email, normalized_email, phone, preferred_channel,
+              consent_status, notes_summary, owner_minion_id, archived, created_at, updated_at)
+             VALUES
+             ('cont-h1', 'comp-h1', 'Elena Vance', 'elena vance', 'VP Operations', 'elena@northstar.io', 'elena@northstar.io',
+              '+1-512-555-0194', 'email', 'opted_in', 'Prefers concise Friday pricing recaps and Net-30 terms.',
+              'bot-sales', 0, ?1, ?1),
+             ('cont-h2', 'comp-h2', 'Marcus Chen', 'marcus chen', 'Director of Finance', 'marcus@acmelogistics.com', 'marcus@acmelogistics.com',
+              '+1-312-555-0142', 'email', 'opted_in', 'Evaluating invoice automation ROI.',
+              'bot-cfo', 0, ?1, ?1)",
             params![now],
         )
         .map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO crm_deals
-             (id, title, normalized_title, stage_id, amount_minor, currency, stage_position, archived, created_at, updated_at)
-             VALUES ('deal-h1', 'Northstar Enterprise', 'northstar enterprise', 'stg-h1', 4500000, 'USD', 0, 0, ?1, ?1)",
+             (id, title, normalized_title, company_id, primary_contact_id, stage_id, amount_minor, currency,
+              stage_position, owner_minion_id, next_step, summary, archived, created_at, updated_at)
+             VALUES
+             ('deal-h1', 'Northstar Enterprise', 'northstar enterprise', 'comp-h1', 'cont-h1', 'stg-h1', 4500000, 'USD',
+              0, 'bot-sales', 'Send final annual pricing recap to Elena Vance', 'Enterprise rollout for 40 seats.', 0, ?1, ?1),
+             ('deal-h2', 'Acme Logistics Pilot', 'acme logistics pilot', 'comp-h2', 'cont-h2', 'stg-h0', 1800000, 'USD',
+              0, 'bot-cfo', 'Review dispatch automation ROI model', '3-warehouse invoice & dispatch pilot.', 0, ?1, ?1)",
             params![now],
         )
         .map_err(|e| e.to_string())?;
     }
+    let _ = db.add_crm_note(&crm::AddCrmNoteInput {
+        company_id: Some("comp-h1".into()),
+        contact_id: Some("cont-h1".into()),
+        deal_id: Some("deal-h1".into()),
+        kind: Some("call".into()),
+        title: "Pricing discovery call with Elena".into(),
+        body: "Elena confirmed budget approval for $45,000 annual seat bundle pending legal review.".into(),
+        occurred_at: Some(now - 3_600_000),
+    });
+    let seeded_followup = db.save_crm_followup(&crm_followups::SaveCrmFollowupInput {
+        id: None,
+        deal_id: Some("deal-h1".into()),
+        company_id: Some("comp-h1".into()),
+        contact_id: Some("cont-h1".into()),
+        minion_id: Some("bot-sales".into()),
+        due_at: now + 3_600_000,
+        channel_kind: Some("test_inbox".into()),
+        app_id: None,
+        recipient_name: Some("Elena Vance".into()),
+        recipient_email: "elena@northstar.io".into(),
+        subject: "Northstar Enterprise — Final Annual Pricing Recap".into(),
+        body: "Hi Elena,\n\nAttached is the finalized $45,000 annual rollout summary with Net-30 terms as discussed. Let me know if you'd like to lock the Monday kickoff.\n\nBest,\nBramble".into(),
+        attachment_item_ids: Vec::new(),
+        mark_ready_for_review: true,
+    })?;
     let _ = muse_spaces::create_muse_space_from_prompt(&db, "Track open sales deals")?;
 
     // Seed Bramble's main thread + starter message & "Executive Room" Group Channel for M.03 testing.
@@ -1654,6 +1717,181 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
         "bot-sales",
         "- Northstar Enterprise prefers net-30 billing.\n- Primary contact: Elena Vance (elena@northstar.io).",
     );
+
+    // Seed Bucket M.06 realistic Usage records, collapsed shared subscription quota & active Budget warning alert.
+    let accounts = db.list_provider_accounts(None).unwrap_or_default();
+    let claude_acc_id = accounts
+        .iter()
+        .find(|a| a.provider_id == "claude")
+        .map(|a| a.id.clone());
+    let codex_acc_id = accounts
+        .iter()
+        .find(|a| a.provider_id == "codex")
+        .map(|a| a.id.clone());
+    let gemini_acc_id = accounts
+        .iter()
+        .find(|a| a.provider_id == "gemini")
+        .map(|a| a.id.clone());
+    let second_claude_id = {
+        let conn = db.lock_conn()?;
+        let id = "acc-claude-shared-2".to_string();
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO provider_accounts
+             (id, computer_id, provider_id, name, profile_kind, profile_slug, enabled, auto_eligible, created_at, updated_at)
+             VALUES (?1, 'local', 'claude', 'Claude Work Backup', 'isolated', 'work-backup', 1, 1, ?2, ?2)",
+            params![id, now],
+        );
+        id
+    };
+    let seeded_usage_rows = [
+        (
+            "bot-sales",
+            "Bramble",
+            "claude",
+            claude_acc_id.clone(),
+            "Claude Code (System)",
+            Some("claude-sonnet-4"),
+            18_400i64,
+            6_200i64,
+            3_900i64,
+            "measured",
+            Some(0.42f64),
+            Some(0.42f64),
+            now - 1_200_000,
+        ),
+        (
+            "bot-cfo",
+            "Penny",
+            "codex",
+            codex_acc_id.clone(),
+            "Codex (System)",
+            Some("gpt-5.3-codex"),
+            14_200i64,
+            2_100i64,
+            2_800i64,
+            "measured",
+            Some(0.31f64),
+            None,
+            now - 3_600_000,
+        ),
+        (
+            "bot-ops",
+            "Mochi",
+            "gemini",
+            gemini_acc_id.clone(),
+            "Gemini CLI (System)",
+            Some("gemini-2.5-pro"),
+            11_500i64,
+            0i64,
+            2_400i64,
+            "measured",
+            Some(0.24f64),
+            Some(0.22f64),
+            now - 86_400_000,
+        ),
+        (
+            "bot-sales",
+            "Bramble",
+            "claude",
+            claude_acc_id.clone(),
+            "Claude Code (System)",
+            Some("claude-sonnet-4"),
+            9_100i64,
+            4_500i64,
+            1_950i64,
+            "measured",
+            Some(0.29f64),
+            Some(0.29f64),
+            now - 172_800_000,
+        ),
+    ];
+    for (idx, row) in seeded_usage_rows.iter().enumerate() {
+        let _ = db.insert_usage_record(&NewUsageRecord {
+            source: "mbots".into(),
+            dedup_key: Some(format!("harness-usage-{idx}")),
+            computer_id: "local".into(),
+            provider_id: row.2.into(),
+            account_id: row.3.clone(),
+            account_name_snapshot: row.4.into(),
+            model_id: row.5.map(str::to_string),
+            attempt_kind: "chat".into(),
+            attempt_number: 1,
+            status: "completed".into(),
+            minion_id: Some(row.0.into()),
+            minion_name_snapshot: Some(row.1.into()),
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: None,
+            external_session_id: None,
+            uncached_input_tokens: Some(row.6),
+            cache_read_tokens: Some(row.7),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(row.8),
+            reasoning_tokens: None,
+            usage_coverage: row.9.into(),
+            estimated_cost_usd: row.10,
+            estimated_cache_savings_usd: Some(0.06),
+            reported_cost_usd: row.11,
+            pricing_version: Some("v2026.1".into()),
+            started_at: row.12,
+            completed_at: Some(row.12 + 2_200),
+            duration_ms: Some(2_200),
+            selection_mode: Some("auto".into()),
+            selection_reason: None,
+            fallback_state: None,
+        });
+    }
+    // Shared subscription quota across 2 Claude accounts with identical verified SHA-256 fingerprint -> collapsed!
+    let shared_fp = Some(format!("sha256:{}", sha256_hex(b"shared-claude-max-team")));
+    let quota_snap = NewQuotaSnapshot {
+        vendor_account_fingerprint: shared_fp,
+        plan_label: Some("Claude Max Team".into()),
+        window_label: "5-hour rolling".into(),
+        used_percent: Some(62.0),
+        resets_at: Some(now + 7_200_000),
+        status: "available".into(),
+        note: None,
+        captured_at: now - 30_000,
+    };
+    if let Some(ref cid) = claude_acc_id {
+        let _ = db.replace_provider_quota_snapshots(cid, std::slice::from_ref(&quota_snap));
+    }
+    let _ = db.replace_provider_quota_snapshots(&second_claude_id, &[quota_snap]);
+    if let Some(ref codex_id) = codex_acc_id {
+        let _ = db.replace_provider_quota_snapshots(
+            codex_id,
+            &[NewQuotaSnapshot {
+                vendor_account_fingerprint: Some(format!(
+                    "sha256:{}",
+                    sha256_hex(b"codex-plus-solo")
+                )),
+                plan_label: Some("ChatGPT Pro".into()),
+                window_label: "Weekly limit".into(),
+                used_percent: Some(34.0),
+                resets_at: Some(now + 259_200_000),
+                status: "available".into(),
+                note: None,
+                captured_at: now - 45_000,
+            }],
+        );
+    }
+    // Create a workspace daily budget ($0.80 limit, 70% warning) so today's $0.73 triggers a real Budget Alert!
+    let _ = db.create_usage_budget_now(&BudgetInput {
+        scope_kind: "workspace".into(),
+        scope_id: String::new(),
+        source_mode: "mbots".into(),
+        metric: "estimated_usd".into(),
+        period: "day".into(),
+        limit_units: 800_000, // $0.80 in micros
+        warning_percent: 70,
+        enabled: true,
+    });
+    let _ = db.evaluate_usage_budgets_now();
+    let seeded_budget_alert_id = db
+        .list_usage_budget_alerts_now()
+        .unwrap_or_default()
+        .first()
+        .map(|a| a.id.clone());
 
     let mut rt_raw = MobileGatewayRuntime::new(
         Arc::clone(&db),
@@ -1992,6 +2230,10 @@ pub fn run_mobile_gateway_test_harness() -> Result<(), String> {
         "seededChannelId": exec_channel.id,
         "seededApprovalId": seeded_stripe_approval_id,
         "seededMessengerApprovalId": seeded_messenger_lock.approval.id,
+        "seededDealId": "deal-h1",
+        "seededContactId": "cont-h1",
+        "seededFollowupId": seeded_followup.followup.id,
+        "seededBudgetAlertId": seeded_budget_alert_id,
     });
     println!("{ready_line}");
     let _ = std::io::stdout().flush();
@@ -4191,6 +4433,435 @@ fn dispatch_encrypted_rpc(
                         "accessMode": access_mode,
                         "permission": permission,
                     }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        // ---- Bucket M.06: Usage Dashboard & Mobile CRM (#1) ----
+
+        "usage.dashboard.get" => {
+            let range = req
+                .params
+                .get("range")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| matches!(*s, "24h" | "7d" | "30d" | "90d"))
+                .unwrap_or("7d")
+                .to_string();
+            let group_by = req
+                .params
+                .get("groupBy")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| matches!(*s, "bot" | "model" | "account" | "computer" | "day"))
+                .unwrap_or("bot")
+                .to_string();
+            let query = DashboardQuery {
+                range: range.clone(),
+                filters: DashboardFilters::default(),
+                facet_page: None,
+                day: None,
+                group_by: Some(group_by.clone()),
+                group_offset: Some(0),
+                cursor: None,
+                page_size: Some(25),
+                as_of_ms: None,
+            };
+            let resolved = match resolve_usage_window(&query, now_ms()) {
+                Ok(r) => r,
+                Err(e) => return err("invalid_request", &e),
+            };
+            let dashboard = match db.query_usage_dashboard(&resolved) {
+                Ok(d) => d,
+                Err(e) => return err("internal_error", &e),
+            };
+            let budgets = db.list_usage_budgets_now().unwrap_or_default();
+            let alerts = db.list_usage_budget_alerts_now().unwrap_or_default();
+            ok(json!({
+                "range": range,
+                "groupBy": group_by,
+                "dashboard": dashboard,
+                "budgets": budgets,
+                "alerts": alerts,
+            }))
+        }
+
+        "usage.alerts.acknowledge" => {
+            if let Some(denied) = require_full_control("usage.alerts.acknowledge") {
+                return denied;
+            }
+            let Some(alert_id) = req
+                .params
+                .get("alertId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "alertId is required.");
+            };
+            match db.acknowledge_usage_budget_alert(alert_id, now_ms()) {
+                Ok(acknowledged) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "acknowledged": acknowledged, "alertId": alert_id }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "crm.overview.get" => {
+            let stages = db.list_crm_stages().unwrap_or_default();
+            let deals = db
+                .list_crm_deals(&crm::CrmDealQuery {
+                    limit: Some(100),
+                    ..Default::default()
+                })
+                .map(|p| p.items)
+                .unwrap_or_default();
+            let companies = db
+                .list_crm_companies(&crm::CrmListQuery {
+                    limit: Some(100),
+                    ..Default::default()
+                })
+                .map(|p| p.items)
+                .unwrap_or_default();
+            let contacts = db
+                .list_crm_contacts(&crm::CrmListQuery {
+                    limit: Some(100),
+                    ..Default::default()
+                })
+                .map(|p| p.items)
+                .unwrap_or_default();
+            let followups = db
+                .list_crm_followups(&crm_followups::CrmFollowupQuery {
+                    include_terminal: Some(true),
+                    limit: Some(80),
+                    ..Default::default()
+                })
+                .map(|p| p.items)
+                .unwrap_or_default();
+            let open_deals: Vec<&crm::CrmDeal> = deals
+                .iter()
+                .filter(|d| d.stage_outcome == "open" && !d.archived)
+                .collect();
+            let open_pipeline_minor: i64 = open_deals.iter().map(|d| d.amount_minor).sum();
+            let pending_followups_count = followups
+                .iter()
+                .filter(|f| f.status == "pending_approval" || f.status == "scheduled")
+                .count();
+            ok(json!({
+                "stages": stages,
+                "deals": deals,
+                "companies": companies,
+                "contacts": contacts,
+                "followups": followups,
+                "summary": {
+                    "openDealsCount": open_deals.len(),
+                    "openPipelineMinor": open_pipeline_minor,
+                    "pendingFollowupsCount": pending_followups_count,
+                    "contactsCount": contacts.len(),
+                    "companiesCount": companies.len(),
+                },
+            }))
+        }
+
+        "crm.deal.get" => {
+            let Some(deal_id) = req
+                .params
+                .get("dealId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "dealId is required.");
+            };
+            match db.get_crm_deal_detail(deal_id) {
+                Ok(detail) => {
+                    let followups = db
+                        .list_crm_followups(&crm_followups::CrmFollowupQuery {
+                            deal_id: Some(deal_id.to_string()),
+                            include_terminal: Some(true),
+                            limit: Some(40),
+                            ..Default::default()
+                        })
+                        .map(|p| p.items)
+                        .unwrap_or_default();
+                    ok(json!({
+                        "deal": detail.deal,
+                        "stage": detail.stage,
+                        "company": detail.company,
+                        "primaryContact": detail.primary_contact,
+                        "activities": detail.activities,
+                        "totalActivities": detail.total_activities,
+                        "followups": followups,
+                    }))
+                }
+                Err(e) => err("not_found", &e),
+            }
+        }
+
+        "crm.contact.get" => {
+            let Some(contact_id) = req
+                .params
+                .get("contactId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "contactId is required.");
+            };
+            match db.get_crm_contact_detail(contact_id) {
+                Ok(detail) => ok(json!(detail)),
+                Err(e) => err("not_found", &e),
+            }
+        }
+
+        "crm.deal.save" => {
+            if let Some(denied) = require_full_control("crm.deal.save") {
+                return denied;
+            }
+            let input: crm::SaveCrmDealInput = match serde_json::from_value(req.params.clone()) {
+                Ok(v) => v,
+                Err(e) => return err("invalid_request", &format!("Invalid deal payload: {e}")),
+            };
+            match db.save_crm_deal(&input) {
+                Ok(deal) => {
+                    let _ = db.log_mobile_activity(
+                        "crm_deal_saved",
+                        Some(&hello.phone_id),
+                        &hello.display_name,
+                        &hello.route_kind,
+                        remote_addr,
+                        "allowed",
+                        &format!("Saved CRM deal '{}'", deal.title),
+                    );
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "deal": deal }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "crm.deal.move_stage" => {
+            if let Some(denied) = require_full_control("crm.deal.move_stage") {
+                return denied;
+            }
+            let input: crm::MoveCrmDealStageInput = match serde_json::from_value(req.params.clone())
+            {
+                Ok(v) => v,
+                Err(e) => return err("invalid_request", &format!("Invalid stage move: {e}")),
+            };
+            match db.move_crm_deal_stage(&input) {
+                Ok(deal) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "deal": deal }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "crm.note.add" => {
+            if let Some(denied) = require_full_control("crm.note.add") {
+                return denied;
+            }
+            let input: crm::AddCrmNoteInput = match serde_json::from_value(req.params.clone()) {
+                Ok(v) => v,
+                Err(e) => return err("invalid_request", &format!("Invalid note payload: {e}")),
+            };
+            match db.add_crm_note(&input) {
+                Ok(activity) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!({ "activity": activity }))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "crm.followup.revise" => {
+            if let Some(denied) = require_full_control("crm.followup.revise") {
+                return denied;
+            }
+            let Some(followup_id) = req
+                .params
+                .get("followupId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "followupId is required.");
+            };
+            let existing = match db.get_crm_followup_detail(followup_id) {
+                Ok(d) => d.followup,
+                Err(e) => return err("not_found", &e),
+            };
+            let subject = req
+                .params
+                .get("subject")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| existing.subject.clone());
+            let body = req
+                .params
+                .get("body")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| existing.body.clone());
+            let due_at = req
+                .params
+                .get("dueAt")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(existing.due_at);
+            let attachment_item_ids: Vec<String> = existing
+                .attachments
+                .iter()
+                .map(|a| a.library_item_id.clone())
+                .collect();
+            let input = crm_followups::SaveCrmFollowupInput {
+                id: Some(existing.id),
+                deal_id: existing.deal_id,
+                company_id: existing.company_id,
+                contact_id: existing.contact_id,
+                minion_id: existing.minion_id,
+                due_at,
+                channel_kind: Some(existing.channel_kind),
+                app_id: existing.app_id,
+                recipient_name: Some(existing.recipient_name),
+                recipient_email: existing.recipient_email,
+                subject,
+                body,
+                attachment_item_ids,
+                mark_ready_for_review: true,
+            };
+            match db.save_crm_followup(&input) {
+                Ok(detail) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!(detail))
+                }
+                Err(e) => err("invalid_request", &e),
+            }
+        }
+
+        "crm.followup.decide" => {
+            if let Some(denied) = require_full_control("crm.followup.decide") {
+                return denied;
+            }
+            let Some(followup_id) = req
+                .params
+                .get("followupId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "followupId is required.");
+            };
+            let action = req
+                .params
+                .get("action")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let expected_revision = req
+                .params
+                .get("expectedDraftRevision")
+                .and_then(JsonValue::as_i64);
+            let expected_hash = req
+                .params
+                .get("expectedDraftHash")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let note = req
+                .params
+                .get("note")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+
+            // Strict version-pinning check on both revision number and SHA-256 hash before approving!
+            if matches!(action, "approve" | "approve_and_send") {
+                if let Some(exp_rev) = expected_revision {
+                    if let Ok(cur) = db.get_crm_followup_detail(followup_id) {
+                        if cur.followup.draft_revision != exp_rev {
+                            return err(
+                                "stale_draft",
+                                "Follow-up draft changed since you loaded it. Refresh and inspect the latest version first.",
+                            );
+                        }
+                    }
+                }
+            }
+
+            let input = crm_followups::DecideCrmFollowupInput {
+                followup_id: followup_id.to_string(),
+                action: action.to_string(),
+                expected_draft_hash: expected_hash,
+                note,
+            };
+            match db.decide_crm_followup(&input) {
+                Ok(detail) => {
+                    let _ = db.log_mobile_activity(
+                        "crm_followup_decided",
+                        Some(&hello.phone_id),
+                        &hello.display_name,
+                        &hello.route_kind,
+                        remote_addr,
+                        "allowed",
+                        &format!("CRM follow-up '{followup_id}' -> '{action}'"),
+                    );
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!(detail))
+                }
+                Err(e) => {
+                    let code = if e.to_ascii_lowercase().contains("changed")
+                        || e.to_ascii_lowercase().contains("hash")
+                        || e.to_ascii_lowercase().contains("stale")
+                    {
+                        "stale_draft"
+                    } else {
+                        "invalid_request"
+                    };
+                    err(code, &e)
+                }
+            }
+        }
+
+        "crm.followup.stop" => {
+            if let Some(denied) = require_full_control("crm.followup.stop") {
+                return denied;
+            }
+            let Some(followup_id) = req
+                .params
+                .get("followupId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "followupId is required.");
+            };
+            let reason = req
+                .params
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match db.stop_crm_followup(followup_id, reason) {
+                Ok(detail) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                    ok(json!(detail))
                 }
                 Err(e) => err("invalid_request", &e),
             }
@@ -6513,6 +7184,276 @@ mod tests {
         let all_wire = format!("{ro_roles}{ro_apps}{custom_role}{hired}{perm_set}{profile}{toggled_pin}");
         assert!(!all_wire.contains(canary_store), "SecretStore canary leaked!");
         assert!(!all_wire.contains(canary_cfg), "ConnectedApp config_json secret leaked!");
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn b9_m06_usage_dashboard_quotas_budgets_crm_and_followup_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("ws")).unwrap());
+        let broker = Arc::new(ApprovalBroker::default());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+        let canary = "sk-CANARY-M06-USAGE-CRM-4455";
+        secrets.set("composio_api_key", canary).unwrap();
+
+        let now = now_ms();
+        let bramble = service::create_minion_impl(&db, &workspace, "Bramble", "sales", "bramble", "sky", None).unwrap();
+        let penny = service::create_minion_impl(&db, &workspace, "Penny", "cfo", "kip", "mint", None).unwrap();
+
+        // Seed measured usage across bots + shared subscription quota + workspace budget triggering alert!
+        let accounts = db.list_provider_accounts(None).unwrap();
+        let claude_id = accounts.iter().find(|a| a.provider_id == "claude").unwrap().id.clone();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO provider_accounts
+                 (id, computer_id, provider_id, name, profile_kind, profile_slug, enabled, auto_eligible, created_at, updated_at)
+                 VALUES ('acc-m06-c2', 'local', 'claude', 'Claude Backup', 'isolated', 'backup', 1, 1, ?1, ?1)",
+                params![now],
+            ).unwrap();
+        }
+        db.insert_usage_record(&NewUsageRecord {
+            source: "mbots".into(),
+            dedup_key: Some("m06-u1".into()),
+            computer_id: "local".into(),
+            provider_id: "claude".into(),
+            account_id: Some(claude_id.clone()),
+            account_name_snapshot: "Claude Code (System)".into(),
+            model_id: Some("claude-sonnet-4".into()),
+            attempt_kind: "chat".into(),
+            attempt_number: 1,
+            status: "completed".into(),
+            minion_id: Some(bramble.id.clone()),
+            minion_name_snapshot: Some(bramble.name.clone()),
+            thread_id: None,
+            channel_id: None,
+            automation_run_id: None,
+            external_session_id: None,
+            uncached_input_tokens: Some(12_000),
+            cache_read_tokens: Some(3_000),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(2_500),
+            reasoning_tokens: None,
+            usage_coverage: "measured".into(),
+            estimated_cost_usd: Some(0.55),
+            estimated_cache_savings_usd: Some(0.04),
+            reported_cost_usd: Some(0.55),
+            pricing_version: Some("v2026.1".into()),
+            started_at: now - 600_000,
+            completed_at: Some(now - 598_000),
+            duration_ms: Some(2_000),
+            selection_mode: Some("auto".into()),
+            selection_reason: None,
+            fallback_state: None,
+        }).unwrap();
+
+        let shared_snap = NewQuotaSnapshot {
+            vendor_account_fingerprint: Some(format!(
+                "sha256:{}",
+                sha256_hex(b"shared-m06-sub")
+            )),
+            plan_label: Some("Claude Max".into()),
+            window_label: "5h rolling".into(),
+            used_percent: Some(58.0),
+            resets_at: Some(now + 3_600_000),
+            status: "available".into(),
+            note: None,
+            captured_at: now - 10_000,
+        };
+        db.replace_provider_quota_snapshots(&claude_id, std::slice::from_ref(&shared_snap)).unwrap();
+        db.replace_provider_quota_snapshots("acc-m06-c2", &[shared_snap]).unwrap();
+
+        db.create_usage_budget_now(&BudgetInput {
+            scope_kind: "workspace".into(),
+            scope_id: String::new(),
+            source_mode: "mbots".into(),
+            metric: "estimated_usd".into(),
+            period: "day".into(),
+            limit_units: 600_000, // $0.60
+            warning_percent: 70,
+            enabled: true,
+        }).unwrap();
+        db.evaluate_usage_budgets_now().unwrap();
+
+        // Seed CRM stages, company, opted-in contact, deal, and pending customer follow-up
+        let stages = db.list_crm_stages().unwrap();
+        let stg_open = stages.iter().find(|s| s.outcome == "open").unwrap().id.clone();
+        let stg_won = stages.iter().find(|s| s.outcome == "won").unwrap().id.clone();
+        let company = db.save_crm_company(&crm::SaveCrmCompanyInput {
+            id: None,
+            name: "Northstar Corp".into(),
+            domain: Some("northstar.io".into()),
+            industry: Some("SaaS".into()),
+            website: None,
+            phone: None,
+            location: Some("Austin".into()),
+            summary: Some("Enterprise prospect".into()),
+            owner_minion_id: Some(bramble.id.clone()),
+            allow_duplicate: Some(true),
+        }).unwrap();
+        let contact = db.save_crm_contact(&crm::SaveCrmContactInput {
+            id: None,
+            company_id: Some(company.id.clone()),
+            full_name: "Elena Vance".into(),
+            job_title: Some("VP Ops".into()),
+            email: Some("elena@northstar.io".into()),
+            phone: None,
+            preferred_channel: Some("email".into()),
+            consent_status: Some("opted_in".into()),
+            notes_summary: Some("Key champion".into()),
+            owner_minion_id: Some(bramble.id.clone()),
+        }).unwrap();
+        let deal = db.save_crm_deal(&crm::SaveCrmDealInput {
+            id: None,
+            title: "Northstar Annual".into(),
+            company_id: Some(company.id.clone()),
+            primary_contact_id: Some(contact.id.clone()),
+            stage_id: Some(stg_open.clone()),
+            amount_minor: Some(4_500_000),
+            currency: Some("USD".into()),
+            manual_probability: None,
+            clear_manual_probability: false,
+            expected_close_date: None,
+            close_reason: None,
+            owner_minion_id: Some(bramble.id.clone()),
+            next_step: Some("Send recap".into()),
+            summary: Some("Annual contract".into()),
+        }).unwrap();
+        let followup = db.save_crm_followup(&crm_followups::SaveCrmFollowupInput {
+            id: None,
+            deal_id: Some(deal.id.clone()),
+            company_id: Some(company.id.clone()),
+            contact_id: Some(contact.id.clone()),
+            minion_id: Some(bramble.id.clone()),
+            due_at: now + 3_600_000,
+            channel_kind: Some("test_inbox".into()),
+            app_id: None,
+            recipient_name: Some("Elena Vance".into()),
+            recipient_email: "elena@northstar.io".into(),
+            subject: "Initial Northstar Recap".into(),
+            body: "Hi Elena, sending initial recap.".into(),
+            attachment_item_ids: Vec::new(),
+            mark_ready_for_review: true,
+        }).unwrap();
+
+        let mut rt = MobileGatewayRuntime::new(db.clone(), workspace, broker, secrets);
+        rt.bind_host_override = Some("127.0.0.1".into());
+        let ov = rt.update_config(UpdateMobileGatewayConfigInput {
+            enabled: Some(true),
+            port: Some(0),
+            active_route_kind: Some("lan".into()),
+            relay_url: None,
+        }).unwrap();
+        let port = ov.bound_port.unwrap();
+
+        // 1. Read-only phone can inspect Usage & CRM, but is denied on all 7 M.06 write RPCs
+        let ro_inv = rt.create_pairing_invite(Some("lan".into()), Some("read_only".into()), None).unwrap();
+        let ro_code = normalize_pairing_code(ro_inv.pairing_code.as_deref().unwrap());
+        let mut ro = ws_connect_and_handshake(port, "pair", "phone-m06-ro", "lan", &ro_code, Some(&ro_inv.id)).unwrap();
+        assert_eq!(ro.rpc("ro0", "pair.complete", json!({}))["ok"], true);
+
+        let ro_usage = ro.rpc("ro1", "usage.dashboard.get", json!({ "range": "7d", "groupBy": "bot" }));
+        assert_eq!(ro_usage["ok"], true);
+        assert_eq!(ro_usage["result"]["dashboard"]["totals"]["totalTokens"]["value"], 17_500);
+        let limits = ro_usage["result"]["dashboard"]["limits"].as_array().unwrap();
+        assert!(limits.iter().any(|l| l["sharedVerified"] == true && l["members"].as_array().unwrap().len() == 2));
+        let alert_id = ro_usage["result"]["alerts"][0]["id"].as_str().unwrap().to_string();
+
+        let ro_crm = ro.rpc("ro2", "crm.overview.get", json!({}));
+        assert_eq!(ro_crm["ok"], true);
+        assert_eq!(ro_crm["result"]["summary"]["openDealsCount"], 1);
+        assert_eq!(ro_crm["result"]["summary"]["pendingFollowupsCount"], 1);
+        assert_eq!(ro.rpc("ro3", "crm.deal.get", json!({ "dealId": deal.id }))["ok"], true);
+        assert_eq!(ro.rpc("ro4", "crm.contact.get", json!({ "contactId": contact.id }))["ok"], true);
+
+        for (idx, (method, params)) in [
+            ("usage.alerts.acknowledge", json!({ "alertId": alert_id })),
+            ("crm.deal.save", json!({ "title": "Blocked Deal" })),
+            ("crm.deal.move_stage", json!({ "dealId": deal.id, "stageId": stg_won })),
+            ("crm.note.add", json!({ "dealId": deal.id, "title": "Hi", "body": "Nope" })),
+            ("crm.followup.revise", json!({ "followupId": followup.followup.id, "subject": "No" })),
+            ("crm.followup.decide", json!({ "followupId": followup.followup.id, "action": "reject" })),
+            ("crm.followup.stop", json!({ "followupId": followup.followup.id })),
+        ].into_iter().enumerate() {
+            let res = ro.rpc(&format!("ro-deny-{idx}"), method, params);
+            assert_eq!(res["ok"], false, "{method} should deny read_only");
+            assert_eq!(res["error"]["code"], "scope_denied");
+        }
+
+        // 2. Full-control phone dismisses budget alert, saves/moves/reassigns deal, adds note,
+        //    verifies stale-revision rejection, revises follow-up, and approves+sends once!
+        let fc_inv = rt.create_pairing_invite(Some("lan".into()), Some("full_control".into()), None).unwrap();
+        let fc_code = normalize_pairing_code(fc_inv.pairing_code.as_deref().unwrap());
+        let mut fc = ws_connect_and_handshake(port, "pair", "phone-m06-fc", "lan", &fc_code, Some(&fc_inv.id)).unwrap();
+        assert_eq!(fc.rpc("fc0", "pair.complete", json!({}))["ok"], true);
+
+        assert_eq!(fc.rpc("fc1", "usage.alerts.acknowledge", json!({ "alertId": alert_id }))["ok"], true);
+        let usage_after = fc.rpc("fc2", "usage.dashboard.get", json!({ "range": "7d", "groupBy": "model" }));
+        assert_eq!(usage_after["result"]["alerts"].as_array().unwrap().len(), 0);
+
+        let created_deal = fc.rpc("fc3", "crm.deal.save", json!({
+            "title": "Beta Expansion",
+            "amountMinor": 1200000,
+            "ownerMinionId": penny.id,
+            "nextStep": "Send pilot scope"
+        }));
+        assert_eq!(created_deal["ok"], true);
+        let created_deal_id = created_deal["result"]["deal"]["id"].as_str().unwrap().to_string();
+
+        let moved = fc.rpc("fc4", "crm.deal.move_stage", json!({
+            "dealId": created_deal_id,
+            "stageId": stg_won,
+            "closeReason": "Signed on mobile call"
+        }));
+        assert_eq!(moved["ok"], true);
+        assert_eq!(moved["result"]["deal"]["stageOutcome"], "won");
+
+        let note = fc.rpc("fc5", "crm.note.add", json!({
+            "dealId": deal.id,
+            "kind": "note",
+            "title": "Mobile call recap",
+            "body": "Elena requested revised Net-30 wording."
+        }));
+        assert_eq!(note["ok"], true);
+
+        // Stale draft revision MUST be rejected before approval!
+        let stale_try = fc.rpc("fc6", "crm.followup.decide", json!({
+            "followupId": followup.followup.id,
+            "action": "approve_and_send",
+            "expectedDraftRevision": 999,
+            "expectedDraftHash": followup.followup.draft_hash,
+        }));
+        assert_eq!(stale_try["ok"], false);
+        assert_eq!(stale_try["error"]["code"], "stale_draft");
+
+        // Revise follow-up -> increments draftRevision & updates draftHash
+        let revised = fc.rpc("fc7", "crm.followup.revise", json!({
+            "followupId": followup.followup.id,
+            "subject": "Northstar Enterprise — Revised Net-30 Recap",
+            "body": "Hi Elena, updated with Net-30 billing terms as requested."
+        }));
+        assert_eq!(revised["ok"], true);
+        let rev_num = revised["result"]["followup"]["draftRevision"].as_i64().unwrap();
+        let rev_hash = revised["result"]["followup"]["draftHash"].as_str().unwrap().to_string();
+        assert!(rev_num > followup.followup.draft_revision);
+        assert_ne!(rev_hash, followup.followup.draft_hash);
+
+        // Approve & send exact revised draft once!
+        let approved = fc.rpc("fc8", "crm.followup.decide", json!({
+            "followupId": followup.followup.id,
+            "action": "approve_and_send",
+            "expectedDraftRevision": rev_num,
+            "expectedDraftHash": rev_hash,
+            "note": "Approved from mobile"
+        }));
+        assert_eq!(approved["ok"], true);
+        assert_eq!(approved["result"]["followup"]["status"], "delivered");
+
+        // Zero secret canary leaked across any Usage or CRM payload!
+        let all_wire = format!("{ro_usage}{ro_crm}{usage_after}{created_deal}{moved}{note}{revised}{approved}");
+        assert!(!all_wire.contains(canary), "Secret canary leaked on M.06 RPC!");
 
         rt.shutdown();
     }

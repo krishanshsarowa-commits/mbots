@@ -14,8 +14,10 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   BellRing,
+  Briefcase,
   ChevronRight,
   Clock,
+  Gauge,
   LayoutGrid,
   MessageSquare,
   Monitor,
@@ -35,6 +37,7 @@ import { MinionAvatar } from '../../src/components/MinionAvatar';
 import { MinionRow } from '../../src/components/MinionRow';
 import { MusePulseCard } from '../../src/components/MusePulseCard';
 import { StatusPill } from '../../src/components/StatusPill';
+import { formatCurrencyMinor, formatKnownMicrosUsd } from '../../src/lib/formatters';
 import { useMobileStore } from '../../src/store/mobileStore';
 import { MONO_FONT } from '../../src/theme/tokens';
 import { useNothingTheme } from '../../src/theme/useNothingTheme';
@@ -65,6 +68,8 @@ export default function TeamHomeScreen() {
   const museThreads = useMobileStore((s) => s.museThreads);
   const museSpaces = useMobileStore((s) => s.museSpaces);
   const connectedApps = useMobileStore((s) => s.connectedApps);
+  const usageDashboard = useMobileStore((s) => s.usageDashboard);
+  const crmOverview = useMobileStore((s) => s.crmOverview);
   const approvalsInbox = useMobileStore((s) => s.approvalsInbox);
   const heartbeats = useMobileStore((s) => s.heartbeats);
   const workspaceMode = useMobileStore((s) => s.workspaceMode);
@@ -676,6 +681,88 @@ export default function TeamHomeScreen() {
         ) : (
           /* ================= SEPARATE M BOTS AREA ================= */
           <>
+            {/* 1-Tap Business Command Strip: CRM · Usage · Apps (D-M3, confirmed M.06) */}
+            <View style={styles.commandStrip}>
+              <Pressable
+                onPress={() => router.push('/crm')}
+                accessibilityLabel="Open Mobile CRM"
+                style={({ pressed }) => [
+                  styles.commandTile,
+                  {
+                    backgroundColor: palette.surface,
+                    borderColor:
+                      (crmOverview?.summary.pendingFollowupsCount ?? 0) > 0
+                        ? palette.dangerBorder
+                        : palette.borderSubtle,
+                    opacity: pressed ? 0.84 : 1,
+                  },
+                ]}
+              >
+                <View style={styles.commandTileTop}>
+                  <Briefcase size={14} color={palette.fgPrimary} />
+                  {(crmOverview?.summary.pendingFollowupsCount ?? 0) > 0 ? (
+                    <View style={[styles.commandDot, { backgroundColor: palette.danger }]} />
+                  ) : null}
+                </View>
+                <Text style={[styles.commandTitle, { color: palette.fgPrimary }]}>CRM</Text>
+                <Text style={[styles.commandSub, { color: palette.fgMuted }]} numberOfLines={1}>
+                  {crmOverview
+                    ? formatCurrencyMinor(crmOverview.summary.openPipelineMinor, 'USD', true)
+                    : 'Pipeline'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => router.push('/usage')}
+                accessibilityLabel="Open Usage Dashboard"
+                style={({ pressed }) => [
+                  styles.commandTile,
+                  {
+                    backgroundColor: palette.surface,
+                    borderColor:
+                      (usageDashboard?.alerts.length ?? 0) > 0
+                        ? palette.dangerBorder
+                        : palette.borderSubtle,
+                    opacity: pressed ? 0.84 : 1,
+                  },
+                ]}
+              >
+                <View style={styles.commandTileTop}>
+                  <Gauge size={14} color={palette.fgPrimary} />
+                  {(usageDashboard?.alerts.length ?? 0) > 0 ? (
+                    <View style={[styles.commandDot, { backgroundColor: palette.danger }]} />
+                  ) : null}
+                </View>
+                <Text style={[styles.commandTitle, { color: palette.fgPrimary }]}>Usage</Text>
+                <Text style={[styles.commandSub, { color: palette.fgMuted }]} numberOfLines={1}>
+                  {usageDashboard
+                    ? formatKnownMicrosUsd(usageDashboard.dashboard.totals.estimatedCostMicros)
+                    : '7d Cost'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => router.push('/apps')}
+                accessibilityLabel="Connected Apps"
+                style={({ pressed }) => [
+                  styles.commandTile,
+                  {
+                    backgroundColor: palette.surface,
+                    borderColor: palette.borderSubtle,
+                    opacity: pressed ? 0.84 : 1,
+                  },
+                ]}
+              >
+                <View style={styles.commandTileTop}>
+                  <Plug size={14} color={palette.fgPrimary} />
+                </View>
+                <Text style={[styles.commandTitle, { color: palette.fgPrimary }]}>Apps</Text>
+                <Text style={[styles.commandSub, { color: palette.fgMuted }]} numberOfLines={1}>
+                  {connectedApps.length > 0 ? `${connectedApps.length} linked` : 'Tools'}
+                </Text>
+              </Pressable>
+            </View>
+
             {/* Compact Needs You shortcut when real approvals are waiting */}
             {pendingApprovalsCount > 0 ? (
               <Pressable
@@ -771,23 +858,6 @@ export default function TeamHomeScreen() {
                 YOUR TEAM · {minions.length} {minions.length === 1 ? 'BOT' : 'BOTS'}
               </Text>
               <View style={styles.teamHeaderActions}>
-                <Pressable
-                  onPress={() => router.push('/apps')}
-                  accessibilityLabel="Connected Apps"
-                  style={({ pressed }) => [
-                    styles.headerActionPill,
-                    {
-                      backgroundColor: palette.surface,
-                      borderColor: palette.borderStrong,
-                      opacity: pressed ? 0.8 : 1,
-                    },
-                  ]}
-                >
-                  <Plug size={11.5} color={palette.fgPrimary} />
-                  <Text style={[styles.headerActionPillText, { color: palette.fgPrimary }]}>
-                    Apps{connectedApps.length > 0 ? ` (${connectedApps.length})` : ''}
-                  </Text>
-                </Pressable>
                 <Pressable
                   onPress={() => router.push('/hire-bot')}
                   accessibilityLabel="Hire a new bot"
@@ -1175,5 +1245,37 @@ const styles = StyleSheet.create({
     fontFamily: MONO_FONT,
     fontSize: 10,
     fontWeight: '700',
+  },
+  commandStrip: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  commandTile: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    gap: 3,
+  },
+  commandTileTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 2,
+  },
+  commandDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+  },
+  commandTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  commandSub: {
+    fontFamily: MONO_FONT,
+    fontSize: 10,
+    fontWeight: '600',
   },
 });

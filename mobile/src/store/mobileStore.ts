@@ -23,6 +23,12 @@ import type {
   MobileChatMessage,
   MobileChatStreamPayload,
   MobileConnectedAppSummary,
+  MobileCrmActivity,
+  MobileCrmContactDetailResult,
+  MobileCrmDeal,
+  MobileCrmDealDetailResult,
+  MobileCrmFollowupDetail,
+  MobileCrmOverviewResult,
   MobileMinionAppPermission,
   MobileMinionDetail,
   MobileMinionProfileResult,
@@ -33,6 +39,9 @@ import type {
   MobileRouteKind,
   MobileSafeProviderAccount,
   MobileThreadSummary,
+  MobileUsageDashboardResult,
+  MobileUsageGroupBy,
+  MobileUsageRange,
   MuseApprovalTargetKind,
 } from '../../../shared/mobile-protocol';
 import type { BotExpression } from '../minions/sprites';
@@ -124,6 +133,10 @@ interface MobileAppState {
   connectedApps: MobileConnectedAppSummary[];
   appPermissions: MobileMinionAppPermission[];
   museSpaces: MobileMuseSpace[];
+
+  // Bucket M.06: Usage Dashboard & Mobile CRM (#1)
+  usageDashboard: MobileUsageDashboardResult | null;
+  crmOverview: MobileCrmOverviewResult | null;
 
   // Bucket M.03: Conversations, live streaming & FIFO offline outbox
   minionExpressions: Record<string, BotExpression>;
@@ -224,6 +237,56 @@ interface MobileAppState {
   toggleMuseSpacePin: (spaceId: string) => Promise<MobileMuseSpace>;
   deleteMuseSpace: (spaceId: string) => Promise<void>;
 
+  // Bucket M.06 actions (all mutations strictly live-verified, never queued offline)
+  loadUsageDashboard: (
+    range?: MobileUsageRange,
+    groupBy?: MobileUsageGroupBy,
+  ) => Promise<MobileUsageDashboardResult | null>;
+  acknowledgeUsageAlert: (alertId: string) => Promise<void>;
+  loadCrmOverview: () => Promise<MobileCrmOverviewResult | null>;
+  loadCrmDealDetail: (dealId: string) => Promise<MobileCrmDealDetailResult>;
+  loadCrmContactDetail: (contactId: string) => Promise<MobileCrmContactDetailResult>;
+  saveCrmDeal: (params: {
+    id?: string | null;
+    title: string;
+    companyId?: string | null;
+    primaryContactId?: string | null;
+    stageId?: string | null;
+    amountMinor?: number;
+    currency?: string;
+    ownerMinionId?: string | null;
+    nextStep?: string;
+    summary?: string;
+    expectedCloseDate?: string | null;
+  }) => Promise<MobileCrmDeal>;
+  moveCrmDealStage: (params: {
+    dealId: string;
+    stageId: string;
+    closeReason?: string;
+  }) => Promise<MobileCrmDeal>;
+  addCrmNote: (params: {
+    companyId?: string | null;
+    contactId?: string | null;
+    dealId?: string | null;
+    kind?: 'note' | 'call' | 'meeting';
+    title: string;
+    body: string;
+  }) => Promise<MobileCrmActivity>;
+  reviseCrmFollowup: (params: {
+    followupId: string;
+    subject: string;
+    body: string;
+    dueAt?: number;
+  }) => Promise<MobileCrmFollowupDetail>;
+  decideCrmFollowup: (params: {
+    followupId: string;
+    action: 'reject' | 'approve' | 'approve_and_send';
+    expectedDraftRevision?: number;
+    expectedDraftHash?: string;
+    note?: string;
+  }) => Promise<MobileCrmFollowupDetail>;
+  stopCrmFollowup: (followupId: string, reason?: string) => Promise<MobileCrmFollowupDetail>;
+
   // Bucket M.03 actions
   loadMinionThreads: (minionId: string) => Promise<MobileThreadSummary[]>;
   createMinionThread: (minionId: string, title?: string) => Promise<MobileThreadSummary>;
@@ -258,7 +321,7 @@ interface MobileAppState {
 }
 
 const gatewayClient = new MbotsGatewayClient();
-const APP_VERSION = '0.5.0';
+const APP_VERSION = '0.6.0';
 let outboxCounter = 0;
 
 const EMPTY_APPROVALS: MobileApprovalsInboxResult = {
@@ -656,6 +719,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     connectedApps: [],
     appPermissions: [],
     museSpaces: [],
+    usageDashboard: null,
+    crmOverview: null,
 
     minionExpressions: {},
     threadsByMinion: {},
@@ -695,6 +760,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const rolesCache = activeId ? cache.getRolesAndOptions(activeId) : null;
       const appsCache = activeId ? cache.getConnectedApps(activeId) : null;
       const museSpaces = activeId ? cache.getMuseSpaces(activeId) : [];
+      const usageDashboard = activeId ? cache.getUsageDashboard(activeId) : null;
+      const crmOverview = activeId ? cache.getCrmOverview(activeId) : null;
 
       set({
         hydrated: true,
@@ -720,6 +787,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         connectedApps: appsCache?.apps ?? [],
         appPermissions: appsCache?.permissions ?? [],
         museSpaces,
+        usageDashboard,
+        crmOverview,
         connectionState:
           initial?.status === 'revoked'
             ? 'revoked'
@@ -779,6 +848,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           rolesRes,
           appsRes,
           spacesRes,
+          usageRes,
+          crmRes,
           pingRes,
         ] = await Promise.all([
           gatewayClient.getHostIdentity().catch(() => null),
@@ -791,6 +862,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           gatewayClient.listRoles().catch(() => null),
           gatewayClient.listConnectedApps().catch(() => null),
           gatewayClient.listMuseSpaces().catch(() => null),
+          gatewayClient.getUsageDashboard('7d', 'bot').catch(() => null),
+          gatewayClient.getCrmOverview().catch(() => null),
           gatewayClient.ping().catch(() => null),
         ]);
 
@@ -850,6 +923,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         if (rolesRes) cache.saveRolesAndOptions(record.hostDeviceId, rolesRes);
         if (appsRes) cache.saveConnectedApps(record.hostDeviceId, appsRes);
         if (spacesRes) cache.saveMuseSpaces(record.hostDeviceId, spacesRes.spaces);
+        if (usageRes) cache.saveUsageDashboard(record.hostDeviceId, usageRes);
+        if (crmRes) cache.saveCrmOverview(record.hostDeviceId, crmRes);
 
         const pulse = mapMusePulse(
           record.hostDeviceId,
@@ -878,6 +953,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           connectedApps: appsRes?.apps ?? [],
           appPermissions: appsRes?.permissions ?? [],
           museSpaces: spacesRes?.spaces ?? [],
+          usageDashboard: usageRes ?? null,
+          crmOverview: crmRes ?? null,
           outbox: cache.listOutbox(record.hostDeviceId),
           connectionState: 'online',
           activeRouteKind: session.routeKind,
@@ -1022,6 +1099,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           rolesRes,
           appsRes,
           spacesRes,
+          usageRes,
+          crmRes,
           pingRes,
         ] = await Promise.all([
           gatewayClient.getHostIdentity().catch(() => null),
@@ -1034,6 +1113,13 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           gatewayClient.listRoles().catch(() => null),
           gatewayClient.listConnectedApps().catch(() => null),
           gatewayClient.listMuseSpaces().catch(() => null),
+          gatewayClient
+            .getUsageDashboard(
+              get().usageDashboard?.range ?? '7d',
+              get().usageDashboard?.groupBy ?? 'bot',
+            )
+            .catch(() => null),
+          gatewayClient.getCrmOverview().catch(() => null),
           gatewayClient.ping().catch(() => null),
         ]);
 
@@ -1075,6 +1161,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         if (rolesRes) cache.saveRolesAndOptions(activeId, rolesRes);
         if (appsRes) cache.saveConnectedApps(activeId, appsRes);
         if (spacesRes) cache.saveMuseSpaces(activeId, spacesRes.spaces);
+        if (usageRes) cache.saveUsageDashboard(activeId, usageRes);
+        if (crmRes) cache.saveCrmOverview(activeId, crmRes);
 
         const pulse = mapMusePulse(
           activeId,
@@ -1102,6 +1190,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           connectedApps: appsRes?.apps ?? get().connectedApps,
           appPermissions: appsRes?.permissions ?? get().appPermissions,
           museSpaces: spacesRes?.spaces ?? get().museSpaces,
+          usageDashboard: usageRes ?? get().usageDashboard,
+          crmOverview: crmRes ?? get().crmOverview,
           outbox: cache.listOutbox(activeId),
           lastPingMs: pingRes?.latencyMs ?? get().lastPingMs,
           connectionState: 'online',
@@ -1167,6 +1257,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         connectedApps: appsCache?.apps ?? [],
         appPermissions: appsCache?.permissions ?? [],
         museSpaces: cache.getMuseSpaces(hostDeviceId),
+        usageDashboard: cache.getUsageDashboard(hostDeviceId),
+        crmOverview: cache.getCrmOverview(hostDeviceId),
         outbox: cache.listOutbox(hostDeviceId),
         threadsByMinion: {},
         messagesByThread: {},
@@ -1221,6 +1313,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         connectedApps: appsCache?.apps ?? [],
         appPermissions: appsCache?.permissions ?? [],
         museSpaces: nextId ? cache.getMuseSpaces(nextId) : [],
+        usageDashboard: nextId ? cache.getUsageDashboard(nextId) : null,
+        crmOverview: nextId ? cache.getCrmOverview(nextId) : null,
         outbox: nextId ? cache.listOutbox(nextId) : [],
         threadsByMinion: {},
         messagesByThread: {},
@@ -1258,6 +1352,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         connectedApps: [],
         appPermissions: [],
         museSpaces: [],
+        usageDashboard: null,
+        crmOverview: null,
         outbox: [],
       });
     },
@@ -2097,6 +2193,144 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       }
       set({ museSpaces: list.spaces });
       void get().refreshActiveComputer();
+    },
+
+    // ---- Bucket M.06: Usage Dashboard & Mobile CRM (#1) ----
+
+    loadUsageDashboard: async (range = '7d', groupBy = 'bot') => {
+      const activeId = get().activeHostDeviceId;
+      const cache = getOfflineCache();
+      const cached = activeId ? cache.getUsageDashboard(activeId) : null;
+      if (cached && !get().usageDashboard) {
+        set({ usageDashboard: cached });
+      }
+      if (!activeId || !gatewayClient.connected) {
+        return cached;
+      }
+      const res = await gatewayClient.getUsageDashboard(range, groupBy);
+      cache.saveUsageDashboard(activeId, res);
+      set({ usageDashboard: res });
+      return res;
+    },
+
+    acknowledgeUsageAlert: async (alertId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Dismissing a budget warning requires a live desktop connection.',
+        );
+      }
+      await gatewayClient.acknowledgeUsageAlert(alertId);
+      const cur = get().usageDashboard;
+      await get().loadUsageDashboard(cur?.range ?? '7d', cur?.groupBy ?? 'bot');
+    },
+
+    loadCrmOverview: async () => {
+      const activeId = get().activeHostDeviceId;
+      const cache = getOfflineCache();
+      const cached = activeId ? cache.getCrmOverview(activeId) : null;
+      if (cached && !get().crmOverview) {
+        set({ crmOverview: cached });
+      }
+      if (!activeId || !gatewayClient.connected) {
+        return cached;
+      }
+      const res = await gatewayClient.getCrmOverview();
+      cache.saveCrmOverview(activeId, res);
+      set({ crmOverview: res });
+      return res;
+    },
+
+    loadCrmDealDetail: async (dealId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Connect to desktop to load full CRM deal history and follow-ups.',
+        );
+      }
+      return gatewayClient.getCrmDealDetail(dealId);
+    },
+
+    loadCrmContactDetail: async (contactId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Connect to desktop to load full CRM contact timeline.',
+        );
+      }
+      return gatewayClient.getCrmContactDetail(contactId);
+    },
+
+    saveCrmDeal: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Saving a CRM deal requires a live desktop connection and is never queued offline.',
+        );
+      }
+      const res = await gatewayClient.saveCrmDeal(params);
+      await get().loadCrmOverview();
+      return res.deal;
+    },
+
+    moveCrmDealStage: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Moving a deal stage requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.moveCrmDealStage(params);
+      await get().loadCrmOverview();
+      return res.deal;
+    },
+
+    addCrmNote: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Adding a CRM note requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.addCrmNote(params);
+      await get().loadCrmOverview();
+      return res.activity;
+    },
+
+    reviseCrmFollowup: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Revising a customer follow-up draft requires a live desktop connection.',
+        );
+      }
+      const detail = await gatewayClient.reviseCrmFollowup(params);
+      await get().loadCrmOverview();
+      return detail;
+    },
+
+    decideCrmFollowup: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Follow-up approvals require a live desktop connection and are never queued offline.',
+        );
+      }
+      const detail = await gatewayClient.decideCrmFollowup(params);
+      await get().loadCrmOverview();
+      return detail;
+    },
+
+    stopCrmFollowup: async (followupId, reason) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Stopping a follow-up requires a live desktop connection.',
+        );
+      }
+      const detail = await gatewayClient.stopCrmFollowup(followupId, reason);
+      await get().loadCrmOverview();
+      return detail;
     },
   };
 });

@@ -206,6 +206,20 @@ export const MANAGE_MOBILE_RPC_METHODS = [
   'muse.spaces.delete',
 ] as const;
 
+export const USAGE_CRM_MOBILE_RPC_METHODS = [
+  'usage.dashboard.get',
+  'usage.alerts.acknowledge',
+  'crm.overview.get',
+  'crm.deal.get',
+  'crm.contact.get',
+  'crm.deal.save',
+  'crm.deal.move_stage',
+  'crm.note.add',
+  'crm.followup.revise',
+  'crm.followup.decide',
+  'crm.followup.stop',
+] as const;
+
 export const INBOX_MOBILE_EVENTS = [
   'approval.requested',
   'approval.resolved',
@@ -217,6 +231,7 @@ export type ChatMobileEventName = (typeof CHAT_MOBILE_EVENTS)[number];
 export type InboxMobileRpcMethod = (typeof INBOX_MOBILE_RPC_METHODS)[number];
 export type InboxMobileEventName = (typeof INBOX_MOBILE_EVENTS)[number];
 export type ManageMobileRpcMethod = (typeof MANAGE_MOBILE_RPC_METHODS)[number];
+export type UsageCrmMobileRpcMethod = (typeof USAGE_CRM_MOBILE_RPC_METHODS)[number];
 
 export type MuseMobileRpcMethod = (typeof MUSE_MOBILE_RPC_METHODS)[number];
 export type MuseMobileEventName = (typeof MUSE_MOBILE_EVENTS)[number];
@@ -229,6 +244,7 @@ export type MobileRpcMethod =
   | ChatMobileRpcMethod
   | InboxMobileRpcMethod
   | ManageMobileRpcMethod
+  | UsageCrmMobileRpcMethod
   | MuseMobileRpcMethod;
 
 export type MobileEventName =
@@ -678,6 +694,375 @@ export interface MobileMuseSpace {
   widgets: MobileMuseSpaceWidget[];
   createdAt: number;
   updatedAt: number;
+}
+
+// ---- Bucket M.06: Usage Dashboard & Mobile CRM (#1) ----
+
+export type MobileUsageRange = '24h' | '7d' | '30d' | '90d';
+export type MobileUsageGroupBy = 'bot' | 'model' | 'account' | 'computer' | 'day';
+
+export interface MobileKnownMetric {
+  value: number | null;
+  knownCount: number;
+}
+
+export interface MobileUsageAggregateTotals {
+  attempts: number;
+  sessions: number;
+  inferredSessions: number;
+  retryCount: number;
+  failoverCount: number;
+  measuredCount: number;
+  partialCount: number;
+  unknownCount: number;
+  uncachedInputTokens: MobileKnownMetric;
+  cacheReadTokens: MobileKnownMetric;
+  cacheWriteTokens: MobileKnownMetric;
+  outputTokens: MobileKnownMetric;
+  reasoningTokens: MobileKnownMetric;
+  totalTokens: MobileKnownMetric;
+  estimatedCostMicros: MobileKnownMetric;
+  estimatedCacheSavingsMicros: MobileKnownMetric;
+  reportedCostMicros: MobileKnownMetric;
+}
+
+export interface MobileUsageDayPoint {
+  dayKey: string;
+  label: string;
+  startsAt: number;
+  endsAt: number;
+  isPartial: boolean;
+  totals: MobileUsageAggregateTotals;
+}
+
+export interface MobileUsageBreakdownRow {
+  key: string;
+  filterValue: string | null;
+  label: string;
+  secondaryLabel: string | null;
+  providerId: string | null;
+  computerId: string | null;
+  isUnknown: boolean;
+  isUnavailable: boolean;
+  totals: MobileUsageAggregateTotals;
+}
+
+export interface MobileQuotaMemberRef {
+  computerId: string;
+  computerLabel: string;
+  accountId: string;
+  accountName: string;
+}
+
+export interface MobileCollapsedQuotaLimit {
+  id: string;
+  providerId: string;
+  sharedVerified: boolean;
+  planLabel: string | null;
+  windowLabel: string;
+  status: 'available' | 'unknown' | 'error' | 'expired' | string;
+  usedPercent: number | null;
+  remainingPercent: number | null;
+  resetsAt: number | null;
+  capturedAt: number | null;
+  note: string | null;
+  members: MobileQuotaMemberRef[];
+}
+
+export interface MobileBudgetProgress {
+  id: string;
+  scopeKind: string;
+  scopeId: string;
+  label: string;
+  targetAvailable: boolean;
+  sourceMode: string;
+  metric: 'tokens' | 'estimated_usd' | 'reported_usd' | string;
+  period: 'day' | 'month' | string;
+  limitUnits: number;
+  warningPercent: number;
+  enabled: boolean;
+  periodKey: string;
+  startsAt: number;
+  resetsAt: number;
+  usedUnits: number | null;
+  remainingUnits: number | null;
+  overageUnits: number;
+  knownCount: number;
+  partialCount: number;
+  recordCount: number;
+  status: 'ok' | 'warning' | 'exceeded' | 'unknown' | 'disabled' | 'unavailable' | string;
+  activeAlertId: string | null;
+}
+
+export interface MobileBudgetAlert {
+  id: string;
+  budgetId: string;
+  periodKey: string;
+  triggeredAt: number;
+  progress: MobileBudgetProgress;
+}
+
+export interface MobileUsageDashboardSnapshot {
+  pricingVersion: string;
+  window: {
+    range: string;
+    startsAt: number;
+    endsAt: number;
+    asOfMs: number;
+    activeDay: string | null;
+    startLabel: string;
+    endLabel: string;
+    hasPartialDay: boolean;
+  };
+  refreshedAt: number;
+  totals: MobileUsageAggregateTotals;
+  days: MobileUsageDayPoint[];
+  groups: MobileUsageBreakdownRow[];
+  groupCount: number;
+  limits: MobileCollapsedQuotaLimit[];
+  excludedOverlapCount: number;
+  budgetCheckError: string | null;
+}
+
+export interface MobileUsageDashboardResult {
+  range: MobileUsageRange;
+  groupBy: MobileUsageGroupBy;
+  dashboard: MobileUsageDashboardSnapshot;
+  budgets: MobileBudgetProgress[];
+  alerts: MobileBudgetAlert[];
+}
+
+export interface MobileCrmStage {
+  id: string;
+  name: string;
+  sortOrder: number;
+  defaultProbability: number;
+  outcome: 'open' | 'won' | 'lost' | string;
+  isDefault: boolean;
+  dealCount: number;
+}
+
+export interface MobileCrmCompany {
+  id: string;
+  name: string;
+  domain: string | null;
+  industry: string | null;
+  website: string | null;
+  phone: string | null;
+  location: string | null;
+  summary: string;
+  ownerMinionId: string | null;
+  archived: boolean;
+  contactCount: number;
+  dealCount: number;
+  activityCount: number;
+  lastActivityAt: number | null;
+}
+
+export interface MobileCrmContact {
+  id: string;
+  companyId: string | null;
+  companyName: string | null;
+  companyDomain: string | null;
+  fullName: string;
+  jobTitle: string | null;
+  email: string | null;
+  phone: string | null;
+  preferredChannel: string | null;
+  consentStatus: 'opted_in' | 'opted_out' | 'unknown' | string;
+  notesSummary: string;
+  ownerMinionId: string | null;
+  archived: boolean;
+  dealCount: number;
+  activityCount: number;
+  lastActivityAt: number | null;
+}
+
+export interface MobileCrmDeal {
+  id: string;
+  title: string;
+  companyId: string | null;
+  companyName: string | null;
+  primaryContactId: string | null;
+  primaryContactName: string | null;
+  primaryContactEmail: string | null;
+  stageId: string;
+  stageName: string;
+  stageOutcome: 'open' | 'won' | 'lost' | string;
+  stageDefaultProbability: number;
+  stagePosition: number;
+  amountMinor: number;
+  currency: string;
+  manualProbability: number | null;
+  effectiveProbability: number;
+  expectedCloseDate: string | null;
+  closedAt: number | null;
+  closeReason: string;
+  ownerMinionId: string | null;
+  ownerMinionName: string | null;
+  ownerMinionRoleName: string | null;
+  ownerMinionCharacterId: string | null;
+  ownerMinionPaletteId: string | null;
+  ownerMinionArchived: boolean;
+  nextStep: string;
+  summary: string;
+  archived: boolean;
+  activityCount: number;
+  lastActivityAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileCrmActivity {
+  id: string;
+  companyId: string | null;
+  companyNameSnapshot: string | null;
+  contactId: string | null;
+  contactNameSnapshot: string | null;
+  dealId: string | null;
+  dealTitleSnapshot: string | null;
+  kind: string;
+  direction: string | null;
+  title: string;
+  body: string;
+  authorKind: string;
+  authorName: string;
+  minionId: string | null;
+  appNameSnapshot: string | null;
+  occurredAt: number;
+  createdAt: number;
+}
+
+export interface MobileCrmFollowupAttachment {
+  libraryItemId: string;
+  titleSnapshot: string;
+  filenameSnapshot: string;
+  versionNumber: number;
+  sha256: string;
+  currentVersion: number | null;
+  isStale: boolean;
+  missingOnDisk: boolean;
+}
+
+export interface MobileCrmFollowup {
+  id: string;
+  occurrenceKey: string;
+  dealId: string | null;
+  dealTitle: string | null;
+  dealStageOutcome: string | null;
+  dealArchived: boolean;
+  companyId: string | null;
+  companyName: string | null;
+  contactId: string | null;
+  contactName: string | null;
+  contactEmail: string | null;
+  contactConsentStatus: string | null;
+  minionId: string | null;
+  minionName: string | null;
+  minionRoleName: string | null;
+  minionCharacterId: string | null;
+  minionPaletteId: string | null;
+  minionArchived: boolean;
+  dueAt: number;
+  status:
+    | 'scheduled'
+    | 'pending_approval'
+    | 'rejected'
+    | 'approved'
+    | 'delivered'
+    | 'stopped'
+    | 'failed'
+    | string;
+  channelKind: string;
+  appId: string | null;
+  appName: string;
+  recipientName: string;
+  recipientEmail: string;
+  recipientEmailDrifted: boolean;
+  subject: string;
+  body: string;
+  attachments: MobileCrmFollowupAttachment[];
+  hasStaleAttachments: boolean;
+  draftRevision: number;
+  draftHash: string;
+  approvedRevision: number | null;
+  approvedHash: string | null;
+  approvedAt: number | null;
+  stoppedReason: string;
+  stoppedAt: number | null;
+  deliveredAt: number | null;
+  lastError: string | null;
+  decisionCount: number;
+  deliveryCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileCrmFollowupDecision {
+  id: string;
+  followupId: string;
+  draftRevision: number;
+  draftHash: string;
+  decision: string;
+  note: string;
+  decidedBy: string;
+  decidedAt: number;
+}
+
+export interface MobileCrmFollowupDelivery {
+  id: string;
+  followupId: string;
+  draftRevision: number;
+  draftHash: string;
+  channelKind: string;
+  appNameSnapshot: string;
+  recipientName: string;
+  recipientEmail: string;
+  subject: string;
+  body: string;
+  status: string;
+  deliveryRef: string;
+  errorMessage: string | null;
+  deliveredAt: number;
+}
+
+export interface MobileCrmFollowupDetail {
+  followup: MobileCrmFollowup;
+  decisions: MobileCrmFollowupDecision[];
+  deliveries: MobileCrmFollowupDelivery[];
+}
+
+export interface MobileCrmOverviewResult {
+  stages: MobileCrmStage[];
+  deals: MobileCrmDeal[];
+  companies: MobileCrmCompany[];
+  contacts: MobileCrmContact[];
+  followups: MobileCrmFollowup[];
+  summary: {
+    openDealsCount: number;
+    openPipelineMinor: number;
+    pendingFollowupsCount: number;
+    contactsCount: number;
+    companiesCount: number;
+  };
+}
+
+export interface MobileCrmDealDetailResult {
+  deal: MobileCrmDeal;
+  stage: MobileCrmStage;
+  company: MobileCrmCompany | null;
+  primaryContact: MobileCrmContact | null;
+  activities: MobileCrmActivity[];
+  totalActivities: number;
+  followups: MobileCrmFollowup[];
+}
+
+export interface MobileCrmContactDetailResult {
+  contact: MobileCrmContact;
+  company: MobileCrmCompany | null;
+  deals: MobileCrmDeal[];
+  activities: MobileCrmActivity[];
+  totalActivities: number;
 }
 
 export interface PairCompleteResult {

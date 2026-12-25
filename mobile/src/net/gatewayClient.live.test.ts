@@ -25,6 +25,10 @@ interface HarnessReadyInfo {
   seededChannelId?: string;
   seededApprovalId?: string;
   seededMessengerApprovalId?: string;
+  seededDealId?: string;
+  seededContactId?: string;
+  seededFollowupId?: string;
+  seededBudgetAlertId?: string | null;
 }
 
 const HARNESS_EXE = path.resolve(
@@ -40,7 +44,9 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
   afterAll(() => {
     if (child && !child.killed) {
       try {
-        child.stdin.write('quit\n');
+        if (child.stdin.writable && !child.stdin.destroyed && child.exitCode === null) {
+          child.stdin.write('quit\n');
+        }
       } catch {
         // Ignore
       }
@@ -50,6 +56,9 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
 
   it('pairs via QR URI, exchanges E2EE RPCs & M Muse pulse, reconnects, receives push events, and handles live desktop revocation', async () => {
     child = spawn(HARNESS_EXE, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stdin.on('error', () => {
+      // Ignore EPIPE if harness already exited cleanly after quit
+    });
     const rl = readline.createInterface({ input: child.stdout });
     const nextLine = (): Promise<string> =>
       new Promise((resolve, reject) => {
@@ -111,7 +120,7 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
     const muse = await client.getMuseOverview();
     expect(muse.namespace).toBe('muse-v1');
     expect(muse.overview.pulse.teamCount).toBe(3);
-    expect(muse.overview.pulse.openDealsCount).toBe(1);
+    expect(muse.overview.pulse.openDealsCount).toBeGreaterThanOrEqual(2);
     expect(muse.overview.pulse.spacesCount).toBe(1);
 
     // 4b. Bucket M.03 Live Team Chat (threads, streaming deltas, attachment, clientMessageId dedup)
@@ -349,6 +358,87 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
     const deletedSpace = await client.deleteMuseSpace(createdSpace.space.id);
     expect(deletedSpace.deleted).toBe(true);
 
+    // 4g. Bucket M.06: Usage Dashboard, Shared Quotas, Budget Alerts & Mobile CRM (#1)
+    const usage7d = await client.getUsageDashboard('7d', 'bot');
+    expect(usage7d.dashboard.totals.totalTokens.value).toBeGreaterThan(50_000);
+    expect(
+      usage7d.dashboard.limits.some((l) => l.sharedVerified && l.members.length === 2),
+    ).toBe(true);
+    expect(usage7d.alerts.length).toBeGreaterThanOrEqual(1);
+
+    const alertToDismiss = ready.seededBudgetAlertId ?? usage7d.alerts[0]!.id;
+    const ackAlert = await client.acknowledgeUsageAlert(alertToDismiss);
+    expect(ackAlert.acknowledged).toBe(true);
+
+    const usageModels = await client.getUsageDashboard('7d', 'model');
+    expect(usageModels.alerts.length).toBe(0);
+    expect(usageModels.dashboard.groups.length).toBeGreaterThanOrEqual(2);
+
+    const crmOv = await client.getCrmOverview();
+    expect(crmOv.summary.openDealsCount).toBeGreaterThanOrEqual(2);
+    expect(crmOv.summary.pendingFollowupsCount).toBeGreaterThanOrEqual(1);
+
+    const newDeal = await client.saveCrmDeal({
+      title: 'Summit Logistics Deal',
+      amountMinor: 2_200_000,
+      currency: 'USD',
+      ownerMinionId: 'bot-cfo',
+      nextStep: 'Share security packet',
+    });
+    expect(newDeal.deal.title).toBe('Summit Logistics Deal');
+
+    const wonStage = crmOv.stages.find((s) => s.outcome === 'won')!;
+    const movedDeal = await client.moveCrmDealStage({
+      dealId: newDeal.deal.id,
+      stageId: wonStage.id,
+      closeReason: 'Signed via mobile',
+    });
+    expect(movedDeal.deal.stageOutcome).toBe('won');
+
+    const addedNote = await client.addCrmNote({
+      dealId: ready.seededDealId ?? 'deal-h1',
+      kind: 'call',
+      title: 'Mobile check-in',
+      body: 'Confirmed Net-30 terms with Elena.',
+    });
+    expect(addedNote.activity.title).toBe('Mobile check-in');
+
+    const dealDetail = await client.getCrmDealDetail(ready.seededDealId ?? 'deal-h1');
+    expect(dealDetail.followups.length).toBeGreaterThanOrEqual(1);
+    const contactDetail = await client.getCrmContactDetail(ready.seededContactId ?? 'cont-h1');
+    expect(contactDetail.contact.consentStatus).toBe('opted_in');
+
+    const fu = dealDetail.followups[0]!;
+    let staleErr: unknown = null;
+    try {
+      await client.decideCrmFollowup({
+        followupId: fu.id,
+        action: 'approve_and_send',
+        expectedDraftRevision: 999,
+        expectedDraftHash: fu.draftHash,
+      });
+    } catch (e) {
+      staleErr = e;
+    }
+    expect(staleErr).toBeInstanceOf(GatewayClientError);
+    expect((staleErr as GatewayClientError).code).toBe('stale_draft');
+
+    const revisedFu = await client.reviseCrmFollowup({
+      followupId: fu.id,
+      subject: 'Northstar Enterprise — Updated Net-30 Recap',
+      body: 'Hi Elena, attached is the updated Net-30 summary.',
+    });
+    expect(revisedFu.followup.draftRevision).toBeGreaterThan(fu.draftRevision);
+
+    const approvedFu = await client.decideCrmFollowup({
+      followupId: fu.id,
+      action: 'approve_and_send',
+      expectedDraftRevision: revisedFu.followup.draftRevision,
+      expectedDraftHash: revisedFu.followup.draftHash,
+      note: 'Approved live from TS test',
+    });
+    expect(approvedFu.followup.status).toBe('delivered');
+
     // Verify ZERO desktop canary secrets leaked across ANY mobile payload!
     const allWire = JSON.stringify({
       health,
@@ -371,6 +461,13 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
       profileRes,
       spacesBefore,
       createdSpace,
+      usage7d,
+      usageModels,
+      crmOv,
+      dealDetail,
+      contactDetail,
+      revisedFu,
+      approvedFu,
     });
     expect(allWire).not.toContain('sk-CANARY-M02-COMPOSIO-998877');
     expect(allWire).not.toContain('777:CANARY-M02-TG-TOKEN');

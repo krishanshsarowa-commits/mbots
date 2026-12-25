@@ -22,6 +22,12 @@ import {
   type MobileChatSendResult,
   type MobileClientHello,
   type MobileConnectedAppSummary,
+  type MobileCrmActivity,
+  type MobileCrmContactDetailResult,
+  type MobileCrmDeal,
+  type MobileCrmDealDetailResult,
+  type MobileCrmFollowupDetail,
+  type MobileCrmOverviewResult,
   type MobileEventName,
   type MobileHandshakeError,
   type MobileHealthResponse,
@@ -48,6 +54,9 @@ import {
   type MobileServerEvent,
   type MobileServerHello,
   type MobileThreadSummary,
+  type MobileUsageDashboardResult,
+  type MobileUsageGroupBy,
+  type MobileUsageRange,
   type MobileWorkspaceSummaryResult,
   type MuseApprovalTargetKind,
   type MuseSendParams,
@@ -755,6 +764,118 @@ export class MbotsGatewayClient {
     timeoutMs = 8000,
   ): Promise<{ deleted: boolean; spaceId: string }> {
     return this.rpc('muse.spaces.delete', { spaceId }, timeoutMs);
+  }
+
+  // ---- Bucket M.06: Usage Dashboard & Mobile CRM (#1) ----
+
+  async getUsageDashboard(
+    range: MobileUsageRange = '7d',
+    groupBy: MobileUsageGroupBy = 'bot',
+    timeoutMs = 10000,
+  ): Promise<MobileUsageDashboardResult> {
+    return this.rpc('usage.dashboard.get', { range, groupBy }, timeoutMs);
+  }
+
+  async acknowledgeUsageAlert(
+    alertId: string,
+    timeoutMs = 6000,
+  ): Promise<{ acknowledged: boolean; alertId: string }> {
+    return this.rpc('usage.alerts.acknowledge', { alertId }, timeoutMs);
+  }
+
+  async getCrmOverview(timeoutMs = 8000): Promise<MobileCrmOverviewResult> {
+    return this.rpc('crm.overview.get', {}, timeoutMs);
+  }
+
+  async getCrmDealDetail(
+    dealId: string,
+    timeoutMs = 8000,
+  ): Promise<MobileCrmDealDetailResult> {
+    return this.rpc('crm.deal.get', { dealId }, timeoutMs);
+  }
+
+  async getCrmContactDetail(
+    contactId: string,
+    timeoutMs = 8000,
+  ): Promise<MobileCrmContactDetailResult> {
+    return this.rpc('crm.contact.get', { contactId }, timeoutMs);
+  }
+
+  async saveCrmDeal(
+    params: {
+      id?: string | null;
+      title: string;
+      companyId?: string | null;
+      primaryContactId?: string | null;
+      stageId?: string | null;
+      amountMinor?: number;
+      currency?: string;
+      ownerMinionId?: string | null;
+      nextStep?: string;
+      summary?: string;
+      expectedCloseDate?: string | null;
+    },
+    timeoutMs = 8000,
+  ): Promise<{ deal: MobileCrmDeal }> {
+    return this.rpc('crm.deal.save', params as Record<string, unknown>, timeoutMs);
+  }
+
+  async moveCrmDealStage(
+    params: {
+      dealId: string;
+      stageId: string;
+      closeReason?: string;
+    },
+    timeoutMs = 8000,
+  ): Promise<{ deal: MobileCrmDeal }> {
+    return this.rpc('crm.deal.move_stage', params as Record<string, unknown>, timeoutMs);
+  }
+
+  async addCrmNote(
+    params: {
+      companyId?: string | null;
+      contactId?: string | null;
+      dealId?: string | null;
+      kind?: 'note' | 'call' | 'meeting';
+      title: string;
+      body: string;
+    },
+    timeoutMs = 8000,
+  ): Promise<{ activity: MobileCrmActivity }> {
+    return this.rpc('crm.note.add', params as Record<string, unknown>, timeoutMs);
+  }
+
+  async reviseCrmFollowup(
+    params: {
+      followupId: string;
+      subject: string;
+      body: string;
+      dueAt?: number;
+    },
+    timeoutMs = 8000,
+  ): Promise<MobileCrmFollowupDetail> {
+    return this.rpc('crm.followup.revise', params as Record<string, unknown>, timeoutMs);
+  }
+
+  async decideCrmFollowup(
+    params: {
+      followupId: string;
+      action: 'reject' | 'approve' | 'approve_and_send';
+      expectedDraftRevision?: number;
+      expectedDraftHash?: string;
+      note?: string;
+    },
+    timeoutMs = 10000,
+  ): Promise<MobileCrmFollowupDetail> {
+    return this.rpc('crm.followup.decide', params as Record<string, unknown>, timeoutMs);
+  }
+
+  async stopCrmFollowup(
+    followupId: string,
+    reason?: string,
+    timeoutMs = 8000,
+  ): Promise<MobileCrmFollowupDetail> {
+    return this.rpc('crm.followup.stop', { followupId, reason }, timeoutMs);
   }
 
   async rpc<TResult = unknown>(

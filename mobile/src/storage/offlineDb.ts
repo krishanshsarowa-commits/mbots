@@ -20,11 +20,13 @@ import type {
   MobileChannelMessage,
   MobileChannelSummary,
   MobileChatMessage,
+  MobileCrmOverviewResult,
   MobileMinionSummary,
   MobileMuseSpace,
   MobilePairingScope,
   MobileRouteKind,
   MobileThreadSummary,
+  MobileUsageDashboardResult,
 } from '../../../shared/mobile-protocol';
 import type {
   MobileApprovalsInboxResult,
@@ -351,6 +353,20 @@ CREATE TABLE IF NOT EXISTS cached_muse_spaces (
   FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS cached_usage_dashboard (
+  host_device_id TEXT PRIMARY KEY NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS cached_crm_overview (
+  host_device_id TEXT PRIMARY KEY NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (host_device_id) REFERENCES paired_computers(host_device_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS app_preferences (
   key TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL
@@ -412,6 +428,12 @@ export interface OfflineCacheRepository {
   saveConnectedApps(hostDeviceId: string, data: MobileConnectedAppsResult): void;
   getMuseSpaces(hostDeviceId: string): MobileMuseSpace[];
   saveMuseSpaces(hostDeviceId: string, spaces: MobileMuseSpace[]): void;
+
+  // Bucket M.06: Cached Usage Dashboard & Mobile CRM (#1)
+  getUsageDashboard(hostDeviceId: string): MobileUsageDashboardResult | null;
+  saveUsageDashboard(hostDeviceId: string, data: MobileUsageDashboardResult): void;
+  getCrmOverview(hostDeviceId: string): MobileCrmOverviewResult | null;
+  saveCrmOverview(hostDeviceId: string, data: MobileCrmOverviewResult): void;
 
   clearWorkspaceCache(): void;
   getPreferences(): AppPreferences;
@@ -1221,7 +1243,47 @@ export class SqliteOfflineCache implements OfflineCacheRepository {
     );
   }
 
+  getUsageDashboard(hostDeviceId: string): MobileUsageDashboardResult | null {
+    const row = this.db.getFirstSync<{ payload_json: string }>(
+      'SELECT payload_json FROM cached_usage_dashboard WHERE host_device_id = ?',
+      [hostDeviceId],
+    );
+    return row ? safeJsonParse<MobileUsageDashboardResult | null>(row.payload_json, null) : null;
+  }
+
+  saveUsageDashboard(hostDeviceId: string, data: MobileUsageDashboardResult): void {
+    this.db.runSync(
+      `INSERT INTO cached_usage_dashboard (host_device_id, payload_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_device_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [hostDeviceId, JSON.stringify(data), Date.now()],
+    );
+  }
+
+  getCrmOverview(hostDeviceId: string): MobileCrmOverviewResult | null {
+    const row = this.db.getFirstSync<{ payload_json: string }>(
+      'SELECT payload_json FROM cached_crm_overview WHERE host_device_id = ?',
+      [hostDeviceId],
+    );
+    return row ? safeJsonParse<MobileCrmOverviewResult | null>(row.payload_json, null) : null;
+  }
+
+  saveCrmOverview(hostDeviceId: string, data: MobileCrmOverviewResult): void {
+    this.db.runSync(
+      `INSERT INTO cached_crm_overview (host_device_id, payload_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_device_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [hostDeviceId, JSON.stringify(data), Date.now()],
+    );
+  }
+
   clearWorkspaceCache(): void {
+    this.db.runSync('DELETE FROM cached_crm_overview', []);
+    this.db.runSync('DELETE FROM cached_usage_dashboard', []);
     this.db.runSync('DELETE FROM cached_muse_spaces', []);
     this.db.runSync('DELETE FROM cached_apps', []);
     this.db.runSync('DELETE FROM cached_roles', []);
@@ -1289,6 +1351,8 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
   private roles = new Map<string, MobileRolesAndOptionsResult>();
   private apps = new Map<string, MobileConnectedAppsResult>();
   private spaces = new Map<string, MobileMuseSpace[]>();
+  private usageDashboards = new Map<string, MobileUsageDashboardResult>();
+  private crmOverviews = new Map<string, MobileCrmOverviewResult>();
   private prefs = new Map<string, string>();
 
   listComputers(): PairedComputerRecord[] {
@@ -1559,6 +1623,22 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.spaces.set(hostDeviceId, [...spaces]);
   }
 
+  getUsageDashboard(hostDeviceId: string): MobileUsageDashboardResult | null {
+    return this.usageDashboards.get(hostDeviceId) ?? null;
+  }
+
+  saveUsageDashboard(hostDeviceId: string, data: MobileUsageDashboardResult): void {
+    this.usageDashboards.set(hostDeviceId, { ...data });
+  }
+
+  getCrmOverview(hostDeviceId: string): MobileCrmOverviewResult | null {
+    return this.crmOverviews.get(hostDeviceId) ?? null;
+  }
+
+  saveCrmOverview(hostDeviceId: string, data: MobileCrmOverviewResult): void {
+    this.crmOverviews.set(hostDeviceId, { ...data });
+  }
+
   clearWorkspaceCache(): void {
     this.minions.clear();
     this.pulses.clear();
@@ -1575,6 +1655,8 @@ export class InMemoryOfflineCache implements OfflineCacheRepository {
     this.roles.clear();
     this.apps.clear();
     this.spaces.clear();
+    this.usageDashboards.clear();
+    this.crmOverviews.clear();
     this.outbox = [];
   }
 

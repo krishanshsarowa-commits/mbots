@@ -377,4 +377,86 @@ describe('Offline SQLite Cache & Keystore TokenVault (D-M4, D-M5)', () => {
     expect(cache.getConnectedApps('pc-1')).toBeNull();
     expect(cache.getMuseSpaces('pc-1')).toHaveLength(0);
   });
+
+  it('caches Usage dashboard and CRM overview offline cleanly (M.06)', () => {
+    const cache = new InMemoryOfflineCache();
+    cache.upsertComputer(sampleComputer('pc-1', 'Main PC', true));
+
+    cache.saveCrmOverview('pc-1', {
+      stages: [
+        {
+          id: 'stg-1',
+          name: 'Proposal',
+          sortOrder: 0,
+          defaultProbability: 60,
+          outcome: 'open',
+          isDefault: true,
+          dealCount: 1,
+        },
+      ],
+      deals: [],
+      companies: [],
+      contacts: [],
+      followups: [],
+      summary: {
+        openDealsCount: 1,
+        openPipelineMinor: 4500000,
+        pendingFollowupsCount: 1,
+        contactsCount: 1,
+        companiesCount: 1,
+      },
+    });
+    expect(cache.getCrmOverview('pc-1')?.summary.openPipelineMinor).toBe(4500000);
+
+    cache.saveUsageDashboard('pc-1', {
+      range: '7d',
+      groupBy: 'bot',
+      dashboard: {
+        pricingVersion: 'v2026.1',
+        window: {
+          range: '7d',
+          startsAt: 1,
+          endsAt: 2,
+          asOfMs: 2,
+          activeDay: null,
+          startLabel: 'Dec 19',
+          endLabel: 'Dec 25',
+          hasPartialDay: true,
+        },
+        refreshedAt: 2,
+        totals: {
+          attempts: 4,
+          sessions: 2,
+          inferredSessions: 2,
+          retryCount: 0,
+          failoverCount: 0,
+          measuredCount: 4,
+          partialCount: 0,
+          unknownCount: 0,
+          uncachedInputTokens: { value: 50000, knownCount: 4 },
+          cacheReadTokens: { value: 12000, knownCount: 4 },
+          cacheWriteTokens: { value: 0, knownCount: 4 },
+          outputTokens: { value: 10000, knownCount: 4 },
+          reasoningTokens: { value: null, knownCount: 0 },
+          totalTokens: { value: 72000, knownCount: 4 },
+          estimatedCostMicros: { value: 1260000, knownCount: 4 },
+          estimatedCacheSavingsMicros: { value: 240000, knownCount: 4 },
+          reportedCostMicros: { value: 930000, knownCount: 3 },
+        },
+        days: [],
+        groups: [],
+        groupCount: 0,
+        limits: [],
+        excludedOverlapCount: 0,
+        budgetCheckError: null,
+      },
+      budgets: [],
+      alerts: [],
+    });
+    expect(cache.getUsageDashboard('pc-1')?.dashboard.totals.totalTokens.value).toBe(72000);
+
+    cache.clearWorkspaceCache();
+    expect(cache.getCrmOverview('pc-1')).toBeNull();
+    expect(cache.getUsageDashboard('pc-1')).toBeNull();
+  });
 });
