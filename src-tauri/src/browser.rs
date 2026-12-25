@@ -119,6 +119,35 @@ impl PageSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteScreencastFrame {
+    pub minion_id: String,
+    pub mime_type: String,
+    pub data_base64: String,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub current_url: String,
+    pub current_title: String,
+    pub captured_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBrowserNavInfo {
+    pub current_url: String,
+    pub current_title: String,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+struct RemoteScreencastHandle {
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
 struct ShowMeRecorder {
     stop_flag: Arc<AtomicBool>,
     steps: Arc<Mutex<Vec<BrowserWorkflowStep>>>,
@@ -137,6 +166,7 @@ struct MinionBrowserSession {
     current_title: String,
     refs: HashMap<String, SnapshotRef>,
     recorder: Option<ShowMeRecorder>,
+    screencast: Option<RemoteScreencastHandle>,
 }
 
 impl MinionBrowserSession {
@@ -176,7 +206,24 @@ impl MinionBrowserSession {
         rec.steps.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    fn stop_screencast(&mut self) {
+        let Some(mut sc) = self.screencast.take() else {
+            return;
+        };
+        sc.stop_flag.store(true, Ordering::Release);
+        if self.cdp.is_connected() {
+            let _ = self
+                .cdp
+                .call("Page.stopScreencast", json!({}), Duration::from_secs(1));
+        }
+        self.cdp.unsubscribe_screencast();
+        if let Some(handle) = sc.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     fn shutdown(&mut self) {
+        self.stop_screencast();
         let _ = self.stop_recorder();
         // Let Chromium flush the profile and reap its renderers first.
         if self.cdp.is_connected() {
@@ -1137,6 +1184,433 @@ impl BrowserManager {
         self.remove_session(minion_id)
     }
 
+    // ---- Bucket B9 M.08: Pure-Rust CDP Screencast & Mobile Remote Browser Control (#11) ----
+
+    pub fn remote_nav_info(&self, minion_id: &str) -> Result<RemoteBrowserNavInfo, String> {
+        let cdp = self.get_live_cdp(minion_id)?;
+        let hist = cdp
+            .call("Page.getNavigationHistory", json!({}), Duration::from_secs(3))
+            .unwrap_or_else(|_| json!({}));
+        let current_idx = hist
+            .get("currentIndex")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let entries = hist
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let can_go_back = current_idx > 0;
+        let can_go_forward = current_idx >= 0 && ((current_idx as usize) + 1) < entries.len();
+        let current_entry = if current_idx >= 0 {
+            entries.get(current_idx as usize)
+        } else {
+            None
+        };
+        let mut raw_url = current_entry
+            .and_then(|e| e.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut title = current_entry
+            .and_then(|e| e.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let eval = cdp
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "({ w: window.innerWidth || 1280, h: window.innerHeight || 800, title: document.title || '', url: location.href || '' })",
+                    "returnByValue": true
+                }),
+                Duration::from_secs(3),
+            )
+            .ok();
+        let val = eval.as_ref().and_then(|v| v.pointer("/result/value"));
+        let viewport_width = val
+            .and_then(|v| v.get("w"))
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(240, 3840) as u32)
+            .unwrap_or(1280);
+        let viewport_height = val
+            .and_then(|v| v.get("h"))
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(240, 3840) as u32)
+            .unwrap_or(800);
+        if raw_url.is_empty() {
+            if let Some(u) = val.and_then(|v| v.get("url")).and_then(Value::as_str) {
+                raw_url = u.to_string();
+            }
+        }
+        if title.is_empty() {
+            if let Some(t) = val.and_then(|v| v.get("title")).and_then(Value::as_str) {
+                title = t.to_string();
+            }
+        }
+        let clean_url = display_url(&raw_url).to_string();
+        let clean_title: String = title.chars().take(160).collect();
+
+        if let Ok(mut guard) = self.sessions.lock() {
+            if let Some(sess) = guard.get_mut(minion_id) {
+                if !raw_url.is_empty() {
+                    sess.current_url = raw_url;
+                }
+                if !clean_title.is_empty() {
+                    sess.current_title = clean_title.clone();
+                }
+            }
+        }
+
+        Ok(RemoteBrowserNavInfo {
+            current_url: clean_url,
+            current_title: clean_title,
+            viewport_width,
+            viewport_height,
+            can_go_back,
+            can_go_forward,
+        })
+    }
+
+    pub fn capture_remote_jpeg_frame(&self, minion_id: &str) -> Result<RemoteScreencastFrame, String> {
+        let cdp = self.get_live_cdp(minion_id)?;
+        let nav = self.remote_nav_info(minion_id)?;
+        let res = cdp.call(
+            "Page.captureScreenshot",
+            json!({ "format": "jpeg", "quality": 68, "fromSurface": true }),
+            Duration::from_secs(6),
+        )?;
+        let data = res
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Could not capture remote browser frame.".to_string())?;
+        Ok(RemoteScreencastFrame {
+            minion_id: minion_id.to_string(),
+            mime_type: "image/jpeg".into(),
+            data_base64: data.to_string(),
+            viewport_width: nav.viewport_width,
+            viewport_height: nav.viewport_height,
+            current_url: nav.current_url,
+            current_title: nav.current_title,
+            captured_at: crate::usage::now_ms(),
+        })
+    }
+
+    pub fn start_remote_screencast(
+        self: &Arc<Self>,
+        minion_id: &str,
+        on_frame: Arc<dyn Fn(RemoteScreencastFrame) + Send + Sync>,
+    ) -> Result<RemoteScreencastFrame, String> {
+        let cdp = self.get_live_cdp(minion_id)?;
+        // Stop any existing screencast loop on this minion cleanly first.
+        self.stop_remote_screencast(minion_id);
+
+        let rx = cdp.subscribe_screencast()?;
+        cdp.call(
+            "Page.startScreencast",
+            json!({
+                "format": "jpeg",
+                "quality": 68,
+                "maxWidth": 1080,
+                "maxHeight": 1920,
+                "everyNthFrame": 1
+            }),
+            Duration::from_secs(5),
+        )?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let t_stop = Arc::clone(&stop_flag);
+        let t_cdp = Arc::clone(&cdp);
+        let t_mgr = Arc::clone(self);
+        let t_minion = minion_id.to_string();
+
+        let handle = thread::Builder::new()
+            .name("mbots-cdp-screencast".into())
+            .spawn(move || {
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                while !t_stop.load(Ordering::Acquire) && t_cdp.is_connected() {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(ev) if ev.method == "Page.screencastFrame" => {
+                            let session_id = ev
+                                .params
+                                .get("sessionId")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            if session_id > 0 {
+                                let _ = t_cdp.call(
+                                    "Page.screencastFrameAck",
+                                    json!({ "sessionId": session_id }),
+                                    Duration::from_secs(2),
+                                );
+                            }
+                            // Throttle to ~5 fps max and cap frame size to stay snappy over Relay.
+                            if last_emit.elapsed() < Duration::from_millis(190) {
+                                continue;
+                            }
+                            let Some(data) = ev
+                                .params
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty() && s.len() <= 1_900_000)
+                            else {
+                                continue;
+                            };
+                            let meta = ev.params.get("metadata");
+                            let nav = t_mgr.remote_nav_info(&t_minion).ok();
+                            let vw = meta
+                                .and_then(|m| m.get("deviceWidth"))
+                                .and_then(Value::as_f64)
+                                .map(|n| n.clamp(240.0, 3840.0) as u32)
+                                .or_else(|| nav.as_ref().map(|n| n.viewport_width))
+                                .unwrap_or(1280);
+                            let vh = meta
+                                .and_then(|m| m.get("deviceHeight"))
+                                .and_then(Value::as_f64)
+                                .map(|n| n.clamp(240.0, 3840.0) as u32)
+                                .or_else(|| nav.as_ref().map(|n| n.viewport_height))
+                                .unwrap_or(800);
+                            last_emit = Instant::now();
+                            on_frame(RemoteScreencastFrame {
+                                minion_id: t_minion.clone(),
+                                mime_type: "image/jpeg".into(),
+                                data_base64: data.to_string(),
+                                viewport_width: vw,
+                                viewport_height: vh,
+                                current_url: nav
+                                    .as_ref()
+                                    .map(|n| n.current_url.clone())
+                                    .unwrap_or_default(),
+                                current_title: nav
+                                    .as_ref()
+                                    .map(|n| n.current_title.clone())
+                                    .unwrap_or_default(),
+                                captured_at: crate::usage::now_ms(),
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .map_err(|_| "Could not start remote browser screencast worker.".to_string())?;
+
+        if let Ok(mut guard) = self.sessions.lock() {
+            if let Some(sess) = guard.get_mut(minion_id) {
+                sess.screencast = Some(RemoteScreencastHandle {
+                    stop_flag,
+                    handle: Some(handle),
+                });
+            }
+        }
+
+        // Capture an immediate initial frame so static pages render on phone right away.
+        self.capture_remote_jpeg_frame(minion_id)
+    }
+
+    pub fn stop_remote_screencast(&self, minion_id: &str) {
+        let mut sc_handle = None;
+        let mut live_cdp = None;
+        if let Ok(mut guard) = self.sessions.lock() {
+            if let Some(sess) = guard.get_mut(minion_id) {
+                sc_handle = sess.screencast.take();
+                live_cdp = Some(Arc::clone(&sess.cdp));
+            }
+        }
+        if let Some(mut sc) = sc_handle {
+            sc.stop_flag.store(true, Ordering::Release);
+            if let Some(cdp) = live_cdp {
+                if cdp.is_connected() {
+                    let _ = cdp.call("Page.stopScreencast", json!({}), Duration::from_secs(1));
+                }
+                cdp.unsubscribe_screencast();
+            }
+            if let Some(jh) = sc.handle.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+
+    pub fn remote_tap(
+        &self,
+        minion_id: &str,
+        x_norm: f64,
+        y_norm: f64,
+    ) -> Result<RemoteBrowserNavInfo, String> {
+        let cdp = self.get_live_cdp(minion_id)?;
+        let nav = self.remote_nav_info(minion_id)?;
+        let x = (x_norm.clamp(0.0, 1.0) * (nav.viewport_width as f64)).round();
+        let y = (y_norm.clamp(0.0, 1.0) * (nav.viewport_height as f64)).round();
+        for ev_type in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            let button = if ev_type == "mouseMoved" { "none" } else { "left" };
+            let click_count = if ev_type == "mouseMoved" { 0 } else { 1 };
+            let _ = cdp.call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": ev_type,
+                    "x": x,
+                    "y": y,
+                    "button": button,
+                    "clickCount": click_count,
+                }),
+                Duration::from_secs(3),
+            )?;
+        }
+        thread::sleep(Duration::from_millis(120));
+        self.remote_nav_info(minion_id)
+    }
+
+    pub fn remote_scroll(
+        &self,
+        minion_id: &str,
+        x_norm: f64,
+        y_norm: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<RemoteBrowserNavInfo, String> {
+        let cdp = self.get_live_cdp(minion_id)?;
+        let nav = self.remote_nav_info(minion_id)?;
+        let x = (x_norm.clamp(0.0, 1.0) * (nav.viewport_width as f64)).round();
+        let y = (y_norm.clamp(0.0, 1.0) * (nav.viewport_height as f64)).round();
+        let dx = delta_x.clamp(-2400.0, 2400.0);
+        let dy = delta_y.clamp(-2400.0, 2400.0);
+        let _ = cdp.call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseWheel",
+                "x": x,
+                "y": y,
+                "deltaX": dx,
+                "deltaY": dy,
+            }),
+            Duration::from_secs(3),
+        )?;
+        thread::sleep(Duration::from_millis(100));
+        self.remote_nav_info(minion_id)
+    }
+
+    pub fn remote_insert_text(
+        &self,
+        minion_id: &str,
+        text: &str,
+    ) -> Result<RemoteBrowserNavInfo, String> {
+        let cdp = self.get_live_cdp(minion_id)?;
+        let bounded: String = text.chars().take(2048).collect();
+        if bounded.is_empty() {
+            return Err("Enter text to send to the browser.".into());
+        }
+        let _ = cdp.call(
+            "Input.insertText",
+            json!({ "text": bounded }),
+            Duration::from_secs(3),
+        )?;
+        thread::sleep(Duration::from_millis(90));
+        self.remote_nav_info(minion_id)
+    }
+
+    pub fn remote_press_key(
+        &self,
+        minion_id: &str,
+        key: &str,
+    ) -> Result<RemoteBrowserNavInfo, String> {
+        let clean = key.trim();
+        let allowed = [
+            "Enter",
+            "Backspace",
+            "Tab",
+            "Escape",
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "PageUp",
+            "PageDown",
+            "Space",
+        ];
+        if !allowed.contains(&clean) {
+            return Err("Unsupported browser key.".into());
+        }
+        let cdp = self.get_live_cdp(minion_id)?;
+        let key_val = if clean == "Space" { " " } else { clean };
+        let text_val = if clean == "Enter" { "\r" } else { "" };
+        let _ = cdp.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyDown",
+                "key": key_val,
+                "code": clean,
+                "text": text_val,
+            }),
+            Duration::from_secs(3),
+        )?;
+        let _ = cdp.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "key": key_val,
+                "code": clean,
+            }),
+            Duration::from_secs(3),
+        )?;
+        thread::sleep(Duration::from_millis(110));
+        self.remote_nav_info(minion_id)
+    }
+
+    pub fn remote_navigate_url(
+        &self,
+        minion_id: &str,
+        raw_url: &str,
+    ) -> Result<RemoteBrowserNavInfo, String> {
+        let clean_url = validate_owner_start_url(raw_url)?;
+        self.navigate_internal(minion_id, &clean_url)?;
+        self.remote_nav_info(minion_id)
+    }
+
+    pub fn remote_history(
+        &self,
+        minion_id: &str,
+        action: &str,
+    ) -> Result<RemoteBrowserNavInfo, String> {
+        let cdp = self.get_live_cdp(minion_id)?;
+        match action {
+            "reload" => {
+                let _ = cdp.call("Page.reload", json!({}), CDP_CALL_TIMEOUT)?;
+                thread::sleep(Duration::from_millis(250));
+            }
+            "back" | "forward" => {
+                let hist = cdp.call("Page.getNavigationHistory", json!({}), Duration::from_secs(3))?;
+                let current_idx = hist
+                    .get("currentIndex")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let entries = hist
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let target_idx = if action == "back" {
+                    current_idx - 1
+                } else {
+                    current_idx + 1
+                };
+                if target_idx >= 0 && (target_idx as usize) < entries.len() {
+                    if let Some(entry_id) = entries[target_idx as usize].get("id").and_then(Value::as_i64) {
+                        let _ = cdp.call(
+                            "Page.navigateToHistoryEntry",
+                            json!({ "entryId": entry_id }),
+                            CDP_CALL_TIMEOUT,
+                        )?;
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+            _ => return Err("Unsupported navigation action.".into()),
+        }
+        self.remote_nav_info(minion_id)
+    }
+
     fn remove_session(&self, minion_id: &str) -> Result<bool, String> {
         let session = self
             .sessions
@@ -1359,6 +1833,7 @@ impl BrowserManager {
             current_title: "New Tab".to_string(),
             refs: HashMap::new(),
             recorder: None,
+            screencast: None,
         };
         cdp.call("Page.enable", json!({}), Duration::from_secs(4))?;
         cdp.call("Runtime.enable", json!({}), Duration::from_secs(4))?;

@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  Globe,
   MessageSquare,
   Save,
   ShieldCheck,
@@ -298,6 +299,19 @@ export default function BotProfileScreen() {
             BOT PROFILE & APPS
           </Text>
         </View>
+
+        <Pressable
+          onPress={() =>
+            router.push({ pathname: '/browser/[minionId]', params: { minionId } })
+          }
+          accessibilityLabel="Open Remote Browser"
+          style={[
+            styles.iconBtn,
+            { backgroundColor: palette.surface2, borderColor: palette.borderStrong },
+          ]}
+        >
+          <Globe size={16} color={palette.fgPrimary} />
+        </Pressable>
 
         <Pressable
           onPress={() =>

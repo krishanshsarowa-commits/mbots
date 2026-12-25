@@ -15,6 +15,7 @@ import {
   ArrowLeft,
   ChevronDown,
   Clock,
+  Globe,
   MessageSquarePlus,
   SlidersHorizontal,
   X,
@@ -194,6 +195,20 @@ export default function BotChatScreen() {
             <ChevronDown size={13} color={palette.fgMuted} />
           </Pressable>
         </View>
+
+        <Pressable
+          onPress={() =>
+            router.push({ pathname: '/browser/[minionId]', params: { minionId } })
+          }
+          hitSlop={8}
+          accessibilityLabel="Open Remote Browser"
+          style={[
+            styles.backBtn,
+            { backgroundColor: palette.surface2, borderColor: palette.borderSubtle },
+          ]}
+        >
+          <Globe size={16} color={palette.fgPrimary} />
+        </Pressable>
 
         <Pressable
           onPress={() =>

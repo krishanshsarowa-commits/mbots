@@ -4550,6 +4550,7 @@ pub fn run(started_at: Instant) {
                 Arc::clone(&broker_arc),
                 Arc::clone(&secrets_arc),
             ));
+            mobile_arc.set_browser_manager(Arc::clone(&browser_arc));
             let messengers_arc = Arc::new(muse_messengers::MuseMessengerRuntime::new(
                 Arc::clone(&db_arc),
                 Arc::clone(&ws_arc),

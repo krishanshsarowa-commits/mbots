@@ -17,6 +17,10 @@ import type {
   MobileAppAccessMode,
   MobileAttachmentInput,
   MobileBriefingSnapshot,
+  MobileBrowserActionResult,
+  MobileBrowserFrameEvent,
+  MobileBrowserInputParams,
+  MobileBrowserStatus,
   MobileChannelMessage,
   MobileChannelStreamPayload,
   MobileChannelSummary,
@@ -38,6 +42,7 @@ import type {
   MobileRoleSummary,
   MobileRouteKind,
   MobileSafeProviderAccount,
+  MobileSharePayload,
   MobileThreadSummary,
   MobileUsageDashboardResult,
   MobileUsageGroupBy,
@@ -144,6 +149,11 @@ interface MobileAppState {
   // Bucket M.06: Usage Dashboard & Mobile CRM (#1)
   usageDashboard: MobileUsageDashboardResult | null;
   crmOverview: MobileCrmOverviewResult | null;
+
+  // Bucket M.08: Share-to-M-Bots (#8) & Remote Browser Live View (#11)
+  pendingShare: MobileSharePayload | null;
+  browserStatusByMinion: Record<string, MobileBrowserStatus>;
+  browserFrameByMinion: Record<string, MobileBrowserFrameEvent>;
 
   // Bucket M.03: Conversations, live streaming & FIFO offline outbox
   minionExpressions: Record<string, BotExpression>;
@@ -331,10 +341,25 @@ interface MobileAppState {
 
   flushOutbox: () => Promise<void>;
   dismissOutboxItem: (clientMessageId: string) => void;
+
+  // Bucket M.08 actions: Share-to-M-Bots (#8) & Remote Browser Live View (#11)
+  setPendingShare: (payload: MobileSharePayload | null) => void;
+  loadBrowserStatus: (minionId: string) => Promise<MobileBrowserStatus>;
+  openRemoteBrowser: (
+    minionId: string,
+    startUrl?: string,
+  ) => Promise<MobileBrowserActionResult>;
+  setBrowserControl: (
+    minionId: string,
+    action: 'take' | 'release',
+  ) => Promise<MobileBrowserActionResult>;
+  sendBrowserInput: (params: MobileBrowserInputParams) => Promise<MobileBrowserActionResult>;
+  stopBrowserStream: (minionId: string) => Promise<void>;
+  closeRemoteBrowser: (minionId: string) => Promise<MobileBrowserStatus>;
 }
 
 const gatewayClient = new MbotsGatewayClient();
-const APP_VERSION = '0.7.0';
+const APP_VERSION = '0.8.0';
 let outboxCounter = 0;
 
 const EMPTY_APPROVALS: MobileApprovalsInboxResult = {
@@ -624,6 +649,36 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       return;
     }
 
+    if (eventName === 'browser.frame') {
+      const frame = payload as MobileBrowserFrameEvent;
+      if (frame?.minionId && frame.dataBase64) {
+        set((s) => {
+          const prev = s.browserFrameByMinion[frame.minionId];
+          if (prev && frame.seq < prev.seq) return s;
+          return {
+            browserFrameByMinion: {
+              ...s.browserFrameByMinion,
+              [frame.minionId]: frame,
+            },
+          };
+        });
+      }
+      return;
+    }
+
+    if (eventName === 'browser.status') {
+      const st = payload as MobileBrowserStatus;
+      if (st?.minionId) {
+        set((s) => ({
+          browserStatusByMinion: {
+            ...s.browserStatusByMinion,
+            [st.minionId]: st,
+          },
+        }));
+      }
+      return;
+    }
+
     if (eventName === 'approval.resolved' || eventName === 'host.status_changed') {
       if (gatewayClient.connected) {
         void get().refreshActiveComputer();
@@ -698,6 +753,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     museSpaces: [],
     usageDashboard: null,
     crmOverview: null,
+    pendingShare: null,
+    browserStatusByMinion: {},
+    browserFrameByMinion: {},
 
     minionExpressions: {},
     threadsByMinion: {},
@@ -2453,6 +2511,108 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const detail = await gatewayClient.stopCrmFollowup(followupId, reason);
       await get().loadCrmOverview();
       return detail;
+    },
+
+    // ---- Bucket M.08: Share-to-M-Bots (#8) & Remote Browser Live View (#11) ----
+
+    setPendingShare: (payload) => {
+      set({ pendingShare: payload });
+    },
+
+    loadBrowserStatus: async (minionId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Connect to desktop to inspect this bot’s Remote Browser.',
+        );
+      }
+      const { status } = await gatewayClient.getBrowserStatus(minionId);
+      set((s) => ({
+        browserStatusByMinion: { ...s.browserStatusByMinion, [minionId]: status },
+      }));
+      return status;
+    },
+
+    openRemoteBrowser: async (minionId, startUrl) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Remote Browser Live View requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.openRemoteBrowser({ minionId, startUrl });
+      set((s) => ({
+        browserStatusByMinion: { ...s.browserStatusByMinion, [minionId]: res.status },
+        browserFrameByMinion: res.frame
+          ? { ...s.browserFrameByMinion, [minionId]: res.frame }
+          : s.browserFrameByMinion,
+      }));
+      return res;
+    },
+
+    setBrowserControl: async (minionId, action) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Taking or releasing Remote Browser control requires a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.setBrowserControl(minionId, action);
+      set((s) => ({
+        browserStatusByMinion: { ...s.browserStatusByMinion, [minionId]: res.status },
+        browserFrameByMinion: res.frame
+          ? { ...s.browserFrameByMinion, [minionId]: res.frame }
+          : s.browserFrameByMinion,
+      }));
+      return res;
+    },
+
+    sendBrowserInput: async (params) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Remote Browser controls require a live desktop connection.',
+        );
+      }
+      const res = await gatewayClient.sendBrowserInput(params);
+      set((s) => ({
+        browserStatusByMinion: { ...s.browserStatusByMinion, [params.minionId]: res.status },
+        browserFrameByMinion: res.frame
+          ? { ...s.browserFrameByMinion, [params.minionId]: res.frame }
+          : s.browserFrameByMinion,
+      }));
+      return res;
+    },
+
+    stopBrowserStream: async (minionId) => {
+      if (!gatewayClient.connected) return;
+      try {
+        const { status } = await gatewayClient.stopBrowserStream(minionId);
+        set((s) => ({
+          browserStatusByMinion: { ...s.browserStatusByMinion, [minionId]: status },
+        }));
+      } catch {
+        // Ignore teardown network error
+      }
+    },
+
+    closeRemoteBrowser: async (minionId) => {
+      if (!gatewayClient.connected || get().connectionState !== 'online') {
+        throw new GatewayClientError(
+          'not_connected',
+          'Closing the Remote Browser requires a live desktop connection.',
+        );
+      }
+      const { status } = await gatewayClient.closeRemoteBrowser(minionId);
+      set((s) => {
+        const nextFrames = { ...s.browserFrameByMinion };
+        delete nextFrames[minionId];
+        return {
+          browserStatusByMinion: { ...s.browserStatusByMinion, [minionId]: status },
+          browserFrameByMinion: nextFrames,
+        };
+      });
+      return status;
     },
   };
 });

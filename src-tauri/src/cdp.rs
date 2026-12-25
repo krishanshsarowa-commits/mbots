@@ -147,7 +147,10 @@ fn verify_handshake(
     Ok(())
 }
 
-type EventSubscribers = HashMap<bool, mpsc::SyncSender<CdpEvent>>;
+type EventSubscribers = HashMap<u8, mpsc::SyncSender<CdpEvent>>;
+const SUBSCRIBER_RECORDER: u8 = 0;
+const SUBSCRIBER_REQUESTS: u8 = 1;
+const SUBSCRIBER_SCREENCAST: u8 = 2;
 type PendingRpcMap = HashMap<u64, mpsc::Sender<Result<Value, String>>>;
 
 pub struct CdpClient {
@@ -247,10 +250,33 @@ impl CdpClient {
         if !self.is_connected() {
             return Err("The browser window was closed.".into());
         }
-        // One recorder and one request interceptor per target. Replacing a
-        // recorder must never evict the request interceptor.
-        subs.insert(requests, tx);
+        // Separate slots for recorder, request interceptor, and remote screencast.
+        let slot = if requests {
+            SUBSCRIBER_REQUESTS
+        } else {
+            SUBSCRIBER_RECORDER
+        };
+        subs.insert(slot, tx);
         Ok(rx)
+    }
+
+    pub fn subscribe_screencast(&self) -> Result<mpsc::Receiver<CdpEvent>, String> {
+        let (tx, rx) = mpsc::sync_channel(16);
+        let mut subs = self
+            .subscribers
+            .lock()
+            .map_err(|_| "Browser event subscriber lock poisoned.")?;
+        if !self.is_connected() {
+            return Err("The browser window was closed.".into());
+        }
+        subs.insert(SUBSCRIBER_SCREENCAST, tx);
+        Ok(rx)
+    }
+
+    pub fn unsubscribe_screencast(&self) {
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.remove(&SUBSCRIBER_SCREENCAST);
+        }
     }
 
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -457,12 +483,17 @@ fn dispatch_cdp_text(
     }
 
     if let Some(method) = val.get("method").and_then(Value::as_str) {
-        let requests = method == "Fetch.requestPaused";
-        if !requests && !matches!(method, "Page.frameNavigated" | "Runtime.bindingCalled") {
+        let slot = if method == "Fetch.requestPaused" {
+            SUBSCRIBER_REQUESTS
+        } else if method == "Page.screencastFrame" {
+            SUBSCRIBER_SCREENCAST
+        } else if matches!(method, "Page.frameNavigated" | "Runtime.bindingCalled") {
+            SUBSCRIBER_RECORDER
+        } else {
             return;
-        }
+        };
         // Do not queue request bodies, cookies, or authorization headers.
-        let params = if requests {
+        let params = if slot == SUBSCRIBER_REQUESTS {
             json!({"requestId":val["params"]["requestId"],"url":val["params"]["request"]["url"],
                 "document":val["params"]["resourceType"]=="Document"})
         } else {
@@ -473,9 +504,18 @@ fn dispatch_cdp_text(
             params,
         };
         if let Ok(mut subs) = subscribers.lock() {
-            if let Some(tx) = subs.get(&requests) {
-                if tx.try_send(ev).is_err() {
-                    subs.remove(&requests);
+            if let Some(tx) = subs.get(&slot) {
+                match tx.try_send(ev) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        subs.remove(&slot);
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        // Drop overflow frame cleanly on screencast; evict stalled recorder/request listeners.
+                        if slot != SUBSCRIBER_SCREENCAST {
+                            subs.remove(&slot);
+                        }
+                    }
                 }
             }
         }

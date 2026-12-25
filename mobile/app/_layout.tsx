@@ -6,6 +6,11 @@ import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { parseMobilePairingUri } from '../../shared/mobile-protocol';
+import {
+  getPendingShareIntent,
+  parseShareDeepLink,
+  subscribeShareIntents,
+} from '../src/share/shareIntent';
 import { useMobileStore } from '../src/store/mobileStore';
 import { useNothingTheme } from '../src/theme/useNothingTheme';
 
@@ -48,11 +53,30 @@ export default function RootLayout() {
       const parsed = parseMobilePairingUri(url);
       if (parsed) {
         router.push({ pathname: '/pair', params: { uri: url } });
+        return;
+      }
+      const shared = parseShareDeepLink(url);
+      if (shared) {
+        useMobileStore.getState().setPendingShare(shared);
+        router.push('/share');
       }
     };
 
     void Linking.getInitialURL().then(handleUrl);
     const sub = Linking.addEventListener('url', (ev) => handleUrl(ev.url));
+
+    // Bucket M.08: Android ACTION_SEND / ACTION_SEND_MULTIPLE Share-to-M-Bots (#8)
+    void getPendingShareIntent().then((shared) => {
+      if (shared) {
+        useMobileStore.getState().setPendingShare(shared);
+        router.push('/share');
+      }
+    });
+    const shareSub = subscribeShareIntents((shared) => {
+      useMobileStore.getState().setPendingShare(shared);
+      router.push('/share');
+    });
+
     const notifSub = Notifications.addNotificationResponseReceivedListener((response) => {
       const data = response.notification.request.content.data as
         | { route?: string; segment?: string }
@@ -66,6 +90,7 @@ export default function RootLayout() {
     });
     return () => {
       sub.remove();
+      shareSub();
       notifSub.remove();
     };
   }, [router]);
@@ -92,6 +117,14 @@ export default function RootLayout() {
         <Stack.Screen name="crm/index" />
         <Stack.Screen name="crm/deal/[dealId]" />
         <Stack.Screen name="crm/contact/[contactId]" />
+        <Stack.Screen name="browser/[minionId]" />
+        <Stack.Screen
+          name="share"
+          options={{
+            presentation: 'modal',
+            headerShown: false,
+          }}
+        />
         <Stack.Screen
           name="pair"
           options={{

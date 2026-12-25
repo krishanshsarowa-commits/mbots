@@ -5,6 +5,7 @@ const {
   withAppBuildGradle,
   withDangerousMod,
   withGradleProperties,
+  withMainActivity,
   withMainApplication,
 } = require('expo/config-plugins');
 
@@ -168,6 +169,172 @@ class MbotsForegroundAlertsPackage : ReactPackage {
 }
 `;
 
+const SHARE_INTENT_MODULE_KT = `package com.mbots.mobile
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import android.util.Base64
+import com.facebook.react.ReactPackage
+import com.facebook.react.bridge.NativeModule
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.facebook.react.uimanager.ViewManager
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+
+object MbotsShareIntentHolder {
+  private const val MAX_ATTACHMENTS = 3
+  private const val MAX_ATTACHMENT_BYTES = 1536 * 1024
+  private const val MAX_TEXT_CHARS = 16_384
+
+  private val lock = Any()
+  @Volatile
+  private var pendingPayloadJson: String? = null
+  @Volatile
+  private var activeReactContext: ReactApplicationContext? = null
+
+  fun attachReactContext(ctx: ReactApplicationContext?) {
+    synchronized(lock) { activeReactContext = ctx }
+  }
+
+  fun consumePendingJson(): String? = synchronized(lock) { pendingPayloadJson }
+
+  fun clearPending() {
+    synchronized(lock) { pendingPayloadJson = null }
+  }
+
+  fun handleIncomingIntent(context: Context, intent: Intent?) {
+    if (intent == null) return
+    val action = intent.action ?: return
+    if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+    val subject = (intent.getStringExtra(Intent.EXTRA_SUBJECT) ?: "").trim().take(240)
+    val text = (intent.getStringExtra(Intent.EXTRA_TEXT) ?: "").trim().take(MAX_TEXT_CHARS)
+    val uris = ArrayList<Uri>()
+    if (action == Intent.ACTION_SEND) {
+      val singleUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+      } else {
+        @Suppress("DEPRECATION")
+        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+      }
+      if (singleUri != null) uris.add(singleUri)
+    } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+      val multiUris: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+      } else {
+        @Suppress("DEPRECATION")
+        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+      }
+      if (multiUris != null) uris.addAll(multiUris.take(MAX_ATTACHMENTS))
+    }
+
+    val attachmentsJson = JSONArray()
+    for (uri in uris.take(MAX_ATTACHMENTS)) {
+      val item = readUriAttachment(context, uri)
+      if (item != null) attachmentsJson.put(item)
+    }
+    if (subject.isEmpty() && text.isEmpty() && attachmentsJson.length() == 0) return
+
+    val payload = JSONObject().apply {
+      put("subject", subject)
+      put("text", text)
+      put("attachments", attachmentsJson)
+      put("receivedAt", System.currentTimeMillis())
+    }.toString()
+
+    val ctxToEmit: ReactApplicationContext?
+    synchronized(lock) {
+      pendingPayloadJson = payload
+      ctxToEmit = activeReactContext
+    }
+    if (ctxToEmit != null && ctxToEmit.hasActiveReactInstance()) {
+      try {
+        ctxToEmit
+          .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+          .emit("mbots:shareIntent", payload)
+      } catch (_: Throwable) {}
+    }
+  }
+
+  private fun readUriAttachment(context: Context, uri: Uri): JSONObject? {
+    return try {
+      val resolver = context.contentResolver
+      val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+      var displayName = "shared-file"
+      resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0) {
+            val found = cursor.getString(idx)
+            if (!found.isNullOrBlank()) displayName = found
+          }
+        }
+      }
+      val input = resolver.openInputStream(uri) ?: return null
+      val out = ByteArrayOutputStream()
+      input.use { stream ->
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+          val n = stream.read(buf)
+          if (n <= 0) break
+          total += n
+          if (total > MAX_ATTACHMENT_BYTES) return null
+          out.write(buf, 0, n)
+        }
+      }
+      val bytes = out.toByteArray()
+      if (bytes.isEmpty()) return null
+      JSONObject().apply {
+        put("name", displayName.take(72))
+        put("mimeType", mimeType)
+        put("dataBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+      }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+}
+
+class MbotsShareIntentModule(private val reactCtx: ReactApplicationContext) :
+  ReactContextBaseJavaModule(reactCtx) {
+  init { MbotsShareIntentHolder.attachReactContext(reactCtx) }
+  override fun getName(): String = "MbotsShareIntent"
+  override fun invalidate() {
+    MbotsShareIntentHolder.attachReactContext(null)
+    super.invalidate()
+  }
+  @ReactMethod
+  fun getPendingShare(promise: Promise) {
+    promise.resolve(MbotsShareIntentHolder.consumePendingJson())
+  }
+  @ReactMethod
+  fun clearPendingShare(promise: Promise) {
+    MbotsShareIntentHolder.clearPending()
+    promise.resolve(true)
+  }
+  @ReactMethod
+  fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
+  @ReactMethod
+  fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Double) {}
+}
+
+class MbotsShareIntentPackage : ReactPackage {
+  override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> =
+    listOf(MbotsShareIntentModule(reactContext))
+  override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
+    emptyList()
+}
+`;
+
 /**
  * Local Expo config plugin for M Bots Mobile:
  * 1. Enables cleartext HTTP/WebSocket so private LAN Wi-Fi and Tailscale routes
@@ -199,6 +366,36 @@ module.exports = function withMbotsAndroidConfig(config) {
           },
         });
       }
+      // Bucket M.08: Register Android Share-to-M-Bots (`ACTION_SEND` & `ACTION_SEND_MULTIPLE`)
+      const mainActivity = (app.activity ?? []).find(
+        (a) => a?.$?.['android:name'] === '.MainActivity',
+      );
+      if (mainActivity) {
+        mainActivity['intent-filter'] = mainActivity['intent-filter'] ?? [];
+        const hasSend = mainActivity['intent-filter'].some((f) =>
+          (f.action ?? []).some((a) => a?.$?.['android:name'] === 'android.intent.action.SEND'),
+        );
+        if (!hasSend) {
+          mainActivity['intent-filter'].push({
+            action: [{ $: { 'android:name': 'android.intent.action.SEND' } }],
+            category: [{ $: { 'android:name': 'android.intent.category.DEFAULT' } }],
+            data: [
+              { $: { 'android:mimeType': 'text/plain' } },
+              { $: { 'android:mimeType': 'image/*' } },
+              { $: { 'android:mimeType': 'application/pdf' } },
+              { $: { 'android:mimeType': '*/*' } },
+            ],
+          });
+          mainActivity['intent-filter'].push({
+            action: [{ $: { 'android:name': 'android.intent.action.SEND_MULTIPLE' } }],
+            category: [{ $: { 'android:name': 'android.intent.category.DEFAULT' } }],
+            data: [
+              { $: { 'android:mimeType': 'image/*' } },
+              { $: { 'android:mimeType': '*/*' } },
+            ],
+          });
+        }
+      }
     }
     return mod;
   });
@@ -223,6 +420,11 @@ module.exports = function withMbotsAndroidConfig(config) {
         ALERTS_MODULE_KT,
         'utf8',
       );
+      fs.writeFileSync(
+        path.join(pkgDir, 'MbotsShareIntentModule.kt'),
+        SHARE_INTENT_MODULE_KT,
+        'utf8',
+      );
       return mod;
     },
   ]);
@@ -235,6 +437,31 @@ module.exports = function withMbotsAndroidConfig(config) {
         (match) => `${match}\n          add(MbotsForegroundAlertsPackage())`,
       );
     }
+    if (!mod.modResults.contents.includes('MbotsShareIntentPackage()')) {
+      mod.modResults.contents = mod.modResults.contents.replace(
+        /add\(MbotsForegroundAlertsPackage\(\)\)/,
+        'add(MbotsForegroundAlertsPackage())\n          add(MbotsShareIntentPackage())',
+      );
+    }
+    return mod;
+  });
+
+  config = withMainActivity(config, (mod) => {
+    let src = mod.modResults.contents;
+    if (!src.includes('import android.content.Intent')) {
+      src = src.replace('import android.os.Build', 'import android.content.Intent\nimport android.os.Build');
+    }
+    if (!src.includes('MbotsShareIntentHolder.handleIncomingIntent')) {
+      src = src.replace(
+        'super.onCreate(null)',
+        'super.onCreate(null)\n    MbotsShareIntentHolder.handleIncomingIntent(this, intent)',
+      );
+      src = src.replace(
+        'override fun getMainComponentName()',
+        'override fun onNewIntent(intent: Intent) {\n    super.onNewIntent(intent)\n    setIntent(intent)\n    MbotsShareIntentHolder.handleIncomingIntent(this, intent)\n  }\n\n  override fun getMainComponentName()',
+      );
+    }
+    mod.modResults.contents = src;
     return mod;
   });
 

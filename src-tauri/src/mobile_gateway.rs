@@ -13,6 +13,7 @@
 //!   desktop host and are never serialized on any mobile endpoint.
 
 use crate::ApprovalBroker;
+use crate::browser::{validate_owner_start_url, BrowserManager};
 use crate::crm;
 use crate::crm_followups;
 use crate::db::{ConnectedApp, Database, Minion, ModelSelectionMode, NewQuotaSnapshot, NewUsageRecord};
@@ -33,7 +34,7 @@ use crate::workspace::WorkspaceRoot;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -916,6 +917,498 @@ struct RelayTunnelHandle {
     thread_handle: Option<thread::JoinHandle<()>>,
 }
 
+// ---- Bucket B9 M.08: Remote Browser Live View (#11) Registry & Pure-Rust Mock PNG Renderer ----
+
+const MOCK_BROWSER_WIDTH: u32 = 180;
+const MOCK_BROWSER_HEIGHT: u32 = 270;
+
+struct MockRemoteBrowserSession {
+    history: Vec<(String, String)>,
+    history_index: usize,
+    cta_confirmed: bool,
+    tap_count: u32,
+    last_tap_x: f64,
+    last_tap_y: f64,
+    scroll_y: i32,
+    typed_text: String,
+}
+
+impl MockRemoteBrowserSession {
+    fn new(start_url: Option<&str>) -> Self {
+        let initial_url = start_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://portal.northstar.io/deals/enterprise-45k")
+            .to_string();
+        let initial_title = title_for_mock_url(&initial_url);
+        Self {
+            history: vec![(initial_url, initial_title)],
+            history_index: 0,
+            cta_confirmed: false,
+            tap_count: 0,
+            last_tap_x: 0.5,
+            last_tap_y: 0.5,
+            scroll_y: 0,
+            typed_text: String::new(),
+        }
+    }
+
+    fn current_url(&self) -> &str {
+        self.history
+            .get(self.history_index)
+            .map(|(u, _)| u.as_str())
+            .unwrap_or("https://portal.northstar.io")
+    }
+
+    fn current_title(&self) -> &str {
+        self.history
+            .get(self.history_index)
+            .map(|(_, t)| t.as_str())
+            .unwrap_or("Northstar Portal")
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.history_index + 1 < self.history.len()
+    }
+
+    fn navigate(&mut self, clean_url: String) {
+        self.history.truncate(self.history_index + 1);
+        let title = title_for_mock_url(&clean_url);
+        self.history.push((clean_url, title));
+        self.history_index = self.history.len() - 1;
+        self.scroll_y = 0;
+    }
+
+    fn render_frame_base64(&self, controlled: bool) -> String {
+        let png = render_mock_browser_png(self, controlled);
+        encode_standard_base64(&png)
+    }
+}
+
+fn title_for_mock_url(url: &str) -> String {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("northstar") {
+        "Northstar Enterprise Portal".into()
+    } else if lower.contains("stripe") {
+        "Stripe Billing Dashboard".into()
+    } else if lower.contains("example.com") {
+        "Example Domain".into()
+    } else {
+        let host = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("Web Page");
+        format!("{host} — Live View")
+    }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(chunk_type);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
+}
+
+fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let stride = (width as usize) * 3;
+    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0u8); // filter type 0 (None)
+        raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
+    }
+
+    // RFC 1950 zlib stream with uncompressed stored DEFLATE blocks (zero extra crates!).
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 128);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(2); // color type RGB
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn glyph_3x5(ch: char) -> [u8; 5] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b110, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b010, 0b101, 0b101, 0b111, 0b011],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b110, 0b001, 0b010, 0b100, 0b111],
+        '3' => [0b110, 0b001, 0b010, 0b001, 0b110],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b110, 0b001, 0b110],
+        '6' => [0b011, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b110],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        '$' => [0b011, 0b110, 0b010, 0b011, 0b110],
+        '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
+        _ => [0b000, 0b000, 0b000, 0b000, 0b000],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect(buf: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, rw: u32, rh: u32, color: [u8; 3]) {
+    let x1 = (x0 + rw).min(w);
+    let y1 = (y0 + rh).min(h);
+    for y in y0.min(h)..y1 {
+        for x in x0.min(w)..x1 {
+            let idx = ((y * w + x) * 3) as usize;
+            buf[idx] = color[0];
+            buf[idx + 1] = color[1];
+            buf[idx + 2] = color[2];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text(buf: &mut [u8], w: u32, h: u32, mut x: u32, y: u32, scale: u32, text: &str, color: [u8; 3]) {
+    for ch in text.chars() {
+        let rows = glyph_3x5(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..3u32 {
+                if ((bits >> (2 - rx)) & 1) != 0 {
+                    fill_rect(
+                        buf,
+                        w,
+                        h,
+                        x + rx * scale,
+                        y + (ry as u32) * scale,
+                        scale,
+                        scale,
+                        color,
+                    );
+                }
+            }
+        }
+        x += 4 * scale;
+        if x + 4 * scale >= w {
+            break;
+        }
+    }
+}
+
+fn render_mock_browser_png(session: &MockRemoteBrowserSession, controlled: bool) -> Vec<u8> {
+    let w = MOCK_BROWSER_WIDTH;
+    let h = MOCK_BROWSER_HEIGHT;
+    let mut buf = vec![0u8; (w * h * 3) as usize];
+
+    // Dark webpage background
+    fill_rect(&mut buf, w, h, 0, 0, w, h, [14, 15, 18]);
+    // Top browser banner
+    let banner_col = if controlled { [215, 25, 33] } else { [34, 37, 44] };
+    fill_rect(&mut buf, w, h, 0, 0, w, 24, banner_col);
+    draw_text(
+        &mut buf,
+        w,
+        h,
+        8,
+        7,
+        2,
+        if controlled { "REMOTE CONTROL" } else { "LIVE CDP VIEW" },
+        [250, 250, 250],
+    );
+
+    // URL strip
+    fill_rect(&mut buf, w, h, 8, 32, w - 16, 18, [26, 28, 34]);
+    let short_url: String = session
+        .current_url()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .chars()
+        .take(36)
+        .collect();
+    draw_text(&mut buf, w, h, 12, 38, 1, &short_url, [185, 190, 200]);
+
+    // Main summary card
+    fill_rect(&mut buf, w, h, 8, 58, w - 16, 52, [24, 26, 32]);
+    let short_title: String = session.current_title().chars().take(20).collect();
+    draw_text(&mut buf, w, h, 14, 66, 2, &short_title, [245, 245, 245]);
+    let status_text = if session.cta_confirmed {
+        "STATUS: CONFIRMED"
+    } else {
+        "STATUS: PENDING"
+    };
+    let status_col = if session.cta_confirmed {
+        [68, 214, 130]
+    } else {
+        [240, 185, 66]
+    };
+    draw_text(&mut buf, w, h, 14, 88, 2, status_text, status_col);
+
+    // Interactive CTA button (yNorm ~ 0.44 .. 0.58)
+    let btn_col = if session.cta_confirmed {
+        [34, 140, 86]
+    } else {
+        [215, 25, 33]
+    };
+    fill_rect(&mut buf, w, h, 20, 120, w - 40, 34, btn_col);
+    draw_text(
+        &mut buf,
+        w,
+        h,
+        34,
+        132,
+        2,
+        if session.cta_confirmed { "QUOTE APPROVED" } else { "APPROVE QUOTE" },
+        [255, 255, 255],
+    );
+
+    // Input preview box
+    fill_rect(&mut buf, w, h, 8, 168, w - 16, 36, [24, 26, 32]);
+    draw_text(&mut buf, w, h, 14, 174, 1, "INPUT FIELD:", [140, 146, 158]);
+    let typed_preview: String = if session.typed_text.is_empty() {
+        "TAP KEYBOARD TO TYPE".into()
+    } else {
+        session.typed_text.chars().take(26).collect()
+    };
+    draw_text(&mut buf, w, h, 14, 188, 1, &typed_preview, [235, 238, 245]);
+
+    // Footer telemetry strip (scroll & tap count)
+    fill_rect(&mut buf, w, h, 8, 216, w - 16, 42, [20, 22, 27]);
+    let metrics = format!("TAPS:{}  SCR:{}PX", session.tap_count, session.scroll_y);
+    draw_text(&mut buf, w, h, 14, 226, 2, &metrics, [195, 200, 212]);
+    let hist_text = format!(
+        "PAGE {}/{}",
+        session.history_index + 1,
+        session.history.len().max(1)
+    );
+    draw_text(&mut buf, w, h, 14, 244, 1, &hist_text, [130, 136, 148]);
+
+    // Draw small crosshair marker where the last tap occurred
+    if session.tap_count > 0 {
+        let tx = (session.last_tap_x.clamp(0.05, 0.95) * (w as f64)) as u32;
+        let ty = (session.last_tap_y.clamp(0.05, 0.95) * (h as f64)) as u32;
+        fill_rect(&mut buf, w, h, tx.saturating_sub(3), ty.saturating_sub(3), 7, 7, [255, 255, 255]);
+        fill_rect(&mut buf, w, h, tx.saturating_sub(1), ty.saturating_sub(1), 3, 3, [215, 25, 33]);
+    }
+
+    encode_rgb_png(w, h, &buf)
+}
+
+#[derive(Default)]
+struct RemoteBrowserEntry {
+    control_owner_phone_id: Option<String>,
+    streaming_phones: HashSet<String>,
+    frame_seq: u64,
+    mock: Option<MockRemoteBrowserSession>,
+}
+
+#[derive(Default)]
+struct RemoteBrowserRegistry {
+    entries: HashMap<String, RemoteBrowserEntry>,
+}
+
+fn broadcast_event_to_sessions(
+    active_sessions: &Mutex<HashMap<String, ActivePhoneSession>>,
+    event_name: &str,
+    payload: JsonValue,
+) {
+    let envelope = json!({
+        "kind": "event",
+        "event": event_name,
+        "payload": payload,
+    });
+    let Ok(bytes) = serde_json::to_vec(&envelope) else {
+        return;
+    };
+    type SessionPushTarget = (PhoneFrameSink, Arc<Mutex<SessionCipher>>);
+    let targets: Vec<SessionPushTarget> = {
+        let Ok(map) = active_sessions.lock() else {
+            return;
+        };
+        map.values()
+            .filter(|s| {
+                !s.revoked.load(Ordering::Acquire) && s.pair_completed.load(Ordering::Acquire)
+            })
+            .map(|s| (s.sink.clone(), Arc::clone(&s.cipher)))
+            .collect()
+    };
+    for (sink, cipher) in targets {
+        let _ = send_encrypted_frame(&cipher, &sink, &bytes);
+    }
+}
+
+fn release_phone_remote_browsers(
+    remote_browsers: &Mutex<RemoteBrowserRegistry>,
+    browser_manager: &Mutex<Option<Arc<BrowserManager>>>,
+    phone_id: &str,
+) {
+    let mut stop_minions = Vec::new();
+    if let Ok(mut reg) = remote_browsers.lock() {
+        for (minion_id, entry) in reg.entries.iter_mut() {
+            if entry.control_owner_phone_id.as_deref() == Some(phone_id) {
+                entry.control_owner_phone_id = None;
+            }
+            if entry.streaming_phones.remove(phone_id) && entry.streaming_phones.is_empty() {
+                stop_minions.push(minion_id.clone());
+            }
+        }
+    }
+    if !stop_minions.is_empty() {
+        if let Some(bm) = browser_manager.lock().ok().and_then(|g| g.clone()) {
+            for mid in stop_minions {
+                bm.stop_remote_screencast(&mid);
+            }
+        }
+    }
+}
+
+fn build_remote_browser_status_json(
+    minion_id: &str,
+    bm_opt: Option<&Arc<BrowserManager>>,
+    entry: Option<&RemoteBrowserEntry>,
+) -> JsonValue {
+    let control_owner = entry.and_then(|e| e.control_owner_phone_id.clone());
+    let streaming = entry.is_some_and(|e| !e.streaming_phones.is_empty());
+    let frame_seq = entry.map(|e| e.frame_seq).unwrap_or(0);
+
+    if let Some(bm) = bm_opt {
+        let st = bm.get_status(minion_id).ok();
+        let running = st.as_ref().is_some_and(|s| s.running);
+        let nav = if running {
+            bm.remote_nav_info(minion_id).ok()
+        } else {
+            None
+        };
+        json!({
+            "minionId": minion_id,
+            "running": running,
+            "headless": st.as_ref().is_some_and(|s| s.headless),
+            "streaming": running && streaming,
+            "currentUrl": nav
+                .as_ref()
+                .map(|n| n.current_url.clone())
+                .or_else(|| st.as_ref().map(|s| s.current_url.clone()))
+                .unwrap_or_default(),
+            "currentTitle": nav
+                .as_ref()
+                .map(|n| n.current_title.clone())
+                .or_else(|| st.as_ref().map(|s| s.current_title.clone()))
+                .unwrap_or_default(),
+            "viewportWidth": nav.as_ref().map(|n| n.viewport_width).unwrap_or(1280),
+            "viewportHeight": nav.as_ref().map(|n| n.viewport_height).unwrap_or(800),
+            "controlOwnerPhoneId": control_owner,
+            "profileExists": st.as_ref().is_some_and(|s| s.profile_exists),
+            "canGoBack": nav.as_ref().is_some_and(|n| n.can_go_back),
+            "canGoForward": nav.as_ref().is_some_and(|n| n.can_go_forward),
+            "frameSeq": frame_seq,
+        })
+    } else if let Some(mock) = entry.and_then(|e| e.mock.as_ref()) {
+        json!({
+            "minionId": minion_id,
+            "running": true,
+            "headless": true,
+            "streaming": streaming,
+            "currentUrl": mock.current_url(),
+            "currentTitle": mock.current_title(),
+            "viewportWidth": MOCK_BROWSER_WIDTH,
+            "viewportHeight": MOCK_BROWSER_HEIGHT,
+            "controlOwnerPhoneId": control_owner,
+            "profileExists": true,
+            "canGoBack": mock.can_go_back(),
+            "canGoForward": mock.can_go_forward(),
+            "frameSeq": frame_seq,
+        })
+    } else {
+        json!({
+            "minionId": minion_id,
+            "running": false,
+            "headless": true,
+            "streaming": false,
+            "currentUrl": "",
+            "currentTitle": "",
+            "viewportWidth": MOCK_BROWSER_WIDTH,
+            "viewportHeight": MOCK_BROWSER_HEIGHT,
+            "controlOwnerPhoneId": null,
+            "profileExists": true,
+            "canGoBack": false,
+            "canGoForward": false,
+            "frameSeq": frame_seq,
+        })
+    }
+}
+
 pub struct MobileChatBridge {
     pub send_chat: Arc<dyn Fn(String, String) -> Result<JsonValue, String> + Send + Sync>,
     pub stop_chat: Arc<dyn Fn(String) -> Result<bool, String> + Send + Sync>,
@@ -1063,6 +1556,8 @@ pub struct MobileGatewayRuntime {
     active_connections: Arc<AtomicUsize>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     chat_bridge: Arc<Mutex<Option<MobileChatBridge>>>,
+    browser_manager: Arc<Mutex<Option<Arc<BrowserManager>>>>,
+    remote_browsers: Arc<Mutex<RemoteBrowserRegistry>>,
     idempotency_cache: Arc<Mutex<HashMap<String, JsonValue>>>,
     /// Optional bind host override for isolated loopback tests (`127.0.0.1` vs `0.0.0.0`).
     bind_host_override: Option<String>,
@@ -1087,8 +1582,16 @@ impl MobileGatewayRuntime {
             active_connections: Arc::new(AtomicUsize::new(0)),
             on_change: Mutex::new(None),
             chat_bridge: Arc::new(Mutex::new(None)),
+            browser_manager: Arc::new(Mutex::new(None)),
+            remote_browsers: Arc::new(Mutex::new(RemoteBrowserRegistry::default())),
             idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
             bind_host_override: None,
+        }
+    }
+
+    pub fn set_browser_manager(&self, manager: Arc<BrowserManager>) {
+        if let Ok(mut guard) = self.browser_manager.lock() {
+            *guard = Some(manager);
         }
     }
 
@@ -1116,6 +1619,8 @@ impl MobileGatewayRuntime {
             active_connections: Arc::new(AtomicUsize::new(0)),
             on_change: Mutex::new(None),
             chat_bridge: Arc::new(Mutex::new(None)),
+            browser_manager: Arc::new(Mutex::new(None)),
+            remote_browsers: Arc::new(Mutex::new(RemoteBrowserRegistry::default())),
             idempotency_cache: Arc::new(Mutex::new(HashMap::new())),
             bind_host_override: Some("127.0.0.1".into()),
         }
@@ -1245,6 +1750,8 @@ impl MobileGatewayRuntime {
         let t_sessions = Arc::clone(&self.active_sessions);
         let t_conn_count = Arc::clone(&self.active_connections);
         let t_chat_bridge = Arc::clone(&self.chat_bridge);
+        let t_browser_mgr = Arc::clone(&self.browser_manager);
+        let t_remote_browsers = Arc::clone(&self.remote_browsers);
         let t_idempotency = Arc::clone(&self.idempotency_cache);
         let t_on_change = self
             .on_change
@@ -1274,6 +1781,8 @@ impl MobileGatewayRuntime {
                             let c_count = Arc::clone(&t_conn_count);
                             let c_stop = Arc::clone(&t_stop);
                             let c_bridge = Arc::clone(&t_chat_bridge);
+                            let c_bmgr = Arc::clone(&t_browser_mgr);
+                            let c_rbrowsers = Arc::clone(&t_remote_browsers);
                             let c_idem = Arc::clone(&t_idempotency);
                             let c_cb = t_on_change.clone();
                             c_count.fetch_add(1, Ordering::AcqRel);
@@ -1290,6 +1799,8 @@ impl MobileGatewayRuntime {
                                         c_sessions,
                                         c_stop,
                                         c_bridge,
+                                        c_bmgr,
+                                        c_rbrowsers,
                                         c_idem,
                                         c_cb,
                                     );
@@ -1412,6 +1923,8 @@ impl MobileGatewayRuntime {
         let t_conn_count = Arc::clone(&self.active_connections);
         let t_bound_port = Arc::clone(&self.shared_bound_port);
         let t_chat_bridge = Arc::clone(&self.chat_bridge);
+        let t_browser_mgr = Arc::clone(&self.browser_manager);
+        let t_remote_browsers = Arc::clone(&self.remote_browsers);
         let t_idempotency = Arc::clone(&self.idempotency_cache);
         let t_on_change = self.on_change.lock().ok().and_then(|g| g.clone());
 
@@ -1432,6 +1945,8 @@ impl MobileGatewayRuntime {
                     t_conn_count,
                     t_bound_port,
                     t_chat_bridge,
+                    t_browser_mgr,
+                    t_remote_browsers,
                     t_idempotency,
                     t_on_change,
                 );
@@ -1501,6 +2016,19 @@ impl MobileGatewayRuntime {
     }
 
     pub fn shutdown(&self) {
+        if let Ok(mut reg) = self.remote_browsers.lock() {
+            let minions: Vec<String> = reg.entries.keys().cloned().collect();
+            for entry in reg.entries.values_mut() {
+                entry.control_owner_phone_id = None;
+                entry.streaming_phones.clear();
+            }
+            drop(reg);
+            if let Some(bm) = self.browser_manager.lock().ok().and_then(|g| g.clone()) {
+                for mid in minions {
+                    bm.stop_remote_screencast(&mid);
+                }
+            }
+        }
         self.stop_relay_tunnel();
         self.stop_listener();
     }
@@ -1853,7 +2381,9 @@ impl MobileGatewayRuntime {
             (name, rk)
         };
 
-        // 3. Push encrypted `session.revoked` event and drop active session immediately (direct or relayed).
+        // 3. Immediately release any remote browser control/screencast held by this phone,
+        //    push encrypted `session.revoked` event, and drop active session (direct or relayed).
+        release_phone_remote_browsers(&self.remote_browsers, &self.browser_manager, phone_id);
         if let Ok(mut map) = self.active_sessions.lock() {
             if let Some(sess) = map.remove(phone_id) {
                 sess.revoked.store(true, Ordering::Release);
@@ -3241,6 +3771,8 @@ fn handle_connection(
     active_sessions: Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
     stop_flag: Arc<AtomicBool>,
     chat_bridge: Arc<Mutex<Option<MobileChatBridge>>>,
+    browser_manager: Arc<Mutex<Option<Arc<BrowserManager>>>>,
+    remote_browsers: Arc<Mutex<RemoteBrowserRegistry>>,
     idempotency_cache: Arc<Mutex<HashMap<String, JsonValue>>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
@@ -3548,7 +4080,10 @@ fn handle_connection(
                             &workspace,
                             &broker,
                             &secrets,
+                            &active_sessions,
                             &chat_bridge,
+                            &browser_manager,
+                            &remote_browsers,
                             &idempotency_cache,
                             on_change.as_ref(),
                         ),
@@ -3629,15 +4164,20 @@ fn handle_connection(
         }
     }
 
-    // Remove session from registry only if it is still THIS session_id.
+    // Remove session from registry only if it is still THIS session_id, and release remote browser locks.
     let was_revoked = revoked_flag.load(Ordering::Acquire);
+    let mut removed_current = false;
     if let Ok(mut map) = active_sessions.lock() {
         if map
             .get(&hello.phone_id)
             .is_some_and(|s| s.session_id == session_id)
         {
             map.remove(&hello.phone_id);
+            removed_current = true;
         }
+    }
+    if removed_current || was_revoked {
+        release_phone_remote_browsers(&remote_browsers, &browser_manager, &hello.phone_id);
     }
     if !was_revoked && pair_completed {
         let _ = db.log_mobile_activity(
@@ -3725,6 +4265,8 @@ fn run_relay_host_loop(
     active_connections: Arc<AtomicUsize>,
     shared_bound_port: Arc<AtomicU16>,
     chat_bridge: Arc<Mutex<Option<MobileChatBridge>>>,
+    browser_manager: Arc<Mutex<Option<Arc<BrowserManager>>>>,
+    remote_browsers: Arc<Mutex<RemoteBrowserRegistry>>,
     idempotency_cache: Arc<Mutex<HashMap<String, JsonValue>>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
@@ -4159,7 +4701,10 @@ fn run_relay_host_loop(
                                 &workspace,
                                 &broker,
                                 &secrets,
+                                &active_sessions,
                                 &chat_bridge,
+                                &browser_manager,
+                                &remote_browsers,
                                 &idempotency_cache,
                                 on_change.as_ref(),
                             ),
@@ -4239,13 +4784,22 @@ fn run_relay_host_loop(
                                 ..
                             } = *active;
                             let was_revoked = revoked_flag.load(Ordering::Acquire);
+                            let mut removed_current = false;
                             if let Ok(mut map) = active_sessions.lock() {
                                 if map
                                     .get(&hello.phone_id)
                                     .is_some_and(|s| s.session_id == session_id)
                                 {
                                     map.remove(&hello.phone_id);
+                                    removed_current = true;
                                 }
+                            }
+                            if removed_current || was_revoked {
+                                release_phone_remote_browsers(
+                                    &remote_browsers,
+                                    &browser_manager,
+                                    &hello.phone_id,
+                                );
                             }
                             if !was_revoked && pair_completed {
                                 let _ = db.log_mobile_activity(
@@ -4284,6 +4838,7 @@ fn run_relay_host_loop(
                     map.remove(&hello.phone_id);
                 }
             }
+            release_phone_remote_browsers(&remote_browsers, &browser_manager, &hello.phone_id);
         }
     }
 }
@@ -4380,7 +4935,10 @@ fn dispatch_encrypted_rpc(
     workspace: &WorkspaceRoot,
     broker: &ApprovalBroker,
     secrets: &SecretStore,
+    active_sessions: &Arc<Mutex<HashMap<String, ActivePhoneSession>>>,
     chat_bridge: &Mutex<Option<MobileChatBridge>>,
+    browser_manager: &Arc<Mutex<Option<Arc<BrowserManager>>>>,
+    remote_browsers: &Arc<Mutex<RemoteBrowserRegistry>>,
     idempotency_cache: &Mutex<HashMap<String, JsonValue>>,
     on_change: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> (JsonValue, Vec<(String, JsonValue)>) {
@@ -6563,6 +7121,579 @@ fn dispatch_encrypted_rpc(
                     "targetKind must be 'muse_proposal', 'action_approval', or 'messenger_high_risk'.",
                 ),
             }
+        }
+
+        // ---- Bucket M.08: Pure-Rust CDP Remote Browser Live View (#11) ----
+
+        "browser.status" => {
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            if db.get_minion(minion_id).is_err() {
+                return err("not_found", "Bot not found.");
+            }
+            let bm_opt = browser_manager.lock().ok().and_then(|g| g.clone());
+            let status_json = {
+                let Ok(reg) = remote_browsers.lock() else {
+                    return err("internal_error", "Remote browser state unavailable.");
+                };
+                build_remote_browser_status_json(minion_id, bm_opt.as_ref(), reg.entries.get(minion_id))
+            };
+            ok(json!({ "status": status_json }))
+        }
+
+        "browser.open" => {
+            if let Some(denied) = require_full_control("browser.open") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            if db.get_minion(minion_id).is_err() {
+                return err("not_found", "Bot not found.");
+            }
+            let raw_start_url = req
+                .params
+                .get("startUrl")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let validated_url = match raw_start_url {
+                Some(u) => match validate_owner_start_url(u) {
+                    Ok(clean) => Some(clean),
+                    Err(e) => return err("invalid_url", &e),
+                },
+                None => None,
+            };
+
+            let bm_opt = browser_manager.lock().ok().and_then(|g| g.clone());
+            if let Some(bm) = bm_opt {
+                let custom_path = db.get_setting("custom_browser_path").ok().flatten();
+                let headless = req
+                    .params
+                    .get("headless")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                if let Err(e) = bm.open_for_owner(
+                    minion_id,
+                    validated_url.as_deref(),
+                    custom_path.as_deref(),
+                    headless,
+                ) {
+                    return err("browser_error", &e);
+                }
+
+                let sessions_cb = Arc::clone(active_sessions);
+                let rb_cb = Arc::clone(remote_browsers);
+                let initial_frame = match bm.start_remote_screencast(
+                    minion_id,
+                    Arc::new(move |frame| {
+                        let seq = {
+                            if let Ok(mut reg) = rb_cb.lock() {
+                                let entry = reg.entries.entry(frame.minion_id.clone()).or_default();
+                                if entry.streaming_phones.is_empty() {
+                                    return;
+                                }
+                                entry.frame_seq += 1;
+                                entry.frame_seq
+                            } else {
+                                return;
+                            }
+                        };
+                        broadcast_event_to_sessions(
+                            &sessions_cb,
+                            "browser.frame",
+                            json!({
+                                "minionId": frame.minion_id,
+                                "seq": seq,
+                                "mimeType": frame.mime_type,
+                                "dataBase64": frame.data_base64,
+                                "viewportWidth": frame.viewport_width,
+                                "viewportHeight": frame.viewport_height,
+                                "currentUrl": frame.current_url,
+                                "currentTitle": frame.current_title,
+                                "capturedAt": frame.captured_at,
+                            }),
+                        );
+                    }),
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return err("browser_error", &e),
+                };
+
+                let (status_json, seq) = {
+                    let Ok(mut reg) = remote_browsers.lock() else {
+                        return err("internal_error", "Remote browser state unavailable.");
+                    };
+                    let entry = reg.entries.entry(minion_id.to_string()).or_default();
+                    entry.streaming_phones.insert(hello.phone_id.clone());
+                    entry.frame_seq += 1;
+                    let s = entry.frame_seq;
+                    let st = build_remote_browser_status_json(minion_id, Some(&bm), Some(entry));
+                    (st, s)
+                };
+                let frame_json = json!({
+                    "minionId": initial_frame.minion_id,
+                    "seq": seq,
+                    "mimeType": initial_frame.mime_type,
+                    "dataBase64": initial_frame.data_base64,
+                    "viewportWidth": initial_frame.viewport_width,
+                    "viewportHeight": initial_frame.viewport_height,
+                    "currentUrl": initial_frame.current_url,
+                    "currentTitle": initial_frame.current_title,
+                    "capturedAt": initial_frame.captured_at,
+                });
+                let _ = db.log_mobile_activity(
+                    "browser_open",
+                    Some(&hello.phone_id),
+                    &hello.display_name,
+                    &hello.route_kind,
+                    remote_addr,
+                    "allowed",
+                    &format!("Opened Remote Browser Live View for bot {minion_id}."),
+                );
+                ok_with_events(
+                    json!({ "status": status_json.clone(), "frame": frame_json.clone() }),
+                    vec![
+                        ("browser.status".into(), status_json),
+                        ("browser.frame".into(), frame_json),
+                    ],
+                )
+            } else {
+                // Deterministic pure-Rust mock remote browser for headless harness & unit tests.
+                let (status_json, frame_json) = {
+                    let Ok(mut reg) = remote_browsers.lock() else {
+                        return err("internal_error", "Remote browser state unavailable.");
+                    };
+                    let entry = reg.entries.entry(minion_id.to_string()).or_default();
+                    if entry.mock.is_none() {
+                        entry.mock = Some(MockRemoteBrowserSession::new(validated_url.as_deref()));
+                    } else if let Some(url) = validated_url {
+                        if let Some(m) = entry.mock.as_mut() {
+                            m.navigate(url);
+                        }
+                    }
+                    entry.streaming_phones.insert(hello.phone_id.clone());
+                    entry.frame_seq += 1;
+                    let controlled = entry.control_owner_phone_id.is_some();
+                    let mock = entry.mock.as_ref().unwrap();
+                    let f = json!({
+                        "minionId": minion_id,
+                        "seq": entry.frame_seq,
+                        "mimeType": "image/png",
+                        "dataBase64": mock.render_frame_base64(controlled),
+                        "viewportWidth": MOCK_BROWSER_WIDTH,
+                        "viewportHeight": MOCK_BROWSER_HEIGHT,
+                        "currentUrl": mock.current_url(),
+                        "currentTitle": mock.current_title(),
+                        "capturedAt": now_ms(),
+                    });
+                    let st = build_remote_browser_status_json(minion_id, None, Some(entry));
+                    (st, f)
+                };
+                let _ = db.log_mobile_activity(
+                    "browser_open",
+                    Some(&hello.phone_id),
+                    &hello.display_name,
+                    &hello.route_kind,
+                    remote_addr,
+                    "allowed",
+                    &format!("Opened Remote Browser Live View for bot {minion_id}."),
+                );
+                ok_with_events(
+                    json!({ "status": status_json.clone(), "frame": frame_json.clone() }),
+                    vec![
+                        ("browser.status".into(), status_json),
+                        ("browser.frame".into(), frame_json),
+                    ],
+                )
+            }
+        }
+
+        "browser.control" => {
+            if let Some(denied) = require_full_control("browser.control") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let action = req
+                .params
+                .get("action")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if action != "take" && action != "release" {
+                return err("invalid_request", "action must be 'take' or 'release'.");
+            }
+            let bm_opt = browser_manager.lock().ok().and_then(|g| g.clone());
+            let (status_json, frame_opt) = {
+                let Ok(mut reg) = remote_browsers.lock() else {
+                    return err("internal_error", "Remote browser state unavailable.");
+                };
+                let entry = reg.entries.entry(minion_id.to_string()).or_default();
+                if action == "take" {
+                    if let Some(existing) = entry.control_owner_phone_id.as_deref() {
+                        if existing != hello.phone_id {
+                            return err(
+                                "control_locked",
+                                "Another paired phone currently has control of this browser.",
+                            );
+                        }
+                    }
+                    entry.control_owner_phone_id = Some(hello.phone_id.clone());
+                    entry.streaming_phones.insert(hello.phone_id.clone());
+                } else if entry.control_owner_phone_id.as_deref() == Some(&hello.phone_id) {
+                    entry.control_owner_phone_id = None;
+                }
+                let f = if bm_opt.is_none() {
+                    if let Some(mock) = entry.mock.as_ref() {
+                        entry.frame_seq += 1;
+                        Some(json!({
+                            "minionId": minion_id,
+                            "seq": entry.frame_seq,
+                            "mimeType": "image/png",
+                            "dataBase64": mock.render_frame_base64(entry.control_owner_phone_id.is_some()),
+                            "viewportWidth": MOCK_BROWSER_WIDTH,
+                            "viewportHeight": MOCK_BROWSER_HEIGHT,
+                            "currentUrl": mock.current_url(),
+                            "currentTitle": mock.current_title(),
+                            "capturedAt": now_ms(),
+                        }))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let st = build_remote_browser_status_json(minion_id, bm_opt.as_ref(), Some(entry));
+                (st, f)
+            };
+            let _ = db.log_mobile_activity(
+                "browser_control",
+                Some(&hello.phone_id),
+                &hello.display_name,
+                &hello.route_kind,
+                remote_addr,
+                "allowed",
+                &format!("Remote browser control {action} for bot {minion_id}."),
+            );
+            let mut events = vec![("browser.status".into(), status_json.clone())];
+            if let Some(ref f) = frame_opt {
+                events.push(("browser.frame".into(), f.clone()));
+            }
+            ok_with_events(json!({ "status": status_json, "frame": frame_opt }), events)
+        }
+
+        "browser.input" => {
+            if let Some(denied) = require_full_control("browser.input") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let action = req
+                .params
+                .get("action")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+
+            // Enforce active control lock (`Take Control` required before interactive input!).
+            {
+                let Ok(reg) = remote_browsers.lock() else {
+                    return err("internal_error", "Remote browser state unavailable.");
+                };
+                let holds_control = reg
+                    .entries
+                    .get(minion_id)
+                    .and_then(|e| e.control_owner_phone_id.as_deref())
+                    == Some(hello.phone_id.as_str());
+                if !holds_control {
+                    return err(
+                        "control_required",
+                        "Tap Take Control before interacting with this remote browser.",
+                    );
+                }
+            }
+
+            let bm_opt = browser_manager.lock().ok().and_then(|g| g.clone());
+            if let Some(bm) = bm_opt {
+                let nav_res = match action.as_str() {
+                    "tap" => {
+                        let x = req.params.get("xNorm").and_then(JsonValue::as_f64).unwrap_or(0.5);
+                        let y = req.params.get("yNorm").and_then(JsonValue::as_f64).unwrap_or(0.5);
+                        bm.remote_tap(minion_id, x, y)
+                    }
+                    "scroll" => {
+                        let x = req.params.get("xNorm").and_then(JsonValue::as_f64).unwrap_or(0.5);
+                        let y = req.params.get("yNorm").and_then(JsonValue::as_f64).unwrap_or(0.5);
+                        let dx = req.params.get("deltaX").and_then(JsonValue::as_f64).unwrap_or(0.0);
+                        let dy = req.params.get("deltaY").and_then(JsonValue::as_f64).unwrap_or(360.0);
+                        bm.remote_scroll(minion_id, x, y, dx, dy)
+                    }
+                    "type" => {
+                        let text = req.params.get("text").and_then(JsonValue::as_str).unwrap_or("");
+                        bm.remote_insert_text(minion_id, text)
+                    }
+                    "key" => {
+                        let key = req.params.get("key").and_then(JsonValue::as_str).unwrap_or("");
+                        bm.remote_press_key(minion_id, key)
+                    }
+                    "navigate" => {
+                        let url = req.params.get("url").and_then(JsonValue::as_str).unwrap_or("");
+                        bm.remote_navigate_url(minion_id, url)
+                    }
+                    "back" | "forward" | "reload" => bm.remote_history(minion_id, &action),
+                    _ => return err("invalid_request", "Unsupported browser input action."),
+                };
+                if let Err(e) = nav_res {
+                    return err("browser_error", &e);
+                }
+                let frame_opt = bm.capture_remote_jpeg_frame(minion_id).ok();
+                let (status_json, frame_json) = {
+                    let Ok(mut reg) = remote_browsers.lock() else {
+                        return err("internal_error", "Remote browser state unavailable.");
+                    };
+                    let entry = reg.entries.entry(minion_id.to_string()).or_default();
+                    let f = frame_opt.map(|fr| {
+                        entry.frame_seq += 1;
+                        json!({
+                            "minionId": fr.minion_id,
+                            "seq": entry.frame_seq,
+                            "mimeType": fr.mime_type,
+                            "dataBase64": fr.data_base64,
+                            "viewportWidth": fr.viewport_width,
+                            "viewportHeight": fr.viewport_height,
+                            "currentUrl": fr.current_url,
+                            "currentTitle": fr.current_title,
+                            "capturedAt": fr.captured_at,
+                        })
+                    });
+                    let st = build_remote_browser_status_json(minion_id, Some(&bm), Some(entry));
+                    (st, f)
+                };
+                // Privacy invariant (D-M5): NEVER log typed text/passwords to mobile_activity_log!
+                let mut events = vec![("browser.status".into(), status_json.clone())];
+                if let Some(ref f) = frame_json {
+                    events.push(("browser.frame".into(), f.clone()));
+                }
+                ok_with_events(json!({ "status": status_json, "frame": frame_json }), events)
+            } else {
+                // Deterministic mock browser input handler (validates URLs with the exact same desktop validator!).
+                let nav_url_validated = if action == "navigate" {
+                    let raw = req.params.get("url").and_then(JsonValue::as_str).unwrap_or("");
+                    match validate_owner_start_url(raw) {
+                        Ok(clean) => Some(clean),
+                        Err(e) => return err("invalid_url", &e),
+                    }
+                } else {
+                    None
+                };
+
+                let (status_json, frame_json) = {
+                    let Ok(mut reg) = remote_browsers.lock() else {
+                        return err("internal_error", "Remote browser state unavailable.");
+                    };
+                    let entry = reg.entries.entry(minion_id.to_string()).or_default();
+                    let Some(mock) = entry.mock.as_mut() else {
+                        return err("browser_closed", "Remote browser is not open.");
+                    };
+                    match action.as_str() {
+                        "tap" => {
+                            let x = req.params.get("xNorm").and_then(JsonValue::as_f64).unwrap_or(0.5).clamp(0.0, 1.0);
+                            let y = req.params.get("yNorm").and_then(JsonValue::as_f64).unwrap_or(0.5).clamp(0.0, 1.0);
+                            mock.tap_count += 1;
+                            mock.last_tap_x = x;
+                            mock.last_tap_y = y;
+                            // Interactive CTA hit region (yNorm ~ 0.42..0.60, xNorm ~ 0.10..0.90)
+                            if (0.10..=0.90).contains(&x) && (0.42..=0.60).contains(&y) {
+                                mock.cta_confirmed = !mock.cta_confirmed;
+                            }
+                        }
+                        "scroll" => {
+                            let dy = req.params.get("deltaY").and_then(JsonValue::as_f64).unwrap_or(240.0);
+                            mock.scroll_y = (mock.scroll_y + (dy.round() as i32)).clamp(0, 4000);
+                        }
+                        "type" => {
+                            let text = req.params.get("text").and_then(JsonValue::as_str).unwrap_or("");
+                            if text.is_empty() {
+                                return err("invalid_request", "Enter text to send to the browser.");
+                            }
+                            mock.typed_text.push_str(&text.chars().take(256).collect::<String>());
+                            if mock.typed_text.len() > 256 {
+                                mock.typed_text.truncate(256);
+                            }
+                        }
+                        "key" => {
+                            let key = req.params.get("key").and_then(JsonValue::as_str).unwrap_or("");
+                            match key {
+                                "Backspace" => {
+                                    mock.typed_text.pop();
+                                }
+                                "Escape" => {
+                                    mock.typed_text.clear();
+                                }
+                                "Enter" | "Tab" | "Space" | "ArrowUp" | "ArrowDown" | "ArrowLeft"
+                                | "ArrowRight" | "PageUp" | "PageDown" => {
+                                    if key == "Space" {
+                                        mock.typed_text.push(' ');
+                                    }
+                                }
+                                _ => return err("invalid_request", "Unsupported browser key."),
+                            }
+                        }
+                        "navigate" => {
+                            if let Some(clean) = nav_url_validated {
+                                mock.navigate(clean);
+                            }
+                        }
+                        "back" => {
+                            if mock.history_index > 0 {
+                                mock.history_index -= 1;
+                            }
+                        }
+                        "forward" => {
+                            if mock.history_index + 1 < mock.history.len() {
+                                mock.history_index += 1;
+                            }
+                        }
+                        "reload" => {}
+                        _ => return err("invalid_request", "Unsupported browser input action."),
+                    }
+                    entry.frame_seq += 1;
+                    let controlled = entry.control_owner_phone_id.is_some();
+                    let mock_ref = entry.mock.as_ref().unwrap();
+                    let f = json!({
+                        "minionId": minion_id,
+                        "seq": entry.frame_seq,
+                        "mimeType": "image/png",
+                        "dataBase64": mock_ref.render_frame_base64(controlled),
+                        "viewportWidth": MOCK_BROWSER_WIDTH,
+                        "viewportHeight": MOCK_BROWSER_HEIGHT,
+                        "currentUrl": mock_ref.current_url(),
+                        "currentTitle": mock_ref.current_title(),
+                        "capturedAt": now_ms(),
+                    });
+                    let st = build_remote_browser_status_json(minion_id, None, Some(entry));
+                    (st, f)
+                };
+                ok_with_events(
+                    json!({ "status": status_json.clone(), "frame": frame_json.clone() }),
+                    vec![
+                        ("browser.status".into(), status_json),
+                        ("browser.frame".into(), frame_json),
+                    ],
+                )
+            }
+        }
+
+        "browser.stop_stream" => {
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let bm_opt = browser_manager.lock().ok().and_then(|g| g.clone());
+            let mut should_stop_cdp = false;
+            let status_json = {
+                let Ok(mut reg) = remote_browsers.lock() else {
+                    return err("internal_error", "Remote browser state unavailable.");
+                };
+                if let Some(entry) = reg.entries.get_mut(minion_id) {
+                    if entry.control_owner_phone_id.as_deref() == Some(hello.phone_id.as_str()) {
+                        entry.control_owner_phone_id = None;
+                    }
+                    entry.streaming_phones.remove(&hello.phone_id);
+                    if entry.streaming_phones.is_empty() {
+                        should_stop_cdp = true;
+                    }
+                }
+                build_remote_browser_status_json(minion_id, bm_opt.as_ref(), reg.entries.get(minion_id))
+            };
+            if should_stop_cdp {
+                if let Some(bm) = bm_opt {
+                    bm.stop_remote_screencast(minion_id);
+                }
+            }
+            ok_with_events(
+                json!({ "status": status_json.clone() }),
+                vec![("browser.status".into(), status_json)],
+            )
+        }
+
+        "browser.close" => {
+            if let Some(denied) = require_full_control("browser.close") {
+                return denied;
+            }
+            let Some(minion_id) = req
+                .params
+                .get("minionId")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err("invalid_request", "minionId is required.");
+            };
+            let bm_opt = browser_manager.lock().ok().and_then(|g| g.clone());
+            if let Some(ref bm) = bm_opt {
+                bm.stop_remote_screencast(minion_id);
+                let _ = bm.close_minion_browser(minion_id);
+            }
+            let status_json = {
+                let Ok(mut reg) = remote_browsers.lock() else {
+                    return err("internal_error", "Remote browser state unavailable.");
+                };
+                if let Some(entry) = reg.entries.get_mut(minion_id) {
+                    entry.control_owner_phone_id = None;
+                    entry.streaming_phones.clear();
+                    entry.mock = None;
+                }
+                build_remote_browser_status_json(minion_id, bm_opt.as_ref(), reg.entries.get(minion_id))
+            };
+            let _ = db.log_mobile_activity(
+                "browser_close",
+                Some(&hello.phone_id),
+                &hello.display_name,
+                &hello.route_kind,
+                remote_addr,
+                "allowed",
+                &format!("Closed Remote Browser for bot {minion_id}."),
+            );
+            ok_with_events(
+                json!({ "status": status_json.clone() }),
+                vec![("browser.status".into(), status_json)],
+            )
         }
 
         _ => {
@@ -8941,5 +10072,171 @@ mod tests {
 
         mock_stop.store(true, Ordering::Release);
         let _ = mock_thread.join();
+    }
+
+    #[test]
+    fn b9_m08_remote_browser_screencast_control_scope_and_revoke_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("mbots.db")).unwrap());
+        let workspace = Arc::new(WorkspaceRoot::new(dir.path().join("ws")).unwrap());
+        let broker = Arc::new(ApprovalBroker::default());
+        let secrets = Arc::new(SecretStore::new(dir.path().to_path_buf()));
+        let bramble =
+            service::create_minion_impl(&db, &workspace, "Bramble", "sales", "bramble", "sky", None)
+                .unwrap();
+
+        let mut rt = MobileGatewayRuntime::new(db.clone(), workspace, broker, secrets);
+        rt.bind_host_override = Some("127.0.0.1".into());
+        let ov = rt
+            .update_config(UpdateMobileGatewayConfigInput {
+                enabled: Some(true),
+                port: Some(0),
+                active_route_kind: Some("lan".into()),
+                relay_url: None,
+            })
+            .unwrap();
+        let port = ov.bound_port.unwrap();
+
+        // 1. Read-only phone can inspect status, but is strictly denied open/control/input/close.
+        let ro_inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("read_only".into()), None)
+            .unwrap();
+        let ro_code = normalize_pairing_code(ro_inv.pairing_code.as_deref().unwrap());
+        let mut ro =
+            ws_connect_and_handshake(port, "pair", "phone-m08-ro", "lan", &ro_code, Some(&ro_inv.id))
+                .unwrap();
+        assert_eq!(ro.rpc("ro0", "pair.complete", json!({}))["ok"], true);
+        assert_eq!(
+            ro.rpc("ro1", "browser.status", json!({ "minionId": bramble.id }))["ok"],
+            true
+        );
+        for (idx, (method, params)) in [
+            ("browser.open", json!({ "minionId": bramble.id })),
+            ("browser.control", json!({ "minionId": bramble.id, "action": "take" })),
+            ("browser.input", json!({ "minionId": bramble.id, "action": "tap", "xNorm": 0.5, "yNorm": 0.5 })),
+            ("browser.close", json!({ "minionId": bramble.id })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = ro.rpc(&format!("ro-deny-{idx}"), method, params);
+            assert_eq!(res["ok"], false, "{method} should deny read_only");
+            assert_eq!(res["error"]["code"], "scope_denied");
+        }
+
+        // 2. Full-control phone opens Remote Browser in Watch Only mode -> valid PNG frame!
+        let fc_inv = rt
+            .create_pairing_invite(Some("lan".into()), Some("full_control".into()), None)
+            .unwrap();
+        let fc_code = normalize_pairing_code(fc_inv.pairing_code.as_deref().unwrap());
+        let mut fc =
+            ws_connect_and_handshake(port, "pair", "phone-m08-fc", "lan", &fc_code, Some(&fc_inv.id))
+                .unwrap();
+        assert_eq!(fc.rpc("fc0", "pair.complete", json!({}))["ok"], true);
+
+        let opened = fc.rpc("fc1", "browser.open", json!({ "minionId": bramble.id }));
+        assert_eq!(opened["ok"], true);
+        assert_eq!(opened["result"]["status"]["running"], true);
+        assert_eq!(opened["result"]["status"]["streaming"], true);
+        assert!(opened["result"]["status"]["controlOwnerPhoneId"].is_null());
+        let png_b64 = opened["result"]["frame"]["dataBase64"].as_str().unwrap();
+        let png_bytes = decode_standard_base64(png_b64).unwrap();
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "Expected valid PNG frame!");
+
+        let drain_event = |client: &mut TestWsClient| -> JsonValue {
+            let (op, enc) = read_ws_frame(&mut client.reader, false)
+                .expect("read pushed event")
+                .expect("expected pushed event frame");
+            assert_eq!(op, 0x2);
+            let pt = client.cipher.decrypt_frame_body(&enc).unwrap();
+            let ev: JsonValue = serde_json::from_slice(&pt).unwrap();
+            assert_eq!(ev["kind"], "event");
+            ev
+        };
+
+        // Drain the two pushed events (`browser.status`, `browser.frame`) emitted with browser.open
+        assert_eq!(drain_event(&mut fc)["event"], "browser.status");
+        assert_eq!(drain_event(&mut fc)["event"], "browser.frame");
+
+        // 3. Input while still in Watch Only mode MUST be rejected with `control_required`!
+        let blocked_tap = fc.rpc(
+            "fc2",
+            "browser.input",
+            json!({ "minionId": bramble.id, "action": "tap", "xNorm": 0.5, "yNorm": 0.5 }),
+        );
+        assert_eq!(blocked_tap["ok"], false);
+        assert_eq!(blocked_tap["error"]["code"], "control_required");
+
+        // 4. Take Control -> dangerous URLs rejected; tap/type/navigate/back succeed; typed password never logged!
+        let taken = fc.rpc(
+            "fc3",
+            "browser.control",
+            json!({ "minionId": bramble.id, "action": "take" }),
+        );
+        assert_eq!(taken["ok"], true);
+        assert_eq!(taken["result"]["status"]["controlOwnerPhoneId"], "phone-m08-fc");
+        assert_eq!(drain_event(&mut fc)["event"], "browser.status");
+        assert_eq!(drain_event(&mut fc)["event"], "browser.frame");
+
+        let bad_url = fc.rpc(
+            "fc4",
+            "browser.input",
+            json!({ "minionId": bramble.id, "action": "navigate", "url": "file:///etc/passwd" }),
+        );
+        assert_eq!(bad_url["ok"], false);
+        assert_eq!(bad_url["error"]["code"], "invalid_url");
+
+        let tapped = fc.rpc(
+            "fc5",
+            "browser.input",
+            json!({ "minionId": bramble.id, "action": "tap", "xNorm": 0.5, "yNorm": 0.5 }),
+        );
+        assert_eq!(tapped["ok"], true);
+        assert_eq!(drain_event(&mut fc)["event"], "browser.status");
+        assert_eq!(drain_event(&mut fc)["event"], "browser.frame");
+
+        let typed_secret = "SuperSecretPassword-M08-9941!";
+        let typed = fc.rpc(
+            "fc6",
+            "browser.input",
+            json!({ "minionId": bramble.id, "action": "type", "text": typed_secret }),
+        );
+        assert_eq!(typed["ok"], true);
+        assert_eq!(drain_event(&mut fc)["event"], "browser.status");
+        assert_eq!(drain_event(&mut fc)["event"], "browser.frame");
+
+        let navigated = fc.rpc(
+            "fc7",
+            "browser.input",
+            json!({ "minionId": bramble.id, "action": "navigate", "url": "https://stripe.com/billing" }),
+        );
+        assert_eq!(navigated["ok"], true);
+        assert_eq!(navigated["result"]["status"]["canGoBack"], true);
+        assert_eq!(drain_event(&mut fc)["event"], "browser.status");
+        assert_eq!(drain_event(&mut fc)["event"], "browser.frame");
+
+        let backed = fc.rpc(
+            "fc8",
+            "browser.input",
+            json!({ "minionId": bramble.id, "action": "back" }),
+        );
+        assert_eq!(backed["ok"], true);
+        assert!(backed["result"]["status"]["currentUrl"].as_str().unwrap().contains("northstar"));
+        assert_eq!(drain_event(&mut fc)["event"], "browser.status");
+        assert_eq!(drain_event(&mut fc)["event"], "browser.frame");
+
+        // Verify typed password NEVER touched `mobile_activity_log`!
+        let logs = db.list_mobile_activity_log(50).unwrap();
+        let logs_str = json!(logs).to_string();
+        assert!(!logs_str.contains(typed_secret), "Typed browser input must NEVER be logged!");
+
+        // 5. Revoking the phone immediately releases control & stops streaming!
+        rt.revoke_paired_phone("phone-m08-fc", Some("Test revoke".into())).unwrap();
+        let st_after_revoke = ro.rpc("ro-after", "browser.status", json!({ "minionId": bramble.id }));
+        assert_eq!(st_after_revoke["ok"], true);
+        assert!(st_after_revoke["result"]["status"]["controlOwnerPhoneId"].is_null());
+        assert_eq!(st_after_revoke["result"]["status"]["streaming"], false);
+
+        rt.shutdown();
     }
 }

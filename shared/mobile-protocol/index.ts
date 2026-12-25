@@ -220,10 +220,24 @@ export const USAGE_CRM_MOBILE_RPC_METHODS = [
   'crm.followup.stop',
 ] as const;
 
+export const BROWSER_MOBILE_RPC_METHODS = [
+  'browser.status',
+  'browser.open',
+  'browser.control',
+  'browser.input',
+  'browser.stop_stream',
+  'browser.close',
+] as const;
+
 export const INBOX_MOBILE_EVENTS = [
   'approval.requested',
   'approval.resolved',
   'briefing.updated',
+] as const;
+
+export const BROWSER_MOBILE_EVENTS = [
+  'browser.frame',
+  'browser.status',
 ] as const;
 
 export type ChatMobileRpcMethod = (typeof CHAT_MOBILE_RPC_METHODS)[number];
@@ -232,6 +246,8 @@ export type InboxMobileRpcMethod = (typeof INBOX_MOBILE_RPC_METHODS)[number];
 export type InboxMobileEventName = (typeof INBOX_MOBILE_EVENTS)[number];
 export type ManageMobileRpcMethod = (typeof MANAGE_MOBILE_RPC_METHODS)[number];
 export type UsageCrmMobileRpcMethod = (typeof USAGE_CRM_MOBILE_RPC_METHODS)[number];
+export type BrowserMobileRpcMethod = (typeof BROWSER_MOBILE_RPC_METHODS)[number];
+export type BrowserMobileEventName = (typeof BROWSER_MOBILE_EVENTS)[number];
 
 export type MuseMobileRpcMethod = (typeof MUSE_MOBILE_RPC_METHODS)[number];
 export type MuseMobileEventName = (typeof MUSE_MOBILE_EVENTS)[number];
@@ -245,6 +261,7 @@ export type MobileRpcMethod =
   | InboxMobileRpcMethod
   | ManageMobileRpcMethod
   | UsageCrmMobileRpcMethod
+  | BrowserMobileRpcMethod
   | MuseMobileRpcMethod;
 
 export type MobileEventName =
@@ -252,6 +269,7 @@ export type MobileEventName =
   | 'host.status_changed'
   | ChatMobileEventName
   | InboxMobileEventName
+  | BrowserMobileEventName
   | MuseMobileEventName;
 
 export type MuseApprovalTargetKind =
@@ -1063,6 +1081,70 @@ export interface MobileCrmContactDetailResult {
   deals: MobileCrmDeal[];
   activities: MobileCrmActivity[];
   totalActivities: number;
+}
+
+// ---- Bucket M.08: Share-to-M-Bots (#8) & Remote Browser Live View (#11) ----
+
+export interface MobileSharePayload {
+  subject: string;
+  text: string;
+  attachments: MobileAttachmentInput[];
+  receivedAt: number;
+}
+
+export interface MobileBrowserStatus {
+  minionId: string;
+  running: boolean;
+  headless: boolean;
+  streaming: boolean;
+  currentUrl: string;
+  currentTitle: string;
+  viewportWidth: number;
+  viewportHeight: number;
+  controlOwnerPhoneId: string | null;
+  profileExists: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  frameSeq: number;
+}
+
+export interface MobileBrowserFrameEvent {
+  minionId: string;
+  seq: number;
+  mimeType: 'image/jpeg' | 'image/png' | string;
+  dataBase64: string;
+  viewportWidth: number;
+  viewportHeight: number;
+  currentUrl: string;
+  currentTitle: string;
+  capturedAt: number;
+}
+
+export type MobileBrowserInputAction =
+  | 'tap'
+  | 'scroll'
+  | 'type'
+  | 'key'
+  | 'navigate'
+  | 'back'
+  | 'forward'
+  | 'reload';
+
+export interface MobileBrowserInputParams {
+  minionId: string;
+  action: MobileBrowserInputAction;
+  xNorm?: number;
+  yNorm?: number;
+  deltaX?: number;
+  deltaY?: number;
+  text?: string;
+  key?: string;
+  url?: string;
+}
+
+export interface MobileBrowserActionResult {
+  status: MobileBrowserStatus;
+  frame?: MobileBrowserFrameEvent | null;
 }
 
 export interface PairCompleteResult {

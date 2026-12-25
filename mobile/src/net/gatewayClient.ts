@@ -14,6 +14,10 @@ import {
   type MobileActionApproval,
   type MobileAppAccessMode,
   type MobileBriefingSnapshot,
+  type MobileBrowserActionResult,
+  type MobileBrowserFrameEvent,
+  type MobileBrowserInputParams,
+  type MobileBrowserStatus,
   type MobileChannelMessagePage,
   type MobileChannelSendParams,
   type MobileChannelSendResult,
@@ -913,6 +917,51 @@ export class MbotsGatewayClient {
     timeoutMs = 8000,
   ): Promise<MobileCrmFollowupDetail> {
     return this.rpc('crm.followup.stop', { followupId, reason }, timeoutMs);
+  }
+
+  // ---- Bucket M.08: Pure-Rust CDP Remote Browser Live View (#11) ----
+
+  async getBrowserStatus(
+    minionId: string,
+    timeoutMs = 6000,
+  ): Promise<{ status: MobileBrowserStatus }> {
+    return this.rpc('browser.status', { minionId }, timeoutMs);
+  }
+
+  async openRemoteBrowser(
+    params: { minionId: string; startUrl?: string; headless?: boolean },
+    timeoutMs = 15000,
+  ): Promise<MobileBrowserActionResult> {
+    return this.rpc('browser.open', params as Record<string, unknown>, timeoutMs);
+  }
+
+  async setBrowserControl(
+    minionId: string,
+    action: 'take' | 'release',
+    timeoutMs = 6000,
+  ): Promise<MobileBrowserActionResult> {
+    return this.rpc('browser.control', { minionId, action }, timeoutMs);
+  }
+
+  async sendBrowserInput(
+    params: MobileBrowserInputParams,
+    timeoutMs = 10000,
+  ): Promise<MobileBrowserActionResult> {
+    return this.rpc('browser.input', params as unknown as Record<string, unknown>, timeoutMs);
+  }
+
+  async stopBrowserStream(
+    minionId: string,
+    timeoutMs = 5000,
+  ): Promise<{ status: MobileBrowserStatus }> {
+    return this.rpc('browser.stop_stream', { minionId }, timeoutMs);
+  }
+
+  async closeRemoteBrowser(
+    minionId: string,
+    timeoutMs = 8000,
+  ): Promise<{ status: MobileBrowserStatus }> {
+    return this.rpc('browser.close', { minionId }, timeoutMs);
   }
 
   async rpc<TResult = unknown>(

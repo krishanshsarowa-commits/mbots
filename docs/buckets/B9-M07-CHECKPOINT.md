@@ -1,6 +1,6 @@
 # Bucket M.07 Checkpoint — Zero-Knowledge E2EE Relay (`relay/`) & 4-Route Waterfall
 
-- **Status:** Complete — **Awaiting Owner Review & Explicit Approval** before Bucket M.08 planning
+- **Status:** Owner-Approved (2026-12-25)
 - **Branch:** `b9-m07-e2ee-relay-waterfall` (from approved M.06 commit `68061fe`, schema v28 — zero schema bump)
 - **Mobile Version:** `0.7.0` (Android `versionCode: 7`)
 - **Plan:** [B9-M07-PLAN.md](B9-M07-PLAN.md)

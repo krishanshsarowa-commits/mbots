@@ -557,6 +557,124 @@ describeLive('Live Rust <-> TypeScript E2EE Gateway Interop (real mobile_gateway
     child.stdin.write('quit\n');
   });
 
+  it('streams E2EE Remote Browser Live View (#11) frames, enforces Take/Release Control, validates URLs, and handles tap/type/nav/back/close live', async () => {
+    const harness = spawn(HARNESS_EXE, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    harness.stdin.on('error', () => {
+      // Ignore EPIPE on quit
+    });
+    const rl = readline.createInterface({ input: harness.stdout });
+    const nextLine = (): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Browser harness timed out')), 10000);
+        rl.once('line', (line) => {
+          clearTimeout(timer);
+          resolve(line);
+        });
+      });
+
+    try {
+      const ready = JSON.parse(await nextLine()) as HarnessReadyInfo;
+      const client = new MbotsGatewayClient();
+      const receivedFrames: Array<{ seq: number; mimeType: string; dataBase64: string }> = [];
+      client.onEvent((ev, payload) => {
+        if (ev === 'browser.frame') {
+          receivedFrames.push(payload as { seq: number; mimeType: string; dataBase64: string });
+        }
+      });
+
+      await client.connectAndPair({
+        wsUrl: ready.wsUrl,
+        routeKind: 'lan',
+        pairingCode: ready.pairingCode,
+        inviteId: ready.inviteId,
+        phoneId: 'mphone-m08-browser',
+        displayName: 'Pixel Remote Browser',
+        platform: 'android',
+        osVersion: 'android 35',
+        appVersion: '0.8.0',
+        WebSocketCtor: WebSocket as unknown as WebSocketConstructor,
+      });
+
+      // 1. Open Bramble's Remote Browser in Watch Only mode -> receives real PNG frame!
+      const opened = await client.openRemoteBrowser({ minionId: 'bot-sales' });
+      expect(opened.status.running).toBe(true);
+      expect(opened.status.streaming).toBe(true);
+      expect(opened.status.controlOwnerPhoneId).toBeNull();
+      expect(opened.frame?.mimeType).toBe('image/png');
+      const pngBytes = Buffer.from(opened.frame!.dataBase64, 'base64');
+      expect(pngBytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+
+      // 2. Attempting tap in Watch Only mode MUST be rejected with `control_required`!
+      let watchTapErr: unknown = null;
+      try {
+        await client.sendBrowserInput({
+          minionId: 'bot-sales',
+          action: 'tap',
+          xNorm: 0.5,
+          yNorm: 0.5,
+        });
+      } catch (err) {
+        watchTapErr = err;
+      }
+      expect(watchTapErr).toBeInstanceOf(GatewayClientError);
+      expect((watchTapErr as GatewayClientError).code).toBe('control_required');
+
+      // 3. Take Control -> tap CTA, type text, navigate URL, go back, release control, close!
+      const taken = await client.setBrowserControl('bot-sales', 'take');
+      expect(taken.status.controlOwnerPhoneId).toBe('mphone-m08-browser');
+
+      const tapped = await client.sendBrowserInput({
+        minionId: 'bot-sales',
+        action: 'tap',
+        xNorm: 0.5,
+        yNorm: 0.5,
+      });
+      expect(tapped.frame?.seq).toBeGreaterThan(opened.frame!.seq);
+
+      const typed = await client.sendBrowserInput({
+        minionId: 'bot-sales',
+        action: 'type',
+        text: 'Net-30 signed',
+      });
+      expect(typed.frame?.seq).toBeGreaterThan(tapped.frame!.seq);
+
+      const nav = await client.sendBrowserInput({
+        minionId: 'bot-sales',
+        action: 'navigate',
+        url: 'https://stripe.com/billing',
+      });
+      expect(nav.status.currentUrl).toContain('stripe.com');
+      expect(nav.status.canGoBack).toBe(true);
+
+      const back = await client.sendBrowserInput({
+        minionId: 'bot-sales',
+        action: 'back',
+      });
+      expect(back.status.currentUrl).toContain('northstar');
+
+      const released = await client.setBrowserControl('bot-sales', 'release');
+      expect(released.status.controlOwnerPhoneId).toBeNull();
+
+      const closed = await client.closeRemoteBrowser('bot-sales');
+      expect(closed.status.running).toBe(false);
+      expect(receivedFrames.length).toBeGreaterThanOrEqual(4);
+
+      client.disconnect();
+      harness.stdin.write('quit\n');
+    } finally {
+      if (!harness.killed) {
+        try {
+          if (harness.stdin.writable && !harness.stdin.destroyed && harness.exitCode === null) {
+            harness.stdin.write('quit\n');
+          }
+        } catch {
+          // Ignore
+        }
+        harness.kill();
+      }
+    }
+  }, 15000);
+
   it('runs live 3-process E2EE Relay failover (Mobile TS <-> Node Relay <-> Rust Desktop) with zero plaintext exposure, direct LAN upgrade, and live revocation', async () => {
     const relay = await startStandaloneRelay({
       host: '127.0.0.1',
